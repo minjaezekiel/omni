@@ -107,6 +107,17 @@ class ClassInstance:
 
 
 @dataclass
+class EnumInstance:
+    """A user-defined `enum`'s runtime value — M13. `values` holds the
+    variant's payload in declaration order (empty for a payload-less
+    variant like `North`)."""
+
+    enum_name: str
+    variant_name: str
+    values: tuple[Any, ...] = ()
+
+
+@dataclass
 class BoundMethod:
     receiver: ClassInstance
     decl: FunctionDecl

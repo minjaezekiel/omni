@@ -1,7 +1,7 @@
 # 02 — Syntax Grammar (EBNF)
 
 Implemented in `../interpreter/omnilang/parser.py`. Grows with every
-milestone — current coverage: M1–M6b (class/trait bodies fully evaluated,
+milestone — current coverage: M1–M13 (class/trait bodies fully evaluated,
 see [05-traits-and-classes.md](./05-traits-and-classes.md); `typeExpr` now
 accepts generic arguments for the built-in `Array`/`Map`/`Result`/`Task`/
 `Option`, *and* for user-defined generic classes, see
@@ -10,12 +10,15 @@ accepts generic arguments for the built-in `Array`/`Map`/`Result`/`Task`/
 [06-concurrency.md](./06-concurrency.md); `compute(...)` modifiers, see
 [08-compute-modifiers.md](./08-compute-modifiers.md); `async`/`await`/
 `spawn`, see [06-concurrency.md](./06-concurrency.md); `<T>` type-param
-lists, `T?`/`.?`/`??` Option sugar, M6b, see 03-types-and-inference.md).
+lists, `T?`/`.?`/`??` Option sugar, M6b, see 03-types-and-inference.md;
+`enum`/`match`, M13, see 03-types-and-inference.md; `export`/`from...import`,
+M14, see 03-types-and-inference.md; `weak`/`unowned` field modifiers, M15,
+see 04-memory-model-arc.md).
 `?` (bare, unquoted) = optional (grammar metacharacter); `"?"` (quoted) is
 the literal try-operator token. `*` = zero or more, `|` = alternative.
 
 ```
-program        := (importStmt | declaration)* EOF
+program        := (importStmt | fromImportStmt | exportDecl | declaration)* EOF
 
 importStmt     := "import" STRING ";"?
                   # top-level only (checked in parse_program's own loop,
@@ -24,9 +27,33 @@ importStmt     := "import" STRING ";"?
                   # Resolved eagerly at parse time: spliced into the
                   # program's statements in place, never appears in the
                   # resulting AST. Phase B — see 10-self-hosting.md.
+                  # A bare unquoted IDENT here (`import http`) is a
+                  # specific, clear parse error ("package imports aren't
+                  # supported yet") — reserved syntax space for a future
+                  # package manager. M14.
 
-declaration    := letStmt | varStmt | functionDecl | classDecl | traitDecl | statement
-statement      := returnStmt | ifStmt | whileStmt | forStmt
+fromImportStmt := "from" STRING "import" IDENT ("," IDENT)*  ";"?
+                  # top-level only, same as importStmt. No trailing comma
+                  # in the name list — unlike every other comma-separated
+                  # list in the grammar, there's no closing bracket/brace
+                  # to disambiguate one against. Still splices the whole
+                  # target file (same as importStmt) — only difference:
+                  # every named IDENT must be an `export`ed declaration in
+                  # the target, checked at parse time. M14.
+
+exportDecl     := "export" (letStmt | varStmt | functionDecl | classDecl
+                            | traitDecl | enumDecl)
+                  # top-level only. Marks the declaration's `exported`
+                  # field true — consulted only by fromImportStmt's
+                  # validation; the checker/interpreter never look at it
+                  # (a `from...import`ed file's *non*-exported
+                  # declarations are still spliced and still in scope,
+                  # exactly as with a plain importStmt — see
+                  # 03-types-and-inference.md for why). M14.
+
+declaration    := letStmt | varStmt | functionDecl | classDecl | traitDecl
+                 | enumDecl | statement
+statement      := returnStmt | ifStmt | whileStmt | forStmt | matchStmt
                  | "break" ";"? | "continue" ";"?
                  | block | exprStmt
 
@@ -58,8 +85,33 @@ typeExpr       := IDENT ("<" typeExpr ("," typeExpr)* ">")? "?"?
                   # the checker/interpreter as anything but Option<T>.
 
 classDecl     := "class" IDENT typeParamList? (":" IDENT)? "{" (classField | functionDecl)* "}"
-classField    := IDENT ":" typeExpr ","?
+classField    := ("weak" | "unowned")? IDENT ":" typeExpr ","?
+                  # mutually exclusive; non-owning reference modifiers —
+                  # "weak" must resolve to an Optional class type,
+                  # "unowned" to a non-Optional one. M15, see
+                  # 04-memory-model-arc.md.
 traitDecl      := "trait" IDENT "{" functionDecl* "}"
+
+enumDecl       := "enum" IDENT "{" (enumVariant ",")* enumVariant? "}"
+enumVariant    := IDENT ("(" typeExpr ("," typeExpr)* ")")?
+                  # payload-carrying (Circle(Float)) or payload-less
+                  # (North) — non-generic in v1, unlike classDecl. M13,
+                  # see 03-types-and-inference.md.
+
+matchStmt      := "match" expression "{" matchArm* "}"
+                  # a statement, not an expression, in v1. "expression"
+                  # here is parsed the same way an if/while condition is
+                  # (class literals disabled, so `match x { ... }` can't
+                  # be misread as `x { ... }`). M13.
+matchArm       := ("case" IDENT ("(" IDENT ("," IDENT)* ")")? | "else") "=>" declaration
+                  # the pattern's IDENT names a variant of the subject's
+                  # enum type, or "Some"/"none"/"Ok"/"Err" when matching
+                  # an Option/Result (M13 — no separate syntax for these).
+                  # "else" is the wildcard/default arm, reusing the
+                  # existing keyword rather than new punctuation (e.g.
+                  # Rust's "_"). The arm body is a single "declaration"
+                  # (so a bare "return expr" or a "{ ... }" block both
+                  # work, same as any other statement position).
 
 expression     := assignment
 assignment     := nilCoalesce ( ("=" | "+=" | "-=" | "*=" | "/=" | "%=") assignment )?
@@ -110,10 +162,15 @@ inside any `(...)`, `[...]`, or call-argument list — see
 delimiter — array/map/class literals, function params, call args, type
 param lists, generic type arguments (`paramList`, `argList`,
 `typeParamList`, and the generic-args form of `typeExpr` in the grammar
-above, plus `classLiteral`/`arrayLiteral`/`mapLiteral`). Not shown
-explicitly in each EBNF production for brevity; fixed uniformly (Phase B
-— see [10-self-hosting.md](./10-self-hosting.md)) rather than case by
-case, since it was rejected identically everywhere by the same loop shape.
+above, plus `classLiteral`/`arrayLiteral`/`mapLiteral`), and, as of M13,
+`enumDecl`'s variant list and a `matchArm` pattern's binding list too.
+Not shown explicitly in each EBNF production for brevity; fixed uniformly
+(Phase B — see [10-self-hosting.md](./10-self-hosting.md)) rather than
+case by case, since it was rejected identically everywhere by the same
+loop shape. **Exception: `fromImportStmt`'s name list** (M14) — it has no
+closing bracket/brace to unambiguously detect a trailing comma against,
+so (uniquely in the grammar) it doesn't support one; a comma must always
+be followed by another name.
 
 ## Not yet in the grammar
 - ARC is a runtime/semantic model, not new syntax — M8
@@ -121,3 +178,15 @@ case, since it was rejected identically everywhere by the same loop shape.
   planned; inference-only by design, see 03-types-and-inference.md
 - Multi-bound type params (`<T: A + B>`) or `where` clauses — single
   optional bound only, see 03-types-and-inference.md
+- Generic enums (`enum Box<T> { Full(T), Empty }`) — enums are non-generic
+  in v1, see 03-types-and-inference.md
+- `match` as an expression (yielding a value, usable in `let x = match
+  ...`) — a statement only in v1, see 03-types-and-inference.md
+- Struct-like variants with named fields (`Circle { radius: Float }`) —
+  positional/tuple-style payloads only, see 03-types-and-inference.md
+- Real module/namespace scoping — `export`/`from...import` (M14) still
+  splice a whole file's declarations textually; there's no way to hide a
+  non-exported name from the importing file's own top-level scope, and no
+  qualified `Module.name` spelling. See 03-types-and-inference.md.
+- Package imports (`import http`, no path) — reserved syntax space, a
+  clear parse error until a package manager exists. M14.

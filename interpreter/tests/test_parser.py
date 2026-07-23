@@ -10,6 +10,9 @@ from omnilang.ast_nodes import (
     BreakStmt,
     CallExpr,
     ContinueStmt,
+    ElsePattern,
+    EnumDecl,
+    EnumVariant,
     ExprStmt,
     ForStmt,
     FunctionDecl,
@@ -20,6 +23,8 @@ from omnilang.ast_nodes import (
     InterpolatedStringExpr,
     LetStmt,
     MapLiteral,
+    MatchArm,
+    MatchStmt,
     MemberExpr,
     NilCoalesceExpr,
     OptionalChainExpr,
@@ -37,6 +42,7 @@ from omnilang.ast_nodes import (
     TypeParam,
     UnaryExpr,
     VarStmt,
+    VariantPattern,
     WhileStmt,
 )
 from omnilang.errors import ParseError
@@ -574,3 +580,196 @@ def test_import_of_missing_file_is_a_parse_error(tmp_path):
 def test_import_without_a_file_path_is_a_parse_error():
     with pytest.raises(ParseError, match="'import' can only be used when parsing from a real file"):
         parse('import "./x.om"')
+
+
+# -- M13: enum + match ----------------------------------------------------
+
+
+def test_enum_decl_with_payload_and_payload_less_variants():
+    program = parse(
+        """
+        enum Shape {
+            Circle(Float),
+            Triangle(Float, Float),
+            Empty,
+        }
+        """
+    )
+    assert program.statements == (
+        EnumDecl(
+            "Shape",
+            (
+                EnumVariant("Circle", (TypeExpr("Float"),)),
+                EnumVariant("Triangle", (TypeExpr("Float"), TypeExpr("Float"))),
+                EnumVariant("Empty", ()),
+            ),
+        ),
+    )
+
+
+def test_enum_decl_allows_trailing_commas():
+    program = parse("enum Color { Red, Green, Blue, }")
+    assert len(program.statements[0].variants) == 3
+
+
+def test_match_statement_with_case_and_else_arms():
+    program = parse(
+        """
+        match s {
+            case Circle(r) => return r
+            case Empty => return 0
+            else => return -1
+        }
+        """
+    )
+    stmt = program.statements[0]
+    assert isinstance(stmt, MatchStmt)
+    assert stmt.subject == Identifier("s")
+    assert stmt.arms == (
+        MatchArm(VariantPattern("Circle", ("r",)), ReturnStmt(Identifier("r"))),
+        MatchArm(VariantPattern("Empty", ()), ReturnStmt(IntLiteral(0))),
+        MatchArm(ElsePattern(), ReturnStmt(UnaryExpr("-", IntLiteral(1)))),
+    )
+
+
+def test_match_arm_body_can_be_a_block_with_multiple_statements():
+    program = parse(
+        """
+        match s {
+            case Circle(r) => {
+                print(r)
+                return r
+            }
+        }
+        """
+    )
+    body = program.statements[0].arms[0].body
+    assert isinstance(body, Block)
+    assert len(body.statements) == 2
+
+
+def test_match_arm_pattern_allows_trailing_comma_in_bindings():
+    program = parse("match t { case Node(a, b,) => return a }")
+    assert program.statements[0].arms[0].pattern == VariantPattern("Node", ("a", "b"))
+
+
+def test_match_arm_requires_case_or_else():
+    with pytest.raises(ParseError, match="expected 'case' or 'else'"):
+        parse("match s { Circle(r) => return r }")
+
+
+# -- M14: export + from...import -----------------------------------------
+
+
+def test_export_marks_the_declaration():
+    program = parse("export def add(a: Int, b: Int) -> Int { return a + b }")
+    assert program.statements[0].exported is True
+    assert program.statements[0].name == "add"
+
+
+def test_unexported_declaration_defaults_to_false():
+    program = parse("def add(a: Int, b: Int) -> Int { return a + b }")
+    assert program.statements[0].exported is False
+
+
+def test_export_works_on_let_var_class_trait_enum():
+    program = parse(
+        """
+        export let x = 1
+        export var y = 2
+        export class Box { value: Int }
+        export trait Greet { def hi() {} }
+        export enum Color { Red, Green }
+        """
+    )
+    assert all(s.exported for s in program.statements)
+
+
+def test_export_rejects_non_declaration():
+    with pytest.raises(ParseError, match="'export' must be followed by"):
+        parse("export if true { }")
+
+
+def test_from_import_splices_only_requested_names_are_checked(tmp_path):
+    (tmp_path / "math.om").write_text(
+        "export def add(a: Int, b: Int) -> Int { return a + b }\n"
+        "def internal_only() -> Int { return 0 }\n"
+    )
+    main = tmp_path / "main.om"
+    main.write_text('from "./math.om" import add\nprintln(add(1, 2))')
+    program = _parse_file(main)
+    names = [getattr(s, "name", None) for s in program.statements]
+    # the whole target file is still spliced (textual-include semantics
+    # unchanged) — 'internal_only' is present even though it wasn't named
+    assert "add" in names
+    assert "internal_only" in names
+
+
+def test_from_import_of_non_exported_name_is_a_parse_error(tmp_path):
+    (tmp_path / "math.om").write_text("def internal_only() -> Int { return 0 }")
+    main = tmp_path / "main.om"
+    main.write_text('from "./math.om" import internal_only')
+    with pytest.raises(ParseError, match="is not exported"):
+        _parse_file(main)
+
+
+def test_from_import_of_unknown_name_is_a_parse_error(tmp_path):
+    (tmp_path / "math.om").write_text("export def add(a: Int, b: Int) -> Int { return a + b }")
+    main = tmp_path / "main.om"
+    main.write_text('from "./math.om" import subtract')
+    with pytest.raises(ParseError, match="is not declared in"):
+        _parse_file(main)
+
+
+def test_from_import_after_plain_import_of_same_file_still_validates(tmp_path):
+    (tmp_path / "math.om").write_text("export def add(a: Int, b: Int) -> Int { return a + b }")
+    main = tmp_path / "main.om"
+    main.write_text('import "./math.om"\nfrom "./math.om" import add\nprintln(add(1, 2))')
+    program = _parse_file(main)
+    # 'add' isn't duplicated even though it was named twice (plain import,
+    # then also from-imported) — the from-import contributes nothing new
+    names = [getattr(s, "name", None) for s in program.statements]
+    assert names.count("add") == 1
+
+
+def test_circular_from_import_is_a_clear_parse_error(tmp_path):
+    (tmp_path / "a.om").write_text('from "./b.om" import y\nexport let x = 1')
+    (tmp_path / "b.om").write_text('from "./a.om" import x\nexport let y = 2')
+    with pytest.raises(ParseError, match="circular 'from' import"):
+        _parse_file(tmp_path / "a.om")
+
+
+def test_bare_package_import_is_a_clear_parse_error(tmp_path):
+    main = tmp_path / "main.om"
+    main.write_text("import http")
+    with pytest.raises(ParseError, match="package imports aren't supported yet"):
+        _parse_file(main)
+
+
+def test_bare_package_from_import_is_a_clear_parse_error(tmp_path):
+    main = tmp_path / "main.om"
+    main.write_text("from http import get")
+    with pytest.raises(ParseError, match="package imports aren't supported yet"):
+        _parse_file(main)
+
+
+# -- M15: weak / unowned field modifiers -----------------------------------
+
+
+def test_weak_field_parses():
+    program = parse("class Node { weak parent: Node? }")
+    field = program.statements[0].fields[0]
+    assert field == ClassField("parent", TypeExpr("Option", (TypeExpr("Node"),)), weak=True, unowned=False)
+
+
+def test_unowned_field_parses():
+    program = parse("class Dependent { unowned owner: Owner }")
+    field = program.statements[0].fields[0]
+    assert field == ClassField("owner", TypeExpr("Owner"), weak=False, unowned=True)
+
+
+def test_plain_field_defaults_to_neither_weak_nor_unowned():
+    program = parse("class Node { value: Int }")
+    field = program.statements[0].fields[0]
+    assert field.weak is False
+    assert field.unowned is False

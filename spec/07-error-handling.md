@@ -1,8 +1,10 @@
 # 07 — Error Handling
 
 Implemented in `../interpreter/omnilang/interpreter.py` (runtime) and
-`../interpreter/omnilang/infer.py` (type checking), M7. No exceptions
-anywhere in the language — this is the only error-propagation mechanism.
+`../interpreter/omnilang/infer.py` (type checking), M7 (extended M16:
+`exit`). No exceptions anywhere in the language — `Result`/`?` is the
+only error-*propagation* mechanism (see "Panics and `exit`" below for
+the other two ways a program can stop).
 
 ## `Result<T, E>`
 
@@ -81,8 +83,50 @@ function promises to return:
 ## No exceptions — rationale
 
 Every failure path is visible in a function's signature (`-> Result<T, E>`)
-and at every call site (`?` or explicit `Ok`/`Err` matching — pattern
-matching on `Result` itself is still open, see the stdlib notes in
-decisions.md). There's no hidden control-flow jump a reader has to trace
-through a `try`/`catch` block to find; `?` is the only shortcut, and it's
-always a local, visible marker on the exact expression that can fail.
+and at every call site (`?`, explicit `Ok`/`Err`, or — since M13 — a
+`match` statement's `case Ok(v) =>`/`case Err(e) =>` arms; see
+[03-types-and-inference.md](./03-types-and-inference.md)). There's no
+hidden control-flow jump a reader has to trace through a `try`/`catch`
+block to find; `?` is the only shortcut, and it's always a local, visible
+marker on the exact expression that can fail.
+
+## Panics and `exit` — the other two ways a program stops (M16)
+
+`Result`/`?` is for *expected* failure — something a caller is meant to
+handle. Two more mechanisms exist for the cases that aren't that:
+
+- **`panic(msg)`** — a programmer bug or an invariant violation, not a
+  value a caller is expected to check for. `panic` is
+  **unconditional and, by design, permanently uncatchable** — there is no
+  `try`/`catch` in Omni, and there never will be; that's what keeps "no
+  exceptions" (above) from being reintroduced through a back door.
+  Locking this in explicitly (`docs/decisions.md` ADR #16) is itself the
+  M16 deliverable here — no code changed, since `panic` was already
+  exactly this from M11 onward. If you want a caller to be able to react
+  to a failure, that's what `Result`/`?` is for; `panic` means the
+  program's in a state nothing downstream can be trusted to recover
+  from.
+- **`exit(code: Int)`** — the one genuinely new thing in M16: a clean,
+  deliberate stop, distinct from both of the above. `panic` is a
+  programmer bug and prints an error; `exit` is a program ending itself
+  *on purpose*, with a real process exit code and no error output — the
+  gap this closes is that, before M16, there was no way to do that at
+  all short of a top-level function actually returning. `exit(0)` for a
+  normal deliberate stop, any non-zero code for a scripted failure
+  signal (matching Unix convention, useful for shell-scripted `omni run`
+  invocations). Statically typed `AnyType` (never returns normally),
+  exactly like `panic` — `return exit(1)` type-checks against any
+  declared return type. Rejected inside `compute(pure)` (halting the
+  whole process is about as observable a side effect as exists).
+
+  Implemented as `ExitSignal`, an internal control-flow exception raised
+  by the `exit` builtin (`interpreter.py`) — deliberately *not* caught
+  anywhere inside the interpreter (unlike `_Return`, which the nearest
+  enclosing function call catches, or `_PropagateErr`, likewise): it has
+  to unwind past every function call, loop, and `asyncio.TaskGroup`
+  boundary a `spawn`ed task might be running inside, all the way out of
+  `Interpreter.run()`/`run_sync()`. `cli.py`'s `cmd_run` catches it
+  (directly, or unwrapped from a `BaseExceptionGroup` if it came from
+  inside an async task — the same unwrapping `_unwrap_exception_group`
+  already did for ordinary runtime errors) and uses `code` as the
+  process's real exit code.

@@ -2,12 +2,13 @@
 
 Implemented in `../interpreter/omnilang/builtins.py` (pure-Python builtins)
 and `../interpreter/omnilang/interpreter.py`'s `_install_builtins`
-(`print`/`println`/`Ok`/`Err`/`none`/`args`, plus `map`/`filter`/`reduce`,
-which need to call back into the interpreter to invoke a caller-supplied
-function). Typed in `../interpreter/omnilang/infer.py` via
-`TypeChecker._builtin_synth`. M11, extended in Phase B (`read_file`,
-`write_file`, `args`, `is_ok`, `is_err`, `unwrap_err` — see
-[10-self-hosting.md](./10-self-hosting.md)).
+(`print`/`println`/`Ok`/`Err`/`none`/`args`/`exit`, plus
+`map`/`filter`/`reduce`, which need to call back into the interpreter to
+invoke a caller-supplied function). Typed in
+`../interpreter/omnilang/infer.py` via `TypeChecker._builtin_synth`. M11,
+extended in Phase B (`read_file`, `write_file`, `args`, `is_ok`, `is_err`,
+`unwrap_err` — see [10-self-hosting.md](./10-self-hosting.md)) and M16
+(`exit`).
 
 ## Everything here is a free function, not a dot-method
 
@@ -128,14 +129,23 @@ remaining case, extracting the payload when you're not in such a
 function (or already know it's `Ok` and just want the value out — see
 spec/10-self-hosting.md for why `omnic`'s own driver code needed this).
 
-## `print` / `println` / `assert` / `panic`
+## `print` / `println` / `assert` / `panic` / `exit`
 
 - `print(...)` / `println(...)` — variadic, any argument types (M3).
 - `assert(cond: Bool, msg: String) -> nil` — runtime error (with `msg`)
   if `cond` is `false`.
-- `panic(msg: String) -> nil` — unconditional runtime error. Statically
-  typed as `Any` (never returns normally), so `return panic("...")`
-  type-checks against any declared return type.
+- `panic(msg: String) -> nil` — unconditional, uncatchable runtime error
+  (there is no `try`/`catch` in Omni — see
+  [07-error-handling.md](./07-error-handling.md)). Statically typed as
+  `Any` (never returns normally), so `return panic("...")` type-checks
+  against any declared return type.
+- `exit(code: Int) -> nil` — a clean, deliberate stop with `code` as the
+  real process exit code, no error output. **M16.** Distinct from
+  `panic`: not an error, a program ending itself on purpose. Also
+  statically typed as `Any` (never returns normally); rejected inside
+  `compute(pure)`. See
+  [07-error-handling.md](./07-error-handling.md#panics-and-exit--the-other-two-ways-a-program-stops-m16)
+  for the full runtime mechanics.
 
 ## File I/O and `args`
 

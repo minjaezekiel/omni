@@ -1,0 +1,58 @@
+// `weak`/`unowned` reference fields (M15) — see spec/04-memory-model-arc.md.
+// Neither keeps its target alive (no refcount increment); the difference
+// is what happens if you read one after the target's gone: `weak` reads
+// back as `none` automatically, `unowned` is a runtime error.
+
+class Node {
+    name: String
+    weak parent: Node?
+}
+
+var leaf_ref: Node? = none
+
+def build_tree() {
+    // `root` is only ever bound here, locally — nothing else keeps it
+    // alive, since `leaf`'s `parent` field is `weak` and never counted
+    // as a strong reference to it in the first place.
+    let root = Node { name: "root", parent: none }
+    let leaf = Node { name: "leaf", parent: Some(root) }
+    leaf_ref = Some(leaf)
+    match leaf.parent {
+        case Some(p) => println("leaf's parent while root is alive: ${p.name}")
+        case none => println("leaf's parent while root is alive: none")
+    }
+}
+
+build_tree()
+
+// `root` was deallocated the moment build_tree() returned (its only
+// strong reference was the local `let root` binding) — and `leaf`'s
+// weak `parent` field was reset to `none` automatically right then, not
+// lazily on next read.
+match leaf_ref {
+    case Some(leaf) => match leaf.parent {
+        case Some(p) => println("leaf's parent after root deallocates: ${p.name}")
+        case none => println("leaf's parent after root deallocates: none")
+    }
+    case none => println("leaf_ref is none")
+}
+
+class Owner {
+    name: String
+}
+
+class Badge {
+    label: String
+    unowned owner: Owner
+}
+
+def demo_unowned() {
+    let owner = Owner { name: "Aria" }
+    let badge = Badge { label: "VIP", owner: owner }
+    // Read while `owner` is still alive — no different from an ordinary
+    // strong field in this case; `unowned` only diverges from `weak`
+    // once the target is gone (see examples/errors/ for that case).
+    println("badge owner while alive: ${badge.owner.name}")
+}
+
+demo_unowned()

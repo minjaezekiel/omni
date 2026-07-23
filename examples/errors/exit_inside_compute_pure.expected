@@ -1,0 +1,4 @@
+error: compute(pure) function cannot call 'exit' — that halts the whole program
+  --> line 3, column 5
+    exit(1)
+    ^

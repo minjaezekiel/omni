@@ -190,6 +190,7 @@ class LetStmt(Stmt):
     name: str
     type_annotation: TypeExpr | None
     value: Expr
+    exported: bool = False  # M14 — `export let ...` at top level; see spec/03
 
 
 @dataclass(frozen=True)
@@ -197,6 +198,7 @@ class VarStmt(Stmt):
     name: str
     type_annotation: TypeExpr | None
     value: Expr
+    exported: bool = False  # M14
 
 
 @dataclass(frozen=True)
@@ -248,12 +250,20 @@ class FunctionDecl(Stmt):
     compute: str | None = None  # "gpu" | "pure" | "unsafe" | None
     is_async: bool = False
     type_params: tuple[TypeParam, ...] = ()
+    exported: bool = False  # M14 — `export def ...` at top level; see spec/03
 
 
 @dataclass(frozen=True)
 class ClassField:
     name: str
     type_annotation: TypeExpr
+    # M15 — mutually exclusive (parser-enforced); non-owning references
+    # that don't keep their target alive. `weak` must be Optional-typed
+    # (auto-nils when the target deallocates); `unowned` must not be
+    # (trusts the lifetime — a runtime error to read after the target's
+    # gone). See spec/04-memory-model-arc.md.
+    weak: bool = False
+    unowned: bool = False
 
 
 @dataclass(frozen=True)
@@ -265,6 +275,7 @@ class ClassDecl(Stmt):
     fields: tuple[ClassField, ...]
     methods: tuple[FunctionDecl, ...]
     type_params: tuple[TypeParam, ...] = ()
+    exported: bool = False  # M14 — `export class ...` at top level; see spec/03
 
 
 @dataclass(frozen=True)
@@ -273,6 +284,58 @@ class TraitDecl(Stmt):
 
     name: str
     methods: tuple[FunctionDecl, ...]
+    exported: bool = False  # M14 — `export trait ...` at top level; see spec/03
+
+
+@dataclass(frozen=True)
+class EnumVariant:
+    """A single `Circle(Float)` or payload-less `North` entry in an
+    `enum`'s body. Non-generic in v1 — see spec/03-types-and-inference.md.
+    M13."""
+
+    name: str
+    fields: tuple[TypeExpr, ...] = ()
+
+
+@dataclass(frozen=True)
+class EnumDecl(Stmt):
+    name: str
+    variants: tuple[EnumVariant, ...]
+    exported: bool = False  # M14 — `export enum ...` at top level; see spec/03
+
+
+class Pattern:
+    pass
+
+
+@dataclass(frozen=True)
+class VariantPattern(Pattern):
+    """`case Circle(r)` (or a payload-less `case North`, bindings empty).
+    Also used, unmodified, for the built-in `Some`/`none`/`Ok`/`Err` match
+    arms — the type checker interprets `variant_name` against whichever
+    of enum/Option/Result the match subject's type turns out to be."""
+
+    variant_name: str
+    bindings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ElsePattern(Pattern):
+    """The wildcard/default match arm — spelled `else`, reusing the
+    existing keyword instead of introducing new wildcard punctuation
+    (e.g. Rust's `_`). M13."""
+
+
+@dataclass(frozen=True)
+class MatchArm:
+    pattern: Pattern
+    body: Stmt
+
+
+@dataclass(frozen=True)
+class MatchStmt(Stmt):
+    subject: Expr
+    arms: tuple[MatchArm, ...]
 
 
 @dataclass(frozen=True)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -13,6 +14,9 @@ from .ast_nodes import (
     BreakStmt,
     CallExpr,
     ContinueStmt,
+    ElsePattern,
+    EnumDecl,
+    EnumVariant,
     Expr,
     ExprStmt,
     FloatLiteral,
@@ -25,6 +29,8 @@ from .ast_nodes import (
     InterpolatedStringExpr,
     LetStmt,
     MapLiteral,
+    MatchArm,
+    MatchStmt,
     MemberExpr,
     NilCoalesceExpr,
     OptionalChainExpr,
@@ -44,6 +50,7 @@ from .ast_nodes import (
     TypeParam,
     UnaryExpr,
     VarStmt,
+    VariantPattern,
     WhileStmt,
 )
 from .errors import ParseError
@@ -66,6 +73,29 @@ _COMPOUND_ASSIGN_OPS = {
     TokenType.PERCENT_ASSIGN: "%",
 }
 _COMPUTE_MODIFIERS = {"gpu", "pure", "unsafe"}
+# M14 — `export` may only prefix one of these; see spec/03-types-and-inference.md.
+_EXPORTABLE_STARTS = (
+    TokenType.LET,
+    TokenType.VAR,
+    TokenType.DEF,
+    TokenType.COMPUTE,
+    TokenType.ASYNC,
+    TokenType.CLASS,
+    TokenType.TRAIT,
+    TokenType.ENUM,
+)
+
+
+def _mark_exported(stmt: Stmt) -> Stmt:
+    if isinstance(stmt, (LetStmt, VarStmt, FunctionDecl, ClassDecl, TraitDecl, EnumDecl)):
+        return dataclasses.replace(stmt, exported=True)
+    raise TypeError(f"'export' cannot apply to {type(stmt).__name__}")  # pragma: no cover - guarded by caller
+
+
+def _decl_name(stmt: Stmt) -> str | None:
+    if isinstance(stmt, (LetStmt, VarStmt, FunctionDecl, ClassDecl, TraitDecl, EnumDecl)):
+        return stmt.name
+    return None
 
 
 class Parser:
@@ -75,6 +105,7 @@ class Parser:
         source: str = "",
         file_path: "Path | None" = None,
         import_stack: "set[Path] | None" = None,
+        parsing_stack: "set[Path] | None" = None,
     ):
         self.tokens = tokens
         self.source_lines = source.splitlines()
@@ -104,6 +135,14 @@ class Parser:
             self.import_stack = import_stack
         else:
             self.import_stack = {file_path} if file_path is not None else set()
+        # M14 — tracks files whose parse_program() call is currently on the
+        # stack (added at entry, removed at exit — see parse_program),
+        # distinct from import_stack (which marks a file as permanently
+        # already-spliced). Only consulted by `from...import`, to turn a
+        # circular from-import (two files each naming an export the other
+        # is still in the middle of parsing) into a clear error instead of
+        # infinite recursion — see _resolve_from_import.
+        self.parsing_stack = parsing_stack if parsing_stack is not None else set()
 
     @contextmanager
     def _no_class_literal(self):
@@ -127,44 +166,79 @@ class Parser:
     # -- entry point ----------------------------------------------------
 
     def parse_program(self) -> Program:
-        statements = []
-        while not self._check(TokenType.EOF):
-            if self._check(TokenType.IMPORT):
-                statements.extend(self._resolve_import())
-            else:
-                statements.append(self._declaration())
-        return Program(tuple(statements))
+        if self.file_path is not None:
+            self.parsing_stack.add(self.file_path)
+        try:
+            statements = []
+            while not self._check(TokenType.EOF):
+                if self._check(TokenType.IMPORT):
+                    statements.extend(self._resolve_import())
+                elif self._check(TokenType.FROM):
+                    statements.extend(self._resolve_from_import())
+                elif self._check(TokenType.EXPORT):
+                    statements.append(self._export_decl())
+                else:
+                    statements.append(self._declaration())
+            return Program(tuple(statements))
+        finally:
+            if self.file_path is not None:
+                self.parsing_stack.discard(self.file_path)
 
-    def _resolve_import(self) -> list[Stmt]:
-        """`import "./other.om"` — textual include, resolved eagerly at
-        parse time: the imported file's top-level declarations are
-        spliced directly into this program's statement list, in place of
-        the import itself (which never appears in the resulting AST).
-        Not a real module/namespace system — decisions.md's open items
-        explicitly scoped this as "minimal textual include," and that's
-        all Phase B's self-hosted compiler needs to split across files.
-        """
-        self._advance()  # 'import'
-        path_tok = self._consume(TokenType.STRING, "expected a string literal path after 'import'")
-        self._skip_optional_semicolon()
+    def _export_decl(self) -> Stmt:
+        """`export def/class/trait/enum/let/var ...` at top level — marks
+        the declaration as eligible to be named in another file's
+        `from "..." import name` (see _resolve_from_import). Purely a
+        parse-time/validation-time concept: the type checker and
+        interpreter never consult `exported` — every declaration a file
+        pulls in (via plain `import` *or* `from...import`) is spliced and
+        visible exactly the same way either way; `export` doesn't hide
+        anything by itself. Real per-symbol visibility enforcement needs a
+        real module system — tracked, not yet built (decisions.md ADR
+        #12). M14."""
+        tok = self._peek()
+        self._advance()  # 'export'
+        if self._peek().type not in _EXPORTABLE_STARTS:
+            raise self._error(
+                "'export' must be followed by a top-level let/var/def/class/trait/enum declaration"
+            )
+        stmt = self._declaration_body()
+        exported = _mark_exported(stmt)
+        self.positions[id(exported)] = (tok.line, tok.column)
+        return exported
+
+    def _consume_import_path(self, keyword: str) -> Token:
+        if self._check(TokenType.IDENT):
+            tok = self._peek()
+            raise ParseError(
+                f"package imports aren't supported yet — '{keyword}' needs a quoted relative "
+                f'path, e.g. {keyword} "./{tok.lexeme}.om"',
+                tok.line,
+                tok.column,
+                self.source_lines[tok.line - 1] if tok.line - 1 < len(self.source_lines) else "",
+            )
+        return self._consume(TokenType.STRING, f"expected a string literal path after '{keyword}'")
+
+    def _resolve_target_path(self, path_tok: Token, is_from: bool) -> Path:
+        keyword = "from" if is_from else "import"
         if self.file_path is None:
             raise ParseError(
-                "'import' can only be used when parsing from a real file (no file path was given)",
+                f"'{keyword}' can only be used when parsing from a real file (no file path was given)",
                 path_tok.line,
                 path_tok.column,
                 self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
             )
         target = (self.file_path.parent / path_tok.literal).resolve()
         if not target.exists():
+            verb = "import from" if is_from else "import"
             raise ParseError(
-                f"cannot import '{path_tok.literal}' — no such file: {target}",
+                f"cannot {verb} '{path_tok.literal}' — no such file: {target}",
                 path_tok.line,
                 path_tok.column,
                 self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
             )
-        if target in self.import_stack:
-            return []  # already imported (dedupes diamonds, breaks cycles)
-        self.import_stack.add(target)  # mark before recursing — visible to every parser sharing this set
+        return target
+
+    def _parse_target(self, target: Path) -> list[Stmt]:
         from .lexer import tokenize
 
         target_source = target.read_text()
@@ -173,10 +247,101 @@ class Parser:
             target_source,
             file_path=target,
             import_stack=self.import_stack,
+            parsing_stack=self.parsing_stack,
         )
         sub_program = sub_parser.parse_program()
         self.positions.update(sub_parser.positions)
         return list(sub_program.statements)
+
+    def _resolve_import(self) -> list[Stmt]:
+        """`import "./other.om"` — textual include, resolved eagerly at
+        parse time: the imported file's top-level declarations are
+        spliced directly into this program's statement list, in place of
+        the import itself (which never appears in the resulting AST).
+        Not a real module/namespace system — decisions.md ADR #12
+        explicitly scopes this as "minimal textual include," and that's
+        all Phase B's self-hosted compiler needs to split across files.
+        Unchanged by M14's `export`/`from...import` — this still splices
+        everything in a file regardless of what's exported.
+        """
+        self._advance()  # 'import'
+        path_tok = self._consume_import_path("import")
+        self._skip_optional_semicolon()
+        target = self._resolve_target_path(path_tok, is_from=False)
+        if target in self.import_stack:
+            return []  # already imported (dedupes diamonds, breaks cycles)
+        self.import_stack.add(target)  # mark before recursing — visible to every parser sharing this set
+        return self._parse_target(target)
+
+    def _resolve_from_import(self) -> list[Stmt]:
+        """`from "./math.om" import add, subtract` — like plain `import`,
+        this still splices the *whole* target file (same textual-include
+        machinery, same diamond-dedup via the shared import_stack) — real
+        per-symbol visibility enforcement needs a real module system,
+        tracked but not yet built (decisions.md ADR #12). What
+        `from...import` actually adds: only `export`ed names may be named
+        here at all (checked below — a real parse error if you name
+        something private or nonexistent), so the import line is a
+        self-documenting, *checked* declaration of "this is the public
+        surface I depend on" — even though the target's other (private)
+        declarations still end up in scope too, exactly as with plain
+        `import`. M14."""
+        self._advance()  # 'from'
+        path_tok = self._consume_import_path("from")
+        self._consume(TokenType.IMPORT, "expected 'import' after the path in a 'from' import")
+        # No trailing comma here (unlike every other comma-separated list
+        # in the grammar) — this list has no closing bracket/brace to
+        # unambiguously detect one against; a comma with no name after it
+        # would otherwise risk swallowing the next statement's first
+        # token. Names are always separated, never trailing.
+        names: list[str] = []
+        while True:
+            names.append(self._consume(TokenType.IDENT, "expected a name to import").lexeme)
+            if not self._match(TokenType.COMMA):
+                break
+        self._skip_optional_semicolon()
+
+        target = self._resolve_target_path(path_tok, is_from=True)
+        if target in self.parsing_stack:
+            raise ParseError(
+                f"circular 'from' import involving '{path_tok.literal}' — cannot resolve its "
+                f"exports while still parsing it",
+                path_tok.line,
+                path_tok.column,
+                self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
+            )
+
+        already_spliced = target in self.import_stack
+        if not already_spliced:
+            self.import_stack.add(target)
+        # Parsed either way (even if already spliced elsewhere) — the
+        # names below need validating against the target's own
+        # declarations regardless of whether this splice contributes
+        # anything new. Nested imports inside the target are unaffected
+        # (they check the same shared import_stack), so this never
+        # double-splices — it can only do harmless, redundant work.
+        sub_statements = self._parse_target(target)
+
+        exported_names = {_decl_name(s) for s in sub_statements if getattr(s, "exported", False)}
+        all_names = {_decl_name(s) for s in sub_statements if _decl_name(s) is not None}
+        for name in names:
+            if name in exported_names:
+                continue
+            if name in all_names:
+                raise ParseError(
+                    f"'{name}' is not exported from '{path_tok.literal}' — add 'export' before its declaration",
+                    path_tok.line,
+                    path_tok.column,
+                    self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
+                )
+            raise ParseError(
+                f"'{name}' is not declared in '{path_tok.literal}'",
+                path_tok.line,
+                path_tok.column,
+                self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
+            )
+
+        return [] if already_spliced else sub_statements
 
     # -- token helpers ----------------------------------------------------
 
@@ -235,6 +400,8 @@ class Parser:
             return self._class_decl()
         if self._check(TokenType.TRAIT):
             return self._trait_decl()
+        if self._check(TokenType.ENUM):
+            return self._enum_decl()
         return self._statement()
 
     def _statement(self) -> Stmt:
@@ -246,6 +413,8 @@ class Parser:
             return self._while_statement()
         if self._check(TokenType.FOR):
             return self._for_statement()
+        if self._check(TokenType.MATCH):
+            return self._match_statement()
         if self._check(TokenType.BREAK):
             self._advance()
             self._skip_optional_semicolon()
@@ -436,10 +605,14 @@ class Parser:
             if self._check(TokenType.DEF) or self._check(TokenType.COMPUTE) or self._check(TokenType.ASYNC):
                 methods.append(self._function_decl())
             else:
+                # M15 — `weak`/`unowned` field modifiers, mutually
+                # exclusive; see spec/04-memory-model-arc.md.
+                is_weak = bool(self._match(TokenType.WEAK))
+                is_unowned = False if is_weak else bool(self._match(TokenType.UNOWNED))
                 fname = self._consume(TokenType.IDENT, "expected a field name or 'def' inside class body").lexeme
                 self._consume(TokenType.COLON, f"expected ':' after field name '{fname}'")
                 ftype = self._type_expr()
-                fields.append(ClassField(fname, ftype))
+                fields.append(ClassField(fname, ftype, weak=is_weak, unowned=is_unowned))
                 self._match(TokenType.COMMA)
         self._consume(TokenType.RBRACE, f"expected '}}' to close class '{name}'")
         return ClassDecl(name, trait_name, tuple(fields), tuple(methods), type_params)
@@ -453,6 +626,69 @@ class Parser:
             methods.append(self._function_decl())
         self._consume(TokenType.RBRACE, f"expected '}}' to close trait '{name}'")
         return TraitDecl(name, tuple(methods))
+
+    def _enum_decl(self) -> EnumDecl:
+        """`enum Shape { Circle(Float), Square(Float) }` — payload-carrying
+        variants; a payload-less variant (`North`) is also legal. Non-
+        generic in v1 — see spec/03-types-and-inference.md. M13."""
+        self._advance()  # 'enum'
+        name = self._consume(TokenType.IDENT, "expected an enum name after 'enum'").lexeme
+        self._consume(TokenType.LBRACE, f"expected '{{' to start enum '{name}' body")
+        variants: list[EnumVariant] = []
+        if not self._check(TokenType.RBRACE):
+            while True:
+                vname = self._consume(TokenType.IDENT, "expected a variant name").lexeme
+                fields: list[TypeExpr] = []
+                if self._match(TokenType.LPAREN):
+                    if not self._check(TokenType.RPAREN):
+                        while True:
+                            fields.append(self._type_expr())
+                            if not self._match(TokenType.COMMA):
+                                break
+                            if self._check(TokenType.RPAREN):  # trailing comma
+                                break
+                    self._consume(TokenType.RPAREN, f"expected ')' to close variant '{vname}'")
+                variants.append(EnumVariant(vname, tuple(fields)))
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.RBRACE):  # trailing comma
+                    break
+        self._consume(TokenType.RBRACE, f"expected '}}' to close enum '{name}'")
+        return EnumDecl(name, tuple(variants))
+
+    def _match_statement(self) -> MatchStmt:
+        """`match subject { case Variant(bindings) => stmt  else => stmt }`
+        — a statement, not an expression, in v1 (see spec/03). `else`
+        reuses the existing keyword as the wildcard/default arm instead of
+        introducing new wildcard punctuation. M13."""
+        self._advance()  # 'match'
+        with self._no_class_literal():
+            subject = self._expression()
+        self._consume(TokenType.LBRACE, "expected '{' to start 'match' body")
+        arms: list[MatchArm] = []
+        while not self._check(TokenType.RBRACE) and not self._at_end():
+            arms.append(self._match_arm())
+        self._consume(TokenType.RBRACE, "expected '}' to close 'match'")
+        return MatchStmt(subject, tuple(arms))
+
+    def _match_arm(self) -> MatchArm:
+        if self._match(TokenType.ELSE):
+            self._consume(TokenType.FATARROW, "expected '=>' after 'else'")
+            return MatchArm(ElsePattern(), self._declaration())
+        self._consume(TokenType.CASE, "expected 'case' or 'else' to start a 'match' arm")
+        vname = self._consume(TokenType.IDENT, "expected a variant name after 'case'").lexeme
+        bindings: list[str] = []
+        if self._match(TokenType.LPAREN):
+            if not self._check(TokenType.RPAREN):
+                while True:
+                    bindings.append(self._consume(TokenType.IDENT, "expected a binding name").lexeme)
+                    if not self._match(TokenType.COMMA):
+                        break
+                    if self._check(TokenType.RPAREN):  # trailing comma
+                        break
+            self._consume(TokenType.RPAREN, f"expected ')' to close the pattern for '{vname}'")
+        self._consume(TokenType.FATARROW, f"expected '=>' after pattern '{vname}'")
+        return MatchArm(VariantPattern(vname, tuple(bindings)), self._declaration())
 
     # -- expressions (precedence climbing) --------------------------------
 

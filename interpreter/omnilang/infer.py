@@ -9,6 +9,7 @@ from .types import (
     AnyType,
     ArrayType,
     BoolType,
+    EnumTypeRef,
     FloatType,
     FunctionType,
     IntType,
@@ -89,6 +90,12 @@ class TypeChecker:
         self.traits: dict[str, ast.TraitDecl] = {}
         self.class_fields: dict[str, dict[str, Type]] = {}
         self.class_methods: dict[str, dict[str, FunctionType]] = {}
+        # M13 — user-defined enums. enum_variants maps enum name -> variant
+        # name -> its payload field types (empty tuple for a payload-less
+        # variant like `North`). Non-generic, unlike classes — see
+        # spec/03-types-and-inference.md.
+        self.enums: dict[str, ast.EnumDecl] = {}
+        self.enum_variants: dict[str, dict[str, tuple[Type, ...]]] = {}
         # M6b — a generic class/function's type parameters, keyed by name.
         # class_type_params lets _resolve_type validate `Box<Int>`'s arg
         # count and lets member access substitute a receiver's concrete
@@ -119,6 +126,7 @@ class TypeChecker:
             "remove": self._synth_builtin_remove,
             "assert": self._synth_builtin_assert,
             "panic": self._synth_builtin_panic,
+            "exit": self._synth_builtin_exit,
             "Some": self._synth_builtin_Some,
             "is_some": self._synth_builtin_is_some,
             "is_none": self._synth_builtin_is_none,
@@ -149,27 +157,48 @@ class TypeChecker:
             if isinstance(stmt, ast.TraitDecl):
                 self.traits[stmt.name] = stmt
 
-        # Register class names (and their type param lists) first so
-        # field/param types can forward-reference a class declared later
-        # in the file, and so `Box<Int>`'s arg count can be validated
-        # anywhere, even before Box's own fields/methods are registered.
+        # Register class/enum names first so field/param/variant types can
+        # forward-reference a class or enum declared later in the file (or,
+        # for enums, even itself — a recursive enum like `enum Tree { Leaf,
+        # Node(Tree, Tree) }` needs its own name known before resolving its
+        # variants' field types). Also so `Box<Int>`'s arg count can be
+        # validated anywhere, even before Box's own fields/methods are
+        # registered.
         for stmt in program.statements:
+            self._current_stmt = stmt
             if isinstance(stmt, ast.ClassDecl):
+                if stmt.name in self.enums:
+                    raise self._error(f"'{stmt.name}' is already declared as an enum")
                 self.classes[stmt.name] = stmt
                 self.class_type_params[stmt.name] = stmt.type_params
+            elif isinstance(stmt, ast.EnumDecl):
+                if stmt.name in self.classes:
+                    raise self._error(f"'{stmt.name}' is already declared as a class")
+                self.enums[stmt.name] = stmt
         for stmt in program.statements:
             if isinstance(stmt, ast.ClassDecl):
                 self._register_class_signature(stmt)
+            elif isinstance(stmt, ast.EnumDecl):
+                self._register_enum(stmt)
 
-        # Function signatures are hoisted into the same global scope method
-        # bodies get checked against below — a method calling a top-level
-        # free function needs to see it regardless of declaration order,
-        # exactly like top-level code calling a function already does.
+        # Function signatures and enum variant constructors are hoisted
+        # into the same global scope method bodies get checked against
+        # below — a method (or any code) calling a top-level free function
+        # or constructing an enum variant needs to see it regardless of
+        # declaration order. Both share one namespace (an enum variant
+        # name and a function name can't collide — M13, see
+        # spec/03-types-and-inference.md), so variant constructors are
+        # hoisted first and function hoisting checks against them too.
         global_env = TypeEnv(self._builtin_env)
         for stmt in program.statements:
+            if isinstance(stmt, ast.EnumDecl):
+                self._hoist_enum_variants(stmt, global_env)
+        for stmt in program.statements:
             if isinstance(stmt, ast.FunctionDecl):
+                self._current_stmt = stmt
                 with self._type_param_scope(stmt.type_params):
-                    global_env.define(stmt.name, self._function_type(stmt), False)
+                    fn_type = self._function_type(stmt)
+                self._define_global_once(global_env, stmt.name, fn_type, False, "a function name")
                 if stmt.type_params:
                     self.function_type_params[stmt.name] = stmt.type_params
 
@@ -250,6 +279,10 @@ class TypeChecker:
             if len(type_expr.args) != 1:
                 raise self._error("'Option' needs exactly one type argument, e.g. Option<Int>")
             return OptionType(self._resolve_type(type_expr.args[0]))
+        if name in self.enums:
+            if type_expr.args:
+                raise self._error(f"'{name}' is an enum — enums don't take type arguments yet")
+            return EnumTypeRef(name)
         if name in self.classes:
             expected_params = self.class_type_params.get(name, ())
             if type_expr.args:
@@ -302,6 +335,8 @@ class TypeChecker:
 
         with self._type_param_scope(stmt.type_params):
             self.class_fields[stmt.name] = {f.name: self._resolve_type(f.type_annotation) for f in stmt.fields}
+            for f in stmt.fields:
+                self._check_weak_unowned_field(stmt.name, f)
 
             method_types: dict[str, FunctionType] = {}
             if stmt.trait_name is not None:
@@ -312,6 +347,28 @@ class TypeChecker:
             for m in stmt.methods:
                 method_types[m.name] = self._function_type(m)
             self.class_methods[stmt.name] = method_types
+
+    def _check_weak_unowned_field(self, class_name: str, f: ast.ClassField) -> None:
+        """`weak` must be Optional-of-a-class-type (auto-nils on target
+        deallocation — see interpreter.py/arc.py); `unowned` must be a
+        (non-Optional) class type (trusts the lifetime instead). Both are
+        meaningless on anything ARC doesn't track — scalars, Array/Map,
+        etc. — so both are restricted to class types specifically. M15,
+        see spec/04-memory-model-arc.md."""
+        if not (f.weak or f.unowned):
+            return
+        resolved = self.class_fields[class_name][f.name]
+        if f.weak:
+            if not isinstance(resolved, OptionType) or not isinstance(resolved.some, ClassTypeRef):
+                raise self._error(
+                    f"'weak' field '{f.name}' must be an Optional class type, e.g. "
+                    f"'weak {f.name}: SomeClass?' — got {resolved}"
+                )
+        else:
+            if not isinstance(resolved, ClassTypeRef):
+                raise self._error(
+                    f"'unowned' field '{f.name}' must be a (non-Optional) class type — got {resolved}"
+                )
 
     def _check_class_methods(self, stmt: ast.ClassDecl, global_env: "TypeEnv") -> None:
         """Body-checks the class's own methods (trait default bodies are
@@ -345,6 +402,42 @@ class TypeChecker:
                 self._check_stmt(m.body, body_env, ret_type)
             self._purity_boundary = None
             self._is_async_context = False
+
+    # -- enum registration (M13) ------------------------------------------
+
+    def _register_enum(self, stmt: ast.EnumDecl) -> None:
+        """Resolves each variant's payload field types. Runs in the same
+        early bulk pass as _register_class_signature, after every
+        class/enum *name* is known — so a variant field can reference a
+        class, or the enum's own name (recursive enums), regardless of
+        declaration order."""
+        self._current_stmt = stmt
+        variants: dict[str, tuple[Type, ...]] = {}
+        for v in stmt.variants:
+            if v.name in variants:
+                raise self._error(f"enum '{stmt.name}' declares variant '{v.name}' more than once")
+            variants[v.name] = tuple(self._resolve_type(t) for t in v.fields)
+        self.enum_variants[stmt.name] = variants
+
+    def _hoist_enum_variants(self, stmt: ast.EnumDecl, global_env: "TypeEnv") -> None:
+        """Each variant becomes a global name: a payload-carrying variant
+        (`Circle(Float)`) is a FunctionType constructor, exactly like a
+        top-level function — so `Circle(3.0)` type-checks through the
+        ordinary CallExpr/FunctionType path with zero special-casing. A
+        payload-less variant (`North`) is bound directly as a value of the
+        enum's own type, the same way `none` is."""
+        self._current_stmt = stmt
+        for v in stmt.variants:
+            field_types = self.enum_variants[stmt.name][v.name]
+            value_type: Type = (
+                FunctionType(field_types, EnumTypeRef(stmt.name)) if field_types else EnumTypeRef(stmt.name)
+            )
+            self._define_global_once(global_env, v.name, value_type, False, f"the '{stmt.name}.{v.name}' variant")
+
+    def _define_global_once(self, env: "TypeEnv", name: str, type_: Type, mutable: bool, what: str) -> None:
+        if env.lookup(name) is not None:
+            raise self._error(f"'{name}' is already in use — cannot also be used for {what}")
+        env.define(name, type_, mutable)
 
     # -- statements -----------------------------------------------------
 
@@ -457,6 +550,97 @@ class TypeChecker:
 
     def _check_TraitDecl(self, stmt: ast.TraitDecl, env: TypeEnv, expected_return: Type) -> None:
         pass  # default method bodies are not type-checked (see class docstring)
+
+    def _check_EnumDecl(self, stmt: ast.EnumDecl, env: TypeEnv, expected_return: Type) -> None:
+        pass  # signature already registered, variants already hoisted — see check_program
+
+    def _all_variant_names(self, t: Type) -> set[str] | None:
+        """The full set of variant names a `match` over type `t` needs to
+        cover for exhaustiveness — None if `t` isn't matchable at all."""
+        if isinstance(t, EnumTypeRef):
+            return set(self.enum_variants.get(t.name, {}))
+        if isinstance(t, OptionType):
+            return {"Some", "none"}
+        if isinstance(t, ResultType):
+            return {"Ok", "Err"}
+        return None
+
+    def _check_MatchStmt(self, stmt: ast.MatchStmt, env: TypeEnv, expected_return: Type) -> None:
+        # Pattern-level errors (unknown variant, wrong binding count,
+        # exhaustiveness) report at the 'match' statement's own position —
+        # MatchArm/Pattern nodes aren't separately position-tracked (see
+        # parser.py's statement-level position-tracking note), and this is
+        # far better than leaking whichever arm body was checked last.
+        self._current_stmt = stmt
+        subject_type = self._synth(stmt.subject, env)
+        covered: set[str] = set()
+        has_else = False
+
+        for arm in stmt.arms:
+            self._current_stmt = stmt  # reset — a prior arm's body-check may have moved this
+            arm_env = TypeEnv(env)
+            if isinstance(arm.pattern, ast.ElsePattern):
+                has_else = True
+                self._check_stmt(arm.body, arm_env, expected_return)
+                continue
+
+            pattern = arm.pattern
+            if isinstance(subject_type, EnumTypeRef):
+                variants = self.enum_variants.get(subject_type.name, {})
+                if pattern.variant_name not in variants:
+                    raise self._error(f"'{subject_type.name}' has no variant '{pattern.variant_name}'")
+                field_types = variants[pattern.variant_name]
+                if len(pattern.bindings) != len(field_types):
+                    raise self._error(
+                        f"variant '{pattern.variant_name}' has {len(field_types)} payload value(s), "
+                        f"but the pattern binds {len(pattern.bindings)}"
+                    )
+                for bname, btype in zip(pattern.bindings, field_types):
+                    arm_env.define(bname, btype, True)
+            elif isinstance(subject_type, OptionType):
+                if pattern.variant_name == "Some":
+                    if len(pattern.bindings) != 1:
+                        raise self._error("'Some' pattern expects exactly 1 binding, e.g. 'case Some(x)'")
+                    arm_env.define(pattern.bindings[0], subject_type.some, True)
+                elif pattern.variant_name == "none":
+                    if pattern.bindings:
+                        raise self._error("'none' pattern doesn't take any bindings")
+                else:
+                    raise self._error(
+                        f"Option has no variant '{pattern.variant_name}' — expected 'Some' or 'none'"
+                    )
+            elif isinstance(subject_type, ResultType):
+                if pattern.variant_name == "Ok":
+                    if len(pattern.bindings) != 1:
+                        raise self._error("'Ok' pattern expects exactly 1 binding, e.g. 'case Ok(x)'")
+                    arm_env.define(pattern.bindings[0], subject_type.ok, True)
+                elif pattern.variant_name == "Err":
+                    if len(pattern.bindings) != 1:
+                        raise self._error("'Err' pattern expects exactly 1 binding, e.g. 'case Err(e)'")
+                    arm_env.define(pattern.bindings[0], subject_type.err, True)
+                else:
+                    raise self._error(
+                        f"Result has no variant '{pattern.variant_name}' — expected 'Ok' or 'Err'"
+                    )
+            elif isinstance(subject_type, AnyType):
+                for bname in pattern.bindings:
+                    arm_env.define(bname, AnyType(), True)
+            else:
+                raise self._error(f"'match' subject must be an enum, Option, or Result value, got {subject_type}")
+
+            covered.add(pattern.variant_name)
+            self._check_stmt(arm.body, arm_env, expected_return)
+
+        if not has_else and not isinstance(subject_type, AnyType):
+            self._current_stmt = stmt
+            all_variants = self._all_variant_names(subject_type)
+            if all_variants is not None:
+                missing = all_variants - covered
+                if missing:
+                    raise self._error(
+                        f"'match' doesn't cover variant(s) {', '.join(sorted(missing))} — "
+                        f"add a 'case' for each, or an 'else' arm"
+                    )
 
     # -- expressions ------------------------------------------------------
 
@@ -974,6 +1158,16 @@ class TypeChecker:
         self._synth(expr.args[0], env)
         return AnyType()  # never returns normally — unifies with any expected type
 
+    def _synth_builtin_exit(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        # M16 — like panic, never returns normally (unifies with any
+        # expected type), but a *clean* stop with a real exit code
+        # rather than an error — see ExitSignal in interpreter.py.
+        self._require_arity(expr, "exit", 1)
+        t = self._synth(expr.args[0], env)
+        if not isinstance(t, (IntType, AnyType)):
+            raise self._error(f"'exit' expects an Int exit code, got {t}")
+        return AnyType()
+
     def _synth_builtin_Some(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "Some", 1)
         return OptionType(self._synth(expr.args[0], env))
@@ -1102,6 +1296,16 @@ class TypeChecker:
             and expr.callee.name in ("print", "println")
         ):
             raise self._error(f"compute(pure) function cannot call '{expr.callee.name}' — that's I/O")
+
+        if (
+            self._purity_boundary is not None
+            and isinstance(expr.callee, ast.Identifier)
+            and expr.callee.name == "exit"
+        ):
+            # M16 — halting the whole process is about as externally
+            # observable as a side effect gets, well past what
+            # compute(pure) (no I/O, no captured-state mutation) allows.
+            raise self._error("compute(pure) function cannot call 'exit' — that halts the whole program")
 
         if isinstance(expr.callee, ast.Identifier):
             handler = self._builtin_synth.get(expr.callee.name)

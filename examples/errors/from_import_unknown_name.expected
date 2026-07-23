@@ -1,0 +1,4 @@
+error: 'subtract' is not declared in './helpers/module_helper.om'
+  --> line 1, column 6
+from "./helpers/module_helper.om" import subtract
+     ^

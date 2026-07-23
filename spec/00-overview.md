@@ -19,12 +19,12 @@ subsystem and is filled in as its implementing milestone (see
 | File | Subsystem | Milestone |
 |---|---|---|
 | [01-lexical-grammar.md](./01-lexical-grammar.md) | Tokens, literals, comments | M1 |
-| [02-syntax-grammar.md](./02-syntax-grammar.md) | Full EBNF grammar | M1–M6b |
-| [03-types-and-inference.md](./03-types-and-inference.md) | Type system, inference, generics | M6, M6b |
-| [04-memory-model-arc.md](./04-memory-model-arc.md) | ARC retain/release rules | M8 |
+| [02-syntax-grammar.md](./02-syntax-grammar.md) | Full EBNF grammar | M1–M15 |
+| [03-types-and-inference.md](./03-types-and-inference.md) | Type system, inference, generics, enums, modules | M6, M6b, M13, M14 |
+| [04-memory-model-arc.md](./04-memory-model-arc.md) | ARC retain/release rules, weak/unowned | M8, M15 |
 | [05-traits-and-classes.md](./05-traits-and-classes.md) | Composition model | M5 |
 | [06-concurrency.md](./06-concurrency.md) | Structured async/await | M10 |
-| [07-error-handling.md](./07-error-handling.md) | `Result`, `?` operator | M7 |
+| [07-error-handling.md](./07-error-handling.md) | `Result`, `?` operator, panics, `exit` | M7, M16 |
 | [08-compute-modifiers.md](./08-compute-modifiers.md) | `compute(...)` intents | M9 |
-| [09-standard-library.md](./09-standard-library.md) | Builtins | M11 |
+| [09-standard-library.md](./09-standard-library.md) | Builtins | M11, M16 |
 | [10-self-hosting.md](./10-self-hosting.md) | The `omnic` self-hosted compiler | Phase B |

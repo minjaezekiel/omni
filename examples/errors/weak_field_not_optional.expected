@@ -1,0 +1,4 @@
+error: 'weak' field 'parent' must be an Optional class type, e.g. 'weak parent: SomeClass?' — got Node
+  --> line 1, column 1
+class Node {
+^

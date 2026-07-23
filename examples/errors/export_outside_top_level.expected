@@ -1,0 +1,4 @@
+error: unexpected token 'export'
+  --> line 2, column 5
+    export let x = 1
+    ^

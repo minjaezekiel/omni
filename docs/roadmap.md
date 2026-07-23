@@ -52,7 +52,7 @@ formatter, doc generator, governance, LICENSE, security model, IDE
 auto-import) are tracked separately below, under "Ecosystem & Process" —
 none of those block this phase.
 
-- [ ] M13 — Enums + pattern matching. `enum Shape { Circle(Float),
+- [x] M13 — Enums + pattern matching. `enum Shape { Circle(Float),
   Square(Float) }` (payload-carrying variants). `match value { case
   Circle(r) => ...  case Square(s) => ...  else => ... }` — reuses the
   existing `else` keyword as the wildcard/default arm instead of adding
@@ -60,31 +60,66 @@ none of those block this phase.
   `FATARROW` (`=>`). `Option`/`Result` stay hardcoded built-ins (per
   decisions.md's existing precedent for built-in generics) but gain
   `case Some(x) =>`/`case none =>`/`case Ok(x) =>`/`case Err(e) =>`
-  match-arm support. Exhaustiveness checking (flag a `match` missing a
-  variant with no `else`) is an in-scope stretch goal, not a cut.
-- [ ] M14 — Real module system. `export` modifier keyword before
-  `def`/`class`/`trait`/`let` at top level (default file-private, opt-in
-  public). Selective import: `from "./math.om" import add, subtract`.
-  The existing `import "./other.om"` whole-file textual splice is
-  unchanged — `compiler/omnic/lexer.om`/`parser.om` already depend on it,
-  and this milestone must not break already-written Phase B code. Bare
-  unquoted-identifier imports (`import http`) are reserved as forward-
-  compat syntax space for the future package manager (M14 makes this a
-  parse error with a clear message, not silently accepted) — real package
-  imports land with item #7 below.
-- [ ] M15 — `weak`/`unowned` references + atomic ARC refcounts. Terms
+  match-arm support. Exhaustiveness checking (a `match` missing a variant
+  with no `else` is a compile error) landed as in-scope, not a stretch
+  goal. Scope cuts found necessary while implementing: enums are
+  non-generic, payloads are positional only (no named/struct-style
+  fields), `match` is a statement not an expression, and — a real design
+  consequence, not originally anticipated — variant constructors share
+  one flat global namespace with top-level function names (no module
+  system yet to qualify `Shape.Circle`), so a name collision between them
+  is a new checked error. See spec/03-types-and-inference.md and
+  spec/CHANGELOG.md for the full writeup, `examples/11_enums_and_pattern_matching.om`
+  for a worked example.
+- [x] M14 — Real module system. `export` modifier keyword before
+  `def`/`class`/`trait`/`let`/`var`/`enum` at top level. Selective
+  import: `from "./math.om" import add, subtract`. The existing `import
+  "./other.om"` whole-file textual splice is unchanged —
+  `compiler/omnic/lexer.om`/`parser.om` still depend on it, verified
+  unbroken. Bare unquoted-identifier imports (`import http`) are a clear
+  "package imports aren't supported yet" parse error — real package
+  imports land with item #7 below. Landed entirely in `parser.py`, zero
+  `types.py`/`infer.py`/`interpreter.py` changes: `from...import` still
+  splices the whole target file (same as plain `import`), and only
+  additionally *checks* that every explicitly-named symbol was
+  `export`ed — it does not actually hide non-exported declarations from
+  the importing file, since real per-symbol visibility needs a real
+  module system, which this deliberately still isn't (see
+  spec/03-types-and-inference.md for the full writeup, including a
+  `parsing_stack` guard added for circular `from...import` between two
+  files). `examples/12_modules_export_import.om` +
+  `examples/helpers/geometry.om` for a worked example.
+- [x] M15 — `weak`/`unowned` references + atomic ARC refcounts. Terms
   already named (unimplemented) in Phase C's outline — Swift's model.
-  `weak var parent: Node?` (must be Optional, auto-nils on target
-  deallocation), `unowned let owner: Node` (non-optional, trusts the
-  lifetime, runtime error if accessed post-deallocation). Refcount ops
-  become atomic (locked in now as a decision; Phase A/B stay
-  single-threaded Python so this is mostly a Phase-C-readiness point
-  until real threads exist).
-- [ ] M16 — Panic model lock-in + `exit()`. Panics stay unconditional and
+  Landed as `weak parent: Node?` / `unowned owner: Node` **class field
+  modifiers** — the roadmap's original `weak var`/`unowned let` sketch
+  was adjusted to fit Omni's actual field grammar, which has no `let`/
+  `var` distinction on class fields at all (introducing one would've
+  been unplanned scope creep). `weak` auto-nils to `none` the instant its
+  target deallocates; `unowned` is a runtime error if read afterward.
+  Neither retains its target, and `find_cycles()` correctly stops
+  treating either as a cycle-forming edge — this is the actual
+  cycle-breaking mechanism, not just parsed syntax. **Consequence: ARC
+  tracking is no longer opt-in** — it's unconditionally on now
+  (`--trace-arc` only controls event printing), since weak/unowned need
+  real bookkeeping to function. Atomic refcounts: locked in as a decision
+  (ADR #16), no code — Phase A/B are single-threaded, nothing to
+  synchronize against yet; revisit at Phase C. See
+  spec/04-memory-model-arc.md for the full design,
+  `examples/13_weak_and_unowned_references.om` for a worked example.
+- [x] M16 — Panic model lock-in + `exit()`. Panics stay unconditional and
   unrecoverable by design — no `try`/`catch` ever, keeping ADR #8's "no
-  exceptions" rule intact. New builtin `exit(code: Int)` for controlled
-  process termination (clean 0/non-zero exit, no error output) — distinct
-  from a panic, closes the real "no way to end a program on purpose" gap.
+  exceptions" rule intact (pure documentation — `panic` was already this
+  from M11, no code changed). New builtin `exit(code: Int)` for
+  controlled process termination (clean 0/non-zero exit, no error
+  output) — distinct from a panic, closes the real "no way to end a
+  program on purpose" gap. Implemented as an internal `ExitSignal`
+  control-flow exception, deliberately uncaught inside the interpreter so
+  it unwinds past every function/loop/task-group boundary up to
+  `cli.py`'s `cmd_run`, which turns it into the real process exit code
+  (including from inside a `spawn`ed async task, verified). Rejected
+  inside `compute(pure)`. See spec/07-error-handling.md,
+  `examples/14_exit_and_panic_model.om`.
 - [ ] M17 — Sized integers. `Int8/16/32/64`, `UInt8/16/32/64` as new
   builtin type names (`Int` documented as an alias for `Int64`, default
   unchanged). Overflow panics by default everywhere (no silent

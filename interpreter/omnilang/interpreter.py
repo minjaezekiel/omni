@@ -12,6 +12,7 @@ from .errors import OmniRuntimeError
 from .values import (
     BoundMethod,
     Environment,
+    EnumInstance,
     ErrValue,
     ImmutableAssignment,
     NativeFunction,
@@ -68,6 +69,22 @@ class _PropagateErr(Exception):
         self.err_value = err_value
 
 
+class ExitSignal(Exception):
+    """Raised by the `exit(code)` builtin (M16) — deliberately *not*
+    caught anywhere in this file, unlike `_Return`/`_Break`/`_Continue`
+    (each bounded to its nearest loop/function) — it needs to unwind past
+    every function call, loop, and `asyncio.TaskGroup` boundary, all the
+    way out of `run()`/`run_sync()`, to `cli.py`'s `cmd_run`, which uses
+    `code` as the process's real exit code. Distinct from a panic:
+    `panic()` is an unconditional, *uncatchable* runtime error (there is
+    no `try`/`catch` in Omni, deliberately — see
+    spec/07-error-handling.md); `exit()` is a *clean*, deliberate stop,
+    with no error output, that a program reaches for on purpose."""
+
+    def __init__(self, code: int):
+        self.code = code
+
+
 class Interpreter:
     def __init__(
         self, track_arc: bool = False, trace_arc: bool = False, program_args: list[str] | None = None
@@ -75,7 +92,16 @@ class Interpreter:
         self.globals = Environment()
         self.classes: dict[str, ast.ClassDecl] = {}
         self.traits: dict[str, ast.TraitDecl] = {}
-        self.arc = ArcSimulator(trace=trace_arc) if track_arc else None
+        self.enums: dict[str, ast.EnumDecl] = {}
+        # M15 — always on: `weak`/`unowned` fields need real refcount
+        # bookkeeping to auto-nil / detect a dangling access, not just
+        # `--trace-arc`'s debug printing, so ARC can no longer be fully
+        # opt-in the way M8 originally shipped it. `track_arc` is kept as
+        # an accepted parameter for backward compatibility but no longer
+        # gates anything; `trace_arc` still controls only whether
+        # retain/release/dealloc events are printed. See
+        # spec/04-memory-model-arc.md.
+        self.arc = ArcSimulator(trace=trace_arc)
         self._install_builtins(program_args or [])
 
     # -- builtins ---------------------------------------------------------
@@ -100,6 +126,18 @@ class Interpreter:
         # the whole run. Needed so a self-hosted compiler (Phase B) can
         # receive its input/output file paths. See spec/09.
         self.globals.define("args", list(program_args), mutable=False)
+
+        def _exit(code: Any) -> Any:
+            # M16 — a clean, deliberate stop; distinct from `panic`, which
+            # is unconditional and uncatchable but *not* how a program
+            # ends itself on purpose with a real process exit code. See
+            # ExitSignal's docstring for why this raises rather than
+            # returning.
+            if not isinstance(code, int) or isinstance(code, bool):
+                raise OmniRuntimeError(f"'exit' expects an Int exit code, got {_type_name(code)}")
+            raise ExitSignal(code)
+
+        self.globals.define("exit", NativeFunction("exit", 1, _exit), mutable=False)
 
         for name, (arity, fn) in BUILTINS.items():
             self.globals.define(name, NativeFunction(name, arity, fn), mutable=False)
@@ -147,6 +185,9 @@ class Interpreter:
         for stmt in program.statements:
             if isinstance(stmt, ast.TraitDecl):
                 await self._exec_TraitDecl(stmt, self.globals)
+        for stmt in program.statements:
+            if isinstance(stmt, ast.EnumDecl):
+                await self._exec(stmt, self.globals)
         for stmt in program.statements:
             if isinstance(stmt, (ast.ClassDecl, ast.FunctionDecl)):
                 await self._exec(stmt, self.globals)
@@ -248,9 +289,68 @@ class Interpreter:
                 f"class '{stmt.name}' declares conformance to unknown trait '{stmt.trait_name}'"
             )
         self.classes[stmt.name] = stmt
+        for f in stmt.fields:  # M15
+            if f.weak or f.unowned:
+                self.arc.mark_non_owning(stmt.name, f.name)
+
+    def _field_kind(self, class_name: str, field_name: str) -> str | None:
+        """"weak"/"unowned"/None for a class field — M15. Consulted at
+        both construction and assignment time to decide whether to retain
+        normally, weakly (no refcount, auto-nil on target dealloc), or
+        not at all (no refcount, dangling-read checked instead)."""
+        class_def = self.classes.get(class_name)
+        if class_def is None:
+            return None
+        for f in class_def.fields:
+            if f.name == field_name:
+                if f.weak:
+                    return "weak"
+                if f.unowned:
+                    return "unowned"
+                return None
+        return None
 
     async def _exec_TraitDecl(self, stmt: ast.TraitDecl, env: Environment) -> None:
         self.traits[stmt.name] = stmt
+
+    async def _exec_EnumDecl(self, stmt: ast.EnumDecl, env: Environment) -> None:
+        """Registers each variant as a global name — a payload-carrying
+        variant becomes a small NativeFunction constructor (arity = its
+        field count); a payload-less variant is bound directly as a
+        singleton EnumInstance value, the same way `none` is. M13."""
+        self.enums[stmt.name] = stmt
+        for v in stmt.variants:
+            if v.fields:
+                env.define(
+                    v.name,
+                    NativeFunction(v.name, len(v.fields), _enum_constructor(stmt.name, v.name)),
+                    mutable=False,
+                )
+            else:
+                env.define(v.name, EnumInstance(stmt.name, v.name, ()), mutable=False)
+
+    async def _exec_MatchStmt(self, stmt: ast.MatchStmt, env: Environment) -> None:
+        subject = await self._eval(stmt.subject, env)
+        for arm in stmt.arms:
+            bindings = _match_pattern(arm.pattern, subject)
+            if bindings is None:
+                continue
+            arm_env = Environment(env)
+            for name, value in bindings.items():
+                arm_env.define(name, value, mutable=True)
+                if self.arc:
+                    self.arc.retain(value, f"bind match pattern '{name}'")
+            try:
+                await self._exec(arm.body, arm_env)
+            finally:
+                if self.arc:
+                    self.arc.release_many(arm_env.values.values(), reason="match arm scope exit")
+            return
+        # Unreachable when the type checker's exhaustiveness check ran
+        # (every 'match' either covers all variants or has an 'else'
+        # arm) — only reachable if the subject's type was AnyType, which
+        # bypasses that check. See spec/03-types-and-inference.md.
+        raise OmniRuntimeError("no 'match' arm matched this value, and no 'else' arm was provided")
 
     # -- expressions ------------------------------------------------------
 
@@ -315,12 +415,20 @@ class Interpreter:
             receiver = await self._eval(expr.target.object, env)
             if not isinstance(receiver, ClassInstance):
                 raise OmniRuntimeError(f"cannot assign a field on a {_type_name(receiver)} value")
-            if expr.target.name not in receiver.fields:
-                raise OmniRuntimeError(f"'{receiver.class_name}' has no field '{expr.target.name}'")
-            if self.arc:
-                self.arc.release(receiver.fields[expr.target.name], f"overwrite field '{expr.target.name}'")
-                self.arc.retain(value, f"store into field '{expr.target.name}'")
-            receiver.fields[expr.target.name] = value
+            field_name = expr.target.name
+            if field_name not in receiver.fields:
+                raise OmniRuntimeError(f"'{receiver.class_name}' has no field '{field_name}'")
+            old_value = receiver.fields[field_name]
+            kind = self._field_kind(receiver.class_name, field_name)
+            if kind == "weak":
+                self.arc.release_weak(receiver, field_name, old_value, f"overwrite field '{field_name}'")
+                self.arc.retain_weak(receiver, field_name, value, f"store into field '{field_name}'")
+            elif kind == "unowned":
+                pass  # non-owning — no retain/release either way
+            else:
+                self.arc.release(old_value, f"overwrite field '{field_name}'")
+                self.arc.retain(value, f"store into field '{field_name}'")
+            receiver.fields[field_name] = value
             return value
 
         raise OmniRuntimeError("invalid assignment target")  # pragma: no cover - parser guards this
@@ -372,9 +480,15 @@ class Interpreter:
             )
 
         instance = ClassInstance(expr.class_name, provided)
-        if self.arc:
-            for field_name, field_value in provided.items():
-                self.arc.retain(field_value, f"store into {expr.class_name}.{field_name}")
+        for field_name, field_value in provided.items():
+            kind = self._field_kind(expr.class_name, field_name)
+            reason = f"store into {expr.class_name}.{field_name}"
+            if kind == "weak":
+                self.arc.retain_weak(instance, field_name, field_value, reason)
+            elif kind == "unowned":
+                pass  # non-owning — no retain; checked for aliveness at read time
+            else:
+                self.arc.retain(field_value, reason)
         return instance
 
     async def _eval_TryExpr(self, expr: ast.TryExpr, env: Environment) -> Any:
@@ -432,7 +546,16 @@ class Interpreter:
 
     def _lookup_member(self, receiver: ClassInstance, name: str) -> Any:
         if name in receiver.fields:
-            return receiver.fields[name]
+            value = receiver.fields[name]
+            # M15 — `unowned` has no auto-nil safety net (unlike `weak`,
+            # which proactively sets itself to `none` at the target's
+            # dealloc): reading it after that point is a runtime error,
+            # checked here, lazily, at access time.
+            if self._field_kind(receiver.class_name, name) == "unowned" and not self.arc.is_alive(value):
+                raise OmniRuntimeError(
+                    f"accessed 'unowned' field '{name}' after its target was already deallocated"
+                )
+            return value
         method = self._resolve_method(receiver.class_name, name)
         if method is not None:
             return BoundMethod(receiver, method)
@@ -584,6 +707,35 @@ class Interpreter:
         return result
 
 
+def _enum_constructor(enum_name: str, variant_name: str) -> Any:
+    def _construct(*args: Any) -> EnumInstance:
+        return EnumInstance(enum_name, variant_name, args)
+
+    return _construct
+
+
+def _match_pattern(pattern: ast.Pattern, subject: Any) -> dict[str, Any] | None:
+    """None means "doesn't match, try the next arm"; an (possibly empty)
+    dict means "matches, bind these names in the arm's scope." Structural
+    only — the type checker has already validated binding counts against
+    each variant's real arity, so this doesn't re-check them."""
+    if isinstance(pattern, ast.ElsePattern):
+        return {}
+    if isinstance(subject, EnumInstance):
+        if subject.variant_name != pattern.variant_name:
+            return None
+        return dict(zip(pattern.bindings, subject.values))
+    if isinstance(subject, SomeValue) and pattern.variant_name == "Some":
+        return dict(zip(pattern.bindings, [subject.value]))
+    if isinstance(subject, NoneValue) and pattern.variant_name == "none":
+        return {}
+    if isinstance(subject, OkValue) and pattern.variant_name == "Ok":
+        return dict(zip(pattern.bindings, [subject.value]))
+    if isinstance(subject, ErrValue) and pattern.variant_name == "Err":
+        return dict(zip(pattern.bindings, [subject.error]))
+    return None
+
+
 def _truthy(value: Any) -> bool:
     if isinstance(value, bool):
         return value
@@ -595,6 +747,12 @@ def _equals(left: Any, right: Any) -> bool:
         return False
     if isinstance(left, ClassInstance) and isinstance(right, ClassInstance):
         return left.class_name == right.class_name and left.fields == right.fields
+    if isinstance(left, EnumInstance) and isinstance(right, EnumInstance):
+        return (
+            left.enum_name == right.enum_name
+            and left.variant_name == right.variant_name
+            and left.values == right.values
+        )
     if isinstance(left, OkValue) or isinstance(right, OkValue) or isinstance(left, ErrValue) or isinstance(right, ErrValue):
         if type(left) is not type(right):
             return False
@@ -648,6 +806,8 @@ def _type_name(value: Any) -> str:
         return "Range"
     if isinstance(value, ClassInstance):
         return value.class_name
+    if isinstance(value, EnumInstance):
+        return value.enum_name
     if isinstance(value, (OkValue, ErrValue)):
         return "Result"
     if isinstance(value, (SomeValue, NoneValue)):
@@ -673,6 +833,10 @@ def _stringify(value: Any) -> str:
     if isinstance(value, ClassInstance):
         fields = ", ".join(f"{k}: {_repr(v)}" for k, v in value.fields.items())
         return f"{value.class_name} {{ {fields} }}"
+    if isinstance(value, EnumInstance):
+        if not value.values:
+            return value.variant_name
+        return f"{value.variant_name}(" + ", ".join(_repr(v) for v in value.values) + ")"
     if isinstance(value, OkValue):
         return f"Ok({_repr(value.value)})"
     if isinstance(value, ErrValue):

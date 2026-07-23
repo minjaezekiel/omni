@@ -1,0 +1,22 @@
+// A small library file — used by ../12_modules_export_import.om to
+// demonstrate `export`/`from...import` (M14). Not itself a golden
+// example: lives outside examples/*.om so test_examples.py's glob
+// never expects a standalone .expected for it.
+
+export let PI = 3.14159
+
+export def circle_area(r: Float) -> Float {
+    return PI * r * r
+}
+
+// Not exported — private to this file. `from "./geometry.om" import
+// double` from another file would be a compile error ("not exported
+// from ... — add 'export' before its declaration"), but this file's
+// own exported functions can still call it freely.
+def double(x: Float) -> Float {
+    return x * 2.0
+}
+
+export def circle_circumference(r: Float) -> Float {
+    return double(PI) * r
+}

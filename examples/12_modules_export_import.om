@@ -1,0 +1,9 @@
+// `export`/`from...import` (M14) — see spec/03-types-and-inference.md.
+// The plain `import "./other.om"` textual splice (Phase B) is unchanged
+// and still works exactly as before; `from...import` additionally
+// checks that every name you ask for was actually `export`ed.
+from "./helpers/geometry.om" import PI, circle_area, circle_circumference
+
+println(PI)
+println(circle_area(2.0))
+println(circle_circumference(2.0))

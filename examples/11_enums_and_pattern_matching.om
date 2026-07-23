@@ -1,0 +1,78 @@
+enum Shape {
+    Circle(Float),
+    Square(Float),
+    Triangle(Float, Float),
+}
+
+def area(s: Shape) -> Float {
+    match s {
+        case Circle(r) => return 3.14159 * r * r
+        case Square(side) => return side * side
+        case Triangle(base, height) => return 0.5 * base * height
+    }
+}
+
+enum Direction {
+    North,
+    South,
+    East,
+    West,
+}
+
+def opposite(d: Direction) -> Direction {
+    match d {
+        case North => return South
+        case South => return North
+        case East => return West
+        case West => return East
+    }
+}
+
+// A recursive enum — Tree's own name is already known before its
+// variants' field types are resolved, so `Node(Int, Tree, Tree)` works.
+enum Tree {
+    Leaf,
+    Node(Int, Tree, Tree),
+}
+
+def sum_tree(t: Tree) -> Int {
+    match t {
+        case Leaf => return 0
+        case Node(value, left, right) => return value + sum_tree(left) + sum_tree(right)
+    }
+}
+
+println(area(Circle(2.0)))
+println(area(Square(3.0)))
+println(area(Triangle(4.0, 5.0)))
+
+println(opposite(North))
+println(opposite(East))
+
+let tree = Node(1, Node(2, Leaf, Leaf), Node(3, Leaf, Node(4, Leaf, Leaf)))
+println(sum_tree(tree))
+
+// `match` also works against the built-in Option/Result sum types —
+// `case Some(x)`/`case none`/`case Ok(x)`/`case Err(e)`, no separate
+// syntax needed.
+let found: Int? = Some(10)
+let missing: Int? = none
+
+match found {
+    case Some(x) => println(x)
+    case none => println("nothing")
+}
+match missing {
+    case Some(x) => println(x)
+    case none => println("nothing")
+}
+
+def describe(r: Result<Int, String>) -> String {
+    match r {
+        case Ok(v) => return "ok: ${v}"
+        else => return "error"
+    }
+}
+
+println(describe(Ok(42)))
+println(describe(Err("bad")))

@@ -1,0 +1,4 @@
+error: package imports aren't supported yet — 'import' needs a quoted relative path, e.g. import "./http.om"
+  --> line 1, column 8
+import http
+       ^

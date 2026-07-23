@@ -1,0 +1,7 @@
+enum Shape {
+    Circle(Float),
+}
+
+def Circle(x: Float) -> Float {
+    return x
+}

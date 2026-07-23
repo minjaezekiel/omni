@@ -82,6 +82,45 @@ def test_unterminated_block_comment_raises_lex_error():
         tokenize("/* never closes")
 
 
+# -- M13: enum + match --------------------------------------------------
+
+
+def test_enum_match_case_keywords():
+    types = token_types("enum match case")
+    assert types == [TokenType.ENUM, TokenType.MATCH, TokenType.CASE, TokenType.EOF]
+
+
+def test_fat_arrow():
+    types = token_types("case Foo(x) => x")
+    assert types == [
+        TokenType.CASE, TokenType.IDENT, TokenType.LPAREN, TokenType.IDENT, TokenType.RPAREN,
+        TokenType.FATARROW, TokenType.IDENT, TokenType.EOF,
+    ]
+
+
+def test_fat_arrow_does_not_break_plain_assign_or_ge():
+    # '=' and '>=' must still lex correctly now that '=' has a second
+    # possible follow-up character to check for.
+    assert token_types("x = 1") == [TokenType.IDENT, TokenType.ASSIGN, TokenType.INT, TokenType.EOF]
+    assert token_types("x >= 1") == [TokenType.IDENT, TokenType.GE, TokenType.INT, TokenType.EOF]
+
+
+# -- M14: export + from...import ----------------------------------------
+
+
+def test_export_and_from_keywords():
+    types = token_types("export from")
+    assert types == [TokenType.EXPORT, TokenType.FROM, TokenType.EOF]
+
+
+# -- M15: weak / unowned --------------------------------------------------
+
+
+def test_weak_and_unowned_keywords():
+    types = token_types("weak unowned")
+    assert types == [TokenType.WEAK, TokenType.UNOWNED, TokenType.EOF]
+
+
 def test_unexpected_character_raises_lex_error():
     with pytest.raises(LexError):
         tokenize("let x = @")

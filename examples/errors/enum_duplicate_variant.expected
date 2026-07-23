@@ -1,0 +1,4 @@
+error: enum 'Shape' declares variant 'Circle' more than once
+  --> line 1, column 1
+enum Shape {
+^

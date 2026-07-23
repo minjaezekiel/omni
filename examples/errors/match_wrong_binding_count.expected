@@ -1,0 +1,4 @@
+error: variant 'Triangle' has 2 payload value(s), but the pattern binds 1
+  --> line 7, column 5
+    match s {
+    ^

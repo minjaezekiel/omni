@@ -1,9 +1,10 @@
 # 03 — Types & Inference
 
 Implemented in `../interpreter/omnilang/types.py` and
-`../interpreter/omnilang/infer.py` (M6, extended through M6b). Invoked
-automatically by `omni run` (before execution) and standalone via `omni
-check`.
+`../interpreter/omnilang/infer.py` (M6, extended through M6b and M13; M14
+is parser-only, see "Modules" below — no types.py/infer.py changes).
+Invoked automatically by `omni run` (before execution) and standalone via
+`omni check`.
 
 ## Scope of this milestone
 
@@ -201,6 +202,140 @@ operator (`.?`, lexed by looking ahead for `?` right after `.`, symmetric
 with how `..` is lexed after `.`) was the lower-risk fix — zero impact on
 existing `?` behavior, and `foo()?.bar` still means exactly what it meant
 before M6b.
+
+## Enums & pattern matching (M13)
+
+`enum Shape { Circle(Float), Square(Float), Empty }` — user-defined sum
+types with positional (tuple-style), payload-carrying variants, or a
+bare payload-less variant. Chosen over other spellings specifically
+because it's the single most-adopted convention across mainstream
+languages (Rust, Swift, TypeScript, Kotlin) — see
+[decisions.md](../docs/decisions.md) ADR #11.
+
+**Deliberate scope cuts:**
+
+- **Non-generic.** `enum Box<T> { Full(T), Empty }` isn't legal —
+  `_resolve_type` rejects type arguments on an enum name outright. This
+  mirrors decisions.md's existing precedent for built-ins
+  (`Array`/`Map`/`Result`/`Task`/`Option` are hardcoded, not migrated onto
+  the M6b generics machinery either); revisit if a real need for generic
+  user enums shows up once Phase B's `types.om` needs one.
+- **Positional payloads only.** `Circle(Float)`, not `Circle { radius:
+  Float }` — no named/struct-style variant fields in v1.
+- **Recursive enums work.** `enum Tree { Leaf, Node(Int, Tree, Tree) }` is
+  legal — enum *names* are registered (alongside class names, in the same
+  early pass, so the two can also forward/mutually reference each other)
+  before any variant's payload types are resolved.
+- **One shared global namespace for variant constructors.** A
+  payload-carrying variant becomes a callable in global scope with type
+  `(fields...) -> EnumTypeRef(EnumName)` — `Circle(2.0)` type-checks
+  through the exact same `CallExpr`/`FunctionType` path an ordinary
+  function call does, zero special-casing needed. A payload-less variant
+  (`Empty`) is bound directly as a value of the enum's own type, the same
+  way `none` already is. The consequence: variant names, top-level
+  function names, and each other all share one namespace and can't
+  collide — declaring `def Circle(...)` after `enum Shape { Circle(Float)
+  }` is a checked error ("'Circle' is already in use"), not silent
+  shadowing. There's no qualified `Shape.Circle` spelling to disambiguate
+  with, since Omni has no module/namespace system yet (see decisions.md
+  ADR #12) — a real cost of the "one flat namespace" simplicity, accepted
+  for v1 as a mainly-cosmetic one-in-practice-rare collision.
+
+**`match` is a statement, not an expression**, in v1 — it doesn't yield a
+value; each arm's body is executed for effect (typically ending in
+`return` or a mutation). `match subject { case Variant(bindings) => ...
+else => ... }`:
+
+- The subject's type determines what a `case` pattern can name: an
+  `EnumTypeRef`'s own variants, or — with no separate syntax needed —
+  `Some`/`none` for an `OptionType` subject and `Ok`/`Err` for a
+  `ResultType` subject. Each binding in a pattern (`case Circle(r)`) is
+  typed from the matched variant's declared payload type(s) — `r: Float`
+  inside that arm's own scope, nowhere else.
+- **Exhaustiveness is checked.** A `match` that doesn't cover every one of
+  the subject type's variants, and has no `else` arm, is a compile error
+  naming exactly which variant(s) are missing — not a stretch goal cut
+  from scope, but a core part of why this feature is meant to be
+  beginner-friendly (the compiler tells you what you forgot, the same way
+  Rust/Swift do). `else` reuses the *existing* keyword as the wildcard/
+  default arm rather than introducing new wildcard punctuation (Rust's
+  `_`).
+- A `match` over a subject whose type is still `AnyType` (fully
+  unannotated code) skips both the per-arm variant validation and the
+  exhaustiveness check — consistent with `AnyType`'s role everywhere else
+  in the checker as the gradual-typing escape hatch. At runtime this is
+  the one way a `match` can fall through every arm with no `else`; that
+  raises a plain runtime error rather than silently doing nothing.
+- Diagnostics for pattern-level problems (unknown variant, wrong binding
+  count, non-exhaustive) all report at the `match` statement's own
+  position — `MatchArm`/`Pattern` nodes aren't separately position-
+  tracked, consistent with the existing statement-level (not
+  sub-expression-precise) diagnostic granularity — see "Diagnostic
+  positions" below.
+
+## Modules: `export` / `from...import` (M14)
+
+Entirely parser-level (`parser.py`) — **zero changes to `types.py`/
+`infer.py`/`interpreter.py`**. The type checker and interpreter only ever
+see one flat `Program` of spliced-together `Stmt`s, exactly as before
+M14; they never consult a declaration's `exported` field. See
+[decisions.md](../docs/decisions.md) ADR #12.
+
+- **`export`** marks a top-level `let`/`var`/`def`/`class`/`trait`/`enum`
+  declaration's `exported: bool` field `True`. That's the *entire* effect
+  — it doesn't change how the declaration type-checks, runs, or is
+  visible to the rest of *this* file.
+- **`from "./math.om" import add, subtract`** still splices the *whole*
+  target file's declarations into the importing program, using the exact
+  same textual-include machinery (and the same shared `import_stack`
+  diamond-dedup) as plain `import "./math.om"` — see
+  [10-self-hosting.md](./10-self-hosting.md) for that mechanism's
+  original design. The one real difference: every name listed after
+  `import` must be a declaration the target file marked `export`ed, or
+  it's a parse error (`'X' is not exported from '...' `, or `'X' is not
+  declared in '...'` if it doesn't exist at all there).
+- **This means `from...import` does not actually hide anything.** A
+  target file's *non*-exported declarations are still spliced in and
+  still callable from the importing file's top-level scope — `export`
+  only gates what you're allowed to *explicitly name* in a
+  `from...import` line. Real per-symbol visibility enforcement (hiding a
+  private helper from importers entirely) needs a real module/namespace
+  system, which Omni still doesn't have — this is a deliberate, honest
+  scope cut consistent with decisions.md's "textual include, not a real
+  module system" framing, not an oversight. Read `from...import` as
+  self-documenting and *checked* ("this is the public surface I depend
+  on"), not as an enforced boundary.
+- **One flat global namespace.** A payload-carrying `enum` variant (M13)
+  already established the pattern of a declaration becoming an ordinary
+  global name; `export`ed declarations follow the same rule — there's no
+  qualified `math.add` spelling, so a function/variant/class named `add`
+  in two different files that both end up spliced into the same program
+  (via any combination of `import`/`from...import`) collide exactly the
+  same way two same-named top-level functions in one file always would.
+  Not new to M14 (plain `import` already had this property), but worth
+  restating: it's the direct cost of "textual splice" being the whole
+  mechanism.
+- **Circular `from...import` between exactly two files** (each naming an
+  export the other is still in the middle of parsing) is a parse error
+  ("circular 'from' import...") rather than infinite recursion — tracked
+  via a `parsing_stack` (files whose `parse_program()` call is currently
+  in progress), separate from `import_stack` (files already fully
+  spliced). A plain `import` cycle was already handled correctly before
+  M14 (`import_stack`'s existing mark-before-recursing dedup); this adds
+  the equivalent guard for the new `from...import` path specifically,
+  since it — uniquely — needs to inspect a target's declarations even
+  when that target is *already* fully spliced (to validate the requested
+  names), which means re-parsing it independently of the splice-dedup
+  decision.
+- **No trailing comma** in a `from...import` name list — see
+  [02-syntax-grammar.md](./02-syntax-grammar.md) for why (no closing
+  delimiter to detect one against safely).
+- **Package imports are reserved, not silently accepted.** `import http`
+  (a bare, unquoted identifier) is a specific parse error ("package
+  imports aren't supported yet") rather than either working or failing
+  with a confusing "expected a string literal" message — forward-compat
+  syntax space for the (not-yet-built, non-gating) package manager
+  tracked in `docs/roadmap.md`.
 
 ## Class & trait checking
 

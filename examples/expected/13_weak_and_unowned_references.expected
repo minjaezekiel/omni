@@ -1,0 +1,3 @@
+leaf's parent while root is alive: root
+leaf's parent after root deallocates: none
+badge owner while alive: Aria

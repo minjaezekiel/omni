@@ -1,0 +1,4 @@
+error: 'weak' field 'count' must be an Optional class type, e.g. 'weak count: SomeClass?' — got Option<Int>
+  --> line 1, column 1
+class Node {
+^

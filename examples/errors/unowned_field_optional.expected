@@ -1,0 +1,4 @@
+error: 'unowned' field 'owner' must be a (non-Optional) class type — got Option<Owner>
+  --> line 5, column 1
+class Dependent {
+^

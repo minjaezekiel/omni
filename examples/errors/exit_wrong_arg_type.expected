@@ -1,0 +1,4 @@
+error: 'exit' expects an Int exit code, got String
+  --> line 1, column 1
+exit("nope")
+^

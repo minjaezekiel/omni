@@ -158,3 +158,100 @@
   equivalent for `Result` at all outside of `?`) — matching Rust's own
   convention of one shared `.unwrap()` rather than two names. Full
   writeup: spec/10-self-hosting.md.
+- M13 (Phase A2 — language completeness pass, gating Phase B's resume):
+  user-defined `enum`s with positional payload-carrying or payload-less
+  variants (`enum Shape { Circle(Float), Empty }`), and a `match`
+  statement (`match s { case Circle(r) => ...  else => ... }`) with
+  compiler-enforced exhaustiveness — a `match` missing a variant and with
+  no `else` arm is a compile error naming exactly what's missing. `else`
+  reuses the existing keyword as the wildcard/default arm rather than new
+  punctuation. `Option`/`Result` — still hardcoded built-ins, not
+  migrated onto the new enum machinery — gained `case Some(x)`/`case
+  none`/`case Ok(x)`/`case Err(e)` match-arm support with no separate
+  syntax needed. New tokens: `enum`, `match`, `case`, `=>`. Scope cuts:
+  non-generic enums, positional (not named/struct-style) payloads,
+  `match` is a statement not an expression — see
+  03-types-and-inference.md. One real design consequence surfaced during
+  implementation: a payload-carrying variant is registered as an ordinary
+  global function (`Circle(2.0)` type-checks through the exact same
+  `CallExpr`/`FunctionType` path a real function call does, zero new
+  checker logic needed for construction) and a payload-less variant as a
+  plain global value (the same way `none` already is) — so variant names
+  now share one flat global namespace with top-level function names and
+  each other, and colliding (`enum Shape { Circle(Float) }` plus `def
+  Circle(...)`) is a new checked error rather than silent shadowing, with
+  no qualified `Shape.Circle` spelling to fall back on yet (no module
+  system — see docs/decisions.md ADR #12). See docs/roadmap.md's Phase A2
+  and docs/decisions.md ADR #11 for the keyword-choice rationale.
+- M14 (Phase A2, continued): `export` marks a top-level `let`/`var`/
+  `def`/`class`/`trait`/`enum` declaration eligible to be named by
+  another file's `from "./math.om" import add, subtract`. Entirely
+  parser-level — zero changes to types.py/infer.py/interpreter.py, since
+  `from...import` still splices the *whole* target file (same textual-
+  include machinery, same `import_stack` diamond-dedup, as the unchanged
+  plain `import "./other.om"`); the only new behavior is that every name
+  explicitly listed after `from...import` must be `export`ed in the
+  target, checked at parse time ("'X' is not exported from '...'" / "'X'
+  is not declared in '...'"). This means `export` documents and *checks*
+  a public surface without actually hiding anything — a target's
+  non-exported declarations still end up spliced in and callable, since
+  real per-symbol visibility needs a real module system, which this
+  isn't (deliberate scope cut, not an oversight — see
+  03-types-and-inference.md). Also added: a `parsing_stack` guard turning
+  a circular `from...import` between two files into a clear parse error
+  instead of infinite recursion (needed because, uniquely,
+  `from...import` must inspect a target's declarations even when it's
+  already fully spliced elsewhere, which means re-parsing it
+  independently of the existing splice-dedup decision); and a dedicated
+  "package imports aren't supported yet" parse error for a bare
+  unquoted-identifier import (`import http`), reserving that syntax for a
+  future (non-gating) package manager rather than either working or
+  failing with a confusing message. New tokens: `export`, `from`. See
+  docs/roadmap.md's Phase A2 and docs/decisions.md ADR #12.
+- M15 (Phase A2, continued): `weak`/`unowned` class field modifiers
+  (mutually exclusive) — `weak parent: Node?` (must be Optional class
+  type; auto-nils to `none` the exact moment the target deallocates,
+  tracked via a new `ArcSimulator.weak_holders` registry) and `unowned
+  owner: Owner` (must be a non-Optional class type; a runtime error if
+  read after the target's already gone, checked lazily at access time via
+  `ArcSimulator.is_alive`). Neither retains its target — both are no-ops
+  for refcounting purposes — and `find_cycles()` now excludes both as
+  graph edges (`ArcSimulator.non_owning_fields`), so a cycle that only
+  closes through a `weak`/`unowned` field is correctly no longer reported
+  as one; that's the actual mechanism this milestone's "how do you break
+  a cycle" answer, first sketched in Phase C's original outline and
+  spec/04-memory-model-arc.md's M8-era prediction, finally lands as real,
+  runnable behavior. New tokens: `weak`, `unowned`. **ARC tracking is no
+  longer opt-in** — `weak`/`unowned` need real bookkeeping to function,
+  not just `--trace-arc`'s debug printing, so `Interpreter` now always
+  constructs an `ArcSimulator`; `track_arc` is kept as an accepted,
+  now-inert parameter for backward compatibility, and `trace_arc` still
+  controls only event printing. This has no observable effect on programs
+  that don't use `weak`/`unowned`/inspect `interp.arc` directly. The
+  "ARC refcount ops must be atomic" half of this roadmap item is a locked
+  decision (docs/decisions.md ADR #16) with no accompanying code — Phase
+  A/B are single-threaded (even `asyncio` concurrency is cooperative, not
+  preemptive), so there's no real race to protect against until Phase C's
+  native threads exist. See spec/04-memory-model-arc.md for the full
+  writeup, `examples/13_weak_and_unowned_references.om` for a worked
+  example.
+- M16 (Phase A2, continued): the panic model lock-in half of this
+  milestone is pure documentation — `panic` was already unconditional and
+  uncatchable from M11 onward, so nothing changed in code; `docs/decisions.md`
+  ADR #16 now records that as a deliberate, permanent design decision
+  (there is no `try`/`catch` in Omni and never will be), not an
+  unaddressed gap. The real addition: `exit(code: Int)`, a clean,
+  deliberate stop distinct from `panic` — a real process exit code, no
+  error output. Implemented as `ExitSignal`, an internal control-flow
+  exception raised by the `exit` builtin and deliberately *not* caught
+  anywhere in `interpreter.py` (unlike `_Return`/`_PropagateErr`, each
+  bounded to their nearest function call) — it has to unwind past every
+  function call, loop, and `asyncio.TaskGroup` boundary a `spawn`ed task
+  might be running inside, all the way to `cli.py`'s `cmd_run`, which
+  catches it (directly, or unwrapped from a `BaseExceptionGroup` via the
+  same `_unwrap_exception_group` helper already used for ordinary
+  runtime errors) and uses it as the process's real exit code. Statically
+  typed `AnyType` like `panic` (never returns normally); rejected inside
+  `compute(pure)` (halting the whole process is about as observable a
+  side effect as exists). See spec/07-error-handling.md for the full
+  writeup, `examples/14_exit_and_panic_model.om` for a worked example.

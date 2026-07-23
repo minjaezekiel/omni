@@ -7,7 +7,7 @@ from pathlib import Path
 from .ast_nodes import Program
 from .errors import OmniError, OmniRuntimeError
 from .infer import TypeChecker
-from .interpreter import Interpreter
+from .interpreter import ExitSignal, Interpreter
 from .lexer import tokenize
 from .parser import Parser
 
@@ -37,11 +37,15 @@ def cmd_run(path: str, trace_arc: bool = False, program_args: list[str] | None =
         program, positions = _parse(source, Path(path))
         TypeChecker().check_program(program, positions, source)
         Interpreter(track_arc=trace_arc, trace_arc=trace_arc, program_args=program_args).run_sync(program)
+    except ExitSignal as exit_signal:
+        return exit_signal.code
     except (OmniError, OmniRuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     except BaseExceptionGroup as eg:
         leaf = _unwrap_exception_group(eg)
+        if isinstance(leaf, ExitSignal):
+            return leaf.code
         if isinstance(leaf, (OmniError, OmniRuntimeError)):
             print(str(leaf), file=sys.stderr)
             return 1

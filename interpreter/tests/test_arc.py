@@ -1,7 +1,7 @@
 from omnilang.arc import ArcSimulator
 from omnilang.interpreter import Interpreter
 from omnilang.parser import parse
-from omnilang.values import ClassInstance
+from omnilang.values import ClassInstance, NoneValue, SomeValue
 
 
 def run_with_arc(source: str) -> Interpreter:
@@ -204,3 +204,59 @@ def test_trace_mode_records_events():
     arc.release(box, "dropped")
     assert any("retain Box" in e for e in arc.events)
     assert any("release Box" in e and "deallocated" in e for e in arc.events)
+
+
+# -- M15: weak / unowned (ArcSimulator-level) ------------------------------
+
+
+def test_retain_weak_does_not_increment_refcount():
+    arc = ArcSimulator()
+    parent = ClassInstance("Node", {})
+    child = ClassInstance("Node", {})
+    arc.retain(parent, "let root")
+    arc.retain_weak(child, "parent", SomeValue(parent), "store into Node.parent")
+    assert arc.refcounts[id(parent)] == 1
+
+
+def test_weak_field_auto_nils_on_target_dealloc():
+    arc = ArcSimulator()
+    parent = ClassInstance("Node", {})
+    child = ClassInstance("Node", {"parent": SomeValue(parent)})
+    arc.retain(parent, "let root")
+    arc.retain_weak(child, "parent", SomeValue(parent), "store into Node.parent")
+    arc.release(parent, "scope exit")
+    assert child.fields["parent"] == NoneValue()
+
+
+def test_release_weak_unregisters_the_linkage():
+    arc = ArcSimulator()
+    parent = ClassInstance("Node", {})
+    child = ClassInstance("Node", {"parent": SomeValue(parent)})
+    arc.retain(parent, "let root")
+    arc.retain_weak(child, "parent", SomeValue(parent), "store")
+    arc.release_weak(child, "parent", SomeValue(parent), "overwrite")
+    child.fields["parent"] = NoneValue()  # simulate the overwrite completing
+    arc.release(parent, "scope exit")
+    # unregistered — releasing parent must not touch child's field again
+    assert child.fields["parent"] == NoneValue()
+    assert arc.weak_holders == {}
+
+
+def test_find_cycles_ignores_non_owning_fields():
+    arc = ArcSimulator()
+    a = ClassInstance("A", {})
+    b = ClassInstance("B", {})
+    a.fields["b"] = b
+    b.fields["a"] = a
+    arc.retain(a, "test")
+    arc.retain(b, "test")
+    arc.mark_non_owning("B", "a")  # B.a is the (weak/unowned) back-edge
+
+    assert arc.find_cycles() == []
+
+
+def test_is_non_owning_defaults_false():
+    arc = ArcSimulator()
+    assert arc.is_non_owning("Node", "parent") is False
+    arc.mark_non_owning("Node", "parent")
+    assert arc.is_non_owning("Node", "parent") is True

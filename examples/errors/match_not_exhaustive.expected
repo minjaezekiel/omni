@@ -1,0 +1,4 @@
+error: 'match' doesn't cover variant(s) Triangle — add a 'case' for each, or an 'else' arm
+  --> line 8, column 5
+    match s {
+    ^

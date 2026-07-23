@@ -75,7 +75,10 @@ hardcoded built-ins (per #6/M6b's precedent) but gain `case Some(x) =>`/
 `case none =>`/`case Ok(x) =>`/`case Err(e) =>` match-arm support.
 Exhaustiveness checking (a `match` missing a variant with no `else` is a
 compile error) is in scope, not a cut — it's a core "hard to misuse"
-guardrail. Lands in **M13** (`docs/roadmap.md` Phase A2).
+guardrail. **Landed in M13** (`docs/roadmap.md` Phase A2) — non-generic
+enums, positional-only payloads, `match` as a statement not an
+expression, all confirmed as the shipped scope; see
+spec/03-types-and-inference.md.
 
 ## 12. Modules
 `export` modifier keyword before `def`/`class`/`trait`/`let` at top level
@@ -87,7 +90,17 @@ subtract` (Python's `from X import Y`). The existing `import
 it. Bare unquoted-identifier imports (`import http`) are reserved as
 forward-compat syntax space for the future package manager (see
 `docs/roadmap.md`'s Ecosystem & Process section) — a parse error until
-then, not silently accepted. Lands in **M14**.
+then, not silently accepted. **Landed in M14** — extended to also cover
+`var` and `enum` (M13 landed after this ADR was first written; excluding
+enums from `export` would've been an arbitrary gap). Turned out to be
+**entirely parser-level** — `from...import` still splices the whole
+target file (identical to plain `import`), and only additionally
+*validates* that every explicitly-named symbol is `export`ed; it does
+not hide non-exported declarations from the importing file. Real
+per-symbol visibility enforcement still needs a real module system,
+which this isn't — see spec/03-types-and-inference.md's "Modules"
+section for the full writeup and the reasoning for accepting that gap
+for now.
 
 ## 13. License
 MIT. Simplest, most permissive, lowest-friction choice for a language/
@@ -111,13 +124,32 @@ scope unless/until Omni targets running untrusted code (e.g. plugins).
 Four smaller locked decisions from the same completeness pass, each
 detailed in `docs/roadmap.md` Phase A2:
 - **`weak`/`unowned`** (Swift's model, already named in the Phase C
-  outline): `weak var parent: Node?` (must be Optional, auto-nils on
-  target deallocation), `unowned let owner: Node` (non-optional, trusts
-  the lifetime). ARC refcount ops become atomic. Lands in **M15**.
+  outline): landed as `weak parent: Node?` / `unowned owner: Node`
+  **class field modifiers** (mutually exclusive) — the originally-sketched
+  `weak var`/`unowned let` spelling was adjusted, since class fields have
+  no `let`/`var` distinction to begin with and inventing one now was out
+  of scope. `weak` (must be Optional) auto-nils to `none` the instant its
+  target deallocates; `unowned` (must be non-Optional) is a runtime error
+  if read afterward. Neither retains its target, and cycle detection
+  (`find_cycles()`) correctly excludes both as graph edges — the real
+  cycle-breaking mechanism, not just parsed syntax. Consequence: ARC
+  tracking is no longer opt-in (unconditionally on as of M15;
+  `--trace-arc` now only controls event printing) — weak/unowned need
+  real bookkeeping to function. ARC refcount ops becoming atomic: locked
+  in as a decision, no code (Phase A/B are single-threaded, nothing to
+  synchronize against yet). **Landed in M15** — see
+  spec/04-memory-model-arc.md.
 - **Panics stay unconditional and unrecoverable** — no `try`/`catch`
-  ever, keeping #8's "no exceptions" rule intact. New builtin `exit(code:
-  Int)` for controlled process termination, distinct from a panic. Lands
-  in **M16**.
+  ever, keeping #8's "no exceptions" rule intact. Pure documentation —
+  `panic` was already exactly this from M11 onward, so no code changed;
+  what's new is this being written down as a deliberate, permanent
+  decision rather than an implicit gap. New builtin `exit(code: Int)` for
+  controlled process termination, distinct from a panic — implemented as
+  an internal `ExitSignal` control-flow exception, deliberately uncaught
+  inside the interpreter (unlike `_Return`) so it unwinds past every
+  function/loop/`asyncio.TaskGroup` boundary up to the CLI, which uses it
+  as the real process exit code; rejected inside `compute(pure)`.
+  **Landed in M16** — see spec/07-error-handling.md.
 - **Sized integers**: `Int8/16/32/64`, `UInt8/16/32/64` (`Int` = alias for
   `Int64`). Overflow panics by default everywhere; no silent wraparound.
   Lands in **M17**.
@@ -151,7 +183,7 @@ detailed in `docs/roadmap.md` Phase A2:
   No file/network I/O beyond maybe `read_line` (still out of scope).
 - **Modules**: **resolved — see ADR #12.** `import "./other.om"` textual
   include remains for whole-file splicing; `export`/`from...import`
-  selective imports land in M14.
+  selective imports **landed in M14**.
 - **Tooling (LSP/formatter/linter/package manager/testing/doc generator)**:
   tracked as concrete roadmap items under "Ecosystem & Process" in
   `docs/roadmap.md`, not an open-ended deferral — `errors.py`'s

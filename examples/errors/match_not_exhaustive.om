@@ -1,0 +1,12 @@
+enum Shape {
+    Circle(Float),
+    Square(Float),
+    Triangle(Float, Float),
+}
+
+def area(s: Shape) -> Float {
+    match s {
+        case Circle(r) => return 3.14159 * r * r
+        case Square(side) => return side * side
+    }
+}

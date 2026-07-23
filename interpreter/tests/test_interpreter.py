@@ -1,7 +1,7 @@
 import pytest
 
 from omnilang.errors import OmniRuntimeError
-from omnilang.interpreter import Interpreter
+from omnilang.interpreter import ExitSignal, Interpreter
 from omnilang.parser import parse
 
 
@@ -721,3 +721,305 @@ def test_read_file_missing_path_returns_err(capsys, tmp_path):
     missing = str(tmp_path / "does_not_exist.txt")
     run(f'println(read_file("{missing}"))')
     assert capsys.readouterr().out.startswith("Err(")
+
+
+# -- M13: enum + match ------------------------------------------------------
+
+
+def test_enum_construction_and_stringify(capsys):
+    run(
+        """
+        enum Shape { Circle(Float), Square(Float) }
+        println(Circle(2.0))
+        """
+    )
+    assert capsys.readouterr().out == "Circle(2.0)\n"
+
+
+def test_payload_less_variant_stringifies_bare(capsys):
+    run(
+        """
+        enum Direction { North, South }
+        println(North)
+        """
+    )
+    assert capsys.readouterr().out == "North\n"
+
+
+def test_match_dispatches_to_matching_arm_and_binds_payload(capsys):
+    run(
+        """
+        enum Shape { Circle(Float), Square(Float) }
+        def area(s: Shape) -> Float {
+            match s {
+                case Circle(r) => return 3.0 * r * r
+                case Square(side) => return side * side
+            }
+        }
+        println(area(Circle(2.0)))
+        println(area(Square(3.0)))
+        """
+    )
+    assert capsys.readouterr().out == "12.0\n9.0\n"
+
+
+def test_match_else_arm_is_the_fallback(capsys):
+    run(
+        """
+        enum Shape { Circle(Float), Square(Float), Triangle(Float, Float) }
+        def label(s: Shape) -> String {
+            match s {
+                case Circle(r) => return "circle"
+                else => return "other"
+            }
+        }
+        println(label(Square(1.0)))
+        """
+    )
+    assert capsys.readouterr().out == "other\n"
+
+
+def test_match_over_option(capsys):
+    run(
+        """
+        let found: Int? = Some(5)
+        let missing: Int? = none
+        match found {
+            case Some(x) => println(x)
+            case none => println("nothing")
+        }
+        match missing {
+            case Some(x) => println(x)
+            case none => println("nothing")
+        }
+        """
+    )
+    assert capsys.readouterr().out == "5\nnothing\n"
+
+
+def test_match_over_result(capsys):
+    run(
+        """
+        def describe(r: Result<Int, String>) -> String {
+            match r {
+                case Ok(v) => return "ok: ${v}"
+                case Err(e) => return "err: ${e}"
+            }
+        }
+        println(describe(Ok(42)))
+        println(describe(Err("bad")))
+        """
+    )
+    assert capsys.readouterr().out == "ok: 42\nerr: bad\n"
+
+
+def test_recursive_enum_construction_and_matching(capsys):
+    run(
+        """
+        enum Tree { Leaf, Node(Int, Tree, Tree) }
+        def total(t: Tree) -> Int {
+            match t {
+                case Leaf => return 0
+                case Node(v, l, r) => return v + total(l) + total(r)
+            }
+        }
+        let t = Node(1, Node(2, Leaf, Leaf), Leaf)
+        println(total(t))
+        """
+    )
+    assert capsys.readouterr().out == "3\n"
+
+
+def test_enum_equality_compares_variant_and_payload(capsys):
+    run(
+        """
+        enum Shape { Circle(Float), Square(Float) }
+        println(Circle(2.0) == Circle(2.0))
+        println(Circle(2.0) == Circle(3.0))
+        println(Circle(2.0) == Square(2.0))
+        """
+    )
+    assert capsys.readouterr().out == "true\nfalse\nfalse\n"
+
+
+def test_match_arm_bindings_do_not_leak_into_outer_scope(capsys):
+    with pytest.raises(OmniRuntimeError, match="undefined variable 'r'"):
+        run(
+            """
+            enum Shape { Circle(Float) }
+            match Circle(2.0) {
+                case Circle(r) => println(r)
+            }
+            println(r)
+            """
+        )
+
+
+# -- M15: weak / unowned ----------------------------------------------------
+
+
+def test_weak_field_reads_back_normally_while_target_is_alive(capsys):
+    run(
+        """
+        class Node { name: String, weak parent: Node? }
+        let root = Node { name: "root", parent: none }
+        let leaf = Node { name: "leaf", parent: Some(root) }
+        match leaf.parent {
+            case Some(p) => println(p.name)
+            case none => println("none")
+        }
+        """
+    )
+    assert capsys.readouterr().out == "root\n"
+
+
+def test_weak_field_auto_nils_after_target_deallocates(capsys):
+    run(
+        """
+        class Node { name: String, weak parent: Node? }
+        var leaf_ref: Node? = none
+        def build() {
+            let root = Node { name: "root", parent: none }
+            let leaf = Node { name: "leaf", parent: Some(root) }
+            leaf_ref = Some(leaf)
+        }
+        build()
+        match leaf_ref {
+            case Some(leaf) => match leaf.parent {
+                case Some(p) => println(p.name)
+                case none => println("none")
+            }
+            case none => println("leaf_ref is none")
+        }
+        """
+    )
+    assert capsys.readouterr().out == "none\n"
+
+
+def test_weak_field_does_not_keep_its_target_alive(capsys):
+    # Refcount-observable version of the same behavior, via --trace-arc's
+    # underlying mechanism (Interpreter always tracks ARC as of M15).
+    interp = Interpreter()
+    interp.run_sync(
+        parse(
+            """
+            class Node { name: String, weak parent: Node? }
+            let root = Node { name: "root", parent: none }
+            let leaf = Node { name: "leaf", parent: Some(root) }
+            """
+        )
+    )
+    # Both still alive (bound at top level) — but the weak field never
+    # incremented root's refcount, so it should be exactly 1 (from its
+    # own `let` binding), not 2.
+    assert len(interp.arc.refcounts) == 2
+    assert set(interp.arc.refcounts.values()) == {1}
+
+
+def test_unowned_field_reads_back_normally_while_target_is_alive(capsys):
+    run(
+        """
+        class Owner { name: String }
+        class Badge { unowned owner: Owner }
+        let owner = Owner { name: "Aria" }
+        let badge = Badge { owner: owner }
+        println(badge.owner.name)
+        """
+    )
+    assert capsys.readouterr().out == "Aria\n"
+
+
+def test_unowned_field_read_after_target_deallocates_is_a_runtime_error():
+    with pytest.raises(OmniRuntimeError, match="accessed 'unowned' field 'owner' after its target was already deallocated"):
+        run(
+            """
+            class Owner { name: String }
+            class Badge { unowned owner: Owner }
+            var leak: Badge? = none
+            def build() {
+                let owner = Owner { name: "Aria" }
+                leak = Some(Badge { owner: owner })
+            }
+            build()
+            match leak {
+                case Some(b) => println(b.owner.name)
+                case none => println("none")
+            }
+            """
+        )
+
+
+# -- M16: exit() -------------------------------------------------------------
+
+
+def test_exit_raises_exit_signal_with_the_given_code(capsys):
+    with pytest.raises(ExitSignal) as exc_info:
+        run('println("before")\nexit(3)\nprintln("after")')
+    assert exc_info.value.code == 3
+    # the statement after exit() never ran
+    assert capsys.readouterr().out == "before\n"
+
+
+def test_exit_propagates_past_nested_function_calls(capsys):
+    with pytest.raises(ExitSignal) as exc_info:
+        run(
+            """
+            def inner() { exit(5) }
+            def outer() { inner(); println("never") }
+            outer()
+            """
+        )
+    assert exc_info.value.code == 5
+    assert capsys.readouterr().out == ""
+
+
+def test_exit_propagates_past_a_loop(capsys):
+    with pytest.raises(ExitSignal) as exc_info:
+        run(
+            """
+            for x in [1, 2, 3] {
+                println(x)
+                if x == 2 { exit(0) }
+            }
+            println("never")
+            """
+        )
+    assert exc_info.value.code == 0
+    assert capsys.readouterr().out == "1\n2\n"
+
+
+def test_exit_with_non_int_is_a_runtime_error():
+    with pytest.raises(OmniRuntimeError, match="'exit' expects an Int exit code, got String"):
+        run('exit("nope")')
+
+
+def test_cli_run_returns_exits_code_as_the_process_exit_code(tmp_path, capsys):
+    # cli.py's cmd_run is what actually turns ExitSignal into a real
+    # process exit code — the ExitSignal-raises tests above only cover
+    # the interpreter layer.
+    from omnilang.cli import cmd_run
+
+    path = tmp_path / "prog.om"
+    path.write_text('println("before")\nexit(42)\nprintln("after")')
+    assert cmd_run(str(path)) == 42
+    assert capsys.readouterr().out == "before\n"
+
+
+def test_cli_run_exit_from_spawned_async_task_still_propagates(tmp_path, capsys):
+    from omnilang.cli import cmd_run
+
+    path = tmp_path / "prog.om"
+    path.write_text(
+        """
+        async def worker() -> Int {
+            exit(9)
+            return 0
+        }
+        async def main_task() -> Int {
+            let t = spawn worker()
+            return await t
+        }
+        println(main_task())
+        """
+    )
+    assert cmd_run(str(path)) == 9

@@ -125,7 +125,9 @@ class Lexer:
             else:
                 self._emit(TokenType.PERCENT, "%", None, start_line, start_col)
         elif ch == "=":
-            if self._match("="):
+            if self._match(">"):
+                self._emit(TokenType.FATARROW, "=>", None, start_line, start_col)
+            elif self._match("="):
                 self._emit(TokenType.EQ, "==", None, start_line, start_col)
             else:
                 self._emit(TokenType.ASSIGN, "=", None, start_line, start_col)

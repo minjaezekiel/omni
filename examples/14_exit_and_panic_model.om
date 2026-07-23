@@ -1,0 +1,24 @@
+// `exit(code)` (M16) — a clean, deliberate stop with a real process exit
+// code, distinct from `panic`. Panics stay unconditional and
+// unrecoverable by design — there is no `try`/`catch` in Omni and never
+// will be (see spec/07-error-handling.md); `exit` is how a program ends
+// itself on purpose instead, with no error output.
+
+def validate(n: Int) -> Bool {
+    return n > 0
+}
+
+def process(n: Int) {
+    if !validate(n) {
+        println("invalid input, stopping")
+        exit(1)          // a real failure exit code — never reached here
+    }
+    println("processing ${n}")
+}
+
+process(5)
+println("done with 5")
+
+println("about to exit cleanly")
+exit(0)
+println("this line never runs — exit() stops the whole program, not just the current function")

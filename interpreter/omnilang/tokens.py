@@ -36,6 +36,13 @@ class TokenType(Enum):
     AWAIT = auto()
     SPAWN = auto()
     IMPORT = auto()
+    ENUM = auto()
+    MATCH = auto()
+    CASE = auto()
+    EXPORT = auto()
+    FROM = auto()
+    WEAK = auto()
+    UNOWNED = auto()
 
     # Punctuation
     LBRACE = auto()
@@ -52,6 +59,7 @@ class TokenType(Enum):
     DOT_QUESTION = auto()
     QUESTION = auto()
     QUESTION_QUESTION = auto()
+    FATARROW = auto()
 
     # Operators
     PLUS = auto()
@@ -100,6 +108,13 @@ KEYWORDS: dict[str, TokenType] = {
     "await": TokenType.AWAIT,
     "spawn": TokenType.SPAWN,
     "import": TokenType.IMPORT,
+    "enum": TokenType.ENUM,
+    "match": TokenType.MATCH,
+    "case": TokenType.CASE,
+    "export": TokenType.EXPORT,
+    "from": TokenType.FROM,
+    "weak": TokenType.WEAK,
+    "unowned": TokenType.UNOWNED,
 }
 
 

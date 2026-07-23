@@ -1,0 +1,4 @@
+error: 'unowned' field 'count' must be a (non-Optional) class type — got Int
+  --> line 1, column 1
+class Node {
+^

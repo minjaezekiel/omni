@@ -117,6 +117,18 @@ class ClassTypeRef(Type):
 
 
 @dataclass(frozen=True)
+class EnumTypeRef(Type):
+    """A user-defined `enum` type — non-generic in v1 (M13). Equality is
+    plain dataclass name-equality, so `assignable()`/`substitute()` need
+    no special-casing beyond what they already do for every other Type."""
+
+    name: str
+
+    def __str__(self) -> str:
+        return self.name
+
+
+@dataclass(frozen=True)
 class TypeVar(Type):
     """An unbound type parameter — `T` inside a generic function/class's
     own signature and body, before any concrete type has been substituted

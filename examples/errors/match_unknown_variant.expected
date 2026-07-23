@@ -1,0 +1,4 @@
+error: 'Shape' has no variant 'Pentagon'
+  --> line 7, column 5
+    match s {
+    ^

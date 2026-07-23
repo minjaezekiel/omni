@@ -674,3 +674,242 @@ def test_method_calling_undefined_free_function_is_still_an_error():
             }
             """
         )
+
+
+# -- M13: enum + match ------------------------------------------------------
+
+
+def test_exhaustive_match_over_enum_type_checks():
+    check(
+        """
+        enum Shape { Circle(Float), Square(Float) }
+        def area(s: Shape) -> Float {
+            match s {
+                case Circle(r) => return r * r
+                case Square(side) => return side * side
+            }
+        }
+        """
+    )
+
+
+def test_match_with_else_need_not_cover_every_variant():
+    check(
+        """
+        enum Shape { Circle(Float), Square(Float), Triangle(Float, Float) }
+        def area(s: Shape) -> Float {
+            match s {
+                case Circle(r) => return r * r
+                else => return 0.0
+            }
+        }
+        """
+    )
+
+
+def test_non_exhaustive_match_without_else_is_an_error():
+    with pytest.raises(OmniTypeError, match="doesn't cover variant.*Triangle"):
+        check(
+            """
+            enum Shape { Circle(Float), Square(Float), Triangle(Float, Float) }
+            def area(s: Shape) -> Float {
+                match s {
+                    case Circle(r) => return r * r
+                    case Square(side) => return side * side
+                }
+            }
+            """
+        )
+
+
+def test_match_unknown_variant_is_an_error():
+    with pytest.raises(OmniTypeError, match="'Shape' has no variant 'Pentagon'"):
+        check(
+            """
+            enum Shape { Circle(Float) }
+            match Circle(1.0) {
+                case Pentagon(x) => return
+            }
+            """
+        )
+
+
+def test_match_wrong_binding_count_is_an_error():
+    with pytest.raises(OmniTypeError, match="has 2 payload value\\(s\\), but the pattern binds 1"):
+        check(
+            """
+            enum Shape { Triangle(Float, Float) }
+            match Triangle(1.0, 2.0) {
+                case Triangle(base) => return
+            }
+            """
+        )
+
+
+def test_match_binds_payload_with_correct_types():
+    check(
+        """
+        enum Pair { Two(Int, String) }
+        match Two(1, "x") {
+            case Two(a, b) => {
+                let n: Int = a
+                let s: String = b
+            }
+        }
+        """
+    )
+
+
+def test_match_over_option_supports_some_and_none():
+    check(
+        """
+        let x: Int? = Some(5)
+        match x {
+            case Some(v) => println(v)
+            case none => println("nothing")
+        }
+        """
+    )
+
+
+def test_match_over_result_supports_ok_and_err():
+    check(
+        """
+        def describe(r: Result<Int, String>) -> String {
+            match r {
+                case Ok(v) => return "ok"
+                case Err(e) => return e
+            }
+        }
+        """
+    )
+
+
+def test_match_over_option_missing_none_is_not_exhaustive():
+    with pytest.raises(OmniTypeError, match="doesn't cover variant.*none"):
+        check(
+            """
+            let x: Int? = Some(5)
+            match x {
+                case Some(v) => println(v)
+            }
+            """
+        )
+
+
+def test_recursive_enum_type_checks():
+    check(
+        """
+        enum Tree { Leaf, Node(Int, Tree, Tree) }
+        def sum(t: Tree) -> Int {
+            match t {
+                case Leaf => return 0
+                case Node(v, l, r) => return v + sum(l) + sum(r)
+            }
+        }
+        """
+    )
+
+
+def test_duplicate_variant_name_is_an_error():
+    with pytest.raises(OmniTypeError, match="declares variant 'Circle' more than once"):
+        check("enum Shape { Circle(Float), Circle(Float, Float) }")
+
+
+def test_enum_and_class_name_collision_is_an_error():
+    with pytest.raises(OmniTypeError, match="already declared as an enum"):
+        check(
+            """
+            enum Shape { Circle(Float) }
+            class Shape { x: Int }
+            """
+        )
+
+
+def test_enum_variant_colliding_with_function_name_is_an_error():
+    with pytest.raises(OmniTypeError, match="'Circle' is already in use"):
+        check(
+            """
+            enum Shape { Circle(Float) }
+            def Circle(x: Float) -> Float { return x }
+            """
+        )
+
+
+def test_payload_less_variant_is_a_plain_value_of_the_enum_type():
+    check(
+        """
+        enum Direction { North, South }
+        let d: Direction = North
+        """
+    )
+
+
+# -- M15: weak / unowned ----------------------------------------------------
+
+
+def test_weak_field_must_be_optional_class_type():
+    check("class Node { weak parent: Node? }")
+
+
+def test_weak_field_on_non_optional_is_an_error():
+    with pytest.raises(OmniTypeError, match="'weak' field 'parent' must be an Optional class type"):
+        check("class Node { weak parent: Node }")
+
+
+def test_weak_field_on_optional_scalar_is_an_error():
+    with pytest.raises(OmniTypeError, match="'weak' field 'x' must be an Optional class type"):
+        check("class Node { weak x: Int? }")
+
+
+def test_unowned_field_must_be_non_optional_class_type():
+    check(
+        """
+        class Owner { name: String }
+        class Dependent { unowned owner: Owner }
+        """
+    )
+
+
+def test_unowned_field_on_optional_is_an_error():
+    with pytest.raises(OmniTypeError, match="'unowned' field 'owner' must be a \\(non-Optional\\) class type"):
+        check(
+            """
+            class Owner { name: String }
+            class Dependent { unowned owner: Owner? }
+            """
+        )
+
+
+def test_unowned_field_on_scalar_is_an_error():
+    with pytest.raises(OmniTypeError, match="'unowned' field 'x' must be a \\(non-Optional\\) class type"):
+        check("class Node { unowned x: Int }")
+
+
+# -- M16: exit() -------------------------------------------------------------
+
+
+def test_exit_accepts_an_int():
+    check("exit(0)")
+
+
+def test_exit_rejects_a_non_int():
+    with pytest.raises(OmniTypeError, match="'exit' expects an Int exit code, got String"):
+        check('exit("nope")')
+
+
+def test_exit_unifies_with_any_expected_type():
+    check("def f() -> Int { exit(1) }")  # never returns normally, like panic
+
+
+def test_exit_inside_compute_pure_is_an_error():
+    with pytest.raises(OmniTypeError, match="compute\\(pure\\) function cannot call 'exit'"):
+        check(
+            """
+            compute(pure)
+            def bad() -> Int {
+                exit(1)
+                return 0
+            }
+            """
+        )

@@ -1,11 +1,11 @@
 # 04 — Memory Model (ARC)
 
-Implemented in `../interpreter/omnilang/arc.py` (M8), hooked into
-`../interpreter/omnilang/interpreter.py`. This is a **simulation**, not real
-memory management — CPython's own garbage collector still owns every Python
-object underneath. The point of `ArcSimulator` is to validate the
-retain/release rules on paper (and via `--trace-arc`) before Phase C has to
-implement them for real at the LLVM IR level.
+Implemented in `../interpreter/omnilang/arc.py` (M8, extended M15), hooked
+into `../interpreter/omnilang/interpreter.py`. This is a **simulation**,
+not real memory management — CPython's own garbage collector still owns
+every Python object underneath. The point of `ArcSimulator` is to validate
+the retain/release rules on paper (and via `--trace-arc`) before Phase C
+has to implement them for real at the LLVM IR level.
 
 ## Scope
 
@@ -18,13 +18,23 @@ that matters here), so they're the only ones this milestone tracks. This
 keeps the simulation focused on the thing it exists to validate: does the
 retain/release accounting actually balance, and can it detect a cycle.
 
-Tracking is **opt-in** (`Interpreter(track_arc=True)`, or `omni run
---trace-arc file.om` from the CLI) — a normal run pays zero cost for it.
+**Tracking is always on, as of M15** — refcount bookkeeping is no longer
+opt-in, because `weak`/`unowned` references (below) need it to actually
+*do* something (auto-nil, dangling-access detection), not just power a
+debug flag. `Interpreter(track_arc=...)` is still accepted for backward
+compatibility but no longer gates anything; `trace_arc`/`omni run
+--trace-arc file.om` still controls only whether `[arc] ...` events are
+*printed*. This has no observable effect on programs that don't use
+`weak`/`unowned` and don't inspect `interp.arc` directly — the bookkeeping
+itself never raises or changes a returned value, only what an explicit
+`--trace-arc` run prints.
 
 ## Retain/release rules
 
 Every rule below fires only when the value involved is a class instance
-(`ArcSimulator.retain`/`release` no-op otherwise):
+(`ArcSimulator.retain`/`release` no-op otherwise) — **except a `weak`- or
+`unowned`-declared field, which never retains at all** (see "weak /
+unowned references" below):
 
 | Event | Rule |
 |---|---|
@@ -33,8 +43,8 @@ Every rule below fires only when the value involved is a class instance
 | method call | retain the receiver bound to `self` |
 | `for x in ...` | retain the loop variable each iteration |
 | identifier reassignment (`x = ...`) | release the old value, retain the new one |
-| class field overwrite (`obj.field = ...`) | release the old field value, retain the new one |
-| class literal construction | retain every class-typed field value being stored into it |
+| class field overwrite (`obj.field = ...`) | release the old field value, retain the new one (unless `weak`/`unowned` — see below) |
+| class literal construction | retain every class-typed field value being stored into it (unless `weak`/`unowned`) |
 | block / function / method scope exit | release every value bound directly in that scope |
 | `break` / `continue` | release the current loop iteration's loop variable before leaving |
 
@@ -69,13 +79,69 @@ returned, no release" calling convention — worth adopting in Phase C, not
 necessary for a bookkeeping simulation whose only job is to get the final
 answer right.
 
+## `weak` / `unowned` references (M15)
+
+`weak parent: Node?` and `unowned owner: Owner` — class field modifiers
+(mutually exclusive), the Swift-model already named (unimplemented) in
+Phase C's original outline. Neither keeps its target alive: retaining a
+`weak`/`unowned` field is a no-op (see the retain/release table above),
+so it never contributes to the target's refcount. Both are restricted to
+class types (`weak` must additionally be Optional) — meaningless on
+anything ARC doesn't track. See spec/03-types-and-inference.md's
+Modules-adjacent sibling section for the exact type-checker rules; this
+section covers the runtime behavior.
+
+**The difference between them is what happens after the target's
+refcount hits zero:**
+
+- **`weak`** proactively resets itself to `none` at the *exact moment*
+  the target deallocates (`ArcSimulator._nil_out_weak_refs`, called from
+  `release()`), not lazily on next read. This requires `ArcSimulator` to
+  track, per target, every `(holder, field_name)` pair currently weakly
+  pointing at it (`weak_holders`) — populated by `retain_weak()` at
+  construction/assignment, cleaned up by `release_weak()` on overwrite.
+- **`unowned`** has no such safety net — it's checked lazily, at the
+  point something actually reads the field
+  (`interpreter.py`'s `_lookup_member`, via `arc.is_alive(value)`), and
+  raises a runtime error ("accessed 'unowned' field '...' after its
+  target was already deallocated") if the target's refcount has already
+  hit zero. Nothing proactively happens at dealloc time — `unowned`
+  trusts the programmer that the reference won't outlive its target, the
+  same trade Swift makes for the same reason (skipping the Optional
+  wrapper and the write-time bookkeeping `weak` needs).
+
+```
+class Node { name: String, weak parent: Node? }
+
+def build() -> Node {
+    let root = Node { name: "root", parent: none }
+    let leaf = Node { name: "leaf", parent: Some(root) }
+    return leaf
+}
+let leaf = build()          // root's only strong reference (the local
+                             // `let root`) is gone the moment build()
+                             // returns — leaf.parent is `none` here,
+                             // automatically, not stale
+```
+
+See `examples/13_weak_and_unowned_references.om` for a complete worked
+example of both, and `examples/errors/` for the four type-checker
+diagnostics (`weak` on a non-Optional or non-class type, `unowned` on an
+Optional or non-class type).
+
 ## Cycle detection
 
 `ArcSimulator.find_cycles()` does a DFS over every currently-tracked
-(refcount > 0) class instance, following class-typed fields as edges. A
-back-edge to a node already on the DFS stack is a cycle: those instances
-only keep each other alive, which is exactly the case pure reference
-counting can never reclaim.
+(refcount > 0) class instance, following class-typed fields as edges —
+**except `weak`/`unowned` fields (M15), which are excluded from the graph
+entirely** (`ArcSimulator.is_non_owning`, populated once per
+`(class_name, field_name)` when a class is declared): they never
+incremented a refcount in the first place, so a "cycle" that only closes
+through one isn't a real uncollectable cycle — deliberately breaking
+exactly that is the whole reason `weak`/`unowned` exist. A back-edge to a
+node already on the DFS stack, through an *owning* field, is a cycle:
+those instances only keep each other alive, which is exactly the case
+pure reference counting can never reclaim.
 
 **Genuine two-class cycles are now constructible in pure Omni source, as
 of `Option<T>` landing in M11** — this is exactly the mechanism this
@@ -98,15 +164,32 @@ retained twice — once from their `let` binding, once from being stored in
 the other's field) and correctly reported by `find_cycles()`. This is the
 same reason real ARC languages need `weak`/`unowned` references at all —
 cycles only become *buildable* once a reference can be left empty and
-filled in later. Phase C's plan already flags `weak`/`unowned`
-annotations as the answer for breaking them (this milestone only detects
-cycles, it doesn't collect them — nothing here frees anything for real).
+filled in later. Respelling the cyclic field above as `weak next:
+Option<Node>` (M15, see above) is exactly how you'd break this specific
+cycle in real Omni source today — `find_cycles()` no longer reports it,
+and `a`/`b`'s refcounts drop to 0 at ordinary scope exit instead of
+requiring a collector. Note that `find_cycles()` itself still doesn't
+*collect* anything even for a genuinely uncollectable cycle — it only
+detects and reports; nothing here frees anything for real, since this
+whole simulator sits on top of CPython's own GC regardless.
 
 `find_cycles()` is additionally tested directly against a hand-built
 object graph (`tests/test_arc.py`), independent of the Omni-source path
 above — a class can also reference *itself* after construction via field
 mutation (`node.fields["next"] = node`, done from Python in the test),
 which the detector correctly reports as a one-element cycle.
+
+## Atomic refcounts (locked decision, not yet actionable)
+
+`docs/decisions.md` ADR #16 locks in that ARC refcount operations must be
+atomic — a real requirement once Phase C's native backend has genuine OS
+threads. No code change accompanies that decision here: Phase A/B run
+single-threaded Python, and `asyncio`'s structured concurrency
+(`spawn`/`await`, see spec/06) is cooperative scheduling on one thread,
+not preemptive parallelism — there is no real race for `self.refcounts[key]
++= 1` to protect against yet, and adding synchronization primitives with
+nothing to synchronize against would be pure ceremony. Revisit when Phase
+C introduces real threads.
 
 ## `--trace-arc`
 

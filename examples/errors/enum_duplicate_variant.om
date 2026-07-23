@@ -1,0 +1,4 @@
+enum Shape {
+    Circle(Float),
+    Circle(Float, Float),
+}

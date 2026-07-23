@@ -208,7 +208,7 @@ There is deliberately no inheritance: `class` carries none of the
 class declares which traits it conforms to (`Player: PlayerActions`) and
 either provides its own method body or inherits the trait's default.
 
-### 3.5 Enums & pattern matching — **PLANNED (roadmap M13)**
+### 3.5 Enums & pattern matching
 
 ```
 enum Shape {
@@ -224,14 +224,36 @@ def area(s: Shape) -> Float {
 }
 ```
 
-Not implemented yet. `enum` gives user-defined sum types with
-payload-carrying variants (the Rust/Swift/TS/Kotlin convention);
-`match`/`case` reads as plain English, and the default/wildcard arm
-reuses the existing `else` keyword rather than introducing new
-punctuation. A `match` that doesn't cover every variant and has no
-`else` is a compile error (exhaustiveness checking). `Option`/`Result`
-will gain `case Some(x) =>`/`case none =>`/`case Ok(x) =>`/`case Err(e)
-=>` arms too. See `docs/decisions.md` ADR #11.
+`enum` gives user-defined sum types with positional, payload-carrying
+variants (the Rust/Swift/TS/Kotlin convention) — or a bare payload-less
+variant (`enum Direction { North, South, East, West }`). `match`/`case`
+reads as plain English, and the default/wildcard arm reuses the existing
+`else` keyword rather than introducing new punctuation. A `match` that
+doesn't cover every variant and has no `else` is a compile error, naming
+exactly which variant(s) are missing (exhaustiveness checking).
+`Option`/`Result` — still hardcoded built-ins, not migrated onto the enum
+machinery — support `case Some(x) =>`/`case none =>`/`case Ok(x) =>`/
+`case Err(e) =>` arms with no separate syntax needed:
+
+```
+match found {
+    case Some(x) => println(x)
+    case none => println("nothing")
+}
+```
+
+Enums are **non-generic** and payloads are **positional only** (no
+`Circle { radius: Float }` named-field form) in v1. `match` is a
+**statement**, not an expression — it can't be used as `let x = match
+...`. A payload-carrying variant (`Circle`) is registered as an ordinary
+callable in global scope (`Circle(2.0)` type-checks exactly like any
+other function call); a payload-less variant (`North`) is a plain global
+value, the same way `none` already is — which means variant names share
+one flat namespace with top-level function names (and each other), and
+colliding is a compile error, since there's no module system yet to
+write a qualified `Shape.Circle` (see §3.11 Modules, below). See
+`docs/decisions.md` ADR #11 and `spec/03-types-and-inference.md` for the
+full design.
 
 ### 3.6 Error handling — `Result<T,E>` and `?`
 
@@ -264,9 +286,25 @@ back door. `assert(cond, msg)` panics if `cond` is false.
 not inside a Result-returning function and already know the value is
 present. `is_ok`/`is_err`/`unwrap_err` inspect a `Result` directly.
 
-Controlled process termination — **PLANNED (roadmap M16)**: `exit(code:
-Int)` for a clean 0/non-zero exit distinct from a panic (no error
-output). Not implemented yet.
+Controlled process termination: `exit(code: Int)` for a clean 0/non-zero
+exit distinct from a panic — no error output, and (unlike `panic`) not
+an error at all, just a program ending itself on purpose. Statically
+typed `Any` like `panic` (never returns normally), and, like `panic`,
+rejected inside `compute(pure)`:
+
+```
+def process(n: Int) {
+    if n <= 0 {
+        println("invalid input, stopping")
+        exit(1)
+    }
+    println("processing ${n}")
+}
+```
+
+`exit` stops the *whole program*, not just the current function or loop
+— it unwinds past every enclosing call, including out of a `spawn`ed
+async task. See `examples/14_exit_and_panic_model.om`.
 
 ### 3.7 Null safety — `Option<T>`, `.?`, `??`
 
@@ -294,13 +332,42 @@ shipped code meant. See `docs/decisions.md`/spec/03 for the full story.
 Every class instance is reference-counted automatically; there's no
 manual `retain`/`release`, no GC pauses, and no borrow checker. Reference
 cycles are detected (`omni run --trace-arc file.om` prints every
-retain/release event). Breaking a cycle on purpose is **PLANNED (roadmap
-M15)**: `weak var parent: Node?` (must be Optional, auto-nils when the
-target deallocates) and `unowned let owner: Node` (non-optional, trusts
-the lifetime) — Swift's model, not implemented yet. ARC refcount
-operations becoming atomic (needed once real concurrent threads exist,
-Phase C) is locked in as a decision now (ADR #16) even though Phase A/B
-are single-threaded.
+retain/release event — ARC bookkeeping itself is always on since M15;
+`--trace-arc` only controls whether those events are printed).
+
+Breaking a cycle on purpose: `weak`/`unowned` **class field modifiers**
+(mutually exclusive) — Swift's model, named in Phase C's original outline
+and landed in M15:
+
+```
+class Node {
+    name: String
+    weak parent: Node?      // must be Optional — auto-nils to `none`
+}                            // the instant its target deallocates
+
+class Badge {
+    unowned owner: Owner    // must NOT be Optional — a runtime error to
+}                            // read after its target's already gone
+```
+
+Neither keeps its target alive (no refcount increment either way) — the
+difference is what happens once the target's gone. `weak` proactively
+resets itself to `none` at the exact moment of deallocation, so it's
+always safe to read. `unowned` has no such safety net: it trusts that the
+reference won't outlive its target, and raises a runtime error
+("accessed 'unowned' field '...' after its target was already
+deallocated") if you're wrong — the trade Swift makes for skipping the
+Optional wrapper. Both are restricted to class types (meaningless on
+anything ARC doesn't track), and — the actual point of either existing —
+`find_cycles()` no longer treats a `weak`/`unowned` field as a
+cycle-forming edge, so respelling one field in a two-class cycle this way
+is genuinely how you break it. See `examples/13_weak_and_unowned_references.om`.
+
+ARC refcount operations becoming atomic (needed once real concurrent
+threads exist, Phase C) is locked in as a decision (ADR #16) with no
+accompanying code yet — Phase A/B are single-threaded (even `async`/
+`spawn` is cooperative scheduling, not preemptive), so there's nothing to
+synchronize against until Phase C.
 
 ### 3.9 Concurrency — structured async/await
 
@@ -339,7 +406,7 @@ state); `compute(gpu)` and `compute(unsafe)` are parsed and recorded
 today, targeting GPU codegen and manual/arena memory control respectively
 once Phase C exists.
 
-### 3.11 Modules — **PLANNED (roadmap M14)**
+### 3.11 Modules
 
 ```
 // math.om
@@ -351,17 +418,31 @@ from "./math.om" import add
 println(add(2, 3))
 ```
 
-Not implemented yet. `export` marks a top-level `def`/`class`/`trait`/
-`let` as public; everything else is file-private by default (Rust's
-`pub` model). `from "path" import name, name2` selectively imports only
-what's exported. The `import "./other.om"` whole-file textual splice
-that exists **today** (used by `compiler/omnic` internally) is unchanged
-and keeps working — `export`/`from...import` is additive, real module
-scoping layered on top, not a replacement.
+`export` marks a top-level `let`/`var`/`def`/`class`/`trait`/`enum` as
+eligible to be named in another file's `from "path" import name, name2`.
+The `import "./other.om"` whole-file textual splice that already existed
+(used by `compiler/omnic` internally) is completely unchanged and keeps
+working exactly as before.
 
-Once modules land, an LSP can offer Java-style auto-import: type an
-unresolved identifier, get a completion suggestion that inserts the
-right `from "..." import name` line automatically or on accept — see
+**Important honesty about what this does and doesn't do**: `from
+"./math.om" import add` still splices *every* declaration in `math.om`
+into the importing file — `internal_helper` above is just as callable
+from `main.om` as `add` is, even though only `add` was named and only
+`add` is exported. `export` doesn't hide anything; it only *checks* that
+whatever you explicitly name in a `from...import` line was actually
+meant to be public — naming `internal_helper` there is a compile error
+("not exported from..."), naming something that doesn't exist at all is
+a different, equally clear error ("not declared in..."). Read
+`from...import` as a self-documenting, checked declaration of "this is
+the public surface I depend on," not as an enforced privacy boundary —
+real per-symbol visibility needs a real module/namespace system, which
+this still isn't (see `docs/decisions.md` ADR #12). A bare, unquoted
+`import http` (no path) is a dedicated "package imports aren't supported
+yet" error, reserved for the future (non-gating) package manager.
+
+Once a real module system lands, an LSP can offer Java-style auto-import:
+type an unresolved identifier, get a completion suggestion that inserts
+the right `from "..." import name` line automatically or on accept — see
 `docs/roadmap.md`'s Ecosystem & Process section.
 
 ### 3.12 FFI — **PLANNED (roadmap M18)**
@@ -394,7 +475,7 @@ Everything below is a **free function** — `push(arr, x)`, never
 - **`Result<T,E>`**: `Ok(v)` / `Err(e)`, `is_ok`, `is_err`, `unwrap_err`,
   plus `unwrap` (shared with `Option`, Rust's convention).
 - **`print`/`println`**: variadic, any argument types.
-- **`assert(cond, msg)` / `panic(msg)`**: see [§3.6](#36-error-handling--resultte-and-).
+- **`assert(cond, msg)` / `panic(msg)` / `exit(code)`**: see [§3.6](#36-error-handling--resultte-and-).
 - **File I/O**: `read_file(path) -> Result<String, String>`,
   `write_file(path, contents) -> Result<nil, String>` — added as Phase B
   prerequisite infrastructure (a self-hosted compiler needs to read the
@@ -435,10 +516,11 @@ Three phases, each a real milestone in `docs/roadmap.md`:
   [spec/10-self-hosting.md](../spec/10-self-hosting.md) for the full
   methodology and the real language gaps this surfaced — file I/O, a
   spellable `Any` type, string indexing, `import`, trailing commas, a
-  class-method-scoping bug, and more). Paused after `parser.om` until
-  Phase A2 (enums, modules, weak/unowned, panic/exit, sized ints, FFI —
-  `docs/roadmap.md`) lands, so `types.om`/`codegen.om` aren't written once
-  now and rewritten again for the new grammar. Target output:
+  class-method-scoping bug, and more). Paused after `parser.om` until the
+  rest of Phase A2 lands — enums/`match` (M13), modules (M14),
+  `weak`/`unowned` (M15), and panic/`exit` (M16) are done; sized ints and
+  FFI (M17–M18, `docs/roadmap.md`) remain — so `types.om`/`codegen.om`
+  aren't written once now and rewritten again for the new grammar. Target output:
   Omni → Python transpilation, reusing the trusted Python substrate
   rather than building a new execution engine.
 - **Phase C** (outline only, not started) — an LLVM native backend:
