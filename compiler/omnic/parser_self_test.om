@@ -1,0 +1,107 @@
+import "./parser.om"
+
+def check_kind(label: String, n: Node, expected: String) {
+    if n.kind != expected {
+        panic("${label}: expected kind ${expected}, got ${n.kind}")
+    }
+}
+
+def parse_one_expr(source: String) -> Node {
+    let stmts = parse_source(source)
+    if is_err(stmts) {
+        panic("parse failed for '${source}': ${unwrap_err(stmts)}")
+    }
+    let list = unwrap(stmts)
+    let first = list[0]
+    // ExprStmt wraps a bare expression statement
+    if first.kind == "ExprStmt" {
+        return first.fields["expr"]
+    }
+    if first.kind == "LetStmt" {
+        return first.fields["value"]
+    }
+    panic("unexpected top-level kind ${first.kind} for '${source}'")
+}
+
+def main() {
+    // Operator precedence: 1 + 2 * 3 should be BinaryExpr(+, 1, BinaryExpr(*, 2, 3))
+    let e1 = parse_one_expr("1 + 2 * 3")
+    check_kind("prec top", e1, "BinaryExpr")
+    assert(e1.fields["op"] == "+", "prec: top op should be +")
+    let e1_right = e1.fields["right"]
+    check_kind("prec right", e1_right, "BinaryExpr")
+    assert(e1_right.fields["op"] == "*", "prec: right op should be *")
+    println("PASS: operator precedence")
+
+    // Generic function declaration
+    let stmts2 = parse_source("def identity<T>(x: T) -> T { return x }")?
+    let fn = stmts2[0]
+    check_kind("generic fn", fn, "FunctionDecl")
+    let tparams = fn.fields["type_params"]
+    assert(len(tparams) == 1, "expected 1 type param")
+    assert(tparams[0].fields["name"] == "T", "type param name should be T")
+    println("PASS: generic function declaration")
+
+    // Bounded type param
+    let stmts3 = parse_source("def show<T: Displayable>(x: T) { }")?
+    let fn2 = stmts3[0]
+    let tparams2 = fn2.fields["type_params"]
+    assert(tparams2[0].fields["bound"] == "Displayable", "bound should be Displayable")
+    println("PASS: bounded type param")
+
+    // Optional chaining
+    let e2 = parse_one_expr("a.?b")
+    check_kind("optional chain", e2, "OptionalChainExpr")
+    assert(e2.fields["name"] == "b", "optional chain field name should be b")
+    println("PASS: optional chaining")
+
+    // Nil coalescing
+    let e3 = parse_one_expr("a ?? b")
+    check_kind("nil coalesce", e3, "NilCoalesceExpr")
+    println("PASS: nil coalescing")
+
+    // Try-then-member (regression: must NOT be parsed as optional chaining)
+    let e4 = parse_one_expr("foo()?.bar")
+    check_kind("try then member", e4, "MemberExpr")
+    assert(e4.fields["name"] == "bar", "member name should be bar")
+    let e4_obj = e4.fields["object"]
+    check_kind("try then member inner", e4_obj, "TryExpr")
+    println("PASS: try-operator-then-member (not optional chaining)")
+
+    // String interpolation — built via concatenation since Omni has no
+    // way to write a literal "${" inside a string literal (see
+    // lexer.om's INTERP_START note / spec/10-self-hosting.md); this
+    // string's *value*, once assembled, is:  "hi ${1 + 2} there"
+    let interp_source = "\"hi $" + "{1 + 2} there\""
+    let e5 = parse_one_expr(interp_source)
+    check_kind("interpolation", e5, "InterpolatedStringExpr")
+    let parts = e5.fields["parts"]
+    assert(len(parts) == 3, "expected 3 interpolation parts")
+    check_kind("interp part 0", parts[0], "StringLiteral")
+    check_kind("interp part 1", parts[1], "BinaryExpr")
+    check_kind("interp part 2", parts[2], "StringLiteral")
+    println("PASS: string interpolation")
+
+    // Trailing commas
+    let e6 = parse_one_expr("[1, 2, 3,]")
+    check_kind("trailing comma array", e6, "ArrayLiteral")
+    assert(len(e6.fields["elements"]) == 3, "expected 3 array elements")
+    println("PASS: trailing comma in array literal")
+
+    let stmts7 = parse_source("class Box<T> { value: T }")?
+    let cls = stmts7[0]
+    check_kind("generic class", cls, "ClassDecl")
+    assert(len(cls.fields["type_params"]) == 1, "expected 1 class type param")
+    println("PASS: generic class declaration")
+
+    // T? sugar desugars to Option<T>
+    let stmts8 = parse_source("let x: Int? = none")?
+    let letstmt = stmts8[0]
+    let ann = letstmt.fields["type_annotation"]
+    assert(ann.fields["name"] == "Option", "T? should desugar to Option<T>")
+    println("PASS: T? sugar desugars to Option<T>")
+
+    println("ALL PARSER SELF-TESTS PASSED")
+}
+
+main()

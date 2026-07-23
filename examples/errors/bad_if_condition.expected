@@ -1,0 +1,4 @@
+error: 'if' condition must be a Bool, got Int
+  --> line 1, column 1
+if 1 {
+^

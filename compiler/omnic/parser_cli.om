@@ -1,0 +1,7 @@
+// Standalone CLI entry point for parser.om — see lexer_cli.om's note.
+//
+// Usage: omni run compiler/omnic/parser_cli.om -- <file.om>
+
+import "./parser.om"
+
+main()

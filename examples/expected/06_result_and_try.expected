@@ -1,0 +1,2 @@
+Ok(20)
+Err("value must not be negative")

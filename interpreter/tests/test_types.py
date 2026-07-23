@@ -1,0 +1,676 @@
+import pytest
+
+from omnilang.errors import OmniTypeError
+from omnilang.infer import TypeChecker
+from omnilang.parser import Parser
+from omnilang.lexer import tokenize
+
+
+def check(source: str) -> None:
+    parser = Parser(tokenize(source), source)
+    program = parser.parse_program()
+    TypeChecker().check_program(program, parser.positions, source)
+
+
+def test_untyped_let_infers_from_initializer():
+    check("let x = 5\nlet y: Int = x")
+
+
+def test_int_widens_to_float_in_let_annotation():
+    check("let x: Float = 5")
+
+
+def test_float_does_not_narrow_to_int():
+    with pytest.raises(OmniTypeError, match="declared as Int but assigned a Float value"):
+        check("let x: Int = 5.0")
+
+
+def test_int_plus_float_widens_to_float():
+    check("let x: Float = 1 + 2.5")
+
+
+def test_array_type_annotation():
+    check("let xs: Array<Int> = [1, 2, 3]")
+
+
+def test_array_type_annotation_wrong_element_type():
+    with pytest.raises(OmniTypeError):
+        check('let xs: Array<Int> = ["a", "b"]')
+
+
+def test_map_type_annotation():
+    check('let m: Map<String, Int> = {"a": 1}')
+
+
+def test_array_generic_requires_exactly_one_arg():
+    with pytest.raises(OmniTypeError, match="needs exactly one type argument"):
+        check("let xs: Array<Int, String> = []")
+
+
+def test_unknown_type_name_is_an_error():
+    with pytest.raises(OmniTypeError, match="unknown type 'Nope'"):
+        check("let x: Nope = 1")
+
+
+def test_untyped_function_param_is_any_and_unchecked():
+    # No annotation on `x` means it's an escape hatch from static checking.
+    check("def identity(x) { return x }\nidentity(\"anything\")\nidentity(1)")
+
+
+def test_function_return_type_mismatch():
+    with pytest.raises(OmniTypeError, match="declared to return Int"):
+        check('def f() -> Int { return "oops" }')
+
+
+def test_recursive_function_type_checks():
+    check(
+        """
+        def fact(n: Int) -> Int {
+            if n <= 1 { return 1 }
+            return n * fact(n - 1)
+        }
+        """
+    )
+
+
+def test_forward_referenced_function_type_checks():
+    check(
+        """
+        def a() -> Int { return b() }
+        def b() -> Int { return 1 }
+        """
+    )
+
+
+def test_class_method_return_type_mismatch():
+    with pytest.raises(OmniTypeError, match="declared to return String"):
+        check(
+            """
+            class Point {
+                x: Int
+                def label() -> String { return self.x }
+            }
+            """
+        )
+
+
+def test_accessing_undeclared_field_in_method_is_an_error():
+    with pytest.raises(OmniTypeError, match="'Point' has no field or method 'z'"):
+        check(
+            """
+            class Point {
+                x: Int
+                def show() { print(self.z) }
+            }
+            """
+        )
+
+
+def test_calling_non_function_is_an_error():
+    with pytest.raises(OmniTypeError, match="'x' is not callable"):
+        check("let x = 5\nx()")
+
+
+def test_comparing_incompatible_types_is_an_error():
+    with pytest.raises(OmniTypeError, match="cannot compare"):
+        check('print(1 == "one")')
+
+
+def test_numeric_equality_across_int_and_float_is_allowed():
+    check("print(1 == 1.0)")
+
+
+def test_for_loop_binds_element_type_from_array():
+    check("for n in [1, 2, 3] { let doubled: Int = n * 2 }")
+
+
+def test_for_loop_over_range_binds_int():
+    check("for i in 0..10 { let x: Int = i }")
+
+
+def test_result_annotation_and_ok_construction():
+    check(
+        """
+        def safe_div(a: Int, b: Int) -> Result<Float, String> {
+            if b == 0 { return Err("division by zero") }
+            return Ok(a / b)
+        }
+        """
+    )
+
+
+def test_try_unwraps_ok_type():
+    check(
+        """
+        def safe_div(a: Int, b: Int) -> Result<Float, String> {
+            return Ok(a / b)
+        }
+        def run_it() -> Result<Float, String> {
+            let x: Float = safe_div(10, 2)?
+            return Ok(x)
+        }
+        """
+    )
+
+
+def test_try_with_incompatible_error_type_is_a_type_error():
+    with pytest.raises(OmniTypeError, match="propagates String"):
+        check(
+            """
+            def safe_div(a: Int, b: Int) -> Result<Float, String> {
+                return Ok(a / b)
+            }
+            def run_it() -> Result<Float, Int> {
+                let x = safe_div(10, 2)?
+                return Ok(x)
+            }
+            """
+        )
+
+
+def test_try_outside_a_result_function_is_a_type_error():
+    with pytest.raises(OmniTypeError, match="function that returns a Result"):
+        check(
+            """
+            def safe_div(a: Int, b: Int) -> Result<Float, String> {
+                return Ok(a / b)
+            }
+            def run_it() -> Int {
+                let x = safe_div(10, 2)?
+                return 1
+            }
+            """
+        )
+
+
+def test_result_generic_requires_exactly_two_args():
+    with pytest.raises(OmniTypeError, match="needs exactly two type arguments"):
+        check("let x: Result<Int> = Ok(1)")
+
+
+def test_pure_function_mutating_captured_var_is_a_type_error():
+    with pytest.raises(OmniTypeError, match="compute\\(pure\\) function cannot mutate 'total'"):
+        check(
+            """
+            var total = 0
+            compute(pure) def add(n: Int) -> Int {
+                total = total + n
+                return total
+            }
+            """
+        )
+
+
+def test_pure_function_calling_print_is_a_type_error():
+    with pytest.raises(OmniTypeError, match="compute\\(pure\\) function cannot call 'print'"):
+        check(
+            """
+            compute(pure) def noisy(n: Int) -> Int {
+                print(n)
+                return n
+            }
+            """
+        )
+
+
+def test_pure_function_with_only_local_mutation_is_fine():
+    check(
+        """
+        compute(pure) def total(items: Array<Int>) -> Int {
+            var sum = 0
+            for x in items {
+                sum = sum + x
+            }
+            return sum
+        }
+        """
+    )
+
+
+def test_gpu_and_unsafe_modifiers_are_unchecked_no_ops():
+    check(
+        """
+        var counter = 0
+        compute(gpu) def bump_gpu() {
+            counter = counter + 1
+            print(counter)
+        }
+        compute(unsafe) def bump_unsafe() {
+            counter = counter + 1
+            print(counter)
+        }
+        """
+    )
+
+
+def test_calling_async_function_yields_task_type():
+    check(
+        """
+        async def fetch() -> Int { return 1 }
+        async def run_it() {
+            let x: Task<Int> = fetch()
+        }
+        """
+    )
+
+
+def test_await_unwraps_task_to_inner_type():
+    check(
+        """
+        async def fetch() -> Int { return 1 }
+        async def run_it() -> Int {
+            return await fetch()
+        }
+        """
+    )
+
+
+def test_forgetting_to_await_is_a_type_error():
+    with pytest.raises(OmniTypeError, match="declared as Int but assigned a Task<Int> value"):
+        check(
+            """
+            async def fetch() -> Int { return 1 }
+            async def run_it() {
+                let x: Int = fetch()
+            }
+            """
+        )
+
+
+def test_await_outside_async_function_is_a_type_error():
+    with pytest.raises(OmniTypeError, match="'await' can only be used inside an async function"):
+        check(
+            """
+            def greet() {
+                await 5
+            }
+            """
+        )
+
+
+def test_spawn_requires_a_call_to_an_async_function():
+    with pytest.raises(OmniTypeError, match="'spawn' can only be used on a call to an async function"):
+        check(
+            """
+            def double(n: Int) -> Int { return n * 2 }
+            async def run_it() {
+                let x = spawn double(5)
+            }
+            """
+        )
+
+
+def test_spawn_returns_a_task_of_the_same_inner_type():
+    check(
+        """
+        async def fetch() -> Int { return 1 }
+        async def run_it() -> Int {
+            let t: Task<Int> = spawn fetch()
+            return await t
+        }
+        """
+    )
+
+
+def test_push_requires_matching_element_type():
+    with pytest.raises(OmniTypeError, match="'push' argument 2 expects Int"):
+        check('let arr: Array<Int> = [1, 2]\npush(arr, "no")')
+
+
+def test_pop_returns_the_element_type():
+    check("let arr: Array<Int> = [1, 2]\nlet x: Int = pop(arr)")
+
+
+def test_len_accepts_array_map_or_string():
+    check('let a: Int = len([1, 2])\nlet b: Int = len({"a": 1})\nlet c: Int = len("hi")')
+
+
+def test_len_rejects_non_container():
+    with pytest.raises(OmniTypeError, match="'len' expects an Array, Map, or String"):
+        check("len(5)")
+
+
+def test_keys_and_values_return_arrays_of_the_right_type():
+    check(
+        """
+        let m: Map<String, Int> = {"a": 1}
+        let ks: Array<String> = keys(m)
+        let vs: Array<Int> = values(m)
+        """
+    )
+
+
+def test_map_callback_element_type_mismatch():
+    with pytest.raises(OmniTypeError, match="'map' callback expects String"):
+        check(
+            """
+            def greet(s: String) -> String { return s }
+            let x = map([1, 2, 3], greet)
+            """
+        )
+
+
+def test_filter_callback_must_return_bool():
+    with pytest.raises(OmniTypeError, match="'filter' callback must return a Bool"):
+        check(
+            """
+            def double(n: Int) -> Int { return n * 2 }
+            let x = filter([1, 2, 3], double)
+            """
+        )
+
+
+def test_reduce_returns_the_initial_value_type():
+    check(
+        """
+        def add(acc: Int, n: Int) -> Int { return acc + n }
+        let total: Int = reduce([1, 2, 3], add, 0)
+        """
+    )
+
+
+def test_some_and_none_produce_option_type():
+    check(
+        """
+        let a: Option<Int> = Some(5)
+        let b: Option<Int> = none
+        """
+    )
+
+
+def test_unwrap_requires_option_type():
+    with pytest.raises(OmniTypeError, match="'unwrap' expects an Option or Result value, got Int"):
+        check("unwrap(5)")
+
+
+def test_unwrap_also_works_on_result():
+    check('let x: Int = unwrap(Ok(5))')
+
+
+def test_assert_requires_bool_condition():
+    with pytest.raises(OmniTypeError, match="'assert' expects a Bool condition"):
+        check('assert(5, "msg")')
+
+
+def test_panic_unifies_with_any_return_type():
+    check(
+        """
+        def always_fails() -> Int {
+            return panic("unreachable")
+        }
+        """
+    )
+
+
+def test_interpolated_string_is_a_string():
+    check('let x: String = "value is ${1 + 2}"')
+
+
+# -- M6b: user-defined generics ----------------------------------------
+
+
+def test_generic_function_infers_type_var_from_argument():
+    check(
+        """
+        def identity<T>(x: T) -> T { return x }
+        let a: Int = identity(5)
+        let b: String = identity("hi")
+        """
+    )
+
+
+def test_generic_function_same_type_var_must_match_across_arguments():
+    with pytest.raises(OmniTypeError, match="expected T to be Int \\(inferred earlier\\), but argument 2 is String"):
+        check(
+            """
+            def pair<T>(a: T, b: T) -> Array<T> { return [a, b] }
+            let x = pair(1, "two")
+            """
+        )
+
+
+def test_generic_function_type_var_inferred_through_array():
+    check(
+        """
+        def first<T>(arr: Array<T>) -> T { return arr[0] }
+        let x: Int = first([1, 2, 3])
+        """
+    )
+
+
+def test_generic_class_infers_type_args_from_literal_fields():
+    check(
+        """
+        class Box<T> { value: T }
+        let b: Box<Int> = Box { value: 5 }
+        """
+    )
+
+
+def test_generic_class_literal_type_mismatch_caught_by_enclosing_annotation():
+    # Box { value: "no" } alone infers T=String (nothing constrains T at
+    # the literal itself) — the mismatch instead surfaces where the
+    # inferred Box<String> meets the declared Box<Int>, one level up.
+    with pytest.raises(OmniTypeError, match="declared as Box<Int> but assigned a Box<String> value"):
+        check(
+            """
+            class Box<T> { value: T }
+            let b: Box<Int> = Box { value: "no" }
+            """
+        )
+
+
+def test_generic_class_method_uses_receivers_type_arg():
+    check(
+        """
+        class Box<T> {
+            value: T
+            def get() -> T { return self.value }
+        }
+        let b: Box<Int> = Box { value: 5 }
+        let x: Int = b.get()
+        """
+    )
+
+
+def test_generic_class_invariant_not_assignable_across_type_args():
+    with pytest.raises(OmniTypeError, match="declared as Box<String> but assigned a Box<Int> value"):
+        check(
+            """
+            class Box<T> { value: T }
+            let a: Box<Int> = Box { value: 1 }
+            let b: Box<String> = a
+            """
+        )
+
+
+def test_generic_class_annotation_requires_type_args():
+    with pytest.raises(OmniTypeError, match="'Box' needs type argument"):
+        check(
+            """
+            class Box<T> { value: T }
+            let b: Box = Box { value: 5 }
+            """
+        )
+
+
+def test_bounded_type_var_can_call_trait_method():
+    check(
+        """
+        trait Displayable { def describe() -> String {} }
+        class Greeter: Displayable {
+            name: String
+            def describe() -> String { return self.name }
+        }
+        def show<T: Displayable>(x: T) { println(x.describe()) }
+        show(Greeter { name: "Aria" })
+        """
+    )
+
+
+def test_bound_not_satisfied_is_a_type_error():
+    with pytest.raises(OmniTypeError, match="T is bound to 'Displayable', but Widget doesn't conform to it"):
+        check(
+            """
+            trait Displayable { def describe() -> String {} }
+            class Widget { id: Int }
+            def show<T: Displayable>(x: T) { println(x.describe()) }
+            show(Widget { id: 1 })
+            """
+        )
+
+
+def test_unbound_type_var_member_access_is_an_error():
+    with pytest.raises(OmniTypeError, match="it has no trait bound"):
+        check(
+            """
+            def show<T>(x: T) { println(x.describe()) }
+            """
+        )
+
+
+# -- M6b: Option<T> sugar (T?, .?, ??) -----------------------------------
+
+
+def test_optional_annotation_sugar_matches_option_type():
+    check(
+        """
+        let a: Int? = Some(5)
+        let b: Option<Int> = a
+        """
+    )
+
+
+def test_optional_chain_on_class_field():
+    check(
+        """
+        class Box { value: Int }
+        let b: Option<Box> = Some(Box { value: 5 })
+        let x: Int? = b.?value
+        """
+    )
+
+
+def test_optional_chain_on_non_option_is_an_error():
+    with pytest.raises(OmniTypeError, match="'\\.\\?' can only be used on an Option value, got Box"):
+        check(
+            """
+            class Box { value: Int }
+            let b = Box { value: 5 }
+            println(b.?value)
+            """
+        )
+
+
+def test_nil_coalesce_unwraps_option():
+    check(
+        """
+        let x: Int? = Some(5)
+        let y: Int = x ?? 0
+        """
+    )
+
+
+def test_nil_coalesce_fallback_type_mismatch_is_an_error():
+    with pytest.raises(OmniTypeError, match="'\\?\\?' fallback expects Int, got String"):
+        check(
+            """
+            let x: Int? = Some(5)
+            println(x ?? "not a number")
+            """
+        )
+
+
+def test_nil_coalesce_requires_option_on_left():
+    with pytest.raises(OmniTypeError, match="'\\?\\?' left side must be an Option value, got Int"):
+        check("println(5 ?? 0)")
+
+
+# -- Phase B prerequisite: file I/O + args -------------------------------
+
+
+def test_args_is_array_of_string():
+    check("let a: Array<String> = args")
+
+
+def test_read_file_returns_result_of_string():
+    check('let r: Result<String, String> = read_file("x.txt")')
+
+
+def test_read_file_requires_string_path():
+    with pytest.raises(OmniTypeError, match="'read_file' expects a String path, got Int"):
+        check("read_file(5)")
+
+
+def test_write_file_returns_a_result():
+    check('let r = write_file("x.txt", "hi")')
+
+
+def test_write_file_requires_string_contents():
+    with pytest.raises(OmniTypeError, match="'write_file' expects String contents, got Int"):
+        check('write_file("x.txt", 5)')
+
+
+def test_any_is_a_spellable_type_for_class_fields():
+    check(
+        """
+        class Box { value: Any }
+        let b1 = Box { value: 5 }
+        let b2 = Box { value: "hello" }
+        """
+    )
+
+
+# -- Phase B discovery: class methods couldn't see top-level functions/lets
+
+
+def test_method_can_call_a_top_level_function():
+    check(
+        """
+        def helper(x: Int) -> Int { return x * 2 }
+        class Box {
+            value: Int
+            def doubled() -> Int { return helper(self.value) }
+        }
+        """
+    )
+
+
+def test_method_can_read_a_top_level_let_declared_before_the_class():
+    check(
+        """
+        let FACTOR = 2
+        class Box {
+            value: Int
+            def scaled() -> Int { return self.value * FACTOR }
+        }
+        """
+    )
+
+
+def test_method_can_read_a_top_level_let_declared_after_the_class():
+    # Methods are only ever invoked after the whole top-level file has run
+    # (there's no way to call a method before its class literal has even
+    # been constructed), so this is consistent, not a forward-reference
+    # loophole — see infer.py's check_program for the ordering rationale.
+    check(
+        """
+        class Box {
+            value: Int
+            def scaled() -> Int { return self.value * FACTOR }
+        }
+        let FACTOR = 2
+        """
+    )
+
+
+def test_method_calling_undefined_free_function_is_still_an_error():
+    with pytest.raises(OmniTypeError, match="undefined variable 'nope'"):
+        check(
+            """
+            class Box {
+                value: Int
+                def bad() -> Int { return nope(self.value) }
+            }
+            """
+        )

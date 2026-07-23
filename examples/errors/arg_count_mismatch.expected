@@ -1,0 +1,4 @@
+error: 'add' expects 2 argument(s), got 1
+  --> line 5, column 1
+add(1)
+^

@@ -1,0 +1,21 @@
+def parse_positive(raw: Int) -> Result<Int, String> {
+    if raw < 0 {
+        return Err("value must not be negative")
+    }
+    return Ok(raw)
+}
+
+def double_it(raw: Int) -> Result<Int, String> {
+    let n = parse_positive(raw)?
+    return Ok(n * 2)
+}
+
+def add_ten(raw: Int) -> Result<Int, String> {
+    // Three levels deep: add_ten -> double_it -> parse_positive.
+    // A failure at the bottom reaches the top unmodified via `?`.
+    let n = double_it(raw)?
+    return Ok(n + 10)
+}
+
+print(add_ten(5))
+print(add_ten(-3))

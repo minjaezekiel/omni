@@ -1,0 +1,30 @@
+let numbers = [1, 2, 3, 4, 5]
+
+var total = 0
+for n in numbers {
+    total += n
+}
+print(total)
+
+var i = 0
+while i < numbers[0] + 2 {
+    print(numbers[i])
+    i += 1
+}
+
+for n in 0..5 {
+    if n == 3 {
+        break
+    }
+    if n == 1 {
+        continue
+    }
+    print(n)
+}
+
+let scores = {"alice": 90, "bob": 82}
+print(scores["alice"])
+
+var mutable_scores = scores
+mutable_scores["carol"] = 77
+print(mutable_scores["carol"])

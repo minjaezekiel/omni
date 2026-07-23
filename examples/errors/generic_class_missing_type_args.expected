@@ -1,0 +1,4 @@
+error: 'Box' needs type argument(s) (T), e.g. Box<...>
+  --> line 2, column 1
+let b: Box = Box { value: 5 }
+^

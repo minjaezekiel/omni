@@ -1,0 +1,4 @@
+error: 'x' is declared as Int but assigned a String value
+  --> line 1, column 1
+let x: Int = "hello"
+^

@@ -1,0 +1,4 @@
+error: compute(pure) function cannot mutate 'total' — it's captured from an outer scope
+  --> line 4, column 5
+    total = total + n
+    ^

@@ -1,0 +1,11 @@
+trait Displayable {
+    def describe() -> String {}
+}
+class Widget {
+    id: Int
+}
+def show<T: Displayable>(x: T) {
+    println(x.describe())
+}
+let w = Widget { id: 1 }
+show(w)

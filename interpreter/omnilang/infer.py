@@ -1,0 +1,1160 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from typing import Any
+
+from . import ast_nodes as ast
+from .errors import OmniTypeError
+from .types import (
+    AnyType,
+    ArrayType,
+    BoolType,
+    FloatType,
+    FunctionType,
+    IntType,
+    MapType,
+    NilType,
+    OptionType,
+    RangeType,
+    ResultType,
+    StringType,
+    ClassTypeRef,
+    TaskType,
+    Type,
+    TypeVar,
+    VariadicAnyFunctionType,
+    assignable,
+    is_numeric,
+    numeric_result,
+    substitute,
+)
+
+_EQUALITY_OPS = ("==", "!=")
+_COMPARISON_OPS = ("<", ">", "<=", ">=")
+_ARITH_OPS = ("-", "*", "/", "%")
+
+
+class TypeEnv:
+    __slots__ = ("parent", "vars")
+
+    def __init__(self, parent: "TypeEnv | None" = None):
+        self.parent = parent
+        self.vars: dict[str, tuple[Type, bool]] = {}
+
+    def define(self, name: str, type_: Type, mutable: bool) -> None:
+        self.vars[name] = (type_, mutable)
+
+    def lookup(self, name: str) -> tuple[Type, bool] | None:
+        env: TypeEnv | None = self
+        while env is not None:
+            if name in env.vars:
+                return env.vars[name]
+            env = env.parent
+        return None
+
+    def env_defining(self, name: str) -> "TypeEnv | None":
+        env: TypeEnv | None = self
+        while env is not None:
+            if name in env.vars:
+                return env
+            env = env.parent
+        return None
+
+    def is_descendant_of(self, other: "TypeEnv") -> bool:
+        env: TypeEnv | None = self
+        while env is not None:
+            if env is other:
+                return True
+            env = env.parent
+        return False
+
+
+class TypeChecker:
+    """Bidirectional-ish type checker: synthesizes types bottom-up from
+    literals/signatures, checks against annotations where present.
+
+    Deliberately scoped for M6 (see spec/03-types-and-inference.md):
+    - No parametric generics (user-defined `<T>`) — only built-in
+      Array<T>/Map<K,V> as annotation targets.
+    - Trait *default* method bodies are not type-checked (their `self` has
+      no fixed field set); only a conforming class's own methods are.
+    - Diagnostics point at the *statement* containing the error, not a
+      precise sub-expression column — see the position-tracking note in
+      parser.py.
+    - Fails fast on the first error, like the lexer and parser.
+    """
+
+    def __init__(self) -> None:
+        self.classes: dict[str, ast.ClassDecl] = {}
+        self.traits: dict[str, ast.TraitDecl] = {}
+        self.class_fields: dict[str, dict[str, Type]] = {}
+        self.class_methods: dict[str, dict[str, FunctionType]] = {}
+        # M6b — a generic class/function's type parameters, keyed by name.
+        # class_type_params lets _resolve_type validate `Box<Int>`'s arg
+        # count and lets member access substitute a receiver's concrete
+        # type_args into its (TypeVar-containing) field/method types.
+        # function_type_params is only consulted for bound-checking a
+        # generic top-level function call after inference.
+        self.class_type_params: dict[str, tuple[ast.TypeParam, ...]] = {}
+        self.function_type_params: dict[str, tuple[ast.TypeParam, ...]] = {}
+        self.positions: dict[int, tuple[int, int]] = {}
+        self.source_lines: list[str] = []
+        self._current_stmt: ast.Stmt | None = None
+        self._current_expected_return: Type = AnyType()
+        self._purity_boundary: TypeEnv | None = None
+        self._is_async_context: bool = False
+        # The type params currently in scope (of whichever generic
+        # function/class is being declared, instantiated, or body-checked
+        # right now), keyed by name — this is what makes `T` resolve to
+        # TypeVar("T") instead of "unknown type 'T'". M6b.
+        self._current_type_params: dict[str, ast.TypeParam] = {}
+        self._builtin_env = TypeEnv()
+        self._builtin_synth: dict[str, Any] = {
+            "push": self._synth_builtin_push,
+            "pop": self._synth_builtin_pop,
+            "len": self._synth_builtin_len,
+            "keys": self._synth_builtin_keys,
+            "values": self._synth_builtin_values,
+            "has": self._synth_builtin_has,
+            "remove": self._synth_builtin_remove,
+            "assert": self._synth_builtin_assert,
+            "panic": self._synth_builtin_panic,
+            "Some": self._synth_builtin_Some,
+            "is_some": self._synth_builtin_is_some,
+            "is_none": self._synth_builtin_is_none,
+            "unwrap": self._synth_builtin_unwrap,
+            "is_ok": self._synth_builtin_is_ok,
+            "is_err": self._synth_builtin_is_err,
+            "unwrap_err": self._synth_builtin_unwrap_err,
+            "map": self._synth_builtin_map,
+            "filter": self._synth_builtin_filter,
+            "reduce": self._synth_builtin_reduce,
+            "read_file": self._synth_builtin_read_file,
+            "write_file": self._synth_builtin_write_file,
+        }
+
+    # -- entry point --------------------------------------------------------
+
+    def check_program(self, program: ast.Program, positions: dict[int, tuple[int, int]], source: str) -> None:
+        self.positions = positions
+        self.source_lines = source.splitlines()
+
+        self._builtin_env = TypeEnv()
+        self._builtin_env.define("print", VariadicAnyFunctionType(), False)
+        self._builtin_env.define("println", VariadicAnyFunctionType(), False)
+        self._builtin_env.define("none", OptionType(AnyType()), False)
+        self._builtin_env.define("args", ArrayType(StringType()), False)
+
+        for stmt in program.statements:
+            if isinstance(stmt, ast.TraitDecl):
+                self.traits[stmt.name] = stmt
+
+        # Register class names (and their type param lists) first so
+        # field/param types can forward-reference a class declared later
+        # in the file, and so `Box<Int>`'s arg count can be validated
+        # anywhere, even before Box's own fields/methods are registered.
+        for stmt in program.statements:
+            if isinstance(stmt, ast.ClassDecl):
+                self.classes[stmt.name] = stmt
+                self.class_type_params[stmt.name] = stmt.type_params
+        for stmt in program.statements:
+            if isinstance(stmt, ast.ClassDecl):
+                self._register_class_signature(stmt)
+
+        # Function signatures are hoisted into the same global scope method
+        # bodies get checked against below — a method calling a top-level
+        # free function needs to see it regardless of declaration order,
+        # exactly like top-level code calling a function already does.
+        global_env = TypeEnv(self._builtin_env)
+        for stmt in program.statements:
+            if isinstance(stmt, ast.FunctionDecl):
+                with self._type_param_scope(stmt.type_params):
+                    global_env.define(stmt.name, self._function_type(stmt), False)
+                if stmt.type_params:
+                    self.function_type_params[stmt.name] = stmt.type_params
+
+        for stmt in program.statements:
+            self._check_stmt(stmt, global_env, AnyType())
+
+        # Class method bodies are checked last, after every top-level
+        # statement — so a method can see every top-level `let`/`var` too,
+        # not just functions, matching how a method is actually invoked in
+        # practice: always after the whole top-level file has already run.
+        # (Field/method *signatures* were already registered above, early,
+        # so cross-class forward references still work regardless.)
+        for stmt in program.statements:
+            if isinstance(stmt, ast.ClassDecl):
+                self._check_class_methods(stmt, global_env)
+
+    @contextmanager
+    def _type_param_scope(self, type_params: tuple[ast.TypeParam, ...]):
+        """Bring `type_params` into scope for `_resolve_type` (so `T`
+        resolves to TypeVar("T") instead of erroring as unknown) for the
+        duration of the block — declaration signature, class field/method
+        registration, or a generic function's whole body-check. M6b."""
+        outer = self._current_type_params
+        if type_params:
+            self._current_type_params = {**outer, **{tp.name: tp for tp in type_params}}
+        try:
+            yield
+        finally:
+            self._current_type_params = outer
+
+    # -- error helper --------------------------------------------------------
+
+    def _error(self, message: str) -> OmniTypeError:
+        pos = self.positions.get(id(self._current_stmt)) if self._current_stmt is not None else None
+        line, col = pos if pos is not None else (0, 0)
+        line_text = self.source_lines[line - 1] if 0 < line <= len(self.source_lines) else ""
+        return OmniTypeError(message, line, col, line_text)
+
+    # -- types ----------------------------------------------------------
+
+    def _resolve_type(self, type_expr: ast.TypeExpr) -> Type:
+        name = type_expr.name
+        if name in self._current_type_params:
+            return TypeVar(name)
+        if name == "Any":
+            # AnyType is already what every unannotated binding gets
+            # implicitly — this just makes it spellable explicitly, which
+            # a class field needs (unlike a `let`/param, a field's type
+            # annotation isn't optional, so there was previously no way
+            # to declare "this field can hold any type"). Surfaced by
+            # Phase B's lexer.om needing a mixed-type token literal field.
+            return AnyType()
+        if name == "Int":
+            return IntType()
+        if name == "Float":
+            return FloatType()
+        if name == "Bool":
+            return BoolType()
+        if name == "String":
+            return StringType()
+        if name == "Array":
+            if len(type_expr.args) != 1:
+                raise self._error("'Array' needs exactly one type argument, e.g. Array<Int>")
+            return ArrayType(self._resolve_type(type_expr.args[0]))
+        if name == "Map":
+            if len(type_expr.args) != 2:
+                raise self._error("'Map' needs exactly two type arguments, e.g. Map<String, Int>")
+            return MapType(self._resolve_type(type_expr.args[0]), self._resolve_type(type_expr.args[1]))
+        if name == "Result":
+            if len(type_expr.args) != 2:
+                raise self._error("'Result' needs exactly two type arguments, e.g. Result<Int, String>")
+            return ResultType(self._resolve_type(type_expr.args[0]), self._resolve_type(type_expr.args[1]))
+        if name == "Task":
+            if len(type_expr.args) != 1:
+                raise self._error("'Task' needs exactly one type argument, e.g. Task<Int>")
+            return TaskType(self._resolve_type(type_expr.args[0]))
+        if name == "Option":
+            if len(type_expr.args) != 1:
+                raise self._error("'Option' needs exactly one type argument, e.g. Option<Int>")
+            return OptionType(self._resolve_type(type_expr.args[0]))
+        if name in self.classes:
+            expected_params = self.class_type_params.get(name, ())
+            if type_expr.args:
+                if len(type_expr.args) != len(expected_params):
+                    raise self._error(
+                        f"'{name}' needs exactly {len(expected_params)} type argument(s), "
+                        f"got {len(type_expr.args)}"
+                    )
+                return ClassTypeRef(name, tuple(self._resolve_type(a) for a in type_expr.args))
+            if expected_params:
+                param_names = ", ".join(tp.name for tp in expected_params)
+                raise self._error(f"'{name}' needs type argument(s) ({param_names}), e.g. {name}<...>")
+            return ClassTypeRef(name)
+        raise self._error(f"unknown type '{name}'")
+
+    def _declared_return_type(self, decl: ast.FunctionDecl) -> Type:
+        """The type `return` statements inside the body are checked
+        against — always the plain declared type, even for `async def`
+        (the Task<T> wrapping only applies to how *callers* see it)."""
+        return self._resolve_type(decl.return_type) if decl.return_type else AnyType()
+
+    def _function_type(self, decl: ast.FunctionDecl) -> FunctionType:
+        """The type callers see when they reference this function by name.
+        For `async def`, the return is wrapped in Task<T> — calling it
+        without `await`/`spawn` yields a Task<T> value, not a T, which
+        naturally makes "forgot to await" a plain assignability error
+        rather than needing a bespoke check."""
+        params = tuple(
+            self._resolve_type(p.type_annotation) if p.type_annotation else AnyType() for p in decl.params
+        )
+        ret = self._declared_return_type(decl)
+        if decl.is_async:
+            ret = TaskType(ret)
+        return FunctionType(params, ret)
+
+    # -- class/trait registration ----------------------------------------
+
+    def _register_class_signature(self, stmt: ast.ClassDecl) -> None:
+        """Fields + method *signatures* only — no body-checking. Runs in
+        an early bulk pass (before any top-level statement is checked) so
+        classes can forward-reference each other regardless of order.
+        Method bodies are checked later, by _check_class_methods, once
+        top-level functions/lets are known too — see check_program."""
+        self._current_stmt = stmt
+
+        if stmt.trait_name is not None and stmt.trait_name not in self.traits:
+            raise self._error(
+                f"class '{stmt.name}' declares conformance to unknown trait '{stmt.trait_name}'"
+            )
+
+        with self._type_param_scope(stmt.type_params):
+            self.class_fields[stmt.name] = {f.name: self._resolve_type(f.type_annotation) for f in stmt.fields}
+
+            method_types: dict[str, FunctionType] = {}
+            if stmt.trait_name is not None:
+                trait_def = self.traits.get(stmt.trait_name)
+                if trait_def is not None:
+                    for m in trait_def.methods:
+                        method_types[m.name] = self._function_type(m)
+            for m in stmt.methods:
+                method_types[m.name] = self._function_type(m)
+            self.class_methods[stmt.name] = method_types
+
+    def _check_class_methods(self, stmt: ast.ClassDecl, global_env: "TypeEnv") -> None:
+        """Body-checks the class's own methods (trait default bodies are
+        never checked — see the class docstring). `global_env` is passed
+        in already populated with every top-level function AND (since
+        this runs after the full sequential top-level pass) every
+        top-level `let`/`var` — a method needs to see both, the same way
+        it actually can at runtime (methods only ever run after the whole
+        top-level file has executed)."""
+        self._current_stmt = stmt
+        with self._type_param_scope(stmt.type_params):
+            # Inside the class's own methods, `self` is generic-over-itself
+            # — its type_args are the class's own TypeVars, symbolically
+            # (e.g. inside `Box<T>`, self: Box<T>, not Box<Int> or anything
+            # concrete). See _synth_MemberExpr for how this stays correct
+            # when a caller later substitutes in a concrete T.
+            self_type_args = tuple(TypeVar(tp.name) for tp in stmt.type_params)
+            self_type = ClassTypeRef(stmt.name, self_type_args)
+            for m in stmt.methods:
+                param_types = [
+                    self._resolve_type(p.type_annotation) if p.type_annotation else AnyType() for p in m.params
+                ]
+                ret_type = self._resolve_type(m.return_type) if m.return_type else AnyType()
+                body_env = TypeEnv(global_env)
+                body_env.define("self", self_type, False)
+                for p, pt in zip(m.params, param_types):
+                    body_env.define(p.name, pt, True)
+                self._current_expected_return = ret_type
+                self._purity_boundary = body_env if m.compute == "pure" else None
+                self._is_async_context = m.is_async
+                self._check_stmt(m.body, body_env, ret_type)
+            self._purity_boundary = None
+            self._is_async_context = False
+
+    # -- statements -----------------------------------------------------
+
+    def _check_stmt(self, stmt: ast.Stmt, env: TypeEnv, expected_return: Type) -> None:
+        self._current_stmt = stmt
+        method = getattr(self, f"_check_{type(stmt).__name__}")
+        method(stmt, env, expected_return)
+
+    def _check_LetStmt(self, stmt: ast.LetStmt, env: TypeEnv, expected_return: Type) -> None:
+        value_type = self._synth(stmt.value, env)
+        if stmt.type_annotation is not None:
+            declared = self._resolve_type(stmt.type_annotation)
+            if not assignable(declared, value_type):
+                raise self._error(
+                    f"'{stmt.name}' is declared as {declared} but assigned a {value_type} value"
+                )
+            env.define(stmt.name, declared, False)
+        else:
+            env.define(stmt.name, value_type, False)
+
+    def _check_VarStmt(self, stmt: ast.VarStmt, env: TypeEnv, expected_return: Type) -> None:
+        value_type = self._synth(stmt.value, env)
+        if stmt.type_annotation is not None:
+            declared = self._resolve_type(stmt.type_annotation)
+            if not assignable(declared, value_type):
+                raise self._error(
+                    f"'{stmt.name}' is declared as {declared} but assigned a {value_type} value"
+                )
+            env.define(stmt.name, declared, True)
+        else:
+            env.define(stmt.name, value_type, True)
+
+    def _check_ExprStmt(self, stmt: ast.ExprStmt, env: TypeEnv, expected_return: Type) -> None:
+        self._synth(stmt.expr, env)
+
+    def _check_Block(self, stmt: ast.Block, env: TypeEnv, expected_return: Type) -> None:
+        block_env = TypeEnv(env)
+        for inner in stmt.statements:
+            self._check_stmt(inner, block_env, expected_return)
+
+    def _check_IfStmt(self, stmt: ast.IfStmt, env: TypeEnv, expected_return: Type) -> None:
+        cond_type = self._synth(stmt.condition, env)
+        if not isinstance(cond_type, (BoolType, AnyType)):
+            raise self._error(f"'if' condition must be a Bool, got {cond_type}")
+        self._check_stmt(stmt.then_block, env, expected_return)
+        if stmt.else_block is not None:
+            self._check_stmt(stmt.else_block, env, expected_return)
+
+    def _check_WhileStmt(self, stmt: ast.WhileStmt, env: TypeEnv, expected_return: Type) -> None:
+        cond_type = self._synth(stmt.condition, env)
+        if not isinstance(cond_type, (BoolType, AnyType)):
+            raise self._error(f"'while' condition must be a Bool, got {cond_type}")
+        self._check_stmt(stmt.body, env, expected_return)
+
+    def _check_ForStmt(self, stmt: ast.ForStmt, env: TypeEnv, expected_return: Type) -> None:
+        iterable_type = self._synth(stmt.iterable, env)
+        if isinstance(iterable_type, RangeType):
+            loop_var_type: Type = IntType()
+        elif isinstance(iterable_type, ArrayType):
+            loop_var_type = iterable_type.element
+        elif isinstance(iterable_type, MapType):
+            loop_var_type = iterable_type.key
+        elif isinstance(iterable_type, AnyType):
+            loop_var_type = AnyType()
+        else:
+            raise self._error(f"cannot iterate over {iterable_type}")
+        body_env = TypeEnv(env)
+        body_env.define(stmt.var_name, loop_var_type, True)
+        self._check_stmt(stmt.body, body_env, expected_return)
+
+    def _check_BreakStmt(self, stmt: ast.BreakStmt, env: TypeEnv, expected_return: Type) -> None:
+        pass
+
+    def _check_ContinueStmt(self, stmt: ast.ContinueStmt, env: TypeEnv, expected_return: Type) -> None:
+        pass
+
+    def _check_ReturnStmt(self, stmt: ast.ReturnStmt, env: TypeEnv, expected_return: Type) -> None:
+        value_type = self._synth(stmt.value, env) if stmt.value is not None else NilType()
+        if not isinstance(expected_return, AnyType) and not assignable(expected_return, value_type):
+            raise self._error(
+                f"function is declared to return {expected_return}, but this returns {value_type}"
+            )
+
+    def _check_FunctionDecl(self, stmt: ast.FunctionDecl, env: TypeEnv, expected_return: Type) -> None:
+        with self._type_param_scope(stmt.type_params):
+            fn_type = self._function_type(stmt)
+            env.define(stmt.name, fn_type, False)
+            if stmt.type_params:
+                self.function_type_params[stmt.name] = stmt.type_params
+            body_env = TypeEnv(env)
+            for p, pt in zip(stmt.params, fn_type.params):
+                body_env.define(p.name, pt, True)
+            plain_ret = self._declared_return_type(stmt)
+            outer_expected_return = self._current_expected_return
+            outer_purity_boundary = self._purity_boundary
+            outer_is_async = self._is_async_context
+            self._current_expected_return = plain_ret
+            self._is_async_context = stmt.is_async
+            if stmt.compute == "pure":
+                self._purity_boundary = body_env
+            try:
+                self._check_stmt(stmt.body, body_env, plain_ret)
+            finally:
+                self._current_expected_return = outer_expected_return
+                self._purity_boundary = outer_purity_boundary
+                self._is_async_context = outer_is_async
+
+    def _check_ClassDecl(self, stmt: ast.ClassDecl, env: TypeEnv, expected_return: Type) -> None:
+        pass  # signature already registered; methods are body-checked in a later pass — see check_program
+
+    def _check_TraitDecl(self, stmt: ast.TraitDecl, env: TypeEnv, expected_return: Type) -> None:
+        pass  # default method bodies are not type-checked (see class docstring)
+
+    # -- expressions ------------------------------------------------------
+
+    def _synth(self, expr: ast.Expr, env: TypeEnv) -> Type:
+        method = getattr(self, f"_synth_{type(expr).__name__}")
+        return method(expr, env)
+
+    def _synth_IntLiteral(self, expr: ast.IntLiteral, env: TypeEnv) -> Type:
+        return IntType()
+
+    def _synth_FloatLiteral(self, expr: ast.FloatLiteral, env: TypeEnv) -> Type:
+        return FloatType()
+
+    def _synth_StringLiteral(self, expr: ast.StringLiteral, env: TypeEnv) -> Type:
+        return StringType()
+
+    def _synth_BoolLiteral(self, expr: ast.BoolLiteral, env: TypeEnv) -> Type:
+        return BoolType()
+
+    def _synth_Identifier(self, expr: ast.Identifier, env: TypeEnv) -> Type:
+        entry = env.lookup(expr.name)
+        if entry is None:
+            raise self._error(f"undefined variable '{expr.name}'")
+        return entry[0]
+
+    def _synth_UnaryExpr(self, expr: ast.UnaryExpr, env: TypeEnv) -> Type:
+        operand = self._synth(expr.operand, env)
+        if expr.op == "-":
+            if not is_numeric(operand) and not isinstance(operand, AnyType):
+                raise self._error(f"operator '-' expects a number, got {operand}")
+            return operand
+        if not isinstance(operand, (BoolType, AnyType)):
+            raise self._error(f"operator '!' expects a Bool, got {operand}")
+        return BoolType()
+
+    def _synth_BinaryExpr(self, expr: ast.BinaryExpr, env: TypeEnv) -> Type:
+        op = expr.op
+
+        if op in ("&&", "||"):
+            left = self._synth(expr.left, env)
+            right = self._synth(expr.right, env)
+            if not isinstance(left, (BoolType, AnyType)):
+                raise self._error(f"operator '{op}' expects Bool on the left, got {left}")
+            if not isinstance(right, (BoolType, AnyType)):
+                raise self._error(f"operator '{op}' expects Bool on the right, got {right}")
+            return BoolType()
+
+        left = self._synth(expr.left, env)
+        right = self._synth(expr.right, env)
+        either_any = isinstance(left, AnyType) or isinstance(right, AnyType)
+
+        if op == "+":
+            if isinstance(left, StringType) or isinstance(right, StringType):
+                if either_any:
+                    return AnyType()
+                if isinstance(left, StringType) and isinstance(right, StringType):
+                    return StringType()
+                raise self._error(f"cannot add {left} and {right} — convert one side to String first")
+            result = numeric_result(left, right)
+            if result is None:
+                if either_any:
+                    return AnyType()
+                raise self._error(f"cannot add {left} and {right}")
+            return result
+
+        if op in _ARITH_OPS:
+            result = numeric_result(left, right)
+            if result is None:
+                if either_any:
+                    return AnyType()
+                raise self._error(f"operator '{op}' expects numbers, got {left} and {right}")
+            return result
+
+        if op in _EQUALITY_OPS:
+            comparable = left == right or (is_numeric(left) and is_numeric(right)) or either_any
+            if not comparable:
+                raise self._error(f"cannot compare {left} and {right} — they're different types")
+            return BoolType()
+
+        if op in _COMPARISON_OPS:
+            if not ((is_numeric(left) and is_numeric(right)) or either_any):
+                raise self._error(f"operator '{op}' expects numbers, got {left} and {right}")
+            return BoolType()
+
+        raise self._error(f"unknown operator '{op}'")  # pragma: no cover - parser guards this
+
+    def _synth_AssignExpr(self, expr: ast.AssignExpr, env: TypeEnv) -> Type:
+        value_type = self._synth(expr.value, env)
+
+        if isinstance(expr.target, ast.Identifier):
+            entry = env.lookup(expr.target.name)
+            if entry is None:
+                raise self._error(f"undefined variable '{expr.target.name}'")
+            target_type, mutable = entry
+            if not mutable:
+                raise self._error(
+                    f"cannot assign to '{expr.target.name}' — it was declared with 'let' "
+                    f"(use 'var' instead if it needs to change)"
+                )
+            if self._purity_boundary is not None:
+                defining_env = env.env_defining(expr.target.name)
+                if defining_env is not None and not defining_env.is_descendant_of(self._purity_boundary):
+                    raise self._error(
+                        f"compute(pure) function cannot mutate '{expr.target.name}' — "
+                        f"it's captured from an outer scope"
+                    )
+            if not assignable(target_type, value_type):
+                raise self._error(
+                    f"cannot assign a {value_type} value to '{expr.target.name}' (declared as {target_type})"
+                )
+            return value_type
+
+        if isinstance(expr.target, ast.IndexExpr):
+            container_type = self._synth(expr.target.object, env)
+            index_type = self._synth(expr.target.index, env)
+            if isinstance(container_type, ArrayType):
+                if not isinstance(index_type, (IntType, AnyType)):
+                    raise self._error(f"Array index must be an Int, got {index_type}")
+                if not assignable(container_type.element, value_type):
+                    raise self._error(f"cannot assign a {value_type} value into {container_type}")
+            elif isinstance(container_type, MapType):
+                if not assignable(container_type.key, index_type):
+                    raise self._error(f"Map key must be {container_type.key}, got {index_type}")
+                if not assignable(container_type.value, value_type):
+                    raise self._error(f"cannot assign a {value_type} value into {container_type}")
+            elif not isinstance(container_type, AnyType):
+                raise self._error(f"{container_type} is not indexable")
+            return value_type
+
+        if isinstance(expr.target, ast.MemberExpr):
+            obj_type = self._synth(expr.target.object, env)
+            if isinstance(obj_type, ClassTypeRef):
+                if expr.target.name not in self.class_fields.get(obj_type.name, {}):
+                    raise self._error(f"'{obj_type.name}' has no field '{expr.target.name}'")
+                field_type = self._member_type(obj_type, expr.target.name)
+                if not assignable(field_type, value_type):
+                    raise self._error(
+                        f"cannot assign a {value_type} value to field '{expr.target.name}' "
+                        f"(declared as {field_type})"
+                    )
+            elif not isinstance(obj_type, AnyType):
+                raise self._error(f"cannot assign a field on a {obj_type} value")
+            return value_type
+
+        raise self._error("invalid assignment target")  # pragma: no cover - parser guards this
+
+    def _synth_ArrayLiteral(self, expr: ast.ArrayLiteral, env: TypeEnv) -> Type:
+        if not expr.elements:
+            return ArrayType(AnyType())
+        element_types = [self._synth(e, env) for e in expr.elements]
+        return ArrayType(self._unify_all(element_types, "array elements"))
+
+    def _synth_MapLiteral(self, expr: ast.MapLiteral, env: TypeEnv) -> Type:
+        if not expr.pairs:
+            return MapType(AnyType(), AnyType())
+        key_types = [self._synth(k, env) for k, _ in expr.pairs]
+        value_types = [self._synth(v, env) for _, v in expr.pairs]
+        return MapType(
+            self._unify_all(key_types, "map keys"),
+            self._unify_all(value_types, "map values"),
+        )
+
+    def _unify_all(self, types_: list[Type], what: str) -> Type:
+        result = types_[0]
+        for t in types_[1:]:
+            if isinstance(result, AnyType):
+                result = t
+                continue
+            if isinstance(t, AnyType) or result == t:
+                continue
+            if is_numeric(result) and is_numeric(t):
+                if isinstance(t, FloatType):
+                    result = FloatType()
+                continue
+            raise self._error(f"{what} must all have the same type — found {result} and {t}")
+        return result
+
+    # -- generics: inference & bound checking (M6b) ------------------------
+    # See spec/03-types-and-inference.md. Type erasure at runtime — this is
+    # all the "real work" generics need; the interpreter needs no changes.
+
+    def _unify_type_var(
+        self, expected: Type, actual: Type, bindings: dict[str, Type], label: str, context: str
+    ) -> None:
+        """Walk `expected` (which may contain TypeVars) against `actual`
+        (always concrete), recording/checking bindings as it goes. Doesn't
+        itself raise on a structural mismatch (e.g. Array<T> vs Int) —
+        that's caught afterward by the caller's own `assignable()` check
+        against the substituted type; this only raises when the *same*
+        type var is bound to two genuinely incompatible types."""
+        if isinstance(expected, TypeVar):
+            if expected.name in bindings:
+                prior = bindings[expected.name]
+                if assignable(prior, actual):
+                    return
+                if assignable(actual, prior):
+                    bindings[expected.name] = actual  # widen, e.g. Int seen first, Float second
+                    return
+                raise self._error(
+                    f"{context}: expected {expected.name} to be {prior} (inferred earlier), "
+                    f"but {label} is {actual}"
+                )
+            bindings[expected.name] = actual
+            return
+        if isinstance(expected, ArrayType) and isinstance(actual, ArrayType):
+            self._unify_type_var(expected.element, actual.element, bindings, label, context)
+        elif isinstance(expected, MapType) and isinstance(actual, MapType):
+            self._unify_type_var(expected.key, actual.key, bindings, label, context)
+            self._unify_type_var(expected.value, actual.value, bindings, label, context)
+        elif isinstance(expected, OptionType) and isinstance(actual, OptionType):
+            self._unify_type_var(expected.some, actual.some, bindings, label, context)
+        elif isinstance(expected, ResultType) and isinstance(actual, ResultType):
+            self._unify_type_var(expected.ok, actual.ok, bindings, label, context)
+            self._unify_type_var(expected.err, actual.err, bindings, label, context)
+        elif isinstance(expected, TaskType) and isinstance(actual, TaskType):
+            self._unify_type_var(expected.inner, actual.inner, bindings, label, context)
+        elif (
+            isinstance(expected, ClassTypeRef)
+            and isinstance(actual, ClassTypeRef)
+            and expected.name == actual.name
+        ):
+            for e, a in zip(expected.type_args, actual.type_args):
+                self._unify_type_var(e, a, bindings, label, context)
+        # else: not a type-var-bearing shape, or a structural mismatch —
+        # nothing to bind; the caller's assignable() check reports it.
+
+    def _check_type_var_bounds(
+        self, type_params: tuple[ast.TypeParam, ...], bindings: dict[str, Type], context: str
+    ) -> None:
+        """Best-effort bound check: only enforced when a type param was
+        bound to a class-typed argument (traits are class-only today, see
+        spec/03's scope cuts — a scalar type satisfying a bound isn't
+        checked, and an unbound/erased type param is skipped, not flagged)."""
+        for tp in type_params:
+            if tp.bound is None:
+                continue
+            bound_type = bindings.get(tp.name)
+            if bound_type is None or isinstance(bound_type, AnyType):
+                continue
+            if isinstance(bound_type, ClassTypeRef):
+                class_def = self.classes.get(bound_type.name)
+                if class_def is not None and class_def.trait_name == tp.bound:
+                    continue
+                raise self._error(
+                    f"{context}: {tp.name} is bound to '{tp.bound}', but {bound_type} doesn't conform to it"
+                )
+
+    def _synth_IndexExpr(self, expr: ast.IndexExpr, env: TypeEnv) -> Type:
+        container_type = self._synth(expr.object, env)
+        index_type = self._synth(expr.index, env)
+        if isinstance(container_type, ArrayType):
+            if not isinstance(index_type, (IntType, AnyType)):
+                raise self._error(f"Array index must be an Int, got {index_type}")
+            return container_type.element
+        if isinstance(container_type, MapType):
+            if not assignable(container_type.key, index_type) and not assignable(index_type, container_type.key):
+                raise self._error(f"Map key must be {container_type.key}, got {index_type}")
+            return container_type.value
+        if isinstance(container_type, StringType):
+            if not isinstance(index_type, (IntType, AnyType)):
+                raise self._error(f"String index must be an Int, got {index_type}")
+            return StringType()
+        if isinstance(container_type, AnyType):
+            return AnyType()
+        raise self._error(f"{container_type} is not indexable")
+
+    def _synth_RangeExpr(self, expr: ast.RangeExpr, env: TypeEnv) -> Type:
+        start_type = self._synth(expr.start, env)
+        end_type = self._synth(expr.end, env)
+        if not isinstance(start_type, (IntType, AnyType)):
+            raise self._error(f"range start must be an Int, got {start_type}")
+        if not isinstance(end_type, (IntType, AnyType)):
+            raise self._error(f"range end must be an Int, got {end_type}")
+        return RangeType()
+
+    def _synth_ClassLiteral(self, expr: ast.ClassLiteral, env: TypeEnv) -> Type:
+        if expr.class_name not in self.class_fields:
+            raise self._error(f"unknown class '{expr.class_name}'")
+        fields = self.class_fields[expr.class_name]
+
+        provided: dict[str, Type] = {}
+        for field_name, value_expr in expr.fields:
+            provided[field_name] = self._synth(value_expr, env)
+
+        expected_names = set(fields)
+        provided_names = set(provided)
+        missing = expected_names - provided_names
+        if missing:
+            raise self._error(
+                f"missing field(s) {', '.join(sorted(missing))} in class literal for '{expr.class_name}'"
+            )
+        extra = provided_names - expected_names
+        if extra:
+            raise self._error(f"unknown field(s) {', '.join(sorted(extra))} for class '{expr.class_name}'")
+
+        # M6b: infer the class's type args from the provided field values
+        # (the same mechanism used for a generic function call's
+        # arguments, just keyed by field name instead of position).
+        type_params = self.class_type_params.get(expr.class_name, ())
+        context = f"class literal for '{expr.class_name}'"
+        bindings: dict[str, Type] = {}
+        for field_name, value_type in provided.items():
+            self._unify_type_var(fields[field_name], value_type, bindings, f"field '{field_name}'", context)
+
+        for field_name, value_type in provided.items():
+            expected_type = substitute(fields[field_name], bindings)
+            if not assignable(expected_type, value_type):
+                raise self._error(
+                    f"field '{field_name}' expects {expected_type}, got {value_type}"
+                )
+
+        if type_params:
+            self._check_type_var_bounds(type_params, bindings, context)
+            return ClassTypeRef(expr.class_name, tuple(bindings.get(tp.name, AnyType()) for tp in type_params))
+        return ClassTypeRef(expr.class_name)
+
+    def _synth_MemberExpr(self, expr: ast.MemberExpr, env: TypeEnv) -> Type:
+        obj_type = self._synth(expr.object, env)
+        if isinstance(obj_type, ClassTypeRef):
+            return self._member_type(obj_type, expr.name)
+        if isinstance(obj_type, TypeVar):
+            return self._bounded_type_var_member(obj_type, expr.name)
+        if isinstance(obj_type, AnyType):
+            return AnyType()
+        raise self._error(f"cannot access '.{expr.name}' on a {obj_type} value")
+
+    def _member_type(self, obj_type: ClassTypeRef, name: str) -> Type:
+        """Field/method lookup for a (possibly generic) class type,
+        substituting the receiver's concrete type_args in — e.g. on a
+        `Box<Int>` receiver, a field declared as `T` resolves to `Int`
+        here, not the symbolic TypeVar it's stored as in class_fields."""
+        type_params = self.class_type_params.get(obj_type.name, ())
+        bindings = {tp.name: ta for tp, ta in zip(type_params, obj_type.type_args)}
+        fields = self.class_fields.get(obj_type.name, {})
+        if name in fields:
+            return substitute(fields[name], bindings)
+        methods = self.class_methods.get(obj_type.name, {})
+        if name in methods:
+            return substitute(methods[name], bindings)
+        raise self._error(f"'{obj_type.name}' has no field or method '{name}'")
+
+    def _bounded_type_var_member(self, obj_type: TypeVar, name: str) -> Type:
+        """`.member` access on a value of generic type `T` — only valid
+        when `T` carries a trait bound, and only for methods that bound
+        trait actually declares (see spec/03: this is what makes
+        `def show<T: Displayable>(x: T) { print(x.describe()) }` work)."""
+        tp = self._current_type_params.get(obj_type.name)
+        if tp is None or tp.bound is None:
+            raise self._error(f"cannot access '.{name}' on {obj_type} — it has no trait bound")
+        trait_def = self.traits.get(tp.bound)
+        if trait_def is not None:
+            for m in trait_def.methods:
+                if m.name == name:
+                    return self._function_type(m)
+        raise self._error(f"'{obj_type}' (bound to '{tp.bound}') has no method '{name}'")
+
+    def _synth_TryExpr(self, expr: ast.TryExpr, env: TypeEnv) -> Type:
+        inner_type = self._synth(expr.expr, env)
+        if isinstance(inner_type, AnyType):
+            return AnyType()
+        if not isinstance(inner_type, ResultType):
+            raise self._error(f"'?' can only be used on a Result value, got {inner_type}")
+
+        expected = self._current_expected_return
+        if isinstance(expected, ResultType):
+            if not assignable(expected.err, inner_type.err):
+                raise self._error(
+                    f"'?' propagates {inner_type.err}, but the enclosing function returns "
+                    f"Result<{expected.ok}, {expected.err}>"
+                )
+        elif not isinstance(expected, AnyType):
+            raise self._error(
+                f"'?' can only be used in a function that returns a Result, "
+                f"but this function returns {expected}"
+            )
+        return inner_type.ok
+
+    def _synth_AwaitExpr(self, expr: ast.AwaitExpr, env: TypeEnv) -> Type:
+        if not self._is_async_context:
+            raise self._error("'await' can only be used inside an async function")
+        inner_type = self._synth(expr.expr, env)
+        if isinstance(inner_type, AnyType):
+            return AnyType()
+        if isinstance(inner_type, TaskType):
+            return inner_type.inner
+        raise self._error(f"'await' can only be used on an async call or a spawned task, got {inner_type}")
+
+    def _synth_SpawnExpr(self, expr: ast.SpawnExpr, env: TypeEnv) -> Type:
+        if not self._is_async_context:
+            raise self._error("'spawn' can only be used inside an async function")
+        if not isinstance(expr.expr, ast.CallExpr):
+            raise self._error("'spawn' can only be used directly on a function call")
+        call_type = self._synth(expr.expr, env)
+        if isinstance(call_type, AnyType):
+            return AnyType()
+        if not isinstance(call_type, TaskType):
+            raise self._error("'spawn' can only be used on a call to an async function")
+        return call_type
+
+    def _synth_InterpolatedStringExpr(self, expr: ast.InterpolatedStringExpr, env: TypeEnv) -> Type:
+        for part in expr.parts:
+            self._synth(part, env)  # any well-typed value can be interpolated (auto-stringified)
+        return StringType()
+
+    def _synth_OptionalChainExpr(self, expr: ast.OptionalChainExpr, env: TypeEnv) -> Type:
+        obj_type = self._synth(expr.object, env)
+        if isinstance(obj_type, AnyType):
+            return AnyType()
+        if not isinstance(obj_type, OptionType):
+            raise self._error(f"'.?' can only be used on an Option value, got {obj_type}")
+        inner = obj_type.some
+        if isinstance(inner, AnyType):
+            return OptionType(AnyType())
+        if isinstance(inner, ClassTypeRef):
+            return OptionType(self._member_type(inner, expr.name))
+        raise self._error(f"cannot access '.{expr.name}' on a {inner} value")
+
+    def _synth_NilCoalesceExpr(self, expr: ast.NilCoalesceExpr, env: TypeEnv) -> Type:
+        left_type = self._synth(expr.left, env)
+        right_type = self._synth(expr.right, env)
+        if isinstance(left_type, AnyType):
+            return right_type
+        if not isinstance(left_type, OptionType):
+            raise self._error(f"'??' left side must be an Option value, got {left_type}")
+        inner = left_type.some
+        if not assignable(inner, right_type) and not assignable(right_type, inner):
+            raise self._error(f"'??' fallback expects {inner}, got {right_type}")
+        if is_numeric(inner) and is_numeric(right_type) and isinstance(right_type, FloatType):
+            return FloatType()  # widen, matching _unify_all's numeric-widening rule
+        return inner
+
+    # -- stdlib builtins (M11) --------------------------------------------
+    # Free functions, not dot-methods — see spec/09-standard-library.md for
+    # why (MemberExpr is wired exclusively to class fields/methods today).
+    # NativeFunction carries no declared FunctionType (same reason Ok/Err
+    # are special-cased by name below), so each generic builtin gets its
+    # own small synthesis rule here, dispatched via self._builtin_synth.
+
+    def _require_arity(self, expr: ast.CallExpr, name: str, n: int) -> None:
+        if len(expr.args) != n:
+            raise self._error(f"'{name}' expects {n} argument(s), got {len(expr.args)}")
+
+    def _synth_builtin_push(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "push", 2)
+        arr_t = self._synth(expr.args[0], env)
+        val_t = self._synth(expr.args[1], env)
+        if isinstance(arr_t, AnyType):
+            return NilType()
+        if not isinstance(arr_t, ArrayType):
+            raise self._error(f"'push' argument 1 expects an Array, got {arr_t}")
+        if not assignable(arr_t.element, val_t):
+            raise self._error(f"'push' argument 2 expects {arr_t.element} (the Array's element type), got {val_t}")
+        return NilType()
+
+    def _synth_builtin_pop(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "pop", 1)
+        arr_t = self._synth(expr.args[0], env)
+        if isinstance(arr_t, AnyType):
+            return AnyType()
+        if not isinstance(arr_t, ArrayType):
+            raise self._error(f"'pop' expects an Array, got {arr_t}")
+        return arr_t.element
+
+    def _synth_builtin_len(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "len", 1)
+        t = self._synth(expr.args[0], env)
+        if isinstance(t, (ArrayType, MapType, StringType, AnyType)):
+            return IntType()
+        raise self._error(f"'len' expects an Array, Map, or String, got {t}")
+
+    def _synth_builtin_keys(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "keys", 1)
+        t = self._synth(expr.args[0], env)
+        if isinstance(t, AnyType):
+            return ArrayType(AnyType())
+        if not isinstance(t, MapType):
+            raise self._error(f"'keys' expects a Map, got {t}")
+        return ArrayType(t.key)
+
+    def _synth_builtin_values(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "values", 1)
+        t = self._synth(expr.args[0], env)
+        if isinstance(t, AnyType):
+            return ArrayType(AnyType())
+        if not isinstance(t, MapType):
+            raise self._error(f"'values' expects a Map, got {t}")
+        return ArrayType(t.value)
+
+    def _synth_builtin_has(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "has", 2)
+        map_t = self._synth(expr.args[0], env)
+        self._synth(expr.args[1], env)
+        if not isinstance(map_t, (MapType, AnyType)):
+            raise self._error(f"'has' expects a Map, got {map_t}")
+        return BoolType()
+
+    def _synth_builtin_remove(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "remove", 2)
+        map_t = self._synth(expr.args[0], env)
+        self._synth(expr.args[1], env)
+        if not isinstance(map_t, (MapType, AnyType)):
+            raise self._error(f"'remove' expects a Map, got {map_t}")
+        return NilType()
+
+    def _synth_builtin_assert(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "assert", 2)
+        cond_t = self._synth(expr.args[0], env)
+        self._synth(expr.args[1], env)
+        if not isinstance(cond_t, (BoolType, AnyType)):
+            raise self._error(f"'assert' expects a Bool condition, got {cond_t}")
+        return NilType()
+
+    def _synth_builtin_panic(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "panic", 1)
+        self._synth(expr.args[0], env)
+        return AnyType()  # never returns normally — unifies with any expected type
+
+    def _synth_builtin_Some(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "Some", 1)
+        return OptionType(self._synth(expr.args[0], env))
+
+    def _synth_builtin_is_some(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "is_some", 1)
+        t = self._synth(expr.args[0], env)
+        if not isinstance(t, (OptionType, AnyType)):
+            raise self._error(f"'is_some' expects an Option value, got {t}")
+        return BoolType()
+
+    def _synth_builtin_is_none(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "is_none", 1)
+        t = self._synth(expr.args[0], env)
+        if not isinstance(t, (OptionType, AnyType)):
+            raise self._error(f"'is_none' expects an Option value, got {t}")
+        return BoolType()
+
+    def _synth_builtin_unwrap(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        # Works on both Option and Result — see builtins.py's _unwrap.
+        self._require_arity(expr, "unwrap", 1)
+        t = self._synth(expr.args[0], env)
+        if isinstance(t, AnyType):
+            return AnyType()
+        if isinstance(t, OptionType):
+            return t.some
+        if isinstance(t, ResultType):
+            return t.ok
+        raise self._error(f"'unwrap' expects an Option or Result value, got {t}")
+
+    def _synth_builtin_is_ok(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "is_ok", 1)
+        t = self._synth(expr.args[0], env)
+        if not isinstance(t, (ResultType, AnyType)):
+            raise self._error(f"'is_ok' expects a Result value, got {t}")
+        return BoolType()
+
+    def _synth_builtin_is_err(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "is_err", 1)
+        t = self._synth(expr.args[0], env)
+        if not isinstance(t, (ResultType, AnyType)):
+            raise self._error(f"'is_err' expects a Result value, got {t}")
+        return BoolType()
+
+    def _synth_builtin_unwrap_err(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "unwrap_err", 1)
+        t = self._synth(expr.args[0], env)
+        if isinstance(t, AnyType):
+            return AnyType()
+        if not isinstance(t, ResultType):
+            raise self._error(f"'unwrap_err' expects a Result value, got {t}")
+        return t.err
+
+    def _synth_builtin_read_file(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "read_file", 1)
+        t = self._synth(expr.args[0], env)
+        if not isinstance(t, (StringType, AnyType)):
+            raise self._error(f"'read_file' expects a String path, got {t}")
+        return ResultType(StringType(), StringType())
+
+    def _synth_builtin_write_file(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "write_file", 2)
+        path_t = self._synth(expr.args[0], env)
+        contents_t = self._synth(expr.args[1], env)
+        if not isinstance(path_t, (StringType, AnyType)):
+            raise self._error(f"'write_file' expects a String path, got {path_t}")
+        if not isinstance(contents_t, (StringType, AnyType)):
+            raise self._error(f"'write_file' expects String contents, got {contents_t}")
+        return ResultType(NilType(), StringType())
+
+    def _synth_builtin_map(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "map", 2)
+        arr_t = self._synth(expr.args[0], env)
+        fn_t = self._synth(expr.args[1], env)
+        if isinstance(arr_t, AnyType) or isinstance(fn_t, AnyType):
+            return ArrayType(AnyType())
+        if not isinstance(arr_t, ArrayType):
+            raise self._error(f"'map' expects an Array, got {arr_t}")
+        if not isinstance(fn_t, FunctionType) or len(fn_t.params) != 1:
+            raise self._error("'map' expects a function taking exactly 1 argument")
+        if not assignable(fn_t.params[0], arr_t.element):
+            raise self._error(f"'map' callback expects {fn_t.params[0]}, but the Array holds {arr_t.element}")
+        return ArrayType(fn_t.ret)
+
+    def _synth_builtin_filter(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "filter", 2)
+        arr_t = self._synth(expr.args[0], env)
+        fn_t = self._synth(expr.args[1], env)
+        if isinstance(arr_t, AnyType):
+            return ArrayType(AnyType())
+        if not isinstance(arr_t, ArrayType):
+            raise self._error(f"'filter' expects an Array, got {arr_t}")
+        if isinstance(fn_t, AnyType):
+            return arr_t
+        if not isinstance(fn_t, FunctionType) or len(fn_t.params) != 1:
+            raise self._error("'filter' expects a function taking exactly 1 argument")
+        if not isinstance(fn_t.ret, (BoolType, AnyType)):
+            raise self._error(f"'filter' callback must return a Bool, got {fn_t.ret}")
+        return arr_t
+
+    def _synth_builtin_reduce(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "reduce", 3)
+        arr_t = self._synth(expr.args[0], env)
+        fn_t = self._synth(expr.args[1], env)
+        init_t = self._synth(expr.args[2], env)
+        if not isinstance(arr_t, (ArrayType, AnyType)):
+            raise self._error(f"'reduce' expects an Array, got {arr_t}")
+        if isinstance(fn_t, FunctionType) and len(fn_t.params) != 2:
+            raise self._error("'reduce' expects a function taking exactly 2 arguments (accumulator, item)")
+        return init_t
+
+    def _synth_CallExpr(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        if isinstance(expr.callee, ast.Identifier) and expr.callee.name in ("Ok", "Err"):
+            if len(expr.args) != 1:
+                raise self._error(
+                    f"'{expr.callee.name}' expects exactly 1 argument, got {len(expr.args)}"
+                )
+            arg_type = self._synth(expr.args[0], env)
+            if expr.callee.name == "Ok":
+                return ResultType(arg_type, AnyType())
+            return ResultType(AnyType(), arg_type)
+
+        if (
+            self._purity_boundary is not None
+            and isinstance(expr.callee, ast.Identifier)
+            and expr.callee.name in ("print", "println")
+        ):
+            raise self._error(f"compute(pure) function cannot call '{expr.callee.name}' — that's I/O")
+
+        if isinstance(expr.callee, ast.Identifier):
+            handler = self._builtin_synth.get(expr.callee.name)
+            if handler is not None:
+                return handler(expr, env)
+
+        callee_type = self._synth(expr.callee, env)
+
+        if isinstance(callee_type, VariadicAnyFunctionType):
+            for arg in expr.args:
+                self._synth(arg, env)
+            return NilType()
+
+        if isinstance(callee_type, FunctionType):
+            name = _callee_name(expr.callee)
+            if len(expr.args) != len(callee_type.params):
+                raise self._error(
+                    f"'{name}' expects {len(callee_type.params)} argument(s), got {len(expr.args)}"
+                )
+            # M6b: unify first (collecting TypeVar bindings — a no-op dict
+            # if callee_type has none, i.e. an ordinary non-generic
+            # function/method), then check every argument against its
+            # *substituted* expected type. Two passes because a later
+            # argument's binding can affect an earlier argument's
+            # resolved expected type in general (see spec/03).
+            arg_types = []
+            bindings: dict[str, Type] = {}
+            for i, (arg_expr, param_type) in enumerate(zip(expr.args, callee_type.params), start=1):
+                arg_type = self._synth(arg_expr, env)
+                arg_types.append(arg_type)
+                self._unify_type_var(param_type, arg_type, bindings, f"argument {i}", f"call to '{name}'")
+            for i, (param_type, arg_type) in enumerate(zip(callee_type.params, arg_types), start=1):
+                resolved_param = substitute(param_type, bindings)
+                if not assignable(resolved_param, arg_type):
+                    raise self._error(
+                        f"'{name}' argument {i} expects {resolved_param}, got {arg_type}"
+                    )
+            if isinstance(expr.callee, ast.Identifier):
+                type_params = self.function_type_params.get(expr.callee.name)
+                if type_params:
+                    self._check_type_var_bounds(type_params, bindings, f"call to '{name}'")
+            return substitute(callee_type.ret, bindings)
+
+        if isinstance(callee_type, AnyType):
+            for arg in expr.args:
+                self._synth(arg, env)
+            return AnyType()
+
+        name = _callee_name(expr.callee)
+        raise self._error(f"'{name}' is not callable")
+
+
+def _callee_name(expr: ast.Expr) -> str:
+    if isinstance(expr, (ast.Identifier, ast.MemberExpr)):
+        return expr.name
+    return "<expression>"

@@ -1,0 +1,9 @@
+// Standalone CLI entry point for lexer.om — kept separate from the
+// library itself so importing lexer.om (e.g. from parser.om) doesn't
+// also run its driver. See spec/10-self-hosting.md.
+//
+// Usage: omni run compiler/omnic/lexer_cli.om -- <file.om>
+
+import "./lexer.om"
+
+main()

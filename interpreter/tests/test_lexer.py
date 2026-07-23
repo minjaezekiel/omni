@@ -1,0 +1,215 @@
+import pytest
+
+from omnilang.errors import LexError
+from omnilang.lexer import tokenize
+from omnilang.tokens import TokenType
+
+
+def token_types(source: str) -> list[TokenType]:
+    return [t.type for t in tokenize(source)]
+
+
+def test_empty_source_is_just_eof():
+    assert token_types("") == [TokenType.EOF]
+
+
+def test_identifiers_and_keywords():
+    types = token_types("let x = foo")
+    assert types == [
+        TokenType.LET,
+        TokenType.IDENT,
+        TokenType.ASSIGN,
+        TokenType.IDENT,
+        TokenType.EOF,
+    ]
+
+
+def test_int_and_float_literals():
+    tokens = tokenize("42 3.14")
+    assert [t.type for t in tokens[:2]] == [TokenType.INT, TokenType.FLOAT]
+    assert tokens[0].literal == 42
+    assert tokens[1].literal == 3.14
+
+
+def test_string_literal_with_escapes():
+    tokens = tokenize(r'"hello\nworld"')
+    assert tokens[0].type == TokenType.STRING
+    assert tokens[0].literal == "hello\nworld"
+
+
+def test_bool_keywords_carry_literal_value():
+    tokens = tokenize("true false")
+    assert tokens[0].type == TokenType.TRUE and tokens[0].literal is True
+    assert tokens[1].type == TokenType.FALSE and tokens[1].literal is False
+
+
+def test_punctuation_and_operators():
+    types = token_types("{}()[]:,;+-*/% = == != < > <= >= && || !")
+    assert types == [
+        TokenType.LBRACE, TokenType.RBRACE,
+        TokenType.LPAREN, TokenType.RPAREN,
+        TokenType.LBRACKET, TokenType.RBRACKET,
+        TokenType.COLON, TokenType.COMMA, TokenType.SEMICOLON,
+        TokenType.PLUS, TokenType.MINUS, TokenType.STAR, TokenType.SLASH, TokenType.PERCENT,
+        TokenType.ASSIGN, TokenType.EQ, TokenType.NEQ,
+        TokenType.LT, TokenType.GT, TokenType.LE, TokenType.GE,
+        TokenType.AND, TokenType.OR, TokenType.NOT,
+        TokenType.EOF,
+    ]
+
+
+def test_line_comment_is_skipped():
+    types = token_types("let x = 1 // this is a comment\nlet y = 2")
+    assert types == [
+        TokenType.LET, TokenType.IDENT, TokenType.ASSIGN, TokenType.INT,
+        TokenType.LET, TokenType.IDENT, TokenType.ASSIGN, TokenType.INT,
+        TokenType.EOF,
+    ]
+
+
+def test_block_comment_is_skipped():
+    types = token_types("let /* skip\nthis */ x = 1")
+    assert types == [TokenType.LET, TokenType.IDENT, TokenType.ASSIGN, TokenType.INT, TokenType.EOF]
+
+
+def test_unterminated_string_raises_lex_error():
+    with pytest.raises(LexError):
+        tokenize('"unterminated')
+
+
+def test_unterminated_block_comment_raises_lex_error():
+    with pytest.raises(LexError):
+        tokenize("/* never closes")
+
+
+def test_unexpected_character_raises_lex_error():
+    with pytest.raises(LexError):
+        tokenize("let x = @")
+
+
+def test_new_keywords():
+    types = token_types("while for in break continue")
+    assert types == [
+        TokenType.WHILE, TokenType.FOR, TokenType.IN,
+        TokenType.BREAK, TokenType.CONTINUE, TokenType.EOF,
+    ]
+
+
+def test_dot_and_dotdot():
+    assert token_types("0..10") == [TokenType.INT, TokenType.DOTDOT, TokenType.INT, TokenType.EOF]
+    assert token_types("a.b") == [TokenType.IDENT, TokenType.DOT, TokenType.IDENT, TokenType.EOF]
+
+
+def test_compound_assignment_operators():
+    types = token_types("+= -= *= /= %=")
+    assert types == [
+        TokenType.PLUS_ASSIGN, TokenType.MINUS_ASSIGN, TokenType.STAR_ASSIGN,
+        TokenType.SLASH_ASSIGN, TokenType.PERCENT_ASSIGN, TokenType.EOF,
+    ]
+
+
+def test_compute_keyword():
+    assert token_types("compute") == [TokenType.COMPUTE, TokenType.EOF]
+
+
+def test_async_keywords():
+    types = token_types("async await spawn")
+    assert types == [TokenType.ASYNC, TokenType.AWAIT, TokenType.SPAWN, TokenType.EOF]
+
+
+def test_plain_string_has_no_interpolation_tokens():
+    tokens = tokenize('"no interpolation here"')
+    assert tokens[0].type == TokenType.STRING
+    assert tokens[0].literal == "no interpolation here"
+
+
+def test_string_interpolation_tokenizes_parts_and_expression():
+    types = token_types('"hello ${name}!"')
+    assert types == [
+        TokenType.ISTRING_PART,
+        TokenType.INTERP_START,
+        TokenType.IDENT,
+        TokenType.INTERP_END,
+        TokenType.ISTRING_PART,
+        TokenType.EOF,
+    ]
+
+
+def test_string_interpolation_part_literals():
+    tokens = tokenize('"a${1}b"')
+    parts = [t for t in tokens if t.type == TokenType.ISTRING_PART]
+    assert [p.literal for p in parts] == ["a", "b"]
+
+
+def test_multiple_interpolations_in_one_string():
+    types = token_types('"${a}${b}"')
+    assert types == [
+        TokenType.ISTRING_PART,
+        TokenType.INTERP_START, TokenType.IDENT, TokenType.INTERP_END,
+        TokenType.ISTRING_PART,
+        TokenType.INTERP_START, TokenType.IDENT, TokenType.INTERP_END,
+        TokenType.ISTRING_PART,
+        TokenType.EOF,
+    ]
+
+
+def test_interpolation_with_nested_map_literal_braces():
+    # The '{' / '}' from the map literal must not be mistaken for the
+    # interpolation's own closing brace.
+    types = token_types('"${ {1: 2} }"')
+    assert types.count(TokenType.INTERP_START) == 1
+    assert types.count(TokenType.INTERP_END) == 1
+    assert TokenType.LBRACE in types and TokenType.RBRACE in types
+
+
+def test_unterminated_interpolation_raises_lex_error():
+    with pytest.raises(LexError):
+        tokenize('"hello ${name"')
+
+
+def test_question_token():
+    assert token_types("foo()?") == [
+        TokenType.IDENT, TokenType.LPAREN, TokenType.RPAREN, TokenType.QUESTION, TokenType.EOF,
+    ]
+
+
+def test_arrow_token():
+    types = token_types("def f() -> Int { }")
+    assert TokenType.ARROW in types
+
+
+def test_minus_is_not_confused_with_arrow():
+    types = token_types("1 - 2")
+    assert types == [TokenType.INT, TokenType.MINUS, TokenType.INT, TokenType.EOF]
+
+
+def test_line_and_column_tracking():
+    tokens = tokenize("let x\n  = 1")
+    ident = tokens[1]
+    assign = tokens[2]
+    assert ident.line == 1
+    assert assign.line == 2 and assign.column == 3
+
+
+def test_optional_chain_dot_question():
+    assert token_types("a.?b") == [TokenType.IDENT, TokenType.DOT_QUESTION, TokenType.IDENT, TokenType.EOF]
+
+
+def test_nil_coalesce_double_question():
+    assert token_types("a ?? b") == [
+        TokenType.IDENT, TokenType.QUESTION_QUESTION, TokenType.IDENT, TokenType.EOF,
+    ]
+
+
+def test_try_operator_then_dot_access_is_unaffected_by_optional_chaining():
+    # result?.field must still mean "unwrap the Result, then access a
+    # field" (shipped since M7) — NOT optional chaining. See spec/03 for
+    # why optional chaining is spelled '.?' instead of the colliding '?.'.
+    assert token_types("foo()?.bar") == [
+        TokenType.IDENT, TokenType.LPAREN, TokenType.RPAREN,
+        TokenType.QUESTION, TokenType.DOT, TokenType.IDENT, TokenType.EOF,
+    ]
+
+
+def test_plain_dot_is_unaffected():
+    assert token_types("a.b") == [TokenType.IDENT, TokenType.DOT, TokenType.IDENT, TokenType.EOF]

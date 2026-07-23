@@ -1,0 +1,29 @@
+trait PlayerActions {
+    def move() { print("shuffles forward") }
+    def jump() { print("hops up") }
+}
+
+class Player: PlayerActions {
+    name: String
+    health: Int
+
+    // Overrides the trait's default move(); jump() falls back to it.
+    def move() {
+        print(self.name)
+        print("sprints forward")
+    }
+}
+
+let hero = Player { name: "Aria", health: 100 }
+hero.move()
+hero.jump()
+
+// Classes are reference values: `wounded` names the same instance as
+// `hero`, so mutating one field is visible through both bindings.
+var wounded = hero
+wounded.health = wounded.health - 25
+print(wounded.health)
+print(hero.health)
+
+print(hero == Player { name: "Aria", health: 100 })
+print(hero == wounded)

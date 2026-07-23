@@ -1,0 +1,4 @@
+error: 'spawn' can only be used on a call to an async function
+  --> line 6, column 5
+    let x = spawn double(5)
+    ^

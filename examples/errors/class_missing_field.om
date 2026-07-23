@@ -1,0 +1,6 @@
+class Point {
+    x: Int,
+    y: Int
+}
+
+let p = Point { x: 1 }

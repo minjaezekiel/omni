@@ -1,0 +1,4 @@
+error: 'spawn' can only be used inside an async function
+  --> line 6, column 5
+    spawn fetch()
+    ^

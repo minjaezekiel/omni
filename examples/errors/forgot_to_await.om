@@ -1,0 +1,7 @@
+async def fetch() -> Int {
+    return 5
+}
+
+async def bad() {
+    let x: Int = fetch()
+}

@@ -1,0 +1,18 @@
+[project]
+name = "omnilang"
+version = "0.1.0"
+description = "Reference tree-walking interpreter for the Omni language"
+requires-python = ">=3.11"
+
+[project.scripts]
+omni = "omnilang.cli:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["omnilang*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

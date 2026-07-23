@@ -1,0 +1,470 @@
+# The Omni Programming Language — Manual
+
+This is the readable, prose reference for Omni: what the language is, how
+to write it, and how the implementation is put together. It is meant to be
+read start to finish by someone who has never seen Omni before, and used
+as a lookup reference afterward.
+
+Two other documents cover different ground and are cross-referenced
+throughout instead of duplicated here:
+
+- **[spec/](../spec/)** — the terse, ADR/grammar-style specification,
+  grown one file per subsystem as each milestone lands. This is the
+  precise, load-bearing reference; the manual explains the *why* and
+  shows worked examples, spec/ pins down the exact grammar/typing rules.
+- **[decisions.md](./decisions.md)** — the locked design decisions
+  (ADR log) with the reasoning behind each one, including every keyword
+  choice. If you're wondering "why `.?` and not `?.`" or "why `case`
+  reuses `else` instead of `_`," that's where the reasoning lives.
+
+Sections describing features that haven't landed yet are marked
+**PLANNED** and link to the roadmap milestone that will implement them —
+this manual is written truthfully against what exists today, the same
+incremental-truth policy the `spec/` files already follow.
+
+---
+
+## 1. Introduction & philosophy
+
+Omni is a general-purpose, compiled programming language with one pitch:
+**easier than Rust, more readable than Python, and general-purpose enough
+to be adopted by any major** — scripts, applications, and
+performance-critical systems code, all in the same language.
+
+Four decisions do most of the work to get there:
+
+- **Automatic reference counting (ARC), not a borrow checker.** Rust's
+  memory safety is airtight but has a real learning-curve cost — the
+  borrow checker is the single most-cited reason people bounce off Rust.
+  Omni uses ARC (Swift's model) instead: retain/release bookkeeping the
+  compiler inserts for you, with cycle detection, and `weak`/`unowned`
+  annotations (**PLANNED**, roadmap M15) for the rare case where you need
+  to break a cycle yourself. You get predictable, GC-pause-free memory
+  management without ever writing a lifetime annotation.
+- **Real static types, but rarely written down.** Python's dynamic typing
+  makes small scripts fast to write and large programs fragile. Omni
+  infers types almost everywhere (bidirectional inference) so code reads
+  as cleanly as Python, but every program is fully type-checked before it
+  runs — type errors are compile-time, not a `NoneType has no attribute`
+  three functions deep in production.
+- **Composition, not inheritance.** Classes hold data and methods; traits
+  supply default method implementations classes opt into. There is no
+  `extends`, no superclass, no `super` — no class hierarchy to design
+  around, no diamond-inheritance problem to avoid. See [§3.4](#34-classes--traits).
+- **Plain-English errors, everywhere.** Every diagnostic — lexer, parser,
+  type checker, runtime — is written to be read by a beginner, not decoded
+  by a compiler engineer. This is a running discipline (audited explicitly
+  at the M12 release checkpoint), not a one-time feature.
+
+Omni's implementation itself is staged the same way a language's *user*
+should be able to trust it: **Phase A** is a Python-hosted reference
+interpreter (this is what you're running today — `omni run file.om`).
+**Phase B** rewrites the compiler (`omnic`) in Omni itself
+(self-hosting) — in progress, see [§6](#6-compiler-architecture). **Phase
+C** adds an LLVM native backend for real compiled binaries — not yet
+started. The Phase A interpreter is kept permanently as a
+differential-testing oracle even after Phase B/C land, not retired once
+they're trusted.
+
+## 2. Getting started
+
+```
+cd interpreter
+pip install -e .
+omni run ../examples/01_hello.om
+```
+
+The `omni` CLI (implemented in `interpreter/omnilang/cli.py`):
+
+| Command | What it does |
+|---|---|
+| `omni run file.om` | Type-check, then execute |
+| `omni check file.om` | Type-check only, no execution |
+| `omni tokens file.om` | Dump the lexer's token stream (debugging) |
+| `omni ast file.om` | Dump the parsed AST (debugging) |
+| `omni run --trace-arc file.om` | Execute, printing every simulated retain/release event |
+
+`file.om -- arg1 arg2` passes `arg1`/`arg2` through to the program as
+`args: Array<String>` (see [§4](#4-standard-library)).
+
+Your first program (`examples/01_hello.om`):
+
+```
+println("hello, omni")
+```
+
+## 3. Language tour
+
+### 3.1 Variables, functions, control flow
+
+```
+let name = "world"        // immutable binding, type inferred as String
+var count = 0              // mutable binding
+count = count + 1
+
+def greet(who: String) -> String {
+    return "hello, " + who
+}
+
+if count > 0 {
+    println(greet(name))
+} else {
+    println("nobody yet")
+}
+
+while count < 3 {
+    count = count + 1
+}
+
+for x in [1, 2, 3] {
+    if x == 2 { continue }
+    print(x)
+}
+```
+
+`let` is immutable, `var` is mutable — the same distinction Rust and
+Swift both make, spelled with Python/JS-familiar keywords instead of
+`const`/`mut`. Type annotations (`let count: Int = 0`) are always legal
+but almost never required — the checker infers them.
+
+### 3.2 Collections
+
+```
+let nums: Array<Int> = [1, 2, 3]
+push(nums, 4)
+println(len(nums))
+println(map(nums, fn(x: Int) -> Int { return x * 2 }))
+
+let ages: Map<String, Int> = { "amy": 30, "bo": 25 }
+println(has(ages, "amy"))
+println(keys(ages))
+```
+
+Stdlib functions are all **free functions**, never dot-methods —
+`push(arr, x)`, not `arr.push(x)`. Dot-method syntax (`receiver.method()`)
+is reserved exclusively for methods on your own `class`/`trait`
+declarations (below), so there's never ambiguity about whether a
+dot-call is a builtin or user code. Full list in [§4](#4-standard-library).
+
+### 3.3 Generics
+
+```
+def identity<T>(x: T) -> T {
+    return x
+}
+
+class Box<T> {
+    value: T
+
+    def get() -> T {
+        return self.value
+    }
+}
+
+def show<T: Displayable>(x: T) {
+    println(x.describe())
+}
+
+let b: Box<Int> = Box { value: 42 }
+```
+
+Generics are **inference-only** — `identity(5)` infers `T = Int` from the
+argument, and there's no `identity<Int>(5)` call-site syntax. Explicit
+type arguments only ever appear in annotation positions (`Box<Int>`),
+which were already unambiguous (same as `Array<Int>`) before generics
+existed. Bounds are single-trait only (`<T: Trait>`, no `<T: A + B>`).
+Type erasure means none of this costs anything at runtime — the
+interpreter is dynamically typed underneath, so a generic function/class
+needs no runtime representation at all.
+
+### 3.4 Classes & traits
+
+```
+trait PlayerActions {
+    def move() { print("shuffles forward") }
+    def jump() { print("hops up") }
+}
+
+class Player: PlayerActions {
+    name: String
+    health: Int
+
+    def move() {              // overrides the trait default
+        print(self.name)
+        print("sprints forward")
+    }
+    // jump() is not overridden — falls back to the trait's default body.
+}
+
+let hero = Player { name: "Aria", health: 100 }
+hero.move()
+hero.jump()
+```
+
+Classes are reference types (assigning one binding to another names the
+*same* instance — mutating through either is visible through both).
+There is deliberately no inheritance: `class` carries none of the
+`extends`/subclassing baggage the keyword usually implies elsewhere. A
+class declares which traits it conforms to (`Player: PlayerActions`) and
+either provides its own method body or inherits the trait's default.
+
+### 3.5 Enums & pattern matching — **PLANNED (roadmap M13)**
+
+```
+enum Shape {
+    Circle(Float),
+    Square(Float),
+}
+
+def area(s: Shape) -> Float {
+    match s {
+        case Circle(r) => return 3.14159 * r * r
+        case Square(side) => return side * side
+    }
+}
+```
+
+Not implemented yet. `enum` gives user-defined sum types with
+payload-carrying variants (the Rust/Swift/TS/Kotlin convention);
+`match`/`case` reads as plain English, and the default/wildcard arm
+reuses the existing `else` keyword rather than introducing new
+punctuation. A `match` that doesn't cover every variant and has no
+`else` is a compile error (exhaustiveness checking). `Option`/`Result`
+will gain `case Some(x) =>`/`case none =>`/`case Ok(x) =>`/`case Err(e)
+=>` arms too. See `docs/decisions.md` ADR #11.
+
+### 3.6 Error handling — `Result<T,E>` and `?`
+
+```
+def parse_positive(raw: Int) -> Result<Int, String> {
+    if raw < 0 {
+        return Err("value must not be negative")
+    }
+    return Ok(raw)
+}
+
+def double_it(raw: Int) -> Result<Int, String> {
+    let n = parse_positive(raw)?    // propagates Err up automatically
+    return Ok(n * 2)
+}
+```
+
+Omni has **no exceptions** — `Result<T, E>` plus the `?` postfix
+try-operator is the sole error-handling mechanism (locked, ADR #8). `?`
+unwraps an `Ok` or immediately returns the `Err` to the caller; it's only
+legal inside a function whose own return type is `Result`-shaped (or
+unannotated). Panics (`panic("message")`) are for programmer bugs, not
+expected failures, and are **unconditional and unrecoverable by
+design** — no `try`/`catch` around a panic exists or ever will (ADR #16)
+— this is what keeps "no exceptions" from being reintroduced through a
+back door. `assert(cond, msg)` panics if `cond` is false.
+
+`unwrap(x)` extracts the value from either an `Option` or a `Result`
+(runtime error if called on `none`/`Err`) — for the cases where you're
+not inside a Result-returning function and already know the value is
+present. `is_ok`/`is_err`/`unwrap_err` inspect a `Result` directly.
+
+Controlled process termination — **PLANNED (roadmap M16)**: `exit(code:
+Int)` for a clean 0/non-zero exit distinct from a panic (no error
+output). Not implemented yet.
+
+### 3.7 Null safety — `Option<T>`, `.?`, `??`
+
+```
+let found: Int? = Some(5)          // Int? is sugar for Option<Int>
+let missing: Int? = none
+
+println(found ?? 0)                // 5  (nil-coalescing)
+println(missing ?? 0)              // 0
+
+let opt_box: Option<Box<Int>> = Some(Box { value: 7 })
+println(opt_box.?value)            // Some(7) — optional chaining
+```
+
+No implicit null anywhere — a value is either its declared type or
+explicitly `Option<T>`. Note the chaining operator is `.?`, **not** the
+more familiar `?.` — `?.` would collide with the existing `?` try-operator
+followed by ordinary `.member` access (`result?.field` already meant
+"unwrap then access a field" before optional chaining existed), so
+optional chaining was respelled to avoid silently changing what already-
+shipped code meant. See `docs/decisions.md`/spec/03 for the full story.
+
+### 3.8 Memory model — ARC
+
+Every class instance is reference-counted automatically; there's no
+manual `retain`/`release`, no GC pauses, and no borrow checker. Reference
+cycles are detected (`omni run --trace-arc file.om` prints every
+retain/release event). Breaking a cycle on purpose is **PLANNED (roadmap
+M15)**: `weak var parent: Node?` (must be Optional, auto-nils when the
+target deallocates) and `unowned let owner: Node` (non-optional, trusts
+the lifetime) — Swift's model, not implemented yet. ARC refcount
+operations becoming atomic (needed once real concurrent threads exist,
+Phase C) is locked in as a decision now (ADR #16) even though Phase A/B
+are single-threaded.
+
+### 3.9 Concurrency — structured async/await
+
+```
+async def square(n: Int) -> Int {
+    return n * n
+}
+
+async def sum_of_squares(a: Int, b: Int, c: Int) -> Int {
+    let ta = spawn square(a)
+    let tb = spawn square(b)
+    let tc = spawn square(c)
+    return (await ta) + (await tb) + (await tc)   // all three run concurrently
+}
+```
+
+Kotlin/Swift-style **structured** concurrency: `spawn` schedules a
+concurrent child task on the nearest enclosing async function's task
+scope, and that scope always joins its children before returning — a
+child task can never outlive its parent. A direct (un-spawned) `await` on
+a call just runs it and returns the result; real concurrency only comes
+from `spawn`.
+
+### 3.10 `compute(...)` modifiers
+
+```
+compute(pure)
+def square(x: Int) -> Int {
+    return x * x
+}
+```
+
+Written directly before `def`, on top-level functions or class methods:
+`compute(pure)` is compiler-enforced (no I/O, no mutating captured outer
+state); `compute(gpu)` and `compute(unsafe)` are parsed and recorded
+today, targeting GPU codegen and manual/arena memory control respectively
+once Phase C exists.
+
+### 3.11 Modules — **PLANNED (roadmap M14)**
+
+```
+// math.om
+export def add(a: Int, b: Int) -> Int { return a + b }
+def internal_helper() -> Int { return 0 }   // not exported — file-private
+
+// main.om
+from "./math.om" import add
+println(add(2, 3))
+```
+
+Not implemented yet. `export` marks a top-level `def`/`class`/`trait`/
+`let` as public; everything else is file-private by default (Rust's
+`pub` model). `from "path" import name, name2` selectively imports only
+what's exported. The `import "./other.om"` whole-file textual splice
+that exists **today** (used by `compiler/omnic` internally) is unchanged
+and keeps working — `export`/`from...import` is additive, real module
+scoping layered on top, not a replacement.
+
+Once modules land, an LSP can offer Java-style auto-import: type an
+unresolved identifier, get a completion suggestion that inserts the
+right `from "..." import name` line automatically or on accept — see
+`docs/roadmap.md`'s Ecosystem & Process section.
+
+### 3.12 FFI — **PLANNED (roadmap M18)**
+
+```
+extern def sqrt(x: Float) -> Float from "libm"
+```
+
+Not implemented yet, and parse/validate-only even once M18 lands — real
+linking has no meaning until Phase C's native codegen exists.
+
+### 3.13 Sized integers — **PLANNED (roadmap M17)**
+
+`Int8/16/32/64`, `UInt8/16/32/64` alongside the existing `Int` (an alias
+for `Int64`) and `Float`. Overflow panics by default (no silent
+wraparound) — consistent with Omni's "hard to misuse by default" pitch.
+
+## 4. Standard library
+
+Full signatures: [spec/09-standard-library.md](../spec/09-standard-library.md).
+Everything below is a **free function** — `push(arr, x)`, never
+`arr.push(x)` (dot syntax is reserved for your own classes/traits).
+
+- **Scalars**: `Int`, `Float`, `Bool`, `String` — strings support
+  `"${expr}"` interpolation, evaluated and stringified inline, arbitrarily
+  nestable.
+- **`Array<T>`**: `push`, `pop`, `len`, `map`, `filter`, `reduce`.
+- **`Map<K,V>`**: `keys`, `values`, `has`, `remove`, plus `len`.
+- **`Option<T>`**: `Some(v)` / `none`, `is_some`, `is_none`, `unwrap`.
+- **`Result<T,E>`**: `Ok(v)` / `Err(e)`, `is_ok`, `is_err`, `unwrap_err`,
+  plus `unwrap` (shared with `Option`, Rust's convention).
+- **`print`/`println`**: variadic, any argument types.
+- **`assert(cond, msg)` / `panic(msg)`**: see [§3.6](#36-error-handling--resultte-and-).
+- **File I/O**: `read_file(path) -> Result<String, String>`,
+  `write_file(path, contents) -> Result<nil, String>` — added as Phase B
+  prerequisite infrastructure (a self-hosted compiler needs to read the
+  source it's compiling).
+- **`args: Array<String>`**: command-line arguments after `--`.
+- **Explicitly out of scope for v1**: network I/O, `read_line`.
+
+## 5. Tooling reference
+
+| Command | Status | What it does |
+|---|---|---|
+| `omni run` | shipped | Type-check, then execute |
+| `omni check` | shipped | Type-check only |
+| `omni tokens` / `omni ast` | shipped | Debug dumps |
+| `omni lint` | **PLANNED** | Warnings for legal-but-probably-wrong code: unused bindings, unreachable code, shadowing — see `docs/roadmap.md`'s Linter section |
+| `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
+| `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |
+| `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |
+| `omni add` / `omni build` | **PLANNED** | Package manager, reads `omni.toml` |
+
+None of the planned commands exist yet; all are tracked in
+`docs/roadmap.md`'s "Ecosystem & Process" section with their own
+sequencing notes.
+
+## 6. Compiler architecture
+
+Three phases, each a real milestone in `docs/roadmap.md`:
+
+- **Phase A** (complete, tagged v0.1) — a Python-hosted tree-walking
+  reference interpreter (`interpreter/omnilang/`: `lexer.py` → `parser.py`
+  → `infer.py` (type checker) → `interpreter.py`). This is the
+  `omni` CLI you use today, and stays in the toolchain permanently as a
+  differential-testing oracle even after Phases B/C land.
+- **Phase B** (in progress, currently paused for Phase A2) — `omnic`, the
+  Omni compiler, rewritten in Omni itself. `compiler/omnic/lexer.om` and
+  `parser.om` are complete and verified byte-for-byte/structurally
+  against the Phase A reference (see
+  [spec/10-self-hosting.md](../spec/10-self-hosting.md) for the full
+  methodology and the real language gaps this surfaced — file I/O, a
+  spellable `Any` type, string indexing, `import`, trailing commas, a
+  class-method-scoping bug, and more). Paused after `parser.om` until
+  Phase A2 (enums, modules, weak/unowned, panic/exit, sized ints, FFI —
+  `docs/roadmap.md`) lands, so `types.om`/`codegen.om` aren't written once
+  now and rewritten again for the new grammar. Target output:
+  Omni → Python transpilation, reusing the trusted Python substrate
+  rather than building a new execution engine.
+- **Phase C** (outline only, not started) — an LLVM native backend:
+  explicit ARC lowering, `weak`/`unowned`-based cycle breaking (no
+  runtime cycle collector), static trait dispatch by default (vtables
+  only for explicit `dyn Trait`), and a stdlib rewritten in Omni plus
+  thin native primitives.
+
+The self-hosting bootstrap proof (once Phase B is complete): Stage 0 (the
+Python interpreter runs `omnic.om` directly) compiles `omnic.om` into
+Stage 1; Stage 1 recompiles the same source into Stage 2; Stage 1 and
+Stage 2 output must be byte-identical — the fixed point that proves the
+self-hosted compiler is correct.
+
+## 7. Versioning, contribution, and license
+
+- **License**: MIT — see [LICENSE](../LICENSE) at the repo root.
+  ADR: `docs/decisions.md` #13.
+- **Versioning**: pre-1.0, breaking changes are allowed between minor
+  versions (documented in [spec/CHANGELOG.md](../spec/CHANGELOG.md), the
+  practice every milestone has already followed). Post-1.0: strict
+  SemVer, with a deprecation cycle of at least one minor version before
+  removing anything. ADR: `docs/decisions.md` #14.
+- **Security model**: v1 has no sandboxing — `compute(unsafe)`,
+  `read_file`/`write_file`, and (later) `extern` FFI all run with full
+  host-process privilege, the same trust model Python/Node/Ruby scripts
+  already have. ADR: `docs/decisions.md` #15.
+- **Contributing**: no formal RFC process yet (single-contributor project
+  to date) — revisit once there are external contributors.

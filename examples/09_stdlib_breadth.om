@@ -1,0 +1,34 @@
+let numbers = [1, 2, 3]
+push(numbers, 4)
+println(numbers)
+println(pop(numbers))
+println(len(numbers))
+println(len("hello"))
+
+def double(n: Int) -> Int { return n * 2 }
+def is_even(n: Int) -> Bool { return n % 2 == 0 }
+def add(acc: Int, n: Int) -> Int { return acc + n }
+
+println(map([1, 2, 3], double))
+println(filter([1, 2, 3, 4], is_even))
+println(reduce([1, 2, 3, 4], add, 0))
+
+let scores = {"aria": 90, "kade": 77}
+println(keys(scores))
+println(values(scores))
+println(has(scores, "aria"))
+remove(scores, "aria")
+println(scores)
+
+let name = "Aria"
+let total = reduce([1, 2, 3, 4], add, 0)
+println("hello ${name}, the total is ${total}")
+
+let found: Option<Int> = Some(42)
+let missing: Option<Int> = none
+println(is_some(found))
+println(is_none(missing))
+println(unwrap(found))
+
+assert(1 + 1 == 2, "arithmetic still works")
+println("all checks passed")

@@ -1,0 +1,7 @@
+async def fetch() -> Int {
+    return 5
+}
+
+def greet() {
+    spawn fetch()
+}

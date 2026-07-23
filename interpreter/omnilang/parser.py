@@ -1,0 +1,665 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from pathlib import Path
+
+from .ast_nodes import (
+    ArrayLiteral,
+    AssignExpr,
+    AwaitExpr,
+    BinaryExpr,
+    Block,
+    BoolLiteral,
+    BreakStmt,
+    CallExpr,
+    ContinueStmt,
+    Expr,
+    ExprStmt,
+    FloatLiteral,
+    ForStmt,
+    FunctionDecl,
+    Identifier,
+    IfStmt,
+    IndexExpr,
+    IntLiteral,
+    InterpolatedStringExpr,
+    LetStmt,
+    MapLiteral,
+    MemberExpr,
+    NilCoalesceExpr,
+    OptionalChainExpr,
+    Param,
+    Program,
+    RangeExpr,
+    ReturnStmt,
+    Stmt,
+    StringLiteral,
+    ClassDecl,
+    ClassField,
+    ClassLiteral,
+    SpawnExpr,
+    TraitDecl,
+    TryExpr,
+    TypeExpr,
+    TypeParam,
+    UnaryExpr,
+    VarStmt,
+    WhileStmt,
+)
+from .errors import ParseError
+from .tokens import Token, TokenType
+
+_EQUALITY_OPS = {TokenType.EQ: "==", TokenType.NEQ: "!="}
+_COMPARISON_OPS = {
+    TokenType.LT: "<",
+    TokenType.GT: ">",
+    TokenType.LE: "<=",
+    TokenType.GE: ">=",
+}
+_TERM_OPS = {TokenType.PLUS: "+", TokenType.MINUS: "-"}
+_FACTOR_OPS = {TokenType.STAR: "*", TokenType.SLASH: "/", TokenType.PERCENT: "%"}
+_COMPOUND_ASSIGN_OPS = {
+    TokenType.PLUS_ASSIGN: "+",
+    TokenType.MINUS_ASSIGN: "-",
+    TokenType.STAR_ASSIGN: "*",
+    TokenType.SLASH_ASSIGN: "/",
+    TokenType.PERCENT_ASSIGN: "%",
+}
+_COMPUTE_MODIFIERS = {"gpu", "pure", "unsafe"}
+
+
+class Parser:
+    def __init__(
+        self,
+        tokens: list[Token],
+        source: str = "",
+        file_path: "Path | None" = None,
+        import_stack: "set[Path] | None" = None,
+    ):
+        self.tokens = tokens
+        self.source_lines = source.splitlines()
+        self.pos = 0
+        # Disabled while parsing if/while conditions and for-loop iterables,
+        # so `if x { ... }` parses as condition `x` + block, not a class
+        # literal `x { ... }` swallowing the block (same fix Rust uses).
+        self._allow_class_literal = True
+        # Statement-level source positions, keyed by id(node) rather than the
+        # node itself (AST nodes are structurally-equal dataclasses, so two
+        # different `return 1` statements would collide as dict keys).
+        # M6's type checker reports diagnostics at the position of the
+        # *statement* containing the error, not sub-expression-precise —
+        # a deliberate scope cut, see spec/03-types-and-inference.md.
+        self.positions: dict[int, tuple[int, int]] = {}
+        # `import "./other.om"` support (Phase B prerequisite — see
+        # spec/10-self-hosting.md): file_path is needed to resolve a
+        # relative import path. import_stack is a single *mutable* set
+        # shared by reference across every parser spawned from the same
+        # root parse (not a fresh copy per branch) — sibling imports (e.g.
+        # both `a.om` and `b.om` importing `helper.om`) need to see each
+        # other's already-imported files for dedup to work, not just their
+        # own ancestor chain. Textual-include semantics, per
+        # decisions.md's open items — not a real module/namespace system.
+        self.file_path = file_path
+        if import_stack is not None:
+            self.import_stack = import_stack
+        else:
+            self.import_stack = {file_path} if file_path is not None else set()
+
+    @contextmanager
+    def _no_class_literal(self):
+        previous = self._allow_class_literal
+        self._allow_class_literal = False
+        try:
+            yield
+        finally:
+            self._allow_class_literal = previous
+
+    @contextmanager
+    def _class_literal_allowed(self):
+        """Re-enable class literals inside (...) / [...] even under _no_class_literal."""
+        previous = self._allow_class_literal
+        self._allow_class_literal = True
+        try:
+            yield
+        finally:
+            self._allow_class_literal = previous
+
+    # -- entry point ----------------------------------------------------
+
+    def parse_program(self) -> Program:
+        statements = []
+        while not self._check(TokenType.EOF):
+            if self._check(TokenType.IMPORT):
+                statements.extend(self._resolve_import())
+            else:
+                statements.append(self._declaration())
+        return Program(tuple(statements))
+
+    def _resolve_import(self) -> list[Stmt]:
+        """`import "./other.om"` — textual include, resolved eagerly at
+        parse time: the imported file's top-level declarations are
+        spliced directly into this program's statement list, in place of
+        the import itself (which never appears in the resulting AST).
+        Not a real module/namespace system — decisions.md's open items
+        explicitly scoped this as "minimal textual include," and that's
+        all Phase B's self-hosted compiler needs to split across files.
+        """
+        self._advance()  # 'import'
+        path_tok = self._consume(TokenType.STRING, "expected a string literal path after 'import'")
+        self._skip_optional_semicolon()
+        if self.file_path is None:
+            raise ParseError(
+                "'import' can only be used when parsing from a real file (no file path was given)",
+                path_tok.line,
+                path_tok.column,
+                self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
+            )
+        target = (self.file_path.parent / path_tok.literal).resolve()
+        if not target.exists():
+            raise ParseError(
+                f"cannot import '{path_tok.literal}' — no such file: {target}",
+                path_tok.line,
+                path_tok.column,
+                self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
+            )
+        if target in self.import_stack:
+            return []  # already imported (dedupes diamonds, breaks cycles)
+        self.import_stack.add(target)  # mark before recursing — visible to every parser sharing this set
+        from .lexer import tokenize
+
+        target_source = target.read_text()
+        sub_parser = Parser(
+            tokenize(target_source),
+            target_source,
+            file_path=target,
+            import_stack=self.import_stack,
+        )
+        sub_program = sub_parser.parse_program()
+        self.positions.update(sub_parser.positions)
+        return list(sub_program.statements)
+
+    # -- token helpers ----------------------------------------------------
+
+    def _peek(self) -> Token:
+        return self.tokens[self.pos]
+
+    def _previous(self) -> Token:
+        return self.tokens[self.pos - 1]
+
+    def _at_end(self) -> bool:
+        return self._peek().type is TokenType.EOF
+
+    def _check(self, type_: TokenType) -> bool:
+        return self._peek().type is type_
+
+    def _advance(self) -> Token:
+        if not self._at_end():
+            self.pos += 1
+        return self._previous()
+
+    def _match(self, *types: TokenType) -> bool:
+        if self._peek().type in types:
+            self._advance()
+            return True
+        return False
+
+    def _consume(self, type_: TokenType, message: str) -> Token:
+        if self._check(type_):
+            return self._advance()
+        raise self._error(message)
+
+    def _error(self, message: str) -> ParseError:
+        tok = self._peek()
+        line_text = self.source_lines[tok.line - 1] if tok.line - 1 < len(self.source_lines) else ""
+        return ParseError(message, tok.line, tok.column, line_text)
+
+    def _skip_optional_semicolon(self) -> None:
+        self._match(TokenType.SEMICOLON)
+
+    # -- declarations / statements ----------------------------------------
+
+    def _declaration(self) -> Stmt:
+        tok = self._peek()
+        stmt = self._declaration_body()
+        self.positions[id(stmt)] = (tok.line, tok.column)
+        return stmt
+
+    def _declaration_body(self) -> Stmt:
+        if self._check(TokenType.LET):
+            return self._let_statement()
+        if self._check(TokenType.VAR):
+            return self._var_statement()
+        if self._check(TokenType.DEF) or self._check(TokenType.COMPUTE) or self._check(TokenType.ASYNC):
+            return self._function_decl()
+        if self._check(TokenType.CLASS):
+            return self._class_decl()
+        if self._check(TokenType.TRAIT):
+            return self._trait_decl()
+        return self._statement()
+
+    def _statement(self) -> Stmt:
+        if self._check(TokenType.RETURN):
+            return self._return_statement()
+        if self._check(TokenType.IF):
+            return self._if_statement()
+        if self._check(TokenType.WHILE):
+            return self._while_statement()
+        if self._check(TokenType.FOR):
+            return self._for_statement()
+        if self._check(TokenType.BREAK):
+            self._advance()
+            self._skip_optional_semicolon()
+            return BreakStmt()
+        if self._check(TokenType.CONTINUE):
+            self._advance()
+            self._skip_optional_semicolon()
+            return ContinueStmt()
+        if self._check(TokenType.LBRACE):
+            return self._block()
+        return self._expr_statement()
+
+    def _while_statement(self) -> WhileStmt:
+        self._advance()  # 'while'
+        with self._no_class_literal():
+            condition = self._expression()
+        body = self._block()
+        return WhileStmt(condition, body)
+
+    def _for_statement(self) -> ForStmt:
+        self._advance()  # 'for'
+        var_name = self._consume(TokenType.IDENT, "expected a loop variable name after 'for'").lexeme
+        self._consume(TokenType.IN, f"expected 'in' after 'for {var_name}'")
+        with self._no_class_literal():
+            iterable = self._range_or_expression()
+        body = self._block()
+        return ForStmt(var_name, iterable, body)
+
+    def _range_or_expression(self) -> Expr:
+        start = self._term()
+        if self._match(TokenType.DOTDOT):
+            end = self._term()
+            return RangeExpr(start, end)
+        return start
+
+    def _let_statement(self) -> LetStmt:
+        self._advance()  # 'let'
+        name = self._consume(TokenType.IDENT, "expected a variable name after 'let'").lexeme
+        type_annotation = self._optional_type_annotation()
+        self._consume(TokenType.ASSIGN, f"expected '=' after 'let {name}'")
+        value = self._expression()
+        self._skip_optional_semicolon()
+        return LetStmt(name, type_annotation, value)
+
+    def _var_statement(self) -> VarStmt:
+        self._advance()  # 'var'
+        name = self._consume(TokenType.IDENT, "expected a variable name after 'var'").lexeme
+        type_annotation = self._optional_type_annotation()
+        self._consume(TokenType.ASSIGN, f"expected '=' after 'var {name}'")
+        value = self._expression()
+        self._skip_optional_semicolon()
+        return VarStmt(name, type_annotation, value)
+
+    def _return_statement(self) -> ReturnStmt:
+        self._advance()  # 'return'
+        value = None
+        if not self._check(TokenType.SEMICOLON) and not self._check(TokenType.RBRACE):
+            value = self._expression()
+        self._skip_optional_semicolon()
+        return ReturnStmt(value)
+
+    def _if_statement(self) -> IfStmt:
+        self._advance()  # 'if'
+        with self._no_class_literal():
+            condition = self._expression()
+        then_block = self._block()
+        else_block = None
+        if self._match(TokenType.ELSE):
+            if self._check(TokenType.IF):
+                else_block = self._if_statement()
+            else:
+                else_block = self._block()
+        return IfStmt(condition, then_block, else_block)
+
+    def _block(self) -> Block:
+        self._consume(TokenType.LBRACE, "expected '{' to start a block")
+        statements = []
+        while not self._check(TokenType.RBRACE) and not self._at_end():
+            statements.append(self._declaration())
+        self._consume(TokenType.RBRACE, "expected '}' to close a block")
+        return Block(tuple(statements))
+
+    def _expr_statement(self) -> ExprStmt:
+        expr = self._expression()
+        self._skip_optional_semicolon()
+        return ExprStmt(expr)
+
+    def _function_decl(self) -> FunctionDecl:
+        compute_modifier = self._optional_compute_modifier()
+        is_async = bool(self._match(TokenType.ASYNC))
+        self._consume(TokenType.DEF, "expected 'def'")
+        name = self._consume(TokenType.IDENT, "expected a function name after 'def'").lexeme
+        type_params = self._optional_type_param_list()
+        self._consume(TokenType.LPAREN, f"expected '(' after function name '{name}'")
+        params = self._param_list()
+        self._consume(TokenType.RPAREN, "expected ')' after parameter list")
+        return_type = None
+        if self._match(TokenType.ARROW):
+            return_type = self._type_expr()
+        body = self._block()
+        return FunctionDecl(name, tuple(params), return_type, body, compute_modifier, is_async, type_params)
+
+    def _optional_type_param_list(self) -> tuple[TypeParam, ...]:
+        """`<T>` or `<T: Trait, U>` after a function/class name — declaration
+        position only, so there's no ambiguity with `<`/`>` as comparison
+        operators (we're never inside _expression() here). M6b."""
+        if not self._match(TokenType.LT):
+            return ()
+        params: list[TypeParam] = []
+        while True:
+            pname = self._consume(TokenType.IDENT, "expected a type parameter name").lexeme
+            bound = None
+            if self._match(TokenType.COLON):
+                bound = self._consume(TokenType.IDENT, "expected a trait name after ':'").lexeme
+            params.append(TypeParam(pname, bound))
+            if not self._match(TokenType.COMMA):
+                break
+            if self._check(TokenType.GT):  # trailing comma
+                break
+        self._consume(TokenType.GT, "expected '>' to close type parameter list")
+        return tuple(params)
+
+    def _optional_compute_modifier(self) -> str | None:
+        if not self._match(TokenType.COMPUTE):
+            return None
+        self._consume(TokenType.LPAREN, "expected '(' after 'compute'")
+        name_tok = self._consume(TokenType.IDENT, "expected an intent name inside compute(...)")
+        if name_tok.lexeme not in _COMPUTE_MODIFIERS:
+            valid = ", ".join(sorted(_COMPUTE_MODIFIERS))
+            raise ParseError(
+                f"unknown compute intent '{name_tok.lexeme}' — expected one of: {valid}",
+                name_tok.line,
+                name_tok.column,
+                self.source_lines[name_tok.line - 1] if name_tok.line - 1 < len(self.source_lines) else "",
+            )
+        self._consume(TokenType.RPAREN, "expected ')' after compute(...) intent")
+        return name_tok.lexeme
+
+    def _param_list(self) -> list[Param]:
+        params: list[Param] = []
+        if self._check(TokenType.RPAREN):
+            return params
+        while True:
+            pname = self._consume(TokenType.IDENT, "expected a parameter name").lexeme
+            ptype = self._optional_type_annotation()
+            params.append(Param(pname, ptype))
+            if not self._match(TokenType.COMMA):
+                break
+            if self._check(TokenType.RPAREN):  # trailing comma
+                break
+        return params
+
+    def _optional_type_annotation(self) -> TypeExpr | None:
+        if self._match(TokenType.COLON):
+            return self._type_expr()
+        return None
+
+    def _type_expr(self) -> TypeExpr:
+        name = self._consume(TokenType.IDENT, "expected a type name").lexeme
+        args: list[TypeExpr] = []
+        if self._match(TokenType.LT):
+            while True:
+                args.append(self._type_expr())
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.GT):  # trailing comma
+                    break
+            self._consume(TokenType.GT, "expected '>' to close generic type arguments")
+        result = TypeExpr(name, tuple(args))
+        if self._match(TokenType.QUESTION):
+            # `T?` sugar for `Option<T>` — desugared entirely here, so the
+            # rest of the checker/interpreter never has to know it wasn't
+            # spelled out as Option<T> in the first place. M6b.
+            result = TypeExpr("Option", (result,))
+        return result
+
+    def _class_decl(self) -> ClassDecl:
+        self._advance()  # 'class'
+        name = self._consume(TokenType.IDENT, "expected a class name after 'class'").lexeme
+        type_params = self._optional_type_param_list()
+        trait_name = None
+        if self._match(TokenType.COLON):
+            trait_name = self._consume(TokenType.IDENT, "expected a trait name after ':'").lexeme
+        self._consume(TokenType.LBRACE, f"expected '{{' to start class '{name}' body")
+        fields: list[ClassField] = []
+        methods: list[FunctionDecl] = []
+        while not self._check(TokenType.RBRACE) and not self._at_end():
+            if self._check(TokenType.DEF) or self._check(TokenType.COMPUTE) or self._check(TokenType.ASYNC):
+                methods.append(self._function_decl())
+            else:
+                fname = self._consume(TokenType.IDENT, "expected a field name or 'def' inside class body").lexeme
+                self._consume(TokenType.COLON, f"expected ':' after field name '{fname}'")
+                ftype = self._type_expr()
+                fields.append(ClassField(fname, ftype))
+                self._match(TokenType.COMMA)
+        self._consume(TokenType.RBRACE, f"expected '}}' to close class '{name}'")
+        return ClassDecl(name, trait_name, tuple(fields), tuple(methods), type_params)
+
+    def _trait_decl(self) -> TraitDecl:
+        self._advance()  # 'trait'
+        name = self._consume(TokenType.IDENT, "expected a trait name after 'trait'").lexeme
+        self._consume(TokenType.LBRACE, f"expected '{{' to start trait '{name}' body")
+        methods: list[FunctionDecl] = []
+        while not self._check(TokenType.RBRACE) and not self._at_end():
+            methods.append(self._function_decl())
+        self._consume(TokenType.RBRACE, f"expected '}}' to close trait '{name}'")
+        return TraitDecl(name, tuple(methods))
+
+    # -- expressions (precedence climbing) --------------------------------
+
+    def _expression(self) -> Expr:
+        return self._assignment()
+
+    def _assignment(self) -> Expr:
+        expr = self._nil_coalesce()
+
+        if self._match(TokenType.ASSIGN):
+            self._require_assignable(expr)
+            return AssignExpr(expr, self._assignment())
+
+        if self._peek().type in _COMPOUND_ASSIGN_OPS:
+            op = _COMPOUND_ASSIGN_OPS[self._advance().type]
+            self._require_assignable(expr)
+            value = self._assignment()
+            return AssignExpr(expr, BinaryExpr(op, expr, value))
+
+        return expr
+
+    def _require_assignable(self, expr: Expr) -> None:
+        if not isinstance(expr, (Identifier, IndexExpr, MemberExpr)):
+            raise self._error("invalid assignment target")
+
+    def _nil_coalesce(self) -> Expr:
+        expr = self._logic_or()
+        while self._match(TokenType.QUESTION_QUESTION):
+            expr = NilCoalesceExpr(expr, self._logic_or())
+        return expr
+
+    def _logic_or(self) -> Expr:
+        expr = self._logic_and()
+        while self._match(TokenType.OR):
+            expr = BinaryExpr("||", expr, self._logic_and())
+        return expr
+
+    def _logic_and(self) -> Expr:
+        expr = self._equality()
+        while self._match(TokenType.AND):
+            expr = BinaryExpr("&&", expr, self._equality())
+        return expr
+
+    def _equality(self) -> Expr:
+        expr = self._comparison()
+        while self._peek().type in _EQUALITY_OPS:
+            op = _EQUALITY_OPS[self._advance().type]
+            expr = BinaryExpr(op, expr, self._comparison())
+        return expr
+
+    def _comparison(self) -> Expr:
+        expr = self._term()
+        while self._peek().type in _COMPARISON_OPS:
+            op = _COMPARISON_OPS[self._advance().type]
+            expr = BinaryExpr(op, expr, self._term())
+        return expr
+
+    def _term(self) -> Expr:
+        expr = self._factor()
+        while self._peek().type in _TERM_OPS:
+            op = _TERM_OPS[self._advance().type]
+            expr = BinaryExpr(op, expr, self._factor())
+        return expr
+
+    def _factor(self) -> Expr:
+        expr = self._unary()
+        while self._peek().type in _FACTOR_OPS:
+            op = _FACTOR_OPS[self._advance().type]
+            expr = BinaryExpr(op, expr, self._unary())
+        return expr
+
+    def _unary(self) -> Expr:
+        if self._match(TokenType.AWAIT):
+            return AwaitExpr(self._unary())
+        if self._match(TokenType.SPAWN):
+            return SpawnExpr(self._unary())
+        if self._peek().type in (TokenType.NOT, TokenType.MINUS):
+            op = "!" if self._advance().type is TokenType.NOT else "-"
+            return UnaryExpr(op, self._unary())
+        return self._call()
+
+    def _call(self) -> Expr:
+        expr = self._primary()
+        while True:
+            if self._match(TokenType.LPAREN):
+                with self._class_literal_allowed():
+                    args = self._argument_list()
+                self._consume(TokenType.RPAREN, "expected ')' after call arguments")
+                expr = CallExpr(expr, tuple(args))
+            elif self._match(TokenType.LBRACKET):
+                with self._class_literal_allowed():
+                    index = self._expression()
+                self._consume(TokenType.RBRACKET, "expected ']' after index expression")
+                expr = IndexExpr(expr, index)
+            elif self._match(TokenType.DOT):
+                name = self._consume(TokenType.IDENT, "expected a field or method name after '.'").lexeme
+                expr = MemberExpr(expr, name)
+            elif self._match(TokenType.DOT_QUESTION):
+                name = self._consume(TokenType.IDENT, "expected a field or method name after '.?'").lexeme
+                expr = OptionalChainExpr(expr, name)
+            elif self._match(TokenType.QUESTION):
+                expr = TryExpr(expr)
+            else:
+                break
+        return expr
+
+    def _argument_list(self) -> list[Expr]:
+        args: list[Expr] = []
+        if self._check(TokenType.RPAREN):
+            return args
+        while True:
+            args.append(self._expression())
+            if not self._match(TokenType.COMMA):
+                break
+            if self._check(TokenType.RPAREN):  # trailing comma
+                break
+        return args
+
+    def _primary(self) -> Expr:
+        tok = self._peek()
+        if self._match(TokenType.INT):
+            return IntLiteral(tok.literal)
+        if self._match(TokenType.FLOAT):
+            return FloatLiteral(tok.literal)
+        if self._match(TokenType.STRING):
+            return StringLiteral(tok.literal)
+        if self._check(TokenType.ISTRING_PART):
+            return self._interpolated_string()
+        if self._match(TokenType.TRUE):
+            return BoolLiteral(True)
+        if self._match(TokenType.FALSE):
+            return BoolLiteral(False)
+        if self._match(TokenType.IDENT):
+            if self._allow_class_literal and self._check(TokenType.LBRACE):
+                return self._class_literal(tok.lexeme)
+            return Identifier(tok.lexeme)
+        if self._match(TokenType.LPAREN):
+            with self._class_literal_allowed():
+                expr = self._expression()
+            self._consume(TokenType.RPAREN, "expected ')' after expression")
+            return expr
+        if self._match(TokenType.LBRACKET):
+            return self._array_literal()
+        if self._match(TokenType.LBRACE):
+            return self._map_literal()
+        raise self._error(f"unexpected token '{tok.lexeme or tok.type.name}'")
+
+    def _interpolated_string(self) -> InterpolatedStringExpr:
+        parts: list[Expr] = []
+        part_tok = self._consume(TokenType.ISTRING_PART, "expected string content")
+        parts.append(StringLiteral(part_tok.literal))
+        while self._match(TokenType.INTERP_START):
+            with self._class_literal_allowed():
+                parts.append(self._expression())
+            self._consume(TokenType.INTERP_END, "expected '}' to close string interpolation")
+            part_tok = self._consume(TokenType.ISTRING_PART, "expected string content after interpolation")
+            parts.append(StringLiteral(part_tok.literal))
+        return InterpolatedStringExpr(tuple(parts))
+
+    def _class_literal(self, class_name: str) -> ClassLiteral:
+        self._consume(TokenType.LBRACE, f"expected '{{' to start a '{class_name}' class literal")
+        fields: list[tuple[str, Expr]] = []
+        with self._class_literal_allowed():
+            if not self._check(TokenType.RBRACE):
+                while True:
+                    fname = self._consume(TokenType.IDENT, "expected a field name in class literal").lexeme
+                    self._consume(TokenType.COLON, f"expected ':' after field name '{fname}'")
+                    fields.append((fname, self._expression()))
+                    if not self._match(TokenType.COMMA):
+                        break
+                    if self._check(TokenType.RBRACE):  # trailing comma
+                        break
+        self._consume(TokenType.RBRACE, f"expected '}}' to close '{class_name}' class literal")
+        return ClassLiteral(class_name, tuple(fields))
+
+    def _array_literal(self) -> ArrayLiteral:
+        elements: list[Expr] = []
+        with self._class_literal_allowed():
+            if not self._check(TokenType.RBRACKET):
+                while True:
+                    elements.append(self._expression())
+                    if not self._match(TokenType.COMMA):
+                        break
+                    if self._check(TokenType.RBRACKET):  # trailing comma
+                        break
+        self._consume(TokenType.RBRACKET, "expected ']' after array elements")
+        return ArrayLiteral(tuple(elements))
+
+    def _map_literal(self) -> MapLiteral:
+        pairs: list[tuple[Expr, Expr]] = []
+        with self._class_literal_allowed():
+            if not self._check(TokenType.RBRACE):
+                while True:
+                    key = self._expression()
+                    self._consume(TokenType.COLON, "expected ':' between map key and value")
+                    value = self._expression()
+                    pairs.append((key, value))
+                    if not self._match(TokenType.COMMA):
+                        break
+                    if self._check(TokenType.RBRACE):  # trailing comma
+                        break
+        self._consume(TokenType.RBRACE, "expected '}' after map entries")
+        return MapLiteral(tuple(pairs))
+
+
+def parse(source: str) -> Program:
+    from .lexer import tokenize
+
+    tokens = tokenize(source)
+    return Parser(tokens, source).parse_program()

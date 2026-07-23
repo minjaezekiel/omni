@@ -1,0 +1,56 @@
+def identity<T>(x: T) -> T {
+    return x
+}
+
+def pair<T>(a: T, b: T) -> Array<T> {
+    return [a, b]
+}
+
+def first<T>(arr: Array<T>) -> T {
+    return arr[0]
+}
+
+class Box<T> {
+    value: T
+
+    def get() -> T {
+        return self.value
+    }
+}
+
+trait Displayable {
+    def describe() -> String {}
+}
+
+class Greeter: Displayable {
+    name: String
+
+    def describe() -> String {
+        return "hi " + self.name
+    }
+}
+
+def show<T: Displayable>(x: T) {
+    println(x.describe())
+}
+
+println(identity(5))
+println(identity("hello"))
+println(pair(1, 2))
+println(first([10, 20, 30]))
+
+let b: Box<Int> = Box { value: 42 }
+println(b.get())
+
+let g = Greeter { name: "Aria" }
+show(g)
+
+let found: Int? = Some(5)
+let missing: Int? = none
+println(found ?? 0)
+println(missing ?? 0)
+
+let opt_box: Option<Box<Int>> = Some(Box { value: 7 })
+println(opt_box.?value)
+let no_box: Option<Box<Int>> = none
+println(no_box.?value)

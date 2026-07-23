@@ -1,0 +1,4 @@
+error: 'x' is declared as Int but assigned a Task<Int> value
+  --> line 6, column 5
+    let x: Int = fetch()
+    ^

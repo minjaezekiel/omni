@@ -1,0 +1,3 @@
+class Box { value: Int }
+let b = Box { value: 5 }
+println(b.?value)

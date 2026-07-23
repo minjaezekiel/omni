@@ -1,0 +1,852 @@
+// omnic — the self-hosted Omni compiler. Phase B, Stage 0.
+// A faithful port of ../../interpreter/omnilang/{ast_nodes,parser}.py,
+// adapted to Omni's own idioms — see lexer.om's header for the general
+// approach (Result<T,String> + `?` instead of exceptions, no string
+// slicing) and spec/10-self-hosting.md for the full writeup.
+//
+// AST representation: Omni has no tagged-union/sum-type construct, so
+// every AST node (~34 kinds in ast_nodes.py) is represented uniformly as
+//
+//     class Node { kind: String, line: Int, column: Int, fields: Map<String, Any> }
+//
+// `kind` names match ast_nodes.py's class names exactly ("BinaryExpr",
+// "IfStmt", ...). `fields` holds whatever that kind needs, keyed by the
+// same names ast_nodes.py's dataclass fields use ("left"/"right"/"op" for
+// BinaryExpr, "condition"/"then_block"/"else_block" for IfStmt, ...) —
+// values are either primitives (String/Int/Float/Bool), a single Node, or
+// an Array<Node>. An *optional* field (e.g. LetStmt's type_annotation,
+// IfStmt's else_block) is simply omitted from the map when absent —
+// check with `has(node.fields, "key")` before reading it, never assume
+// presence. Position is a first-class field on every Node directly
+// (line/column), not a side table keyed by identity — ast_nodes.py needed
+// that indirection because frozen dataclasses are structurally-equal and
+// would collide as dict keys; a plain Omni class field sidesteps the
+// problem entirely.
+//
+// `import` is recognized *syntactically* (an "Import" node carrying its
+// path) but not resolved/spliced the way the reference parser.py resolves
+// it eagerly — that's deliberately deferred; see spec/10-self-hosting.md.
+
+import "./lexer.om"
+
+// -- small generic helpers ------------------------------------------------
+
+def string_set(items: Array<String>) -> Map<String, Bool> {
+    var m: Map<String, Bool> = {}
+    for item in items {
+        m[item] = true
+    }
+    return m
+}
+
+let COMPUTE_MODIFIERS: Map<String, Bool> = string_set(["gpu", "pure", "unsafe"])
+
+let EQUALITY_OPS: Map<String, String> = { TT_EQ: "==", TT_NEQ: "!=" }
+let COMPARISON_OPS: Map<String, String> = { TT_LT: "<", TT_GT: ">", TT_LE: "<=", TT_GE: ">=" }
+let TERM_OPS: Map<String, String> = { TT_PLUS: "+", TT_MINUS: "-" }
+let FACTOR_OPS: Map<String, String> = { TT_STAR: "*", TT_SLASH: "/", TT_PERCENT: "%" }
+let COMPOUND_ASSIGN_OPS: Map<String, String> = {
+    TT_PLUS_ASSIGN: "+",
+    TT_MINUS_ASSIGN: "-",
+    TT_STAR_ASSIGN: "*",
+    TT_SLASH_ASSIGN: "/",
+    TT_PERCENT_ASSIGN: "%",
+}
+
+def node(kind: String, line: Int, column: Int, fields: Map<String, Any>) -> Node {
+    return Node { kind: kind, line: line, column: column, fields: fields }
+}
+
+// A map literal's value types must all unify to one type (Omni has no
+// bidirectional literal-checking against an expected type) — so a
+// literal mixing e.g. String and Node values fails to type-check, full
+// stop, regardless of any annotation on the variable it's assigned to.
+// Every node-construction site whose fields have genuinely different
+// types builds the map incrementally through this instead: an empty map
+// literal synthesizes as Map<Any,Any> (nothing to unify), so assigning
+// differently-typed values into it one at a time — each checked only
+// against Any — works fine. See spec/10-self-hosting.md.
+def binary_node(op: String, left: Node, right: Node, line: Int, column: Int) -> Node {
+    var f: Map<String, Any> = {}
+    f["op"] = op
+    f["left"] = left
+    f["right"] = right
+    return node("BinaryExpr", line, column, f)
+}
+
+// -- AST node ---------------------------------------------------------------
+
+class Node {
+    kind: String
+    line: Int
+    column: Int
+    fields: Map<String, Any>
+}
+
+// -- parser -----------------------------------------------------------------
+
+class Parser {
+    tokens: Array<Token>
+    pos: Int
+    allow_class_literal: Bool
+
+    def peek() -> Token {
+        return self.tokens[self.pos]
+    }
+
+    def previous() -> Token {
+        return self.tokens[self.pos - 1]
+    }
+
+    def at_end() -> Bool {
+        return self.peek().kind == TT_EOF
+    }
+
+    def check(kind: String) -> Bool {
+        return self.peek().kind == kind
+    }
+
+    def advance_tok() -> Token {
+        if !self.at_end() {
+            self.pos = self.pos + 1
+        }
+        return self.previous()
+    }
+
+    def match_kind(kind: String) -> Bool {
+        if self.check(kind) {
+            self.advance_tok()
+            return true
+        }
+        return false
+    }
+
+    def error_here(message: String) -> String {
+        let tok = self.peek()
+        return "${message} — got ${tok.kind} at line ${tok.line}, column ${tok.column}"
+    }
+
+    def expect(kind: String, message: String) -> Result<Token, String> {
+        if self.check(kind) {
+            return Ok(self.advance_tok())
+        }
+        return Err(self.error_here(message))
+    }
+
+    // -- declarations / statements ------------------------------------
+
+    def declaration() -> Result<Node, String> {
+        if self.check(TT_LET) {
+            return self.let_statement()
+        }
+        if self.check(TT_VAR) {
+            return self.var_statement()
+        }
+        if self.check(TT_DEF) || self.check(TT_COMPUTE) || self.check(TT_ASYNC) {
+            return self.function_decl()
+        }
+        if self.check(TT_CLASS) {
+            return self.class_decl()
+        }
+        if self.check(TT_TRAIT) {
+            return self.trait_decl()
+        }
+        return self.statement()
+    }
+
+    def statement() -> Result<Node, String> {
+        if self.check(TT_RETURN) {
+            return self.return_statement()
+        }
+        if self.check(TT_IF) {
+            return self.if_statement()
+        }
+        if self.check(TT_WHILE) {
+            return self.while_statement()
+        }
+        if self.check(TT_FOR) {
+            return self.for_statement()
+        }
+        if self.check(TT_BREAK) {
+            let tok = self.advance_tok()
+            self.skip_optional_semicolon()
+            return Ok(node("BreakStmt", tok.line, tok.column, {}))
+        }
+        if self.check(TT_CONTINUE) {
+            let tok = self.advance_tok()
+            self.skip_optional_semicolon()
+            return Ok(node("ContinueStmt", tok.line, tok.column, {}))
+        }
+        if self.check(TT_LBRACE) {
+            return self.block()
+        }
+        return self.expr_statement()
+    }
+
+    def skip_optional_semicolon() {
+        self.match_kind(TT_SEMICOLON)
+    }
+
+    def while_statement() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'while'
+        let saved = self.allow_class_literal
+        self.allow_class_literal = false
+        let condition = self.expression()?
+        self.allow_class_literal = saved
+        let body = self.block()?
+        return Ok(node("WhileStmt", start.line, start.column, { "condition": condition, "body": body }))
+    }
+
+    def for_statement() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'for'
+        let var_name = self.expect(TT_IDENT, "expected a loop variable name after 'for'")?.lexeme
+        self.expect(TT_IN, "expected 'in' after the loop variable")?
+        let saved = self.allow_class_literal
+        self.allow_class_literal = false
+        let iterable = self.range_or_expression()?
+        self.allow_class_literal = saved
+        let body = self.block()?
+        var f: Map<String, Any> = {}
+        f["var_name"] = var_name
+        f["iterable"] = iterable
+        f["body"] = body
+        return Ok(node("ForStmt", start.line, start.column, f))
+    }
+
+    def range_or_expression() -> Result<Node, String> {
+        let start_tok = self.peek()
+        let start = self.term()?
+        if self.match_kind(TT_DOTDOT) {
+            let end = self.term()?
+            return Ok(node("RangeExpr", start_tok.line, start_tok.column, { "start": start, "end": end }))
+        }
+        return Ok(start)
+    }
+
+    def let_statement() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'let'
+        let name = self.expect(TT_IDENT, "expected a variable name after 'let'")?.lexeme
+        let type_annotation = self.optional_type_annotation()?
+        self.expect(TT_ASSIGN, "expected '=' after the variable name")?
+        let value = self.expression()?
+        self.skip_optional_semicolon()
+        var fields: Map<String, Any> = {}
+        fields["name"] = name
+        fields["value"] = value
+        if is_some(type_annotation) {
+            fields["type_annotation"] = unwrap(type_annotation)
+        }
+        return Ok(node("LetStmt", start.line, start.column, fields))
+    }
+
+    def var_statement() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'var'
+        let name = self.expect(TT_IDENT, "expected a variable name after 'var'")?.lexeme
+        let type_annotation = self.optional_type_annotation()?
+        self.expect(TT_ASSIGN, "expected '=' after the variable name")?
+        let value = self.expression()?
+        self.skip_optional_semicolon()
+        var fields: Map<String, Any> = {}
+        fields["name"] = name
+        fields["value"] = value
+        if is_some(type_annotation) {
+            fields["type_annotation"] = unwrap(type_annotation)
+        }
+        return Ok(node("VarStmt", start.line, start.column, fields))
+    }
+
+    def return_statement() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'return'
+        var fields: Map<String, Any> = {}
+        if !self.check(TT_SEMICOLON) && !self.check(TT_RBRACE) {
+            fields["value"] = self.expression()?
+        }
+        self.skip_optional_semicolon()
+        return Ok(node("ReturnStmt", start.line, start.column, fields))
+    }
+
+    def if_statement() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'if'
+        let saved = self.allow_class_literal
+        self.allow_class_literal = false
+        let condition = self.expression()?
+        self.allow_class_literal = saved
+        let then_block = self.block()?
+        var fields: Map<String, Any> = { "condition": condition, "then_block": then_block }
+        if self.match_kind(TT_ELSE) {
+            if self.check(TT_IF) {
+                fields["else_block"] = self.if_statement()?
+            } else {
+                fields["else_block"] = self.block()?
+            }
+        }
+        return Ok(node("IfStmt", start.line, start.column, fields))
+    }
+
+    def block() -> Result<Node, String> {
+        let start = self.expect(TT_LBRACE, "expected '{' to start a block")?
+        var statements: Array<Node> = []
+        while !self.check(TT_RBRACE) && !self.at_end() {
+            push(statements, self.declaration()?)
+        }
+        self.expect(TT_RBRACE, "expected '}' to close a block")?
+        return Ok(node("Block", start.line, start.column, { "statements": statements }))
+    }
+
+    def expr_statement() -> Result<Node, String> {
+        let start_tok = self.peek()
+        let expr = self.expression()?
+        self.skip_optional_semicolon()
+        return Ok(node("ExprStmt", start_tok.line, start_tok.column, { "expr": expr }))
+    }
+
+    def function_decl() -> Result<Node, String> {
+        let start_tok = self.peek()
+        let compute_modifier = self.optional_compute_modifier()?
+        let is_async = self.match_kind(TT_ASYNC)
+        self.expect(TT_DEF, "expected 'def'")?
+        let name = self.expect(TT_IDENT, "expected a function name after 'def'")?.lexeme
+        let type_params = self.optional_type_param_list()?
+        self.expect(TT_LPAREN, "expected '(' after the function name")?
+        let params = self.param_list()?
+        self.expect(TT_RPAREN, "expected ')' after the parameter list")?
+        var fields: Map<String, Any> = {}
+        fields["name"] = name
+        fields["params"] = params
+        fields["is_async"] = is_async
+        fields["type_params"] = type_params
+        if self.match_kind(TT_ARROW) {
+            fields["return_type"] = self.type_expr()?
+        }
+        if is_some(compute_modifier) {
+            fields["compute"] = unwrap(compute_modifier)
+        }
+        fields["body"] = self.block()?
+        return Ok(node("FunctionDecl", start_tok.line, start_tok.column, fields))
+    }
+
+    def optional_type_param_list() -> Result<Array<Node>, String> {
+        if !self.match_kind(TT_LT) {
+            return Ok([])
+        }
+        var params: Array<Node> = []
+        while true {
+            let tok = self.expect(TT_IDENT, "expected a type parameter name")?
+            var fields: Map<String, Any> = { "name": tok.lexeme }
+            if self.match_kind(TT_COLON) {
+                fields["bound"] = self.expect(TT_IDENT, "expected a trait name after ':'")?.lexeme
+            }
+            push(params, node("TypeParam", tok.line, tok.column, fields))
+            if !self.match_kind(TT_COMMA) {
+                break
+            }
+            if self.check(TT_GT) {
+                break
+            }
+        }
+        self.expect(TT_GT, "expected '>' to close the type parameter list")?
+        return Ok(params)
+    }
+
+    def optional_compute_modifier() -> Result<Option<String>, String> {
+        if !self.match_kind(TT_COMPUTE) {
+            return Ok(none)
+        }
+        self.expect(TT_LPAREN, "expected '(' after 'compute'")?
+        let name_tok = self.expect(TT_IDENT, "expected an intent name inside compute(...)")?
+        if !has(COMPUTE_MODIFIERS, name_tok.lexeme) {
+            return Err("unknown compute intent '${name_tok.lexeme}' at line ${name_tok.line} — expected one of: gpu, pure, unsafe")
+        }
+        self.expect(TT_RPAREN, "expected ')' after the compute(...) intent")?
+        return Ok(Some(name_tok.lexeme))
+    }
+
+    def param_list() -> Result<Array<Node>, String> {
+        var params: Array<Node> = []
+        if self.check(TT_RPAREN) {
+            return Ok(params)
+        }
+        while true {
+            let tok = self.expect(TT_IDENT, "expected a parameter name")?
+            let type_annotation = self.optional_type_annotation()?
+            var fields: Map<String, Any> = { "name": tok.lexeme }
+            if is_some(type_annotation) {
+                fields["type_annotation"] = unwrap(type_annotation)
+            }
+            push(params, node("Param", tok.line, tok.column, fields))
+            if !self.match_kind(TT_COMMA) {
+                break
+            }
+            if self.check(TT_RPAREN) {
+                break
+            }
+        }
+        return Ok(params)
+    }
+
+    def optional_type_annotation() -> Result<Option<Node>, String> {
+        if self.match_kind(TT_COLON) {
+            return Ok(Some(self.type_expr()?))
+        }
+        return Ok(none)
+    }
+
+    def type_expr() -> Result<Node, String> {
+        let tok = self.expect(TT_IDENT, "expected a type name")?
+        var args: Array<Node> = []
+        if self.match_kind(TT_LT) {
+            while true {
+                push(args, self.type_expr()?)
+                if !self.match_kind(TT_COMMA) {
+                    break
+                }
+                if self.check(TT_GT) {
+                    break
+                }
+            }
+            self.expect(TT_GT, "expected '>' to close the generic type arguments")?
+        }
+        var base_fields: Map<String, Any> = {}
+        base_fields["name"] = tok.lexeme
+        base_fields["args"] = args
+        var result = node("TypeExpr", tok.line, tok.column, base_fields)
+        if self.match_kind(TT_QUESTION) {
+            // `T?` sugar for `Option<T>` — desugared here, same as the
+            // reference parser, so nothing downstream ever needs to know.
+            var opt_fields: Map<String, Any> = {}
+            opt_fields["name"] = "Option"
+            opt_fields["args"] = [result]
+            result = node("TypeExpr", tok.line, tok.column, opt_fields)
+        }
+        return Ok(result)
+    }
+
+    def class_decl() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'class'
+        let name = self.expect(TT_IDENT, "expected a class name after 'class'")?.lexeme
+        let type_params = self.optional_type_param_list()?
+        var trait_name: Option<String> = none
+        if self.match_kind(TT_COLON) {
+            trait_name = Some(self.expect(TT_IDENT, "expected a trait name after ':'")?.lexeme)
+        }
+        self.expect(TT_LBRACE, "expected '{' to start the class body")?
+        var fields_list: Array<Node> = []
+        var methods: Array<Node> = []
+        while !self.check(TT_RBRACE) && !self.at_end() {
+            if self.check(TT_DEF) || self.check(TT_COMPUTE) || self.check(TT_ASYNC) {
+                push(methods, self.function_decl()?)
+            } else {
+                let ftok = self.expect(TT_IDENT, "expected a field name or 'def' inside the class body")?
+                self.expect(TT_COLON, "expected ':' after the field name")?
+                let ftype = self.type_expr()?
+                var cf: Map<String, Any> = {}
+                cf["name"] = ftok.lexeme
+                cf["type_annotation"] = ftype
+                push(fields_list, node("ClassField", ftok.line, ftok.column, cf))
+                self.match_kind(TT_COMMA)
+            }
+        }
+        self.expect(TT_RBRACE, "expected '}' to close the class")?
+        var out_fields: Map<String, Any> = {}
+        out_fields["name"] = name
+        out_fields["fields"] = fields_list
+        out_fields["methods"] = methods
+        out_fields["type_params"] = type_params
+        if is_some(trait_name) {
+            out_fields["trait_name"] = unwrap(trait_name)
+        }
+        return Ok(node("ClassDecl", start.line, start.column, out_fields))
+    }
+
+    def trait_decl() -> Result<Node, String> {
+        let start = self.advance_tok()  // 'trait'
+        let name = self.expect(TT_IDENT, "expected a trait name after 'trait'")?.lexeme
+        self.expect(TT_LBRACE, "expected '{' to start the trait body")?
+        var methods: Array<Node> = []
+        while !self.check(TT_RBRACE) && !self.at_end() {
+            push(methods, self.function_decl()?)
+        }
+        self.expect(TT_RBRACE, "expected '}' to close the trait")?
+        var f: Map<String, Any> = {}
+        f["name"] = name
+        f["methods"] = methods
+        return Ok(node("TraitDecl", start.line, start.column, f))
+    }
+
+    // -- expressions (precedence climbing) -----------------------------
+
+    def expression() -> Result<Node, String> {
+        return self.assignment()
+    }
+
+    def assignment() -> Result<Node, String> {
+        let start_tok = self.peek()
+        let expr = self.nil_coalesce()?
+        if self.match_kind(TT_ASSIGN) {
+            self.require_assignable(expr)?
+            let value = self.assignment()?
+            return Ok(node("AssignExpr", start_tok.line, start_tok.column, { "target": expr, "value": value }))
+        }
+        if has(COMPOUND_ASSIGN_OPS, self.peek().kind) {
+            let op = COMPOUND_ASSIGN_OPS[self.peek().kind]
+            self.advance_tok()
+            self.require_assignable(expr)?
+            let rhs = self.assignment()?
+            let combined = binary_node(op, expr, rhs, start_tok.line, start_tok.column)
+            return Ok(node("AssignExpr", start_tok.line, start_tok.column, { "target": expr, "value": combined }))
+        }
+        return Ok(expr)
+    }
+
+    def require_assignable(expr: Node) -> Result<Bool, String> {
+        if expr.kind == "Identifier" || expr.kind == "IndexExpr" || expr.kind == "MemberExpr" {
+            return Ok(true)
+        }
+        return Err(self.error_here("invalid assignment target"))
+    }
+
+    def nil_coalesce() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.logic_or()?
+        while self.match_kind(TT_QUESTION_QUESTION) {
+            let right = self.logic_or()?
+            expr = node("NilCoalesceExpr", start_tok.line, start_tok.column, { "left": expr, "right": right })
+        }
+        return Ok(expr)
+    }
+
+    def logic_or() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.logic_and()?
+        while self.match_kind(TT_OR) {
+            let right = self.logic_and()?
+            expr = binary_node("||", expr, right, start_tok.line, start_tok.column)
+        }
+        return Ok(expr)
+    }
+
+    def logic_and() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.equality()?
+        while self.match_kind(TT_AND) {
+            let right = self.equality()?
+            expr = binary_node("&&", expr, right, start_tok.line, start_tok.column)
+        }
+        return Ok(expr)
+    }
+
+    def equality() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.comparison()?
+        while has(EQUALITY_OPS, self.peek().kind) {
+            let op = EQUALITY_OPS[self.peek().kind]
+            self.advance_tok()
+            let right = self.comparison()?
+            expr = binary_node(op, expr, right, start_tok.line, start_tok.column)
+        }
+        return Ok(expr)
+    }
+
+    def comparison() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.term()?
+        while has(COMPARISON_OPS, self.peek().kind) {
+            let op = COMPARISON_OPS[self.peek().kind]
+            self.advance_tok()
+            let right = self.term()?
+            expr = binary_node(op, expr, right, start_tok.line, start_tok.column)
+        }
+        return Ok(expr)
+    }
+
+    def term() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.factor()?
+        while has(TERM_OPS, self.peek().kind) {
+            let op = TERM_OPS[self.peek().kind]
+            self.advance_tok()
+            let right = self.factor()?
+            expr = binary_node(op, expr, right, start_tok.line, start_tok.column)
+        }
+        return Ok(expr)
+    }
+
+    def factor() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.unary()?
+        while has(FACTOR_OPS, self.peek().kind) {
+            let op = FACTOR_OPS[self.peek().kind]
+            self.advance_tok()
+            let right = self.unary()?
+            expr = binary_node(op, expr, right, start_tok.line, start_tok.column)
+        }
+        return Ok(expr)
+    }
+
+    def unary() -> Result<Node, String> {
+        let start_tok = self.peek()
+        if self.match_kind(TT_AWAIT) {
+            let operand = self.unary()?
+            return Ok(node("AwaitExpr", start_tok.line, start_tok.column, { "expr": operand }))
+        }
+        if self.match_kind(TT_SPAWN) {
+            let operand = self.unary()?
+            return Ok(node("SpawnExpr", start_tok.line, start_tok.column, { "expr": operand }))
+        }
+        if self.check(TT_NOT) || self.check(TT_MINUS) {
+            let is_not = self.check(TT_NOT)
+            self.advance_tok()
+            let op = if_str(is_not, "!", "-")
+            let operand = self.unary()?
+            var f: Map<String, Any> = {}
+            f["op"] = op
+            f["operand"] = operand
+            return Ok(node("UnaryExpr", start_tok.line, start_tok.column, f))
+        }
+        return self.call()
+    }
+
+    def call() -> Result<Node, String> {
+        let start_tok = self.peek()
+        var expr = self.primary()?
+        while true {
+            if self.match_kind(TT_LPAREN) {
+                let saved = self.allow_class_literal
+                self.allow_class_literal = true
+                let args = self.argument_list()?
+                self.allow_class_literal = saved
+                self.expect(TT_RPAREN, "expected ')' after the call arguments")?
+                var cf: Map<String, Any> = {}
+                cf["callee"] = expr
+                cf["args"] = args
+                expr = node("CallExpr", start_tok.line, start_tok.column, cf)
+            } else if self.match_kind(TT_LBRACKET) {
+                let saved = self.allow_class_literal
+                self.allow_class_literal = true
+                let index = self.expression()?
+                self.allow_class_literal = saved
+                self.expect(TT_RBRACKET, "expected ']' after the index expression")?
+                expr = node("IndexExpr", start_tok.line, start_tok.column, { "object": expr, "index": index })
+            } else if self.match_kind(TT_DOT) {
+                let name = self.expect(TT_IDENT, "expected a field or method name after '.'")?.lexeme
+                var mf: Map<String, Any> = {}
+                mf["object"] = expr
+                mf["name"] = name
+                expr = node("MemberExpr", start_tok.line, start_tok.column, mf)
+            } else if self.match_kind(TT_DOT_QUESTION) {
+                let name = self.expect(TT_IDENT, "expected a field or method name after '.?'")?.lexeme
+                var of: Map<String, Any> = {}
+                of["object"] = expr
+                of["name"] = name
+                expr = node("OptionalChainExpr", start_tok.line, start_tok.column, of)
+            } else if self.match_kind(TT_QUESTION) {
+                expr = node("TryExpr", start_tok.line, start_tok.column, { "expr": expr })
+            } else {
+                break
+            }
+        }
+        return Ok(expr)
+    }
+
+    def argument_list() -> Result<Array<Node>, String> {
+        var args: Array<Node> = []
+        if self.check(TT_RPAREN) {
+            return Ok(args)
+        }
+        while true {
+            push(args, self.expression()?)
+            if !self.match_kind(TT_COMMA) {
+                break
+            }
+            if self.check(TT_RPAREN) {
+                break
+            }
+        }
+        return Ok(args)
+    }
+
+    def primary() -> Result<Node, String> {
+        let tok = self.peek()
+        if self.match_kind(TT_INT) {
+            return Ok(node("IntLiteral", tok.line, tok.column, { "value": tok.literal }))
+        }
+        if self.match_kind(TT_FLOAT) {
+            return Ok(node("FloatLiteral", tok.line, tok.column, { "value": tok.literal }))
+        }
+        if self.match_kind(TT_STRING) {
+            return Ok(node("StringLiteral", tok.line, tok.column, { "value": tok.literal }))
+        }
+        if self.check(TT_ISTRING_PART) {
+            return self.interpolated_string()
+        }
+        if self.match_kind(TT_TRUE) {
+            return Ok(node("BoolLiteral", tok.line, tok.column, { "value": true }))
+        }
+        if self.match_kind(TT_FALSE) {
+            return Ok(node("BoolLiteral", tok.line, tok.column, { "value": false }))
+        }
+        if self.match_kind(TT_IDENT) {
+            if self.allow_class_literal && self.check(TT_LBRACE) {
+                return self.class_literal(tok.lexeme, tok.line, tok.column)
+            }
+            return Ok(node("Identifier", tok.line, tok.column, { "name": tok.lexeme }))
+        }
+        if self.match_kind(TT_LPAREN) {
+            let saved = self.allow_class_literal
+            self.allow_class_literal = true
+            let expr = self.expression()?
+            self.allow_class_literal = saved
+            self.expect(TT_RPAREN, "expected ')' after the expression")?
+            return Ok(expr)
+        }
+        if self.match_kind(TT_LBRACKET) {
+            return self.array_literal(tok.line, tok.column)
+        }
+        if self.match_kind(TT_LBRACE) {
+            return self.map_literal(tok.line, tok.column)
+        }
+        return Err(self.error_here("unexpected token"))
+    }
+
+    def interpolated_string() -> Result<Node, String> {
+        let start = self.expect(TT_ISTRING_PART, "expected string content")?
+        var parts: Array<Node> = [node("StringLiteral", start.line, start.column, { "value": start.literal })]
+        while self.match_kind(TT_INTERP_START) {
+            let saved = self.allow_class_literal
+            self.allow_class_literal = true
+            push(parts, self.expression()?)
+            self.allow_class_literal = saved
+            self.expect(TT_INTERP_END, "expected '}' to close the string interpolation")?
+            let part = self.expect(TT_ISTRING_PART, "expected string content after the interpolation")?
+            push(parts, node("StringLiteral", part.line, part.column, { "value": part.literal }))
+        }
+        return Ok(node("InterpolatedStringExpr", start.line, start.column, { "parts": parts }))
+    }
+
+    def class_literal(class_name: String, line: Int, column: Int) -> Result<Node, String> {
+        self.expect(TT_LBRACE, "expected '{' to start the class literal")?
+        var field_names: Array<String> = []
+        var field_values: Array<Node> = []
+        let saved = self.allow_class_literal
+        self.allow_class_literal = true
+        if !self.check(TT_RBRACE) {
+            while true {
+                let fname = self.expect(TT_IDENT, "expected a field name in the class literal")?.lexeme
+                self.expect(TT_COLON, "expected ':' after the field name")?
+                push(field_names, fname)
+                push(field_values, self.expression()?)
+                if !self.match_kind(TT_COMMA) {
+                    break
+                }
+                if self.check(TT_RBRACE) {
+                    break
+                }
+            }
+        }
+        self.allow_class_literal = saved
+        self.expect(TT_RBRACE, "expected '}' to close the class literal")?
+        var f: Map<String, Any> = {}
+        f["class_name"] = class_name
+        f["field_names"] = field_names
+        f["field_values"] = field_values
+        return Ok(node("ClassLiteral", line, column, f))
+    }
+
+    def array_literal(line: Int, column: Int) -> Result<Node, String> {
+        var elements: Array<Node> = []
+        let saved = self.allow_class_literal
+        self.allow_class_literal = true
+        if !self.check(TT_RBRACKET) {
+            while true {
+                push(elements, self.expression()?)
+                if !self.match_kind(TT_COMMA) {
+                    break
+                }
+                if self.check(TT_RBRACKET) {
+                    break
+                }
+            }
+        }
+        self.allow_class_literal = saved
+        self.expect(TT_RBRACKET, "expected ']' after the array elements")?
+        return Ok(node("ArrayLiteral", line, column, { "elements": elements }))
+    }
+
+    def map_literal(line: Int, column: Int) -> Result<Node, String> {
+        var keys: Array<Node> = []
+        var values: Array<Node> = []
+        let saved = self.allow_class_literal
+        self.allow_class_literal = true
+        if !self.check(TT_RBRACE) {
+            while true {
+                push(keys, self.expression()?)
+                self.expect(TT_COLON, "expected ':' between the map key and value")?
+                push(values, self.expression()?)
+                if !self.match_kind(TT_COMMA) {
+                    break
+                }
+                if self.check(TT_RBRACE) {
+                    break
+                }
+            }
+        }
+        self.allow_class_literal = saved
+        self.expect(TT_RBRACE, "expected '}' after the map entries")?
+        return Ok(node("MapLiteral", line, column, { "keys": keys, "values": values }))
+    }
+}
+
+def if_str(cond: Bool, a: String, b: String) -> String {
+    if cond {
+        return a
+    }
+    return b
+}
+
+// -- entry point --------------------------------------------------------
+
+def parse_program(p: Parser) -> Result<Array<Node>, String> {
+    var statements: Array<Node> = []
+    while !p.at_end() {
+        if p.check(TT_IMPORT) {
+            let tok = p.advance_tok()
+            let path_tok = p.expect(TT_STRING, "expected a string literal path after 'import'")?
+            p.skip_optional_semicolon()
+            push(statements, node("Import", tok.line, tok.column, { "path": path_tok.literal }))
+        } else {
+            push(statements, p.declaration()?)
+        }
+    }
+    return Ok(statements)
+}
+
+def parse_source(source: String) -> Result<Array<Node>, String> {
+    let tokens = tokenize(source)?
+    let p = Parser { tokens: tokens, pos: 0, allow_class_literal: true }
+    return parse_program(p)
+}
+
+// -- Stage 0 driver -----------------------------------------------------
+
+def main() {
+    if len(args) < 1 {
+        println("usage: omni run parser.om -- <file.om>")
+        return
+    }
+    let path = args[0]
+    let source = read_file(path)
+    if is_err(source) {
+        println("error reading ${path}: ${unwrap_err(source)}")
+        return
+    }
+    let result = parse_source(source?)
+    if is_err(result) {
+        println("parse error: ${unwrap_err(result)}")
+        return
+    }
+    for stmt in result? {
+        println("${stmt.kind} @ ${stmt.line}:${stmt.column}")
+    }
+}
+
+// No `main()` call here — see lexer.om's note and parser_cli.om.

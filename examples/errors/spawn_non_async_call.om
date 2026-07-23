@@ -1,0 +1,7 @@
+def double(n: Int) -> Int {
+    return n * 2
+}
+
+async def run_it() {
+    let x = spawn double(5)
+}

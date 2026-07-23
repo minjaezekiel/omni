@@ -1,0 +1,581 @@
+// omnic — the self-hosted Omni compiler. Phase B, Stage 0: this file runs
+// as an ordinary Omni program on the Phase A (Python) reference
+// interpreter. It is a faithful port of
+// ../../interpreter/omnilang/{tokens,lexer}.py, adapted to Omni's own
+// idioms:
+//   - TokenType (a Python Enum) becomes plain String constants — Omni has
+//     no enum/sum-type construct for this.
+//   - Exceptions become Result<T, String> + `?` propagation — Omni has no
+//     exceptions (decisions.md #8).
+//   - Python's string slicing (`source[a:b]`) has no Omni equivalent —
+//     every token's text is instead built up by concatenation as the
+//     scanner consumes characters one at a time (single-character String
+//     indexing, added as Phase B prerequisite infrastructure — see
+//     spec/09-standard-library.md).
+//   - No `<`/`>` string comparison exists in Omni (only numeric), so
+//     character classification (digit/alpha) uses Map<String,Bool>
+//     lookup tables instead of range checks.
+//
+// See ../../docs/roadmap.md's Phase B section and
+// ../../spec/01-lexical-grammar.md for what this must accept.
+
+// -- token type constants -------------------------------------------------
+
+let TT_INT = "INT"
+let TT_FLOAT = "FLOAT"
+let TT_STRING = "STRING"
+let TT_ISTRING_PART = "ISTRING_PART"
+let TT_INTERP_START = "INTERP_START"
+let TT_INTERP_END = "INTERP_END"
+let TT_IDENT = "IDENT"
+
+let TT_DEF = "DEF"
+let TT_LET = "LET"
+let TT_VAR = "VAR"
+let TT_IF = "IF"
+let TT_ELSE = "ELSE"
+let TT_RETURN = "RETURN"
+let TT_CLASS = "CLASS"
+let TT_TRAIT = "TRAIT"
+let TT_TRUE = "TRUE"
+let TT_FALSE = "FALSE"
+let TT_WHILE = "WHILE"
+let TT_FOR = "FOR"
+let TT_IN = "IN"
+let TT_BREAK = "BREAK"
+let TT_CONTINUE = "CONTINUE"
+let TT_COMPUTE = "COMPUTE"
+let TT_ASYNC = "ASYNC"
+let TT_AWAIT = "AWAIT"
+let TT_SPAWN = "SPAWN"
+let TT_IMPORT = "IMPORT"
+
+let TT_LBRACE = "LBRACE"
+let TT_RBRACE = "RBRACE"
+let TT_LPAREN = "LPAREN"
+let TT_RPAREN = "RPAREN"
+let TT_LBRACKET = "LBRACKET"
+let TT_RBRACKET = "RBRACKET"
+let TT_COMMA = "COMMA"
+let TT_COLON = "COLON"
+let TT_SEMICOLON = "SEMICOLON"
+let TT_DOT = "DOT"
+let TT_DOTDOT = "DOTDOT"
+let TT_DOT_QUESTION = "DOT_QUESTION"
+let TT_QUESTION = "QUESTION"
+let TT_QUESTION_QUESTION = "QUESTION_QUESTION"
+
+let TT_PLUS = "PLUS"
+let TT_MINUS = "MINUS"
+let TT_STAR = "STAR"
+let TT_SLASH = "SLASH"
+let TT_PERCENT = "PERCENT"
+let TT_ASSIGN = "ASSIGN"
+let TT_PLUS_ASSIGN = "PLUS_ASSIGN"
+let TT_MINUS_ASSIGN = "MINUS_ASSIGN"
+let TT_STAR_ASSIGN = "STAR_ASSIGN"
+let TT_SLASH_ASSIGN = "SLASH_ASSIGN"
+let TT_PERCENT_ASSIGN = "PERCENT_ASSIGN"
+let TT_EQ = "EQ"
+let TT_NEQ = "NEQ"
+let TT_LT = "LT"
+let TT_GT = "GT"
+let TT_LE = "LE"
+let TT_GE = "GE"
+let TT_AND = "AND"
+let TT_OR = "OR"
+let TT_NOT = "NOT"
+let TT_ARROW = "ARROW"
+
+let TT_EOF = "EOF"
+
+let KEYWORDS: Map<String, String> = {
+    "def": TT_DEF,
+    "let": TT_LET,
+    "var": TT_VAR,
+    "if": TT_IF,
+    "else": TT_ELSE,
+    "return": TT_RETURN,
+    "class": TT_CLASS,
+    "trait": TT_TRAIT,
+    "true": TT_TRUE,
+    "false": TT_FALSE,
+    "while": TT_WHILE,
+    "for": TT_FOR,
+    "in": TT_IN,
+    "break": TT_BREAK,
+    "continue": TT_CONTINUE,
+    "compute": TT_COMPUTE,
+    "async": TT_ASYNC,
+    "await": TT_AWAIT,
+    "spawn": TT_SPAWN,
+    "import": TT_IMPORT,
+}
+
+let SINGLE_CHAR: Map<String, String> = {
+    "{": TT_LBRACE,
+    "}": TT_RBRACE,
+    "(": TT_LPAREN,
+    ")": TT_RPAREN,
+    "[": TT_LBRACKET,
+    "]": TT_RBRACKET,
+    ",": TT_COMMA,
+    ":": TT_COLON,
+    ";": TT_SEMICOLON,
+    "?": TT_QUESTION,
+}
+
+// -- character classification ---------------------------------------------
+// No `<`/`>` string comparison in Omni, so lookup tables instead of range
+// checks (e.g. `ch >= "a" && ch <= "z"`, which isn't expressible here).
+
+def build_char_set(chars: String) -> Map<String, Bool> {
+    var m: Map<String, Bool> = {}
+    for i in 0..len(chars) {
+        m[chars[i]] = true
+    }
+    return m
+}
+
+let DIGIT_CHARS: Map<String, Bool> = build_char_set("0123456789")
+let ALPHA_CHARS: Map<String, Bool> = build_char_set(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+)
+
+def is_digit(ch: String) -> Bool {
+    return has(DIGIT_CHARS, ch)
+}
+
+def is_alpha_or_underscore(ch: String) -> Bool {
+    return has(ALPHA_CHARS, ch)
+}
+
+def is_alnum_or_underscore(ch: String) -> Bool {
+    return is_digit(ch) || is_alpha_or_underscore(ch)
+}
+
+def is_whitespace(ch: String) -> Bool {
+    return ch == " " || ch == "\t" || ch == "\r" || ch == "\n"
+}
+
+def digit_value(ch: String) -> Int {
+    if ch == "0" { return 0 }
+    if ch == "1" { return 1 }
+    if ch == "2" { return 2 }
+    if ch == "3" { return 3 }
+    if ch == "4" { return 4 }
+    if ch == "5" { return 5 }
+    if ch == "6" { return 6 }
+    if ch == "7" { return 7 }
+    if ch == "8" { return 8 }
+    return 9
+}
+
+// -- token ------------------------------------------------------------------
+
+class Token {
+    kind: String
+    lexeme: String
+    literal: Any
+    line: Int
+    column: Int
+}
+
+def escape_for_display(s: String) -> String {
+    var result = ""
+    for i in 0..len(s) {
+        let ch = s[i]
+        if ch == "\n" {
+            result = result + "\\n"
+        } else if ch == "\t" {
+            result = result + "\\t"
+        } else if ch == "\r" {
+            result = result + "\\r"
+        } else {
+            result = result + ch
+        }
+    }
+    return result
+}
+
+def token_to_string(t: Token) -> String {
+    return "${t.kind}(${escape_for_display(t.lexeme)}) @ ${t.line}:${t.column}"
+}
+
+// -- lexer --------------------------------------------------------------
+
+class Lexer {
+    source: String
+    pos: Int
+    line: Int
+    column: Int
+    tokens: Array<Token>
+
+    def at_end() -> Bool {
+        return self.pos >= len(self.source)
+    }
+
+    def peek(offset: Int) -> String {
+        let i = self.pos + offset
+        if i >= len(self.source) {
+            return ""
+        }
+        return self.source[i]
+    }
+
+    def advance() -> String {
+        let ch = self.source[self.pos]
+        self.pos = self.pos + 1
+        if ch == "\n" {
+            self.line = self.line + 1
+            self.column = 1
+        } else {
+            self.column = self.column + 1
+        }
+        return ch
+    }
+
+    def match_char(expected: String) -> Bool {
+        if self.peek(0) != expected {
+            return false
+        }
+        self.advance()
+        return true
+    }
+
+    def emit(kind: String, lexeme: String, literal: Any, line: Int, column: Int) {
+        push(self.tokens, Token { kind: kind, lexeme: lexeme, literal: literal, line: line, column: column })
+    }
+
+    def skip_whitespace_and_comments() -> Result<Bool, String> {
+        while !self.at_end() {
+            let ch = self.peek(0)
+            if is_whitespace(ch) {
+                self.advance()
+            } else if ch == "/" && self.peek(1) == "/" {
+                while !self.at_end() && self.peek(0) != "\n" {
+                    self.advance()
+                }
+            } else if ch == "/" && self.peek(1) == "*" {
+                self.advance()
+                self.advance()
+                while !self.at_end() && !(self.peek(0) == "*" && self.peek(1) == "/") {
+                    self.advance()
+                }
+                if self.at_end() {
+                    return Err("unterminated block comment at line ${self.line}")
+                }
+                self.advance()
+                self.advance()
+            } else {
+                return Ok(true)
+            }
+        }
+        return Ok(true)
+    }
+
+    def scan_identifier(first_char: String, line: Int, col: Int) -> Result<Bool, String> {
+        var text = first_char
+        while is_alnum_or_underscore(self.peek(0)) {
+            text = text + self.advance()
+        }
+        if has(KEYWORDS, text) {
+            let kind = KEYWORDS[text]
+            if kind == TT_TRUE {
+                self.emit(kind, text, true, line, col)
+            } else if kind == TT_FALSE {
+                self.emit(kind, text, false, line, col)
+            } else {
+                self.emit(kind, text, "", line, col)
+            }
+        } else {
+            self.emit(TT_IDENT, text, "", line, col)
+        }
+        return Ok(true)
+    }
+
+    def scan_number(first_char: String, line: Int, col: Int) -> Result<Bool, String> {
+        var text = first_char
+        var int_value = digit_value(first_char)
+        while is_digit(self.peek(0)) {
+            let d = self.advance()
+            text = text + d
+            int_value = int_value * 10 + digit_value(d)
+        }
+        if self.peek(0) == "." && is_digit(self.peek(1)) {
+            text = text + self.advance()
+            var frac_value = 0.0
+            var divisor = 10.0
+            while is_digit(self.peek(0)) {
+                let d = self.advance()
+                text = text + d
+                frac_value = frac_value + (digit_value(d) / divisor)
+                divisor = divisor * 10.0
+            }
+            let float_value = int_value + frac_value
+            self.emit(TT_FLOAT, text, float_value, line, col)
+        } else {
+            self.emit(TT_INT, text, int_value, line, col)
+        }
+        return Ok(true)
+    }
+
+    def scan_string(line: Int, col: Int) -> Result<Bool, String> {
+        var seg_line = line
+        var seg_col = col
+        var text = ""
+        var any_interpolation = false
+
+        while true {
+            if self.at_end() {
+                return Err("unterminated string literal at line ${seg_line}, column ${seg_col}")
+            }
+            if self.peek(0) == "\"" {
+                self.advance()
+                if any_interpolation {
+                    self.emit(TT_ISTRING_PART, text, text, seg_line, seg_col)
+                } else {
+                    self.emit(TT_STRING, text, text, seg_line, seg_col)
+                }
+                return Ok(true)
+            }
+            if self.peek(0) == "$" && self.peek(1) == "{" {
+                any_interpolation = true
+                self.emit(TT_ISTRING_PART, text, text, seg_line, seg_col)
+                self.advance()
+                let interp_line = self.line
+                let interp_col = self.column
+                self.advance()
+                // Can't write the literal text "${" as an Omni string
+                // literal — Omni's own lexer treats `${` inside a string
+                // as the start of interpolation, and there's no escape
+                // for a literal `$`. Built via concatenation instead.
+                self.emit(TT_INTERP_START, "$" + "{", "", interp_line, interp_col)
+                self.scan_interpolation_body()?
+                text = ""
+                seg_line = self.line
+                seg_col = self.column
+            } else {
+                let ch = self.advance()
+                if ch == "\\" {
+                    if self.at_end() {
+                        return Err("unterminated string literal at line ${seg_line}, column ${seg_col}")
+                    }
+                    let esc = self.advance()
+                    if esc == "n" {
+                        text = text + "\n"
+                    } else if esc == "t" {
+                        text = text + "\t"
+                    } else if esc == "r" {
+                        text = text + "\r"
+                    } else if esc == "\"" {
+                        text = text + "\""
+                    } else if esc == "\\" {
+                        text = text + "\\"
+                    } else {
+                        return Err("unknown escape sequence '\\${esc}' at line ${self.line}")
+                    }
+                } else {
+                    text = text + ch
+                }
+            }
+        }
+    }
+
+    def scan_interpolation_body() -> Result<Bool, String> {
+        var depth = 1
+        while true {
+            self.skip_whitespace_and_comments()?
+            if self.at_end() {
+                return Err("unterminated string interpolation at line ${self.line}, column ${self.column}")
+            }
+            let ch = self.peek(0)
+            if ch == "}" {
+                depth = depth - 1
+                if depth == 0 {
+                    let end_line = self.line
+                    let end_col = self.column
+                    self.advance()
+                    self.emit(TT_INTERP_END, "}", "", end_line, end_col)
+                    return Ok(true)
+                }
+                self.scan_token()?
+            } else if ch == "{" {
+                depth = depth + 1
+                self.scan_token()?
+            } else if ch == "\"" {
+                let start_line = self.line
+                let start_col = self.column
+                self.advance()
+                self.scan_string(start_line, start_col)?
+            } else {
+                self.scan_token()?
+            }
+        }
+    }
+
+    def scan_token() -> Result<Bool, String> {
+        let start_line = self.line
+        let start_col = self.column
+        let ch = self.advance()
+
+        if is_alpha_or_underscore(ch) {
+            return self.scan_identifier(ch, start_line, start_col)
+        }
+        if is_digit(ch) {
+            return self.scan_number(ch, start_line, start_col)
+        }
+        if ch == "\"" {
+            return self.scan_string(start_line, start_col)
+        }
+        if ch == "?" && self.peek(0) == "?" {
+            self.advance()
+            self.emit(TT_QUESTION_QUESTION, "??", "", start_line, start_col)
+            return Ok(true)
+        }
+        if has(SINGLE_CHAR, ch) {
+            self.emit(SINGLE_CHAR[ch], ch, "", start_line, start_col)
+            return Ok(true)
+        }
+        if ch == "-" {
+            if self.match_char(">") {
+                self.emit(TT_ARROW, "->", "", start_line, start_col)
+            } else if self.match_char("=") {
+                self.emit(TT_MINUS_ASSIGN, "-=", "", start_line, start_col)
+            } else {
+                self.emit(TT_MINUS, "-", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "+" {
+            if self.match_char("=") {
+                self.emit(TT_PLUS_ASSIGN, "+=", "", start_line, start_col)
+            } else {
+                self.emit(TT_PLUS, "+", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "*" {
+            if self.match_char("=") {
+                self.emit(TT_STAR_ASSIGN, "*=", "", start_line, start_col)
+            } else {
+                self.emit(TT_STAR, "*", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "%" {
+            if self.match_char("=") {
+                self.emit(TT_PERCENT_ASSIGN, "%=", "", start_line, start_col)
+            } else {
+                self.emit(TT_PERCENT, "%", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "=" {
+            if self.match_char("=") {
+                self.emit(TT_EQ, "==", "", start_line, start_col)
+            } else {
+                self.emit(TT_ASSIGN, "=", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "!" {
+            if self.match_char("=") {
+                self.emit(TT_NEQ, "!=", "", start_line, start_col)
+            } else {
+                self.emit(TT_NOT, "!", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "<" {
+            if self.match_char("=") {
+                self.emit(TT_LE, "<=", "", start_line, start_col)
+            } else {
+                self.emit(TT_LT, "<", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == ">" {
+            if self.match_char("=") {
+                self.emit(TT_GE, ">=", "", start_line, start_col)
+            } else {
+                self.emit(TT_GT, ">", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "&" && self.match_char("&") {
+            self.emit(TT_AND, "&&", "", start_line, start_col)
+            return Ok(true)
+        }
+        if ch == "|" && self.match_char("|") {
+            self.emit(TT_OR, "||", "", start_line, start_col)
+            return Ok(true)
+        }
+        if ch == "/" {
+            if self.match_char("=") {
+                self.emit(TT_SLASH_ASSIGN, "/=", "", start_line, start_col)
+            } else {
+                self.emit(TT_SLASH, "/", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        if ch == "." {
+            if self.match_char(".") {
+                self.emit(TT_DOTDOT, "..", "", start_line, start_col)
+            } else if self.match_char("?") {
+                self.emit(TT_DOT_QUESTION, ".?", "", start_line, start_col)
+            } else {
+                self.emit(TT_DOT, ".", "", start_line, start_col)
+            }
+            return Ok(true)
+        }
+        return Err("unexpected character '${ch}' at line ${start_line}, column ${start_col}")
+    }
+}
+
+def tokenize(source: String) -> Result<Array<Token>, String> {
+    var lexer = Lexer { source: source, pos: 0, line: 1, column: 1, tokens: [] }
+    while !lexer.at_end() {
+        lexer.skip_whitespace_and_comments()?
+        if lexer.at_end() {
+            break
+        }
+        lexer.scan_token()?
+    }
+    lexer.emit(TT_EOF, "", "", lexer.line, lexer.column)
+    return Ok(lexer.tokens)
+}
+
+// -- Stage 0 driver ---------------------------------------------------------
+// `omni run compiler/omnic/lexer.om -- <file.om>` tokenizes a real Omni
+// source file and prints its token stream — a standalone way to exercise
+// and verify this file before parser.om/etc exist to build on top of it.
+
+def main() {
+    if len(args) < 1 {
+        println("usage: omni run lexer.om -- <file.om>")
+        return
+    }
+    let path = args[0]
+    let source = read_file(path)
+    if is_err(source) {
+        println("error reading ${path}: ${unwrap_err(source)}")
+        return
+    }
+    let text = source?
+    let result = tokenize(text)
+    if is_err(result) {
+        println("lex error: ${unwrap_err(result)}")
+        return
+    }
+    let tokens = result?
+    for t in tokens {
+        println(token_to_string(t))
+    }
+}
+
+// Deliberately no `main()` call here — this file is a library, imported
+// by parser.om and (eventually) everything downstream of it. `import` is
+// textual include (see spec/10-self-hosting.md): a bare top-level call
+// here would run *every* time this file is imported, not just when it's
+// run directly. See lexer_cli.om for the standalone entry point.

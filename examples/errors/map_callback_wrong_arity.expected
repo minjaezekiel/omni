@@ -1,0 +1,4 @@
+error: 'map' expects a function taking exactly 1 argument
+  --> line 4, column 1
+let doubled = map([1, 2, 3], add)
+^

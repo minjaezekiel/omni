@@ -1,0 +1,4 @@
+error: cannot assign to 'x' — it was declared with 'let' (use 'var' instead if it needs to change)
+  --> line 2, column 1
+x = 2
+^

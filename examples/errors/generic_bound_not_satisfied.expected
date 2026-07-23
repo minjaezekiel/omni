@@ -1,0 +1,4 @@
+error: call to 'show': T is bound to 'Displayable', but Widget doesn't conform to it
+  --> line 11, column 1
+show(w)
+^

@@ -1,0 +1,34 @@
+async def square(n: Int) -> Int {
+    return n * n
+}
+
+async def sum_of_squares(a: Int, b: Int, c: Int) -> Int {
+    // Each `spawn` schedules a concurrent child task on this function's
+    // own task scope; `await` waits for one to finish. All three run
+    // concurrently rather than one-after-another.
+    let ta = spawn square(a)
+    let tb = spawn square(b)
+    let tc = spawn square(c)
+    return (await ta) + (await tb) + (await tc)
+}
+
+class Doubler {
+    factor: Int
+
+    async def apply(n: Int) -> Int {
+        return n * self.factor
+    }
+}
+
+async def double_both(d: Doubler, a: Int, b: Int) -> Int {
+    // A direct (un-spawned) await on a method call just runs it and
+    // gives back its result — real concurrency only comes from spawn.
+    let x = await d.apply(a)
+    let y = await d.apply(b)
+    return x + y
+}
+
+println(sum_of_squares(2, 3, 4))
+
+let d = Doubler { factor: 3 }
+println(double_both(d, 5, 7))

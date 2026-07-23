@@ -1,0 +1,4 @@
+error: 'unwrap' expects an Option or Result value, got Int
+  --> line 1, column 1
+let x = unwrap(5)
+^

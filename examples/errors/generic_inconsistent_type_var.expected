@@ -1,0 +1,4 @@
+error: call to 'pair': expected T to be Int (inferred earlier), but argument 2 is String
+  --> line 4, column 1
+let x = pair(1, "two")
+^

@@ -1,0 +1,6 @@
+var total = 0
+
+compute(pure) def add(n: Int) -> Int {
+    total = total + n
+    return total
+}

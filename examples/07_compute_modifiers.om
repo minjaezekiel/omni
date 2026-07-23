@@ -1,0 +1,19 @@
+compute(pure) def square(n: Int) -> Int {
+    return n * n
+}
+
+compute(gpu) def vector_add(a: Int, b: Int) -> Int {
+    // Not yet lowered to real GPU codegen — Phase A/B record the intent
+    // and run this like any other function; Phase C treats it as a
+    // codegen-time stub. See spec/08-compute-modifiers.md.
+    return a + b
+}
+
+compute(unsafe) def raw_multiply(a: Int, b: Int) -> Int {
+    // Manual/arena memory control lands in Phase C — no-op here too.
+    return a * b
+}
+
+print(square(5))
+print(vector_add(2, 3))
+print(raw_multiply(4, 6))
