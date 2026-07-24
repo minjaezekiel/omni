@@ -304,7 +304,15 @@ def python_prelude() -> String {
     push(lines, "_omni_argv = _omni_sys.argv[1:]")
     push(lines, "if _omni_argv and _omni_argv[0] == \"--\":")
     push(lines, "    _omni_argv = _omni_argv[1:]")
-    push(lines, "omni_args = _omni_argv")
+    // Bound to the *same* name the Omni source uses (`args`), not
+    // `omni_args` — so a local variable or parameter named `args`
+    // (parser.om's type_expr() has one) naturally shadows this at the
+    // Python level exactly like Omni's own lexical scoping already
+    // requires. Emitting a rewritten name here would need scope-aware
+    // codegen to avoid colliding with such locals; this file has no
+    // scope tracking, so matching the name avoids needing any. See
+    // spec/10-self-hosting.md.
+    push(lines, "args = _omni_argv")
     return join_lines(lines)
 }
 
@@ -351,9 +359,9 @@ def emit_expr(e: Node) -> Result<String, String> {
         if name == "none" {
             return Ok("NONE")
         }
-        if name == "args" {
-            return Ok("omni_args")
-        }
+        // `args` is spliced through unchanged (not rewritten to a
+        // different name) — see the prelude's `args = _omni_argv` and
+        // the comment there for why.
         return Ok(name)
     }
     if e.kind == "InterpolatedStringExpr" {

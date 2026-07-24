@@ -188,7 +188,7 @@ including in parallel with Phase A2/B.
   `completionItem.additionalTextEdits`). Shares its LSP groundwork with
   the Linter below — sequenced after M14.
 
-## Phase B — Self-hosting (resumed — Phase A2 is complete)
+## Phase B — Self-hosting (complete)
 
 M6b and Phase A2 (M13–M18) are both done — `lexer.om`/`parser.om` were
 written and paused there deliberately, so that resuming now with
@@ -294,9 +294,32 @@ afterward.
   identical to the reference), plus the same test one layer up for the
   combined `lexer.om`+`parser.om` parsing `lexer.om` (79 statements,
   identical). See spec/10-self-hosting.md for the full writeup.
-- [ ] `compiler/bootstrap.sh` (or `.py`) — orchestrates Stage 0/1/2 and
-  the fixed-point diff.
-- [ ] Stage 0 run of the complete `omnic.om` on itself.
+- [x] `compiler/bootstrap.sh` — orchestrates Stage 0/1/2 and the
+  fixed-point diff. True self-hosting needed one prerequisite fix
+  first: `types.om`'s `OmniType` originally used M13's `enum`/`match`,
+  which `parser.om` (written before M13) can't parse — so the
+  self-hosted parser could never parse `types.om`'s own source, in any
+  file. Rewritten to a tag-`String`-plus-`fields: Map<String, Any>`
+  representation (matching `parser.om`'s own `Node` pattern), with the
+  same behavior — `types_self_test.om`'s 23 cases needed no changes.
+  This also surfaced a genuine, previously-latent `codegen.om` bug: a
+  local variable named `args` in `parser.om`'s `type_expr()` was
+  silently rewritten to the CLI-args global by a scope-blind
+  special-case, fixed by binding the generated global to the name
+  `args` itself so Python's own lexical scoping shadows it correctly,
+  same as the reference interpreter already does. `bootstrap.sh`
+  flattens `lexer.om`+`parser.om`+`types.om`+`codegen.om` into one
+  self-contained file (stripping cross-file `import` lines, since the
+  self-hosted parser doesn't splice them), then runs Stage 0 -> Stage 1
+  (the trusted Python interpreter compiles the flattened source to
+  Python) and Stage 1 -> Stage 2 (that generated Python, standalone,
+  compiles the same source again), diffs the two — byte-identical —
+  and sanity-checks the self-compiled compiler against a real example.
+  See spec/10-self-hosting.md for the full writeup.
+- [x] Stage 0 run of the complete `omnic.om` on itself — verified via
+  `bootstrap.sh` (above): the fixed point holds, and the self-compiled
+  compiler's output for `examples/05_classes_and_traits.om` matches
+  `omni run`'s exactly.
 
 Writing `lexer.om` and `parser.om` surfaced many real, previously-latent
 gaps in the Phase A language/interpreter — fixed along the way rather

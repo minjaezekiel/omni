@@ -368,3 +368,31 @@
   used, as generated Python, to actually tokenize/parse `lexer.om`
   itself, matching the reference exactly (3,051 tokens; 79 top-level
   statements). Full writeup: spec/10-self-hosting.md.
+- Phase B: `compiler/bootstrap.sh` — orchestrates the Stage 0/1/2
+  self-hosting fixed-point proof, completing Phase B. Required one
+  prerequisite fix: `types.om`'s `OmniType` used M13's `enum`/`match`,
+  which `parser.om` (written before M13) can't parse, so the
+  self-hosted parser could never parse `types.om`'s own source — the
+  sole blocker, confirmed by grep (`types.om` had 44 real `enum`/`match`
+  declarations; `lexer.om`/`parser.om`/`codegen.om` had none). Rewrote
+  `OmniType` to a tag-`String`-plus-`fields: Map<String, Any>`
+  representation (matching `parser.om`'s own `Node` pattern) instead of
+  extending the self-hosted lexer/parser for all of M13–M18's syntax
+  (disproportionate to what bootstrap.sh needs — `lexer.om` doesn't even
+  tokenize the relevant keywords). Same behavior throughout;
+  `types_self_test.om`'s 23 cases needed no changes. This surfaced a
+  real, previously-latent `codegen.om` bug along the way: a local
+  variable named `args` in `parser.om`'s `type_expr()` was silently
+  rewritten to the CLI-args global by a scope-blind special-case in
+  `emit_expr` — fixed by binding the generated global to the name
+  `args` itself instead of `omni_args`, so Python's own lexical scoping
+  shadows it correctly, matching the reference interpreter's real scope
+  chain with no scope-tracking added to `codegen.om`. `bootstrap.sh`
+  flattens `lexer.om`+`parser.om`+`types.om`+`codegen.om` (stripping
+  cross-file `import` lines, since the self-hosted parser doesn't splice
+  them), runs Stage 0 → Stage 1 (trusted interpreter compiles the
+  flattened source to Python) and Stage 1 → Stage 2 (that generated
+  Python, standalone, compiles the same source again), and diffs the
+  two — byte-identical. A self-compiled-compiler sanity check against
+  `examples/05_classes_and_traits.om` also matches `omni run` exactly.
+  Full writeup: spec/10-self-hosting.md.

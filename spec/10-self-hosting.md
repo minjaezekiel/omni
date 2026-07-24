@@ -559,8 +559,176 @@ Three layers, same shape as `types.om`'s own verification:
    manually concatenated (working around the same import-splicing gap
    `types.om`'s verification hit), compiled, and used to *parse*
    `lexer.om` — 79 top-level statements, again identical. (Compiling
-   `types.om` or `codegen.om` themselves the same way isn't possible
-   yet, for the same pre-existing reason noted in `types.om`'s own
-   section: they use M13's `enum`/`match`, which `parser.om` — written
-   before M13 — can't parse at all, a gap in the self-hosted *parser*,
-   independent of and unrelated to anything in this file.)
+   `types.om` or `codegen.om` themselves the same way wasn't possible
+   at the time this section was first written, for the reason the next
+   section covers and fixes: they used M13's `enum`/`match`, which
+   `parser.om` — written before M13 — can't parse at all.)
+
+## `OmniType` without `enum`/`match`: the fix that makes self-hosting real
+
+`types.om` originally represented its own `OmniType` as an `enum`
+(`IntT`, `FloatT`, ..., `ArrayT(OmniType)`, ...) and used `match` to
+destructure it — a natural fit for M13, and a nice proof M13 pulls its
+own weight for exactly the kind of program a compiler is (see the
+testing section above, and `types.om`'s own header at the time).
+
+That representation directly blocked true self-hosting. Stage 1 of
+`bootstrap.sh` (below) requires the self-hosted `parser.om` to parse
+omnic's *own* combined source — but `parser.om` predates M13 and cannot
+parse `enum`/`match` syntax at all, in *any* file it's asked to parse,
+including `types.om` itself. This was confirmed by grepping every
+`compiler/omnic/*.om` file for real (non-comment) `enum`/`match`
+declarations: `types.om` had 44; `lexer.om`, `parser.om`, and
+`codegen.om` had zero.
+
+Two fixes were considered:
+
+- **Extend the self-hosted lexer/parser for M13-M18 syntax.** More
+  "complete," but disproportionate to what `bootstrap.sh` actually
+  needs — `lexer.om`'s own keyword table doesn't have `enum`/`match`/
+  `case`/`export`/`from`/`weak`/`unowned`/`extern` at all, and doesn't
+  tokenize `=>`. This would mean re-doing the syntax half of M13-M18 a
+  second time for the self-hosted toolchain, as its own project, before
+  `bootstrap.sh` could even start.
+- **Rewrite `OmniType` away from `enum`/`match`**, back to the same
+  tag-`String`-plus-`fields: Map<String, Any>` convention `parser.om`'s
+  own `Node` already uses for the AST — chosen and applied.
+
+`OmniType` is now:
+
+```
+class OmniType {
+    tag: String                    // "Int", "Float", "Bool", "String",
+                                    // "Nil", "Any", "Range", "Array",
+                                    // "Map", "Result", "Option", "Class",
+                                    // "Function"
+    fields: Map<String, Any>       // "elem" (Array); "key"/"value" (Map);
+                                    // "ok"/"err" (Result); "some" (Option);
+                                    // "name" (Class, a String);
+                                    // "params"/"ret" (Function)
+}
+```
+
+with constructor helpers (`int_t()`, `array_t(elem)`, `func_t(params,
+ret)`, ...) replacing bare variant construction, and every former
+`match t { case ArrayT(elem) => ... }` rewritten as `if t.tag ==
+"Array" { let elem: OmniType = t.fields["elem"]; ... }`. The
+type-checking *logic* (assignability rules, `numeric_result`, every
+`check_X`/`synth_X` function's behavior) is unchanged — only how a type
+value is constructed and inspected changed. `types_self_test.om`'s 23
+cases needed no changes and pass unmodified against the new
+representation, confirming the behavior really didn't move.
+
+`match`/`case` on `Option` (`match found { case Some(info) => ...; case
+none => ... }`) had to go too, for the same reason — `parser.om` can't
+parse `match` at all, on anything, not just on `OmniType`. `parser.om`
+itself never uses `match`; it destructures `Option` values with
+`is_some(x)`/`is_none(x)`/`unwrap(x)` instead (see e.g. its
+`optional_type_annotation`/`trait_name` handling), so every remaining
+`match` in `types.om` (`env_lookup`, `register_class_signature`,
+`synth_identifier`, `synth_binary`'s two `numeric_result` sites,
+`synth_assign`, `synth_call`'s builtin dispatch) was converted to the
+same `is_some`/`unwrap`/`is_none` style.
+
+One more gotcha, already documented in `parser.om`'s own `binary_node`
+comment but easy to re-trip: a map literal's value types must all
+unify to *one* type (Omni has no bidirectional literal-checking against
+an expected type), so `OmniType { tag: "Function", fields: { "params":
+params, "ret": ret } }` — `params: Array<OmniType>`, `ret: OmniType`,
+genuinely different types — failed to type-check under the Python
+reference checker with "map values must all have the same type." Fixed
+the same way `parser.om` already does it: build the map incrementally
+(`var f: Map<String, Any> = {}; f["params"] = params; f["ret"] = ret`)
+instead of as one literal — an empty map literal synthesizes as
+`Map<Any,Any>`, so assigning differently-typed values into it one at a
+time, each checked only against `Any`, works fine.
+
+## A real `codegen.om` bug this surfaced: `args` shadowed by a local variable
+
+Running the flattened `lexer.om`+`parser.om`+`types.om`+`codegen.om`
+through the self-hosted pipeline for the first time — asking the
+*Stage 1* compiled-to-Python `omnic` to compile omnic's own source
+again — surfaced a real, previously-latent bug, independent of the
+`enum`/`match` rewrite above: `parser.om`'s `type_expr()` declares a
+local variable named `args` (`var args: Array<Node> = []`, collecting
+generic type arguments like the `Token` in `Array<Token>`).
+`codegen.om`'s `emit_expr` special-cased *every* identifier literally
+named `"args"` and rewrote it to `omni_args` (the generated program's
+CLI-arguments global) — with no scope awareness, since `codegen.om`
+has none. So the generated Python for `type_expr()` read
+`omni_push(omni_args, ...)` instead of `omni_push(args, ...)`, silently
+substituting the CLI-args list for the function's own local
+accumulator.
+
+This never showed up in `omni run` (the reference interpreter has real
+lexical scoping, so its own `args` correctly resolves to the local),
+nor in any prior codegen test — nothing before `parser.om` itself
+declared a local variable named `args`. It only surfaced once
+`codegen.om` was asked to compile a real, substantial multi-hundred-
+line file where that name collision actually occurs, i.e. exactly the
+scenario `bootstrap.sh` exists to exercise.
+
+Fixed by removing the special case rather than making it scope-aware:
+the prelude's global is now bound to the name `args` itself (`args =
+_omni_argv`), not `omni_args`, so a Python module-level `args` sits in
+the same lexical position the source's `args` global does — and
+`emit_expr`'s Identifier case no longer rewrites `args` to anything;
+it's spliced through unchanged, like any other identifier. Python's
+own name resolution (LEGB — a name assigned inside a function is local
+to that function) then makes a local `args` in a generated function
+naturally shadow the module-level `args` global, exactly matching
+Omni's own scoping rules, with no scope-tracking needed in `codegen.om`
+at all. Re-verified against `codegen_self_test.om`, and against a
+direct `args`-builtin check compiled and run with real `python3`
+(`println(len(args)); println(args[0])`, invoked with `-- hello
+world`), both before and after.
+
+## `compiler/bootstrap.sh`: the fixed-point proof, automated
+
+With `types.om` no longer using `enum`/`match`, and the `args` bug
+fixed, `bootstrap.sh` mechanizes the by-hand verification the sections
+above describe manually doing:
+
+1. **Flatten.** `lexer.om` + `parser.om` + `types.om` + `codegen.om`
+   are concatenated into `compiler/build/omnic.om`, each file's own
+   leading `import "./X.om"` line stripped (the same workaround used by
+   hand throughout this file's testing sections, now automated — not a
+   new problem `bootstrap.sh` introduces, just the existing
+   import-splicing gap mechanized), plus a trailing `codegen_main()`
+   call.
+2. **Stage 0 -> Stage 1.** The trusted Python reference interpreter
+   runs `build/omnic.om`; that running Omni program compiles
+   `build/omnic.om` (itself) to Python, producing
+   `build/omnic_stage1.py`.
+3. **Stage 1 -> Stage 2.** `build/omnic_stage1.py` — a standalone
+   Python program, no longer touching the Omni interpreter at all — is
+   run directly, and compiles `build/omnic.om` again, producing
+   `build/omnic_stage2.py`.
+4. **Fixed-point diff.** `omnic_stage1.py` and `omnic_stage2.py` are
+   diffed; they must be byte-identical. Two genuinely different
+   "runners" — Python tree-walking `omnic.om`'s source, versus
+   `omnic.om`'s own compiled-to-Python output running natively —
+   agreeing exactly on how to compile the same source is the actual
+   proof, not just a demo.
+5. **Sanity check beyond the diff.** `omnic_stage1.py` also compiles a
+   real golden example (`examples/05_classes_and_traits.om`), and that
+   *self-compiled compiler's* output is run with real `python3` and
+   diffed against `omni run`'s own output for the same file — proof
+   the self-compiled compiler doesn't just diff-match itself, it still
+   actually produces correct, runnable programs.
+
+Both Python invocations (Stage 0 and Stage 1) raise Python's recursion
+limit to 20000 before running. This isn't a workaround for a bug: a
+tree-walking interpreter recurses roughly once per AST node *per
+interpretation layer* (lexing, parsing, type-checking, and codegen each
+separately walk the tree), and `omnic`'s own combined source
+(~3,800 lines flattened) is large enough that interpreting it exceeds
+Python's default 1000-frame limit well before Stage 0 finishes. Stage 1
+(plain compiled Python, much shallower call depth per node) hasn't been
+observed to need it, but raises it too for headroom.
+
+Running `bash compiler/bootstrap.sh` end to end: flattens successfully,
+both stages compile successfully, the diff is empty, and the sanity
+check passes — `omnic` compiles itself, and two independently-arrived-
+at compilations of the same source agree exactly. This is the
+completion of Phase B's self-hosting goal.

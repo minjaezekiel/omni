@@ -8,12 +8,21 @@
 // cover — this is deliberately not a line-for-line port of every
 // milestone infer.py has ever grown.
 //
-// Unlike lexer.om/parser.om (written before M13), this file uses Omni's
-// own `enum`/`match` (M13) for the Type representation — a much better
-// fit than the Node-style `Map<String, Any>` workaround the *AST* still
-// needs (nothing forces every AST kind to share one shape the way the
-// type system's own values do), and a nice proof that M13 pulls its own
-// weight for exactly the kind of program a compiler is.
+// -- OmniType representation: tag + fields, not enum/match --
+// This file originally represented OmniType as an `enum` (M13) and used
+// `match` to destructure it — a natural fit, and a nice proof M13 pulls
+// its weight. It was rewritten to the tag/fields shape below because
+// true self-hosting (bootstrap.sh's Stage 1/Stage 2) requires the
+// self-hosted `parser.om` to parse omnic's *own* combined source —
+// and `parser.om` predates M13, so it cannot parse `enum`/`match`
+// syntax at all. Extending the self-hosted lexer+parser for the full
+// M13-M18 syntax was considered and rejected as disproportionate to
+// what bootstrap.sh actually needs (lexer.om doesn't even tokenize the
+// relevant keywords or `=>` yet). This representation mirrors
+// parser.om's own `Node { kind, fields }` pattern exactly, for the same
+// reason: no tagged-union construct the self-hosted toolchain
+// understands, so a generic tag + field-bag is the only option.
+// See spec/10-self-hosting.md for the full writeup.
 //
 // -- Scope cuts (deliberate — this is the "subset" the roadmap allows) --
 // Chosen against what compiler/omnic/{lexer,parser}.om actually use
@@ -24,11 +33,11 @@
 //   - No `enum`/`match`, `weak`/`unowned` fields, sized integers, or
 //     `extern` as *target-program* features — a program using any of
 //     these is rejected with a clear "not supported by the self-hosted
-//     checker yet" error, not silently mishandled. (types.om's *own*
-//     source freely uses `enum`/`match` for its internal Type
-//     representation above — that's this file's own code, checked by
-//     the Phase A interpreter, a completely different concern from what
-//     *target* programs this checker itself can accept.)
+//     checker yet" error, not silently mishandled. (Note this is about
+//     what *target* programs this checker can accept — a completely
+//     different concern from this file's own internal representation
+//     above, which is checked by the Phase A interpreter, not by
+//     itself.)
 //   - No `async`/`await`/`spawn` — same treatment.
 //   - No import splicing — parser.om already defers this (an "Import"
 //     node just records a path, unresolved); this checker treats one as
@@ -44,21 +53,59 @@
 import "./parser.om"
 
 // -- the type representation ---------------------------------------------
+//
+// `tag` is one of: "Int", "Float", "Bool", "String", "Nil", "Any",
+// "Range", "Array", "Map", "Result", "Option", "Class", "Function".
+// `fields` holds whatever `tag` needs:
+//   Array    -> "elem"
+//   Map      -> "key", "value"
+//   Result   -> "ok", "err"
+//   Option   -> "some"
+//   Class    -> "name" (a String)
+//   Function -> "params" (Array<OmniType>), "ret"
+// Every other tag ignores `fields` entirely (an empty map).
 
-enum OmniType {
-    IntT,
-    FloatT,
-    BoolT,
-    StringT,
-    NilT,
-    AnyT,
-    RangeT,
-    ArrayT(OmniType),
-    MapT(OmniType, OmniType),
-    ResultT(OmniType, OmniType),
-    OptionT(OmniType),
-    ClassT(String),
-    FunctionT(Array<OmniType>, OmniType),
+class OmniType {
+    tag: String
+    fields: Map<String, Any>
+}
+
+def int_t() -> OmniType { return OmniType { tag: "Int", fields: {} } }
+def float_t() -> OmniType { return OmniType { tag: "Float", fields: {} } }
+def bool_t() -> OmniType { return OmniType { tag: "Bool", fields: {} } }
+def string_t() -> OmniType { return OmniType { tag: "String", fields: {} } }
+def nil_t() -> OmniType { return OmniType { tag: "Nil", fields: {} } }
+def any_t() -> OmniType { return OmniType { tag: "Any", fields: {} } }
+def range_t() -> OmniType { return OmniType { tag: "Range", fields: {} } }
+
+def array_t(elem: OmniType) -> OmniType {
+    return OmniType { tag: "Array", fields: { "elem": elem } }
+}
+
+def map_t(key: OmniType, value: OmniType) -> OmniType {
+    return OmniType { tag: "Map", fields: { "key": key, "value": value } }
+}
+
+def result_t(ok: OmniType, err: OmniType) -> OmniType {
+    return OmniType { tag: "Result", fields: { "ok": ok, "err": err } }
+}
+
+def option_t(some: OmniType) -> OmniType {
+    return OmniType { tag: "Option", fields: { "some": some } }
+}
+
+def class_t(name: String) -> OmniType {
+    return OmniType { tag: "Class", fields: { "name": name } }
+}
+
+def func_t(params: Array<OmniType>, ret: OmniType) -> OmniType {
+    // A map literal's values must unify to one type — `params` and `ret`
+    // don't, so build the map incrementally instead (see parser.om's
+    // binary_node comment / spec/10-self-hosting.md for the same gotcha).
+    var f: Map<String, Any> = {}
+    f["params"] = params
+    f["ret"] = ret
+    return OmniType { tag: "Function", fields: f }
 }
 
 def join_comma(items: Array<String>) -> String {
@@ -75,35 +122,47 @@ def join_comma(items: Array<String>) -> String {
 }
 
 def type_to_string(t: OmniType) -> String {
-    match t {
-        case IntT => return "Int"
-        case FloatT => return "Float"
-        case BoolT => return "Bool"
-        case StringT => return "String"
-        case NilT => return "nil"
-        case AnyT => return "Any"
-        case RangeT => return "Range"
-        case ArrayT(elem) => return "Array<${type_to_string(elem)}>"
-        case MapT(k, v) => return "Map<${type_to_string(k)}, ${type_to_string(v)}>"
-        case ResultT(ok, err) => return "Result<${type_to_string(ok)}, ${type_to_string(err)}>"
-        case OptionT(some) => return "Option<${type_to_string(some)}>"
-        case ClassT(name) => return name
-        case FunctionT(params, ret) => {
-            var parts: Array<String> = []
-            for p in params {
-                push(parts, type_to_string(p))
-            }
-            return "(${join_comma(parts)}) -> ${type_to_string(ret)}"
-        }
+    if t.tag == "Int" { return "Int" }
+    if t.tag == "Float" { return "Float" }
+    if t.tag == "Bool" { return "Bool" }
+    if t.tag == "String" { return "String" }
+    if t.tag == "Nil" { return "nil" }
+    if t.tag == "Any" { return "Any" }
+    if t.tag == "Range" { return "Range" }
+    if t.tag == "Array" {
+        let elem: OmniType = t.fields["elem"]
+        return "Array<${type_to_string(elem)}>"
     }
+    if t.tag == "Map" {
+        let k: OmniType = t.fields["key"]
+        let v: OmniType = t.fields["value"]
+        return "Map<${type_to_string(k)}, ${type_to_string(v)}>"
+    }
+    if t.tag == "Result" {
+        let ok: OmniType = t.fields["ok"]
+        let err: OmniType = t.fields["err"]
+        return "Result<${type_to_string(ok)}, ${type_to_string(err)}>"
+    }
+    if t.tag == "Option" {
+        let some: OmniType = t.fields["some"]
+        return "Option<${type_to_string(some)}>"
+    }
+    if t.tag == "Class" {
+        let name: String = t.fields["name"]
+        return name
+    }
+    // "Function"
+    let params: Array<OmniType> = t.fields["params"]
+    let ret: OmniType = t.fields["ret"]
+    var parts: Array<String> = []
+    for p in params {
+        push(parts, type_to_string(p))
+    }
+    return "(${join_comma(parts)}) -> ${type_to_string(ret)}"
 }
 
 def is_numeric(t: OmniType) -> Bool {
-    match t {
-        case IntT => return true
-        case FloatT => return true
-        else => return false
-    }
+    return t.tag == "Int" || t.tag == "Float"
 }
 
 // Int op Int -> Int; (Int|Float) op (Int|Float) with a Float -> Float.
@@ -112,10 +171,10 @@ def numeric_result(left: OmniType, right: OmniType) -> Option<OmniType> {
     if !is_numeric(left) || !is_numeric(right) {
         return none
     }
-    if left == FloatT || right == FloatT {
-        return Some(FloatT)
+    if left.tag == "Float" || right.tag == "Float" {
+        return Some(float_t())
     }
-    return Some(IntT)
+    return Some(int_t())
 }
 
 // Can a value of type `actual` be used where `expected` is required?
@@ -123,34 +182,46 @@ def numeric_result(left: OmniType, right: OmniType) -> Option<OmniType> {
 // still-`Any` component (an empty `[]`'s element type, say) is a
 // wildcard rather than requiring exact equality.
 def assignable(expected: OmniType, actual: OmniType) -> Bool {
-    if expected == AnyT || actual == AnyT {
+    if expected.tag == "Any" || actual.tag == "Any" {
         return true
     }
-    if expected == actual {
-        return true
-    }
-    if expected == FloatT && actual == IntT {
+    if expected.tag == "Float" && actual.tag == "Int" {
         return true  // Int widens to Float
     }
-    match expected {
-        case ArrayT(e) => match actual {
-            case ArrayT(a) => return assignable(e, a)
-            else => return false
-        }
-        case MapT(ek, ev) => match actual {
-            case MapT(ak, av) => return assignable(ek, ak) && assignable(ev, av)
-            else => return false
-        }
-        case ResultT(eok, eerr) => match actual {
-            case ResultT(aok, aerr) => return assignable(eok, aok) && assignable(eerr, aerr)
-            else => return false
-        }
-        case OptionT(esome) => match actual {
-            case OptionT(asome) => return assignable(esome, asome)
-            else => return false
-        }
-        else => return false
+    if expected.tag != actual.tag {
+        return false
     }
+    if expected.tag == "Array" {
+        let e: OmniType = expected.fields["elem"]
+        let a: OmniType = actual.fields["elem"]
+        return assignable(e, a)
+    }
+    if expected.tag == "Map" {
+        let ek: OmniType = expected.fields["key"]
+        let ev: OmniType = expected.fields["value"]
+        let ak: OmniType = actual.fields["key"]
+        let av: OmniType = actual.fields["value"]
+        return assignable(ek, ak) && assignable(ev, av)
+    }
+    if expected.tag == "Result" {
+        let eok: OmniType = expected.fields["ok"]
+        let eerr: OmniType = expected.fields["err"]
+        let aok: OmniType = actual.fields["ok"]
+        let aerr: OmniType = actual.fields["err"]
+        return assignable(eok, aok) && assignable(eerr, aerr)
+    }
+    if expected.tag == "Option" {
+        let esome: OmniType = expected.fields["some"]
+        let asome: OmniType = actual.fields["some"]
+        return assignable(esome, asome)
+    }
+    if expected.tag == "Class" {
+        let en: String = expected.fields["name"]
+        let an: String = actual.fields["name"]
+        return en == an
+    }
+    // "Int", "Float", "Bool", "String", "Nil", "Range" — same tag is enough.
+    return true
 }
 
 // -- type environment (scope chain) ---------------------------------------
@@ -177,10 +248,10 @@ def env_lookup(env: TypeEnv, name: String) -> Option<VarInfo> {
     if has(env.vars, name) {
         return Some(env.vars[name])
     }
-    match env.parent {
-        case Some(p) => return env_lookup(p, name)
-        case none => return none
+    if is_some(env.parent) {
+        return env_lookup(unwrap(env.parent), name)
     }
+    return none
 }
 
 // -- class/trait registry --------------------------------------------------
@@ -189,19 +260,19 @@ class ClassInfo {
     name: String
     trait_name: Option<String>
     fields: Map<String, OmniType>
-    methods: Map<String, OmniType>   // each value a FunctionT
+    methods: Map<String, OmniType>   // each value a Function OmniType
 }
 
 class Checker {
     classes: Map<String, ClassInfo>
-    traits: Map<String, Map<String, OmniType>>   // trait name -> method name -> FunctionT
+    traits: Map<String, Map<String, OmniType>>   // trait name -> method name -> Function OmniType
     current_line: Int
     current_column: Int
     current_expected_return: OmniType   // mirrors infer.py's _current_expected_return — consulted by TryExpr
 }
 
 def checker_new() -> Checker {
-    return Checker { classes: {}, traits: {}, current_line: 0, current_column: 0, current_expected_return: AnyT }
+    return Checker { classes: {}, traits: {}, current_line: 0, current_column: 0, current_expected_return: any_t() }
 }
 
 def err_at(checker: Checker, message: String) -> String {
@@ -218,26 +289,26 @@ def resolve_type(checker: Checker, t: Node) -> Result<OmniType, String> {
     let name: String = t.fields["name"]
     let type_args: Array<Node> = t.fields["args"]
     if name == "Any" {
-        return Ok(AnyT)
+        return Ok(any_t())
     }
     if name == "Int" {
-        return Ok(IntT)
+        return Ok(int_t())
     }
     if name == "Float" {
-        return Ok(FloatT)
+        return Ok(float_t())
     }
     if name == "Bool" {
-        return Ok(BoolT)
+        return Ok(bool_t())
     }
     if name == "String" {
-        return Ok(StringT)
+        return Ok(string_t())
     }
     if name == "Array" {
         if len(type_args) != 1 {
             return Err(err_at(checker, "'Array' needs exactly one type argument, e.g. Array<Int>"))
         }
         let elem = resolve_type(checker, type_args[0])?
-        return Ok(ArrayT(elem))
+        return Ok(array_t(elem))
     }
     if name == "Map" {
         if len(type_args) != 2 {
@@ -245,7 +316,7 @@ def resolve_type(checker: Checker, t: Node) -> Result<OmniType, String> {
         }
         let k = resolve_type(checker, type_args[0])?
         let v = resolve_type(checker, type_args[1])?
-        return Ok(MapT(k, v))
+        return Ok(map_t(k, v))
     }
     if name == "Result" {
         if len(type_args) != 2 {
@@ -253,20 +324,20 @@ def resolve_type(checker: Checker, t: Node) -> Result<OmniType, String> {
         }
         let ok_t = resolve_type(checker, type_args[0])?
         let err_t = resolve_type(checker, type_args[1])?
-        return Ok(ResultT(ok_t, err_t))
+        return Ok(result_t(ok_t, err_t))
     }
     if name == "Option" {
         if len(type_args) != 1 {
             return Err(err_at(checker, "'Option' needs exactly one type argument, e.g. Option<Int>"))
         }
         let some_t = resolve_type(checker, type_args[0])?
-        return Ok(OptionT(some_t))
+        return Ok(option_t(some_t))
     }
     if has(checker.classes, name) {
         if len(type_args) > 0 {
             return Err(err_at(checker, "'${name}' — generic classes aren't supported by the self-hosted checker yet"))
         }
-        return Ok(ClassT(name))
+        return Ok(class_t(name))
     }
     return Err(err_at(checker, "unknown type '${name}'"))
 }
@@ -288,14 +359,14 @@ def function_type(checker: Checker, decl: Node) -> Result<OmniType, String> {
             let pt = resolve_type(checker, p.fields["type_annotation"])?
             push(param_types, pt)
         } else {
-            push(param_types, AnyT)
+            push(param_types, any_t())
         }
     }
-    var ret: OmniType = AnyT
+    var ret: OmniType = any_t()
     if has(decl.fields, "return_type") {
         ret = resolve_type(checker, decl.fields["return_type"])?
     }
-    return Ok(FunctionT(param_types, ret))
+    return Ok(func_t(param_types, ret))
 }
 
 // -- class/trait registration ----------------------------------------------
@@ -352,14 +423,12 @@ def register_class_signature(checker: Checker, stmt: Node) -> Result<Bool, Strin
     }
 
     var methods: Map<String, OmniType> = {}
-    match trait_name {
-        case Some(tn) => {
-            let tmethods = checker.traits[tn]
-            for mname in keys(tmethods) {
-                methods[mname] = tmethods[mname]
-            }
+    if is_some(trait_name) {
+        let tn = unwrap(trait_name)
+        let tmethods = checker.traits[tn]
+        for mname in keys(tmethods) {
+            methods[mname] = tmethods[mname]
         }
-        case none => {}
     }
     let method_nodes: Array<Node> = stmt.fields["methods"]
     for m in method_nodes {
@@ -468,7 +537,7 @@ def check_block(checker: Checker, stmt: Node, env: TypeEnv, expected_return: Omn
 def check_if_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_return: OmniType) -> Result<Bool, String> {
     let condition: Node = stmt.fields["condition"]
     let cond_type = synth_expr(checker, condition, env)?
-    if cond_type != BoolT && cond_type != AnyT {
+    if cond_type.tag != "Bool" && cond_type.tag != "Any" {
         return Err(err_at(checker, "'if' condition must be a Bool, got ${type_to_string(cond_type)}"))
     }
     let then_block: Node = stmt.fields["then_block"]
@@ -483,7 +552,7 @@ def check_if_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_return: O
 def check_while_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_return: OmniType) -> Result<Bool, String> {
     let condition: Node = stmt.fields["condition"]
     let cond_type = synth_expr(checker, condition, env)?
-    if cond_type != BoolT && cond_type != AnyT {
+    if cond_type.tag != "Bool" && cond_type.tag != "Any" {
         return Err(err_at(checker, "'while' condition must be a Bool, got ${type_to_string(cond_type)}"))
     }
     let body: Node = stmt.fields["body"]
@@ -494,19 +563,15 @@ def check_while_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_return
 def check_for_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_return: OmniType) -> Result<Bool, String> {
     let iterable: Node = stmt.fields["iterable"]
     let iterable_type = synth_expr(checker, iterable, env)?
-    var loop_var_type: OmniType = AnyT
-    if iterable_type == RangeT {
-        loop_var_type = IntT
-    } else {
-        match iterable_type {
-            case ArrayT(elem) => loop_var_type = elem
-            case MapT(k, v) => loop_var_type = k
-            else => {
-                if iterable_type != AnyT {
-                    return Err(err_at(checker, "cannot iterate over ${type_to_string(iterable_type)}"))
-                }
-            }
-        }
+    var loop_var_type: OmniType = any_t()
+    if iterable_type.tag == "Range" {
+        loop_var_type = int_t()
+    } else if iterable_type.tag == "Array" {
+        loop_var_type = iterable_type.fields["elem"]
+    } else if iterable_type.tag == "Map" {
+        loop_var_type = iterable_type.fields["key"]
+    } else if iterable_type.tag != "Any" {
+        return Err(err_at(checker, "cannot iterate over ${type_to_string(iterable_type)}"))
     }
     let body_env = env_new(Some(env))
     let var_name: String = stmt.fields["var_name"]
@@ -517,12 +582,12 @@ def check_for_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_return: 
 }
 
 def check_return_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_return: OmniType) -> Result<Bool, String> {
-    var value_type: OmniType = NilT
+    var value_type: OmniType = nil_t()
     if has(stmt.fields, "value") {
         let value: Node = stmt.fields["value"]
         value_type = synth_expr(checker, value, env)?
     }
-    if expected_return != AnyT && !assignable(expected_return, value_type) {
+    if expected_return.tag != "Any" && !assignable(expected_return, value_type) {
         return Err(err_at(checker, "function is declared to return ${type_to_string(expected_return)}, but this returns ${type_to_string(value_type)}"))
     }
     return Ok(true)
@@ -530,34 +595,31 @@ def check_return_stmt(checker: Checker, stmt: Node, env: TypeEnv, expected_retur
 
 def check_function_decl(checker: Checker, stmt: Node, env: TypeEnv) -> Result<Bool, String> {
     let ftype = function_type(checker, stmt)?
-    match ftype {
-        case FunctionT(param_types, ret) => {
-            let body_env = env_new(Some(env))
-            let params: Array<Node> = stmt.fields["params"]
-            var i = 0
-            while i < len(params) {
-                let pname: String = params[i].fields["name"]
-                env_define(body_env, pname, param_types[i], true)
-                i = i + 1
-            }
-            let outer_expected = checker.current_expected_return
-            checker.current_expected_return = ret
-            let body: Node = stmt.fields["body"]
-            check_stmt(checker, body, body_env, ret)?
-            checker.current_expected_return = outer_expected
-        }
-        else => {}
+    let param_types: Array<OmniType> = ftype.fields["params"]
+    let ret: OmniType = ftype.fields["ret"]
+    let body_env = env_new(Some(env))
+    let params: Array<Node> = stmt.fields["params"]
+    var i = 0
+    while i < len(params) {
+        let pname: String = params[i].fields["name"]
+        env_define(body_env, pname, param_types[i], true)
+        i = i + 1
     }
+    let outer_expected = checker.current_expected_return
+    checker.current_expected_return = ret
+    let body: Node = stmt.fields["body"]
+    check_stmt(checker, body, body_env, ret)?
+    checker.current_expected_return = outer_expected
     return Ok(true)
 }
 
 // -- expressions ---------------------------------------------------------
 
 def synth_expr(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
-    if e.kind == "IntLiteral" { return Ok(IntT) }
-    if e.kind == "FloatLiteral" { return Ok(FloatT) }
-    if e.kind == "StringLiteral" { return Ok(StringT) }
-    if e.kind == "BoolLiteral" { return Ok(BoolT) }
+    if e.kind == "IntLiteral" { return Ok(int_t()) }
+    if e.kind == "FloatLiteral" { return Ok(float_t()) }
+    if e.kind == "StringLiteral" { return Ok(string_t()) }
+    if e.kind == "BoolLiteral" { return Ok(bool_t()) }
     if e.kind == "Identifier" { return synth_identifier(checker, e, env) }
     if e.kind == "InterpolatedStringExpr" { return synth_interpolated_string(checker, e, env) }
     if e.kind == "UnaryExpr" { return synth_unary(checker, e, env) }
@@ -579,10 +641,10 @@ def synth_expr(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, Stri
 def synth_identifier(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
     let name: String = e.fields["name"]
     let found = env_lookup(env, name)
-    match found {
-        case Some(info) => return Ok(info.typ)
-        case none => return Err(err_at(checker, "undefined variable '${name}'"))
+    if is_none(found) {
+        return Err(err_at(checker, "undefined variable '${name}'"))
     }
+    return Ok(unwrap(found).typ)
 }
 
 def synth_interpolated_string(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
@@ -590,7 +652,7 @@ def synth_interpolated_string(checker: Checker, e: Node, env: TypeEnv) -> Result
     for p in parts {
         synth_expr(checker, p, env)?
     }
-    return Ok(StringT)
+    return Ok(string_t())
 }
 
 def synth_unary(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
@@ -598,15 +660,15 @@ def synth_unary(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, Str
     let operand_type = synth_expr(checker, operand, env)?
     let op: String = e.fields["op"]
     if op == "-" {
-        if !is_numeric(operand_type) && operand_type != AnyT {
+        if !is_numeric(operand_type) && operand_type.tag != "Any" {
             return Err(err_at(checker, "operator '-' expects a number, got ${type_to_string(operand_type)}"))
         }
         return Ok(operand_type)
     }
-    if operand_type != BoolT && operand_type != AnyT {
+    if operand_type.tag != "Bool" && operand_type.tag != "Any" {
         return Err(err_at(checker, "operator '!' expects a Bool, got ${type_to_string(operand_type)}"))
     }
-    return Ok(BoolT)
+    return Ok(bool_t())
 }
 
 def synth_binary(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
@@ -617,67 +679,63 @@ def synth_binary(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, St
     if op == "&&" || op == "||" {
         let left = synth_expr(checker, left_node, env)?
         let right = synth_expr(checker, right_node, env)?
-        if left != BoolT && left != AnyT {
+        if left.tag != "Bool" && left.tag != "Any" {
             return Err(err_at(checker, "operator '${op}' expects Bool on the left, got ${type_to_string(left)}"))
         }
-        if right != BoolT && right != AnyT {
+        if right.tag != "Bool" && right.tag != "Any" {
             return Err(err_at(checker, "operator '${op}' expects Bool on the right, got ${type_to_string(right)}"))
         }
-        return Ok(BoolT)
+        return Ok(bool_t())
     }
 
     let left = synth_expr(checker, left_node, env)?
     let right = synth_expr(checker, right_node, env)?
-    let either_any = left == AnyT || right == AnyT
+    let either_any = left.tag == "Any" || right.tag == "Any"
 
     if op == "+" {
-        if left == StringT || right == StringT {
+        if left.tag == "String" || right.tag == "String" {
             if either_any {
-                return Ok(AnyT)
+                return Ok(any_t())
             }
-            if left == StringT && right == StringT {
-                return Ok(StringT)
+            if left.tag == "String" && right.tag == "String" {
+                return Ok(string_t())
             }
             return Err(err_at(checker, "cannot add ${type_to_string(left)} and ${type_to_string(right)} — convert one side to String first"))
         }
         let result = numeric_result(left, right)
-        match result {
-            case Some(t) => return Ok(t)
-            case none => {
-                if either_any {
-                    return Ok(AnyT)
-                }
-                return Err(err_at(checker, "cannot add ${type_to_string(left)} and ${type_to_string(right)}"))
-            }
+        if is_some(result) {
+            return Ok(unwrap(result))
         }
+        if either_any {
+            return Ok(any_t())
+        }
+        return Err(err_at(checker, "cannot add ${type_to_string(left)} and ${type_to_string(right)}"))
     }
 
     if op == "-" || op == "*" || op == "/" || op == "%" {
         let result = numeric_result(left, right)
-        match result {
-            case Some(t) => return Ok(t)
-            case none => {
-                if either_any {
-                    return Ok(AnyT)
-                }
-                return Err(err_at(checker, "operator '${op}' expects numbers, got ${type_to_string(left)} and ${type_to_string(right)}"))
-            }
+        if is_some(result) {
+            return Ok(unwrap(result))
         }
+        if either_any {
+            return Ok(any_t())
+        }
+        return Err(err_at(checker, "operator '${op}' expects numbers, got ${type_to_string(left)} and ${type_to_string(right)}"))
     }
 
     if op == "==" || op == "!=" {
-        let comparable = left == right || (is_numeric(left) && is_numeric(right)) || either_any
+        let comparable = left.tag == right.tag || (is_numeric(left) && is_numeric(right)) || either_any
         if !comparable {
             return Err(err_at(checker, "cannot compare ${type_to_string(left)} and ${type_to_string(right)} — they're different types"))
         }
-        return Ok(BoolT)
+        return Ok(bool_t())
     }
 
     if op == "<" || op == ">" || op == "<=" || op == ">=" {
         if !((is_numeric(left) && is_numeric(right)) || either_any) {
             return Err(err_at(checker, "operator '${op}' expects numbers, got ${type_to_string(left)} and ${type_to_string(right)}"))
         }
-        return Ok(BoolT)
+        return Ok(bool_t())
     }
 
     return Err(err_at(checker, "unknown operator '${op}'"))
@@ -691,18 +749,17 @@ def synth_assign(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, St
     if target.kind == "Identifier" {
         let name: String = target.fields["name"]
         let found = env_lookup(env, name)
-        match found {
-            case Some(info) => {
-                if !info.mutable {
-                    return Err(err_at(checker, "cannot assign to '${name}' — it was declared with 'let' (use 'var' instead if it needs to change)"))
-                }
-                if !assignable(info.typ, value_type) {
-                    return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value to '${name}' (declared as ${type_to_string(info.typ)})"))
-                }
-                return Ok(value_type)
-            }
-            case none => return Err(err_at(checker, "undefined variable '${name}'"))
+        if is_none(found) {
+            return Err(err_at(checker, "undefined variable '${name}'"))
         }
+        let info = unwrap(found)
+        if !info.mutable {
+            return Err(err_at(checker, "cannot assign to '${name}' — it was declared with 'let' (use 'var' instead if it needs to change)"))
+        }
+        if !assignable(info.typ, value_type) {
+            return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value to '${name}' (declared as ${type_to_string(info.typ)})"))
+        }
+        return Ok(value_type)
     }
 
     if target.kind == "IndexExpr" {
@@ -710,28 +767,25 @@ def synth_assign(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, St
         let idx: Node = target.fields["index"]
         let container_type = synth_expr(checker, obj, env)?
         let index_type = synth_expr(checker, idx, env)?
-        match container_type {
-            case ArrayT(elem) => {
-                if index_type != IntT && index_type != AnyT {
-                    return Err(err_at(checker, "Array index must be an Int, got ${type_to_string(index_type)}"))
-                }
-                if !assignable(elem, value_type) {
-                    return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value into ${type_to_string(container_type)}"))
-                }
+        if container_type.tag == "Array" {
+            let elem: OmniType = container_type.fields["elem"]
+            if index_type.tag != "Int" && index_type.tag != "Any" {
+                return Err(err_at(checker, "Array index must be an Int, got ${type_to_string(index_type)}"))
             }
-            case MapT(k, v) => {
-                if !assignable(k, index_type) {
-                    return Err(err_at(checker, "Map key must be ${type_to_string(k)}, got ${type_to_string(index_type)}"))
-                }
-                if !assignable(v, value_type) {
-                    return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value into ${type_to_string(container_type)}"))
-                }
+            if !assignable(elem, value_type) {
+                return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value into ${type_to_string(container_type)}"))
             }
-            else => {
-                if container_type != AnyT {
-                    return Err(err_at(checker, "${type_to_string(container_type)} is not indexable"))
-                }
+        } else if container_type.tag == "Map" {
+            let k: OmniType = container_type.fields["key"]
+            let v: OmniType = container_type.fields["value"]
+            if !assignable(k, index_type) {
+                return Err(err_at(checker, "Map key must be ${type_to_string(k)}, got ${type_to_string(index_type)}"))
             }
+            if !assignable(v, value_type) {
+                return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value into ${type_to_string(container_type)}"))
+            }
+        } else if container_type.tag != "Any" {
+            return Err(err_at(checker, "${type_to_string(container_type)} is not indexable"))
         }
         return Ok(value_type)
     }
@@ -740,25 +794,21 @@ def synth_assign(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, St
         let obj: Node = target.fields["object"]
         let name: String = target.fields["name"]
         let obj_type = synth_expr(checker, obj, env)?
-        match obj_type {
-            case ClassT(cname) => {
-                if !has(checker.classes, cname) {
-                    return Err(err_at(checker, "unknown class '${cname}'"))
-                }
-                let info = checker.classes[cname]
-                if !has(info.fields, name) {
-                    return Err(err_at(checker, "'${cname}' has no field '${name}'"))
-                }
-                let field_type = info.fields[name]
-                if !assignable(field_type, value_type) {
-                    return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value to field '${name}' (declared as ${type_to_string(field_type)})"))
-                }
+        if obj_type.tag == "Class" {
+            let cname: String = obj_type.fields["name"]
+            if !has(checker.classes, cname) {
+                return Err(err_at(checker, "unknown class '${cname}'"))
             }
-            else => {
-                if obj_type != AnyT {
-                    return Err(err_at(checker, "cannot assign a field on a ${type_to_string(obj_type)} value"))
-                }
+            let info = checker.classes[cname]
+            if !has(info.fields, name) {
+                return Err(err_at(checker, "'${cname}' has no field '${name}'"))
             }
+            let field_type = info.fields[name]
+            if !assignable(field_type, value_type) {
+                return Err(err_at(checker, "cannot assign a ${type_to_string(value_type)} value to field '${name}' (declared as ${type_to_string(field_type)})"))
+            }
+        } else if obj_type.tag != "Any" {
+            return Err(err_at(checker, "cannot assign a field on a ${type_to_string(obj_type)} value"))
         }
         return Ok(value_type)
     }
@@ -771,12 +821,12 @@ def unify_all(checker: Checker, types_list: Array<OmniType>, what: String) -> Re
     var i = 1
     while i < len(types_list) {
         let t = types_list[i]
-        if result == AnyT {
+        if result.tag == "Any" {
             result = t
-        } else if t != AnyT && result != t {
+        } else if t.tag != "Any" && !(result.tag == t.tag) {
             if is_numeric(result) && is_numeric(t) {
-                if t == FloatT {
-                    result = FloatT
+                if t.tag == "Float" {
+                    result = float_t()
                 }
             } else {
                 return Err(err_at(checker, "${what} must all have the same type — found ${type_to_string(result)} and ${type_to_string(t)}"))
@@ -790,7 +840,7 @@ def unify_all(checker: Checker, types_list: Array<OmniType>, what: String) -> Re
 def synth_array_literal(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
     let elements: Array<Node> = e.fields["elements"]
     if len(elements) == 0 {
-        return Ok(ArrayT(AnyT))
+        return Ok(array_t(any_t()))
     }
     var elem_types: Array<OmniType> = []
     for el in elements {
@@ -798,14 +848,14 @@ def synth_array_literal(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniT
         push(elem_types, t)
     }
     let unified = unify_all(checker, elem_types, "array elements")?
-    return Ok(ArrayT(unified))
+    return Ok(array_t(unified))
 }
 
 def synth_map_literal(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
     let keys_list: Array<Node> = e.fields["keys"]
     let values_list: Array<Node> = e.fields["values"]
     if len(keys_list) == 0 {
-        return Ok(MapT(AnyT, AnyT))
+        return Ok(map_t(any_t(), any_t()))
     }
     var key_types: Array<OmniType> = []
     for k in keys_list {
@@ -819,7 +869,7 @@ def synth_map_literal(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniTyp
     }
     let unified_key = unify_all(checker, key_types, "map keys")?
     let unified_value = unify_all(checker, value_types, "map values")?
-    return Ok(MapT(unified_key, unified_value))
+    return Ok(map_t(unified_key, unified_value))
 }
 
 def synth_index(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
@@ -827,32 +877,31 @@ def synth_index(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, Str
     let idx: Node = e.fields["index"]
     let container_type = synth_expr(checker, obj, env)?
     let index_type = synth_expr(checker, idx, env)?
-    match container_type {
-        case ArrayT(elem) => {
-            if index_type != IntT && index_type != AnyT {
-                return Err(err_at(checker, "Array index must be an Int, got ${type_to_string(index_type)}"))
-            }
-            return Ok(elem)
+    if container_type.tag == "Array" {
+        let elem: OmniType = container_type.fields["elem"]
+        if index_type.tag != "Int" && index_type.tag != "Any" {
+            return Err(err_at(checker, "Array index must be an Int, got ${type_to_string(index_type)}"))
         }
-        case MapT(k, v) => {
-            if !assignable(k, index_type) && !assignable(index_type, k) {
-                return Err(err_at(checker, "Map key must be ${type_to_string(k)}, got ${type_to_string(index_type)}"))
-            }
-            return Ok(v)
-        }
-        case StringT => {
-            if index_type != IntT && index_type != AnyT {
-                return Err(err_at(checker, "String index must be an Int, got ${type_to_string(index_type)}"))
-            }
-            return Ok(StringT)
-        }
-        else => {
-            if container_type == AnyT {
-                return Ok(AnyT)
-            }
-            return Err(err_at(checker, "${type_to_string(container_type)} is not indexable"))
-        }
+        return Ok(elem)
     }
+    if container_type.tag == "Map" {
+        let k: OmniType = container_type.fields["key"]
+        let v: OmniType = container_type.fields["value"]
+        if !assignable(k, index_type) && !assignable(index_type, k) {
+            return Err(err_at(checker, "Map key must be ${type_to_string(k)}, got ${type_to_string(index_type)}"))
+        }
+        return Ok(v)
+    }
+    if container_type.tag == "String" {
+        if index_type.tag != "Int" && index_type.tag != "Any" {
+            return Err(err_at(checker, "String index must be an Int, got ${type_to_string(index_type)}"))
+        }
+        return Ok(string_t())
+    }
+    if container_type.tag == "Any" {
+        return Ok(any_t())
+    }
+    return Err(err_at(checker, "${type_to_string(container_type)} is not indexable"))
 }
 
 def synth_range(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
@@ -860,28 +909,27 @@ def synth_range(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, Str
     let end_n: Node = e.fields["end"]
     let start_type = synth_expr(checker, start, env)?
     let end_type = synth_expr(checker, end_n, env)?
-    if start_type != IntT && start_type != AnyT {
+    if start_type.tag != "Int" && start_type.tag != "Any" {
         return Err(err_at(checker, "range start must be an Int, got ${type_to_string(start_type)}"))
     }
-    if end_type != IntT && end_type != AnyT {
+    if end_type.tag != "Int" && end_type.tag != "Any" {
         return Err(err_at(checker, "range end must be an Int, got ${type_to_string(end_type)}"))
     }
-    return Ok(RangeT)
+    return Ok(range_t())
 }
 
 def synth_member(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
     let obj: Node = e.fields["object"]
     let name: String = e.fields["name"]
     let obj_type = synth_expr(checker, obj, env)?
-    match obj_type {
-        case ClassT(cname) => return member_type(checker, cname, name)
-        else => {
-            if obj_type == AnyT {
-                return Ok(AnyT)
-            }
-            return Err(err_at(checker, "cannot access '.${name}' on a ${type_to_string(obj_type)} value"))
-        }
+    if obj_type.tag == "Class" {
+        let cname: String = obj_type.fields["name"]
+        return member_type(checker, cname, name)
     }
+    if obj_type.tag == "Any" {
+        return Ok(any_t())
+    }
+    return Err(err_at(checker, "cannot access '.${name}' on a ${type_to_string(obj_type)} value"))
 }
 
 def synth_class_literal(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
@@ -921,57 +969,51 @@ def synth_class_literal(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniT
         }
     }
 
-    return Ok(ClassT(class_name))
+    return Ok(class_t(class_name))
 }
 
 def synth_try(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
     let inner: Node = e.fields["expr"]
     let inner_type = synth_expr(checker, inner, env)?
-    if inner_type == AnyT {
-        return Ok(AnyT)
+    if inner_type.tag == "Any" {
+        return Ok(any_t())
     }
-    match inner_type {
-        case ResultT(ok_t, err_t) => {
-            match checker.current_expected_return {
-                case ResultT(_exp_ok, exp_err) => {
-                    if !assignable(exp_err, err_t) {
-                        return Err(err_at(checker, "'?' propagates ${type_to_string(err_t)}, but the enclosing function returns a different Result error type"))
-                    }
-                }
-                else => {
-                    if checker.current_expected_return != AnyT {
-                        return Err(err_at(checker, "'?' can only be used in a function that returns a Result, but this function returns ${type_to_string(checker.current_expected_return)}"))
-                    }
-                }
-            }
-            return Ok(ok_t)
+    if inner_type.tag != "Result" {
+        return Err(err_at(checker, "'?' can only be used on a Result value, got ${type_to_string(inner_type)}"))
+    }
+    let ok_t: OmniType = inner_type.fields["ok"]
+    let err_t: OmniType = inner_type.fields["err"]
+    if checker.current_expected_return.tag == "Result" {
+        let exp_err: OmniType = checker.current_expected_return.fields["err"]
+        if !assignable(exp_err, err_t) {
+            return Err(err_at(checker, "'?' propagates ${type_to_string(err_t)}, but the enclosing function returns a different Result error type"))
         }
-        else => return Err(err_at(checker, "'?' can only be used on a Result value, got ${type_to_string(inner_type)}"))
+    } else if checker.current_expected_return.tag != "Any" {
+        return Err(err_at(checker, "'?' can only be used in a function that returns a Result, but this function returns ${type_to_string(checker.current_expected_return)}"))
     }
+    return Ok(ok_t)
 }
 
 def synth_optional_chain(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
     let obj: Node = e.fields["object"]
     let name: String = e.fields["name"]
     let obj_type = synth_expr(checker, obj, env)?
-    if obj_type == AnyT {
-        return Ok(AnyT)
+    if obj_type.tag == "Any" {
+        return Ok(any_t())
     }
-    match obj_type {
-        case OptionT(inner) => {
-            if inner == AnyT {
-                return Ok(OptionT(AnyT))
-            }
-            match inner {
-                case ClassT(cname) => {
-                    let mtype = member_type(checker, cname, name)?
-                    return Ok(OptionT(mtype))
-                }
-                else => return Err(err_at(checker, "cannot access '.${name}' on a ${type_to_string(inner)} value"))
-            }
-        }
-        else => return Err(err_at(checker, "'.?' can only be used on an Option value, got ${type_to_string(obj_type)}"))
+    if obj_type.tag != "Option" {
+        return Err(err_at(checker, "'.?' can only be used on an Option value, got ${type_to_string(obj_type)}"))
     }
+    let inner: OmniType = obj_type.fields["some"]
+    if inner.tag == "Any" {
+        return Ok(option_t(any_t()))
+    }
+    if inner.tag != "Class" {
+        return Err(err_at(checker, "cannot access '.${name}' on a ${type_to_string(inner)} value"))
+    }
+    let cname: String = inner.fields["name"]
+    let mtype = member_type(checker, cname, name)?
+    return Ok(option_t(mtype))
 }
 
 def synth_nil_coalesce(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, String> {
@@ -979,21 +1021,20 @@ def synth_nil_coalesce(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniTy
     let right_n: Node = e.fields["right"]
     let left_type = synth_expr(checker, left_n, env)?
     let right_type = synth_expr(checker, right_n, env)?
-    if left_type == AnyT {
+    if left_type.tag == "Any" {
         return Ok(right_type)
     }
-    match left_type {
-        case OptionT(inner) => {
-            if !assignable(inner, right_type) && !assignable(right_type, inner) {
-                return Err(err_at(checker, "'??' fallback expects ${type_to_string(inner)}, got ${type_to_string(right_type)}"))
-            }
-            if is_numeric(inner) && is_numeric(right_type) && right_type == FloatT {
-                return Ok(FloatT)
-            }
-            return Ok(inner)
-        }
-        else => return Err(err_at(checker, "'??' left side must be an Option value, got ${type_to_string(left_type)}"))
+    if left_type.tag != "Option" {
+        return Err(err_at(checker, "'??' left side must be an Option value, got ${type_to_string(left_type)}"))
     }
+    let inner: OmniType = left_type.fields["some"]
+    if !assignable(inner, right_type) && !assignable(right_type, inner) {
+        return Err(err_at(checker, "'??' fallback expects ${type_to_string(inner)}, got ${type_to_string(right_type)}"))
+    }
+    if is_numeric(inner) && is_numeric(right_type) && right_type.tag == "Float" {
+        return Ok(float_t())
+    }
+    return Ok(inner)
 }
 
 // -- stdlib builtins -------------------------------------------------------
@@ -1010,227 +1051,198 @@ def synth_builtin_push(checker: Checker, call_args: Array<Node>, env: TypeEnv) -
     require_arity(checker, "push", call_args, 2)?
     let arr_t = synth_expr(checker, call_args[0], env)?
     let val_t = synth_expr(checker, call_args[1], env)?
-    if arr_t == AnyT {
-        return Ok(NilT)
+    if arr_t.tag == "Any" {
+        return Ok(nil_t())
     }
-    match arr_t {
-        case ArrayT(elem) => {
-            if !assignable(elem, val_t) {
-                return Err(err_at(checker, "'push' argument 2 expects ${type_to_string(elem)} (the Array's element type), got ${type_to_string(val_t)}"))
-            }
-            return Ok(NilT)
-        }
-        else => return Err(err_at(checker, "'push' argument 1 expects an Array, got ${type_to_string(arr_t)}"))
+    if arr_t.tag != "Array" {
+        return Err(err_at(checker, "'push' argument 1 expects an Array, got ${type_to_string(arr_t)}"))
     }
+    let elem: OmniType = arr_t.fields["elem"]
+    if !assignable(elem, val_t) {
+        return Err(err_at(checker, "'push' argument 2 expects ${type_to_string(elem)} (the Array's element type), got ${type_to_string(val_t)}"))
+    }
+    return Ok(nil_t())
 }
 
 def synth_builtin_pop(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "pop", call_args, 1)?
     let arr_t = synth_expr(checker, call_args[0], env)?
-    if arr_t == AnyT {
-        return Ok(AnyT)
+    if arr_t.tag == "Any" {
+        return Ok(any_t())
     }
-    match arr_t {
-        case ArrayT(elem) => return Ok(elem)
-        else => return Err(err_at(checker, "'pop' expects an Array, got ${type_to_string(arr_t)}"))
+    if arr_t.tag != "Array" {
+        return Err(err_at(checker, "'pop' expects an Array, got ${type_to_string(arr_t)}"))
     }
+    return Ok(arr_t.fields["elem"])
 }
 
 def synth_builtin_len(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "len", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    if t == AnyT || t == StringT {
-        return Ok(IntT)
+    if t.tag == "Any" || t.tag == "String" || t.tag == "Array" || t.tag == "Map" {
+        return Ok(int_t())
     }
-    match t {
-        case ArrayT(elem) => return Ok(IntT)
-        case MapT(k, v) => return Ok(IntT)
-        else => return Err(err_at(checker, "'len' expects an Array, Map, or String, got ${type_to_string(t)}"))
-    }
+    return Err(err_at(checker, "'len' expects an Array, Map, or String, got ${type_to_string(t)}"))
 }
 
 def synth_builtin_keys(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "keys", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    if t == AnyT {
-        return Ok(ArrayT(AnyT))
+    if t.tag == "Any" {
+        return Ok(array_t(any_t()))
     }
-    match t {
-        case MapT(k, v) => return Ok(ArrayT(k))
-        else => return Err(err_at(checker, "'keys' expects a Map, got ${type_to_string(t)}"))
+    if t.tag != "Map" {
+        return Err(err_at(checker, "'keys' expects a Map, got ${type_to_string(t)}"))
     }
+    return Ok(array_t(t.fields["key"]))
 }
 
 def synth_builtin_values(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "values", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    if t == AnyT {
-        return Ok(ArrayT(AnyT))
+    if t.tag == "Any" {
+        return Ok(array_t(any_t()))
     }
-    match t {
-        case MapT(k, v) => return Ok(ArrayT(v))
-        else => return Err(err_at(checker, "'values' expects a Map, got ${type_to_string(t)}"))
+    if t.tag != "Map" {
+        return Err(err_at(checker, "'values' expects a Map, got ${type_to_string(t)}"))
     }
+    return Ok(array_t(t.fields["value"]))
 }
 
 def synth_builtin_has(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "has", call_args, 2)?
-    let map_t = synth_expr(checker, call_args[0], env)?
+    let map_t_val = synth_expr(checker, call_args[0], env)?
     synth_expr(checker, call_args[1], env)?
-    if map_t == AnyT {
-        return Ok(BoolT)
+    if map_t_val.tag == "Any" || map_t_val.tag == "Map" {
+        return Ok(bool_t())
     }
-    match map_t {
-        case MapT(k, v) => return Ok(BoolT)
-        else => return Err(err_at(checker, "'has' expects a Map, got ${type_to_string(map_t)}"))
-    }
+    return Err(err_at(checker, "'has' expects a Map, got ${type_to_string(map_t_val)}"))
 }
 
 def synth_builtin_remove(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "remove", call_args, 2)?
-    let map_t = synth_expr(checker, call_args[0], env)?
+    let map_t_val = synth_expr(checker, call_args[0], env)?
     synth_expr(checker, call_args[1], env)?
-    if map_t == AnyT {
-        return Ok(NilT)
+    if map_t_val.tag == "Any" || map_t_val.tag == "Map" {
+        return Ok(nil_t())
     }
-    match map_t {
-        case MapT(k, v) => return Ok(NilT)
-        else => return Err(err_at(checker, "'remove' expects a Map, got ${type_to_string(map_t)}"))
-    }
+    return Err(err_at(checker, "'remove' expects a Map, got ${type_to_string(map_t_val)}"))
 }
 
 def synth_builtin_assert(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "assert", call_args, 2)?
     let cond_t = synth_expr(checker, call_args[0], env)?
     synth_expr(checker, call_args[1], env)?
-    if cond_t != BoolT && cond_t != AnyT {
+    if cond_t.tag != "Bool" && cond_t.tag != "Any" {
         return Err(err_at(checker, "'assert' expects a Bool condition, got ${type_to_string(cond_t)}"))
     }
-    return Ok(NilT)
+    return Ok(nil_t())
 }
 
 def synth_builtin_panic(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "panic", call_args, 1)?
     synth_expr(checker, call_args[0], env)?
-    return Ok(AnyT)
+    return Ok(any_t())
 }
 
 def synth_builtin_exit(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "exit", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    if t != IntT && t != AnyT {
+    if t.tag != "Int" && t.tag != "Any" {
         return Err(err_at(checker, "'exit' expects an Int exit code, got ${type_to_string(t)}"))
     }
-    return Ok(AnyT)
+    return Ok(any_t())
 }
 
 def synth_builtin_some(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "Some", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    return Ok(OptionT(t))
+    return Ok(option_t(t))
 }
 
 def synth_builtin_is_some(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "is_some", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    match t {
-        case OptionT(s) => return Ok(BoolT)
-        else => {
-            if t == AnyT {
-                return Ok(BoolT)
-            }
-            return Err(err_at(checker, "'is_some' expects an Option value, got ${type_to_string(t)}"))
-        }
+    if t.tag == "Option" || t.tag == "Any" {
+        return Ok(bool_t())
     }
+    return Err(err_at(checker, "'is_some' expects an Option value, got ${type_to_string(t)}"))
 }
 
 def synth_builtin_is_none(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "is_none", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    match t {
-        case OptionT(s) => return Ok(BoolT)
-        else => {
-            if t == AnyT {
-                return Ok(BoolT)
-            }
-            return Err(err_at(checker, "'is_none' expects an Option value, got ${type_to_string(t)}"))
-        }
+    if t.tag == "Option" || t.tag == "Any" {
+        return Ok(bool_t())
     }
+    return Err(err_at(checker, "'is_none' expects an Option value, got ${type_to_string(t)}"))
 }
 
 def synth_builtin_unwrap(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "unwrap", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    if t == AnyT {
-        return Ok(AnyT)
+    if t.tag == "Any" {
+        return Ok(any_t())
     }
-    match t {
-        case OptionT(s) => return Ok(s)
-        case ResultT(ok_t, e) => return Ok(ok_t)
-        else => return Err(err_at(checker, "'unwrap' expects an Option or Result value, got ${type_to_string(t)}"))
+    if t.tag == "Option" {
+        return Ok(t.fields["some"])
     }
+    if t.tag == "Result" {
+        return Ok(t.fields["ok"])
+    }
+    return Err(err_at(checker, "'unwrap' expects an Option or Result value, got ${type_to_string(t)}"))
 }
 
 def synth_builtin_is_ok(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "is_ok", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    match t {
-        case ResultT(o, e) => return Ok(BoolT)
-        else => {
-            if t == AnyT {
-                return Ok(BoolT)
-            }
-            return Err(err_at(checker, "'is_ok' expects a Result value, got ${type_to_string(t)}"))
-        }
+    if t.tag == "Result" || t.tag == "Any" {
+        return Ok(bool_t())
     }
+    return Err(err_at(checker, "'is_ok' expects a Result value, got ${type_to_string(t)}"))
 }
 
 def synth_builtin_is_err(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "is_err", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    match t {
-        case ResultT(o, e) => return Ok(BoolT)
-        else => {
-            if t == AnyT {
-                return Ok(BoolT)
-            }
-            return Err(err_at(checker, "'is_err' expects a Result value, got ${type_to_string(t)}"))
-        }
+    if t.tag == "Result" || t.tag == "Any" {
+        return Ok(bool_t())
     }
+    return Err(err_at(checker, "'is_err' expects a Result value, got ${type_to_string(t)}"))
 }
 
 def synth_builtin_unwrap_err(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "unwrap_err", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    if t == AnyT {
-        return Ok(AnyT)
+    if t.tag == "Any" {
+        return Ok(any_t())
     }
-    match t {
-        case ResultT(o, e) => return Ok(e)
-        else => return Err(err_at(checker, "'unwrap_err' expects a Result value, got ${type_to_string(t)}"))
+    if t.tag != "Result" {
+        return Err(err_at(checker, "'unwrap_err' expects a Result value, got ${type_to_string(t)}"))
     }
+    return Ok(t.fields["err"])
 }
 
 def synth_builtin_read_file(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "read_file", call_args, 1)?
     let t = synth_expr(checker, call_args[0], env)?
-    if t != StringT && t != AnyT {
+    if t.tag != "String" && t.tag != "Any" {
         return Err(err_at(checker, "'read_file' expects a String path, got ${type_to_string(t)}"))
     }
-    return Ok(ResultT(StringT, StringT))
+    return Ok(result_t(string_t(), string_t()))
 }
 
 def synth_builtin_write_file(checker: Checker, call_args: Array<Node>, env: TypeEnv) -> Result<OmniType, String> {
     require_arity(checker, "write_file", call_args, 2)?
     let path_t = synth_expr(checker, call_args[0], env)?
     let contents_t = synth_expr(checker, call_args[1], env)?
-    if path_t != StringT && path_t != AnyT {
+    if path_t.tag != "String" && path_t.tag != "Any" {
         return Err(err_at(checker, "'write_file' expects a String path, got ${type_to_string(path_t)}"))
     }
-    if contents_t != StringT && contents_t != AnyT {
+    if contents_t.tag != "String" && contents_t.tag != "Any" {
         return Err(err_at(checker, "'write_file' expects String contents, got ${type_to_string(contents_t)}"))
     }
-    return Ok(ResultT(NilT, StringT))
+    return Ok(result_t(nil_t(), string_t()))
 }
 
 // `Ok(none)` from this means "not a recognized builtin name — fall
@@ -1241,7 +1253,7 @@ def synth_builtin_call(checker: Checker, fname: String, call_args: Array<Node>, 
         for a in call_args {
             synth_expr(checker, a, env)?
         }
-        return Ok(Some(NilT))
+        return Ok(Some(nil_t()))
     }
     if fname == "push" {
         let t = synth_builtin_push(checker, call_args, env)?
@@ -1335,46 +1347,45 @@ def synth_call(checker: Checker, e: Node, env: TypeEnv) -> Result<OmniType, Stri
         if fname == "Ok" {
             require_arity(checker, "Ok", call_args, 1)?
             let t = synth_expr(checker, call_args[0], env)?
-            return Ok(ResultT(t, AnyT))
+            return Ok(result_t(t, any_t()))
         }
         if fname == "Err" {
             require_arity(checker, "Err", call_args, 1)?
             let t = synth_expr(checker, call_args[0], env)?
-            return Ok(ResultT(AnyT, t))
+            return Ok(result_t(any_t(), t))
         }
 
         let builtin_result = synth_builtin_call(checker, fname, call_args, env)?
-        match builtin_result {
-            case Some(t) => return Ok(t)
-            case none => {}
+        if is_some(builtin_result) {
+            return Ok(unwrap(builtin_result))
         }
     }
 
     let callee_type = synth_expr(checker, callee, env)?
-    if callee_type == AnyT {
+    if callee_type.tag == "Any" {
         for a in call_args {
             synth_expr(checker, a, env)?
         }
-        return Ok(AnyT)
+        return Ok(any_t())
     }
-    match callee_type {
-        case FunctionT(param_types, ret) => {
-            if len(call_args) != len(param_types) {
-                return Err(err_at(checker, "expects ${len(param_types)} argument(s), got ${len(call_args)}"))
-            }
-            var i = 0
-            while i < len(call_args) {
-                let arg_type = synth_expr(checker, call_args[i], env)?
-                let expected = param_types[i]
-                if !assignable(expected, arg_type) {
-                    return Err(err_at(checker, "argument ${i + 1} expects ${type_to_string(expected)}, got ${type_to_string(arg_type)}"))
-                }
-                i = i + 1
-            }
-            return Ok(ret)
+    if callee_type.tag != "Function" {
+        return Err(err_at(checker, "value is not callable"))
+    }
+    let param_types: Array<OmniType> = callee_type.fields["params"]
+    let ret: OmniType = callee_type.fields["ret"]
+    if len(call_args) != len(param_types) {
+        return Err(err_at(checker, "expects ${len(param_types)} argument(s), got ${len(call_args)}"))
+    }
+    var i = 0
+    while i < len(call_args) {
+        let arg_type = synth_expr(checker, call_args[i], env)?
+        let expected = param_types[i]
+        if !assignable(expected, arg_type) {
+            return Err(err_at(checker, "argument ${i + 1} expects ${type_to_string(expected)}, got ${type_to_string(arg_type)}"))
         }
-        else => return Err(err_at(checker, "value is not callable"))
+        i = i + 1
     }
+    return Ok(ret)
 }
 
 // -- entry point ------------------------------------------------------------
@@ -1383,29 +1394,26 @@ def check_class_methods(checker: Checker, stmt: Node, global_env: TypeEnv) -> Re
     checker.current_line = stmt.line
     checker.current_column = stmt.column
     let class_name: String = stmt.fields["name"]
-    let self_type = ClassT(class_name)
+    let self_type = class_t(class_name)
     let method_nodes: Array<Node> = stmt.fields["methods"]
     for m in method_nodes {
         let mtype = function_type(checker, m)?
-        match mtype {
-            case FunctionT(param_types, ret) => {
-                let body_env = env_new(Some(global_env))
-                env_define(body_env, "self", self_type, false)
-                let params: Array<Node> = m.fields["params"]
-                var i = 0
-                while i < len(params) {
-                    let pname: String = params[i].fields["name"]
-                    env_define(body_env, pname, param_types[i], true)
-                    i = i + 1
-                }
-                let outer_expected = checker.current_expected_return
-                checker.current_expected_return = ret
-                let body: Node = m.fields["body"]
-                check_stmt(checker, body, body_env, ret)?
-                checker.current_expected_return = outer_expected
-            }
-            else => {}
+        let param_types: Array<OmniType> = mtype.fields["params"]
+        let ret: OmniType = mtype.fields["ret"]
+        let body_env = env_new(Some(global_env))
+        env_define(body_env, "self", self_type, false)
+        let params: Array<Node> = m.fields["params"]
+        var i = 0
+        while i < len(params) {
+            let pname: String = params[i].fields["name"]
+            env_define(body_env, pname, param_types[i], true)
+            i = i + 1
         }
+        let outer_expected = checker.current_expected_return
+        checker.current_expected_return = ret
+        let body: Node = m.fields["body"]
+        check_stmt(checker, body, body_env, ret)?
+        checker.current_expected_return = outer_expected
     }
     return Ok(true)
 }
@@ -1417,10 +1425,10 @@ def check_program(checker: Checker, statements: Array<Node>) -> Result<Bool, Str
     // `args`/`none` are plain *values*, not call-dispatched builtins —
     // mirrors infer.py's `_builtin_env` (as opposed to `_builtin_synth`,
     // which only ever fires from inside synth_call). `none` is Option<Any>
-    // so it's assignable into any Option<T> — see assignable()'s OptionT
+    // so it's assignable into any Option<T> — see assignable()'s Option
     // case, which recurses and hits the Any wildcard on the inner type.
-    env_define(global_env, "args", ArrayT(StringT), false)
-    env_define(global_env, "none", OptionT(AnyT), false)
+    env_define(global_env, "args", array_t(string_t()), false)
+    env_define(global_env, "none", option_t(any_t()), false)
     for stmt in statements {
         if stmt.kind == "FunctionDecl" {
             checker.current_line = stmt.line
@@ -1435,7 +1443,7 @@ def check_program(checker: Checker, statements: Array<Node>) -> Result<Bool, Str
     }
 
     for stmt in statements {
-        check_stmt(checker, stmt, global_env, AnyT)?
+        check_stmt(checker, stmt, global_env, any_t())?
     }
 
     for stmt in statements {
