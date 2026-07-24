@@ -396,3 +396,29 @@
   two — byte-identical. A self-compiled-compiler sanity check against
   `examples/05_classes_and_traits.om` also matches `omni run` exactly.
   Full writeup: spec/10-self-hosting.md.
+- Stress-testing pass (before Phase C): a robustness pass, not a
+  performance one — Omni runs on Python underneath either way right
+  now, so throughput isn't actionable yet. Three efforts, motivated by
+  bootstrap.sh's own experience (a large real input surfaced two bugs
+  no unit test caught). (1) Fuzzed the lexer/parser
+  (`interpreter/tests/test_fuzz.py`): corpus-mutation fuzzing over
+  every `examples/*.om` file, pure-random fuzzing, and deep-nesting
+  cases, asserting `tokenize()`/`parse_program()` only ever succeed or
+  raise a clean `OmniError`. Found deeply-nested input (>~1000 levels)
+  leaked a raw `RecursionError` from the recursive-descent parser —
+  fixed by catching it at `parse_program()`'s entry point and
+  re-raising as a normal `ParseError`. (2) Broadened `compiler/
+  bootstrap.sh`'s sanity check into a full sweep of every
+  self-hosted-subset-compatible example plus a generated ~11,900-line
+  synthetic stress program, all matching the reference exactly — no
+  new bugs, but now a permanent, repeatable check instead of a one-off.
+  (3) ARC/cycle stress (`interpreter/tests/test_arc_stress.py`):
+  high-churn allocation loops, a long reference chain into
+  `ArcSimulator.find_cycles`, many independent cycles, weak-ref churn
+  under load. Found the same class of bug as (1) in a different
+  subsystem: `find_cycles`'s DFS was recursive, so a long
+  owning-reference chain (buildable with a real loop) raised a raw
+  `RecursionError` past ~1,000 nodes — fixed in `omnilang/arc.py` by
+  making the DFS iterative (explicit stack), same behavior, no
+  recursion. Both fixes get regression tests, same standard as every
+  other bug found this session. Full pytest suite: 484 passing.

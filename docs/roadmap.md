@@ -334,6 +334,56 @@ spec/10), `unwrap()` extended to `Result` (previously `Option`-only),
 and two "no way to write a literal `${`/no import-time `main()` side
 effects" gaps worked around rather than fixed at the language level.
 
+## Stress-testing pass (complete — before Phase C)
+
+A deliberate robustness pass, not a performance one — Omni runs on
+Python underneath either way right now (the tree-walking interpreter,
+or the self-hosted compiler's transpiled-to-Python output), so
+throughput numbers wouldn't be actionable before Phase C exists to
+benchmark toward. Motivated directly by Phase B's `bootstrap.sh` work:
+pushing the self-hosted compiler on a real, large input (its own
+~3,800-line source) surfaced two genuine bugs no small unit test had
+caught. This pass looked for more of that pattern in three places:
+
+- [x] **Fuzz the lexer/parser** (`interpreter/tests/test_fuzz.py`) —
+  corpus-mutation fuzzing over every `examples/*.om` file, pure-random
+  fuzzing over an alphabet including Omni's punctuation/operators/
+  quotes/unicode, and dedicated deep-nesting cases (nested brackets,
+  `if`-blocks, unary `-`), all asserting `tokenize()`/`parse_program()`
+  only ever succeed or raise a clean `OmniError` — never an unrelated
+  Python exception. Found a real bug: deeply nested input (past ~1000
+  levels) raised a raw `RecursionError` out of the recursive-descent
+  parser. Fixed by catching it at `parse_program()`'s single entry
+  point and re-raising as a normal `ParseError` ("input is nested too
+  deeply to parse"), same standard as every other parse failure.
+  Corpus-mutation and pure-random fuzzing found no other crashes.
+- [x] **Broaden the self-hosted pipeline sweep** (`compiler/
+  bootstrap.sh`) — extended from one sanity-check example to a full
+  sweep of every example compatible with the self-hosted subset
+  (`01`-`07`, each diffed byte-for-byte against `omni run`), plus a
+  generated ~11,900-line synthetic stress program (real, valid Omni —
+  functions, classes/traits, loops, `Result`/`?` — not random garbage,
+  which is `test_fuzz.py`'s job) compiled and run through the
+  self-compiled Stage 1 compiler. All matched the reference exactly; no
+  new bugs found this pass, but the sweep is now permanent and
+  repeatable rather than the one-off manual check it started as.
+- [x] **ARC/cycle stress** (`interpreter/tests/test_arc_stress.py`) —
+  high-churn allocation loops, a long owning-reference chain fed into
+  `ArcSimulator.find_cycles`, hundreds of independent cycles at once,
+  and weak-ref churn under load. Found a second real bug, the same
+  class as the parser one: `find_cycles`'s inner DFS was recursive (one
+  Python stack frame per graph edge), so a long reference chain — the
+  kind a real program builds with a loop — raised a raw
+  `RecursionError` past ~1,000 nodes. Fixed in `omnilang/arc.py` by
+  making the DFS iterative (an explicit stack of `(key,
+  neighbor-iterator)` pairs), same traversal order and cycle-detection
+  behavior, no recursion.
+
+Both fixes follow the session's standing rule: a stress test finding a
+crash is a real bug, fixed with a regression test, not documented and
+left. Full pytest suite: 484 passing (453 before this pass, plus 22
+fuzz + 9 ARC-stress tests).
+
 ## Tooling — Linter (planned, after Phase B's `codegen.om`)
 
 Shares its LSP groundwork with the "IDE auto-import suggestions" item

@@ -181,6 +181,14 @@ class Parser:
                 else:
                     statements.append(self._declaration())
             return Program(tuple(statements))
+        except RecursionError:
+            # Recursive-descent parsing recurses once per nesting level
+            # (nested parens/brackets/if-blocks/unary operators/...), so
+            # pathologically deep input can exceed Python's own recursion
+            # limit. That must surface as a normal, typed ParseError —
+            # not a raw traceback — same standard as every other parse
+            # failure. Found via fuzzing (interpreter/tests/test_fuzz.py).
+            raise self._error("input is nested too deeply to parse") from None
         finally:
             if self.file_path is not None:
                 self.parsing_stack.discard(self.file_path)

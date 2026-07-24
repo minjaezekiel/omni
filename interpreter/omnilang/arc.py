@@ -140,7 +140,17 @@ class ArcSimulator:
         `weak`/`unowned` fields (M15) are skipped as graph edges — they
         never incremented the target's refcount in the first place, so a
         "cycle" that only closes through one isn't a real uncollectable
-        cycle; that's the whole reason to mark a field non-owning."""
+        cycle; that's the whole reason to mark a field non-owning.
+
+        Iterative, not recursive: a long owning-reference chain (a real
+        program can build one with a loop) would otherwise recurse once
+        per edge and exceed Python's own recursion limit — found via a
+        stress test on a 5,000-node chain (interpreter/tests/
+        test_arc_stress.py), the same class of bug the self-hosted
+        compiler's parser hit on deeply nested input (spec/10-self-
+        hosting.md). An explicit stack of (key, neighbor-iterator) pairs
+        gets the exact same traversal order and cycle-detection behavior
+        as the original recursive version, without recursing at all."""
         visited: set[int] = set()
         cycles: list[list[str]] = []
 
@@ -153,23 +163,39 @@ class ArcSimulator:
             unwrapped = [self._unwrap(v) for v in owning_fields.values()]
             return [v for v in unwrapped if self.is_heap(v) and id(v) in self.refcounts]
 
-        def dfs(key: int, stack: list[int], stack_set: set[int]) -> None:
-            visited.add(key)
-            stack.append(key)
-            stack_set.add(key)
-            for neighbor in neighbors(self.tracked_objects[key]):
-                nkey = id(neighbor)
-                if nkey in stack_set:
-                    cycle_keys = stack[stack.index(nkey):]
-                    cycles.append([self._label(self.tracked_objects[k]) for k in cycle_keys])
-                elif nkey not in visited:
-                    dfs(nkey, stack, stack_set)
-            stack.pop()
-            stack_set.discard(key)
+        for start_key in list(self.refcounts.keys()):
+            if start_key in visited:
+                continue
 
-        for key in list(self.refcounts.keys()):
-            if key not in visited:
-                dfs(key, [], set())
+            stack: list[int] = []
+            stack_set: set[int] = set()
+            work: list[tuple[int, Any]] = []
+
+            visited.add(start_key)
+            stack.append(start_key)
+            stack_set.add(start_key)
+            work.append((start_key, iter(neighbors(self.tracked_objects[start_key]))))
+
+            while work:
+                key, pending_neighbors = work[-1]
+                descended = False
+                for neighbor in pending_neighbors:
+                    nkey = id(neighbor)
+                    if nkey in stack_set:
+                        cycle_keys = stack[stack.index(nkey) :]
+                        cycles.append([self._label(self.tracked_objects[k]) for k in cycle_keys])
+                    elif nkey not in visited:
+                        visited.add(nkey)
+                        stack.append(nkey)
+                        stack_set.add(nkey)
+                        work.append((nkey, iter(neighbors(self.tracked_objects[nkey]))))
+                        descended = True
+                        break
+                if not descended:
+                    # `pending_neighbors` is exhausted for `key` — back up.
+                    work.pop()
+                    stack.pop()
+                    stack_set.discard(key)
 
         return cycles
 
