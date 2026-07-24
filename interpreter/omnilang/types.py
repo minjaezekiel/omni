@@ -117,6 +117,46 @@ class ClassTypeRef(Type):
 
 
 @dataclass(frozen=True)
+class SizedIntType(Type):
+    """A fixed-width integer type — `Int8`/`Int16`/`Int32`/`Int64`/
+    `UInt8`/`UInt16`/`UInt32`/`UInt64` (M17). Deliberately distinct from
+    the ordinary `IntType` (`Int`), which stays Omni's default, ergonomic,
+    unsized integer with no width or overflow tracking — `Int` is NOT an
+    alias for `Int64` at the type level (see spec/03-types-and-inference.md
+    for why aliasing them would have meant overflow-checking every
+    existing arithmetic operation in the language, a much bigger and
+    riskier change than "add explicit-width types" called for).
+
+    Type-erased at runtime, exactly like M6b's user-defined generics —
+    a SizedIntType value is a plain Python int underneath, identical to
+    a plain Int. What this type buys you is entirely static: two
+    *different* sized types never implicitly interconvert (Int8 + Int16
+    is a compile-time error), and an out-of-range literal assigned
+    directly to a sized-int-typed `let`/`var` is caught at compile time.
+    Runtime arithmetic overflow (e.g. two in-range Int8 values summing
+    past 127) is NOT checked — a deliberate, documented scope cut, since
+    catching it for real would require sized ints to carry their width at
+    runtime (a new wrapped value representation touched by every
+    arithmetic/comparison/stringify call site), which is a much larger
+    change than this milestone's actual goal: explicit-width types that
+    don't silently mix.
+    """
+
+    bits: int  # 8, 16, 32, or 64
+    signed: bool
+
+    def __str__(self) -> str:
+        return f"{'Int' if self.signed else 'UInt'}{self.bits}"
+
+
+def sized_int_bounds(t: SizedIntType) -> tuple[int, int]:
+    if t.signed:
+        half = 1 << (t.bits - 1)
+        return (-half, half - 1)
+    return (0, (1 << t.bits) - 1)
+
+
+@dataclass(frozen=True)
 class EnumTypeRef(Type):
     """A user-defined `enum` type — non-generic in v1 (M13). Equality is
     plain dataclass name-equality, so `assignable()`/`substitute()` need
@@ -168,7 +208,18 @@ def is_numeric(t: Type) -> bool:
 def numeric_result(left: Type, right: Type) -> Type | None:
     """Int op Int -> Int; (Int|Float) op (Int|Float) with a Float -> Float
     (widening, matching the interpreter's existing runtime behavior).
-    Returns None if either side isn't numeric."""
+    Returns None if either side isn't numeric.
+
+    M17 — a SizedIntType operand requires an *exact* match on the other
+    side (same bits and signedness) and produces that same type; mixed
+    sized types, or a sized type mixed with plain Int/Float, return None
+    (a checked compile-time error at the call site) rather than picking a
+    result type — no implicit widening/narrowing between distinct sized
+    types, or between a sized type and the ordinary unsized Int/Float."""
+    if isinstance(left, SizedIntType) or isinstance(right, SizedIntType):
+        if left == right:
+            return left
+        return None
     if not is_numeric(left) or not is_numeric(right):
         return None
     if isinstance(left, FloatType) or isinstance(right, FloatType):
@@ -189,6 +240,15 @@ def assignable(expected: Type, actual: Type) -> bool:
         return True
     if isinstance(expected, FloatType) and isinstance(actual, IntType):
         return True  # Int widens to Float
+    if isinstance(expected, IntType) and isinstance(actual, SizedIntType):
+        return True  # M17 — a sized int always flows into a plain Int slot
+    if isinstance(expected, SizedIntType) and isinstance(actual, IntType):
+        # M17 — and vice versa (needed so `let x: Int8 = 5` even works,
+        # since an IntLiteral always synthesizes as plain IntType — see
+        # SizedIntType's docstring on why this is type-erased, not
+        # runtime-checked, except for the literal-range check the
+        # checker does separately at the let/var declaration site).
+        return True
     if isinstance(expected, ArrayType) and isinstance(actual, ArrayType):
         return assignable(expected.element, actual.element)
     if isinstance(expected, MapType) and isinstance(actual, MapType):

@@ -1005,6 +1005,54 @@ def test_cli_run_returns_exits_code_as_the_process_exit_code(tmp_path, capsys):
     assert capsys.readouterr().out == "before\n"
 
 
+def test_sized_int_arithmetic_produces_correct_values(capsys):
+    run(
+        """
+        let a: Int8 = 100
+        let b: Int8 = 27
+        println(a + b)
+        let x: UInt8 = 200
+        let y: UInt8 = 55
+        println(x + y)
+        """
+    )
+    assert capsys.readouterr().out == "127\n255\n"
+
+
+def test_sized_int_runtime_arithmetic_overflow_is_not_checked(capsys):
+    # M17's documented scope cut: runtime overflow isn't caught (only an
+    # out-of-range *literal* is, at compile time) — sized ints are
+    # type-erased at runtime, exactly like plain Int, so this just
+    # silently produces 300 rather than panicking or wrapping. See
+    # spec/03-types-and-inference.md.
+    run(
+        """
+        let x: UInt8 = 200
+        let y: UInt8 = 100
+        println(x + y)
+        """
+    )
+    assert capsys.readouterr().out == "300\n"
+
+
+def test_extern_declaration_does_not_prevent_the_rest_of_the_program_running(capsys):
+    run('extern def sqrt(x: Float) -> Float from "libm"\nprintln("hello")')
+    assert capsys.readouterr().out == "hello\n"
+
+
+def test_calling_extern_function_is_a_runtime_error(capsys):
+    with pytest.raises(OmniRuntimeError, match='\'sqrt\' is an extern function \\(from "libm"\\)'):
+        run(
+            """
+            extern def sqrt(x: Float) -> Float from "libm"
+            println("before call")
+            println(sqrt(4.0))
+            """
+        )
+    # the statement before the call still ran
+    assert capsys.readouterr().out == "before call\n"
+
+
 def test_cli_run_exit_from_spawned_async_task_still_propagates(tmp_path, capsys):
     from omnilang.cli import cmd_run
 

@@ -14,6 +14,7 @@ from omnilang.ast_nodes import (
     EnumDecl,
     EnumVariant,
     ExprStmt,
+    ExternFunctionDecl,
     ForStmt,
     FunctionDecl,
     Identifier,
@@ -751,6 +752,33 @@ def test_bare_package_from_import_is_a_clear_parse_error(tmp_path):
     main.write_text("from http import get")
     with pytest.raises(ParseError, match="package imports aren't supported yet"):
         _parse_file(main)
+
+
+# -- M18: extern (FFI) ------------------------------------------------------
+
+
+def test_extern_decl_parses():
+    program = parse('extern def sqrt(x: Float) -> Float from "libm"')
+    assert program.statements == (
+        ExternFunctionDecl("sqrt", (Param("x", TypeExpr("Float")),), TypeExpr("Float"), "libm"),
+    )
+
+
+def test_extern_decl_without_return_type():
+    program = parse('extern def getpid() -> Int from "libc"')
+    stmt = program.statements[0]
+    assert stmt.params == ()
+    assert stmt.return_type == TypeExpr("Int")
+
+
+def test_extern_decl_requires_from_clause():
+    with pytest.raises(ParseError, match="expected 'from \"libname\"'"):
+        parse("extern def sqrt(x: Float) -> Float")
+
+
+def test_extern_decl_requires_string_lib_name():
+    with pytest.raises(ParseError, match="expected a string literal library name"):
+        parse("extern def sqrt(x: Float) -> Float from libm")
 
 
 # -- M15: weak / unowned field modifiers -----------------------------------

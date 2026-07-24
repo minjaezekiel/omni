@@ -43,6 +43,7 @@ class TokenType(Enum):
     FROM = auto()
     WEAK = auto()
     UNOWNED = auto()
+    EXTERN = auto()
 
     # Punctuation
     LBRACE = auto()
@@ -115,6 +116,7 @@ KEYWORDS: dict[str, TokenType] = {
     "from": TokenType.FROM,
     "weak": TokenType.WEAK,
     "unowned": TokenType.UNOWNED,
+    "extern": TokenType.EXTERN,
 }
 
 

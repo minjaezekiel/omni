@@ -19,6 +19,7 @@ from .ast_nodes import (
     EnumVariant,
     Expr,
     ExprStmt,
+    ExternFunctionDecl,
     FloatLiteral,
     ForStmt,
     FunctionDecl,
@@ -402,6 +403,8 @@ class Parser:
             return self._trait_decl()
         if self._check(TokenType.ENUM):
             return self._enum_decl()
+        if self._check(TokenType.EXTERN):
+            return self._extern_decl()
         return self._statement()
 
     def _statement(self) -> Stmt:
@@ -655,6 +658,25 @@ class Parser:
                     break
         self._consume(TokenType.RBRACE, f"expected '}}' to close enum '{name}'")
         return EnumDecl(name, tuple(variants))
+
+    def _extern_decl(self) -> ExternFunctionDecl:
+        """`extern def sqrt(x: Float) -> Float from "libm"` — a foreign
+        function signature, no body. Parse + validate only (M18) — see
+        ExternFunctionDecl's docstring and spec/03-types-and-inference.md
+        for why real linking isn't in scope until Phase C."""
+        self._advance()  # 'extern'
+        self._consume(TokenType.DEF, "expected 'def' after 'extern'")
+        name = self._consume(TokenType.IDENT, "expected a function name after 'extern def'").lexeme
+        self._consume(TokenType.LPAREN, f"expected '(' after function name '{name}'")
+        params = self._param_list()
+        self._consume(TokenType.RPAREN, "expected ')' after parameter list")
+        return_type = None
+        if self._match(TokenType.ARROW):
+            return_type = self._type_expr()
+        self._consume(TokenType.FROM, f"expected 'from \"libname\"' after 'extern def {name}(...)'")
+        lib_tok = self._consume(TokenType.STRING, "expected a string literal library name after 'from'")
+        self._skip_optional_semicolon()
+        return ExternFunctionDecl(name, tuple(params), return_type, lib_tok.literal)
 
     def _match_statement(self) -> MatchStmt:
         """`match subject { case Variant(bindings) => stmt  else => stmt }`

@@ -1,0 +1,141 @@
+// Self-hosted test driver for codegen.om (Phase B) — same `assert`/
+// `panic` pattern as parser_self_test.om/types_self_test.om, no Python
+// oracle. This file can only check "does compile_source succeed/fail
+// the way it should" from inside Omni itself — Omni has no
+// subprocess/exec builtin, so it can't invoke `python3` on the output to
+// verify the *generated code actually runs correctly*. That verification
+// happened externally instead (real python3 execution, output diffed
+// against `omni run`) — see spec/10-self-hosting.md's testing section
+// for what was actually checked and how.
+//
+// Usage: omni run compiler/omnic/codegen_self_test.om
+
+import "./codegen.om"
+
+def expect_compiles(label: String, source: String) {
+    let result = compile_source(source)
+    if is_err(result) {
+        panic("FAIL: ${label} — expected to compile, got error: ${unwrap_err(result)}")
+    }
+    println("PASS: ${label}")
+}
+
+def expect_compile_error(label: String, source: String) {
+    let result = compile_source(source)
+    if is_ok(result) {
+        panic("FAIL: ${label} — expected a compile error, but it compiled cleanly")
+    }
+    println("PASS: ${label}")
+}
+
+def codegen_self_test_main() {
+    expect_compiles("scalars, arithmetic", "
+        let x = 5
+        let y: Float = 2.5
+        println(x + 1)
+        println(y * 2.0)
+    ")
+
+    expect_compiles("control flow", "
+        var total = 0
+        for n in [1, 2, 3] {
+            if n == 2 {
+                continue
+            }
+            total = total + n
+        }
+        var i = 0
+        while i < total {
+            i = i + 1
+        }
+        println(total)
+    ")
+
+    expect_compiles("functions and recursion", "
+        def fib(n: Int) -> Int {
+            if n < 2 {
+                return n
+            }
+            return fib(n - 1) + fib(n - 2)
+        }
+        println(fib(10))
+    ")
+
+    expect_compiles("classes, traits, self, equality", "
+        trait Greeter {
+            def greet() -> String { return \"hi\" }
+        }
+        class Person: Greeter {
+            name: String
+            def greet() -> String { return \"hello, \" + self.name }
+        }
+        let a = Person { name: \"Aria\" }
+        let b = Person { name: \"Aria\" }
+        println(a.greet())
+        println(a == b)
+    ")
+
+    expect_compiles("Result and nested ? (not just a bare let)", "
+        def parse_positive(n: Int) -> Result<Int, String> {
+            if n < 0 { return Err(\"negative\") }
+            return Ok(n)
+        }
+        def sum_two(a: Int, b: Int) -> Result<Int, String> {
+            return Ok(parse_positive(a)? + parse_positive(b)?)
+        }
+        println(sum_two(1, 2))
+        println(sum_two(-1, 2))
+    ")
+
+    expect_compiles("Option, .?, ??", "
+        class Box { value: Int }
+        let a: Int? = Some(5)
+        let b: Int? = none
+        println(a ?? 0)
+        println(b ?? -1)
+        let boxed: Option<Box> = Some(Box { value: 7 })
+        println(boxed.?value)
+    ")
+
+    expect_compiles("array/map builtins", "
+        var arr: Array<Int> = [1, 2, 3]
+        push(arr, 4)
+        println(len(arr))
+        var m: Map<String, Int> = { \"a\": 1 }
+        println(has(m, \"a\"))
+        println(keys(m))
+    ")
+
+    let interp_source = "
+        let name = \"world\"
+        println(\"hello $" + "{name}!\")
+    "
+    expect_compiles("string interpolation", interp_source)
+
+    expect_compiles("compound assignment desugars via the parser already", "
+        var x = 1
+        x += 5
+        println(x)
+    ")
+
+    expect_compile_error("async is rejected (same as types.om)", "
+        async def f() -> Int { return 1 }
+    ")
+
+    expect_compile_error("enum is rejected (same as types.om)", "
+        enum Shape { Circle }
+    ")
+
+    expect_compile_error("map/filter/reduce rejected explicitly", "
+        let a = [1, 2, 3]
+        println(map(a, fn))
+    ")
+
+    expect_compile_error("a program that fails type-checking never reaches codegen", "
+        let x: Int = \"nope\"
+    ")
+
+    println("ALL CODEGEN SELF-TESTS PASSED")
+}
+
+codegen_self_test_main()

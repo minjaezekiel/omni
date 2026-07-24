@@ -293,3 +293,274 @@ parsing the same file reports 16 (its own 15, plus a single un-resolved
 `Import` node) — the exact, expected difference given `import` is
 recognized only syntactically in `omnic`'s own parser (not resolved —
 see the `import` section above), not a bug.
+
+## `types.om`: a *subset* type checker
+
+Ported from `types.py`/`infer.py`, but deliberately not full parity —
+see `docs/roadmap.md`'s Phase B section: "full parity with infer.py's
+M6b generics is not required for Stage 0/1 to work; the Phase A
+interpreter remains the source of truth for anything omnic's own
+checker doesn't yet cover." Scoped against what `lexer.om`/`parser.om`
+*themselves* actually use (verified by grep before writing a line of
+`types.om`) — that's the near-term bar this milestone needs to clear,
+not exhaustive parity with every milestone infer.py has ever grown.
+
+**The Type representation uses Omni's own `enum`/`match` (M13)** —
+`lexer.om`/`parser.om` predate M13 and use the `Node`-style
+`Map<String, Any>` workaround for the *AST*, but there's no equivalent
+reason to do that for the *type system's own values*: nothing forces
+every kind of `OmniType` to share one shape the way every AST node kind
+does (`kind`/`line`/`column`/`fields`). A recursive enum —
+`ArrayT(OmniType)`, `MapT(OmniType, OmniType)`, `FunctionT(Array<OmniType>,
+OmniType)`, and so on — is a direct, natural port of `types.py`'s
+dataclass hierarchy, and a genuine proof that M13 pulls its own weight
+for exactly the kind of program a compiler is. Structural equality
+(`ArrayT(IntT) == ArrayT(IntT)`) was verified empirically before
+committing to this design — `EnumInstance`'s default dataclass equality
+in `values.py` recurses correctly through nested payloads with no extra
+code needed, so `types.om` never has to write its own `types_equal`.
+
+### Scope cuts
+
+All deliberate, all clearly rejected (not silently mishandled) when a
+target program actually hits one:
+
+- **No user-defined generics** (`<T>` on functions/classes) — neither
+  `lexer.om` nor `parser.om` declares any.
+- **No `enum`/`match`, `weak`/`unowned` fields, sized integers, or
+  `extern`** as *target-program* features. Note this is a **second,
+  independent gap on top of a pre-existing one**: `parser.om` itself
+  (written before M13) doesn't know how to *parse* any of M13–M18's
+  syntax at all — `enum Shape { Circle(Float) }` fails inside
+  `parser.om`'s own `class_decl`/field-parsing logic ("expected ':'
+  after the field name — got LPAREN"), well before `types.om` would ever
+  get a chance to reject it for being unsupported. Extending the
+  self-hosted *parser* for M13–M18 syntax is out of scope for this
+  milestone too — a separate, larger undertaking, not attempted here.
+- **No `async`/`await`/`spawn`.**
+- **No import splicing** — `parser.om` already defers this (an
+  `"Import"` node just records a path, unresolved); `types.om` treats
+  one as an inert no-op rather than erroring. The practical consequence:
+  only a self-contained file with no `import` statements has been
+  verified checking cleanly end-to-end *as its own standalone input* —
+  see "Testing" below for how `parser.om` itself (which does `import
+  "./lexer.om"`) was still verified despite this.
+- **Trait default method bodies are not checked** — matches infer.py's
+  own scope cut (see 03-types-and-inference.md).
+- **Diagnostics are statement-level**, same granularity infer.py uses,
+  but without infer.py's source-line-plus-pointer rendering — just
+  `"message (line L, column C)"`.
+- **`compute(pure)` purity is not enforced** — the `compute` field on a
+  `FunctionDecl` node is never even read.
+
+### A real bug this surfaced: two files, one namespace, one name
+
+Writing `types.om` (which `import`s `parser.om`, which `import`s
+`lexer.om`) was the *first* time three `omnic` source files were ever
+combined into one flat program — and it immediately failed with `'main'
+is already in use — cannot also be used for a function name`. Both
+`lexer.om` and `parser.om` independently define a driver function named
+`main` (never called from within either file — only `lexer_cli.om`/
+`parser_cli.om` call it, and each imports only one of the two) — before
+M14's `_define_global_once` collision check landed, this was silently
+shadowed (last-one-spliced wins) and never actually mattered, since nothing
+ever called the *wrong* one. Splicing both into `types.om`'s namespace
+made the latent collision real for the first time. Fixed by renaming
+each to something file-specific — `lexer_main`/`parser_main` — updating
+`lexer_cli.om`/`parser_cli.om` to match. A concrete, load-bearing
+instance of the "one flat global namespace" cost M14's own documentation
+already flagged in the abstract.
+
+### Testing
+
+Three layers, in increasing order of realism:
+
+1. **`compiler/omnic/types_self_test.om`** — same `assert`/`panic`
+   pattern as `parser_self_test.om`, no Python oracle: 23 inline
+   `expect_ok`/`expect_err`/`expect_err_message` cases covering scalars,
+   control flow, recursive functions, classes/traits/`self`, `Result`/`?`,
+   `Option`/`.?`/`??`, array/map builtins, and every scope cut above
+   (each asserted to fail with a specific, clear message rather than
+   just "some error"). One interpolation gotcha rediscovered here:
+   embedding `${...}` directly in a test-program-source string literal
+   makes *this file's own* lexer try to interpolate it for real — same
+   workaround as `parser_self_test.om`, building the `${` via string
+   concatenation instead of writing it literally.
+2. **The real `examples/*.om` sweep**, run through `types_cli.om` under
+   Stage 0: every example predating the scope cuts above (`01`–`07`,
+   `14`) type-checks cleanly and agrees with `omni check`; every example
+   *exercising* a scope cut (`08` async, `09` `map`, `10` generics,
+   `15` sized ints) fails with a message naming exactly that cut, not a
+   confusing or wrong one. `11`–`13`/`16` fail at the `parser.om` layer,
+   for the reason explained above.
+3. **`lexer.om` and `parser.om` themselves** — the actual bar for this
+   milestone. `types_cli.om` type-checks `lexer.om` directly (no
+   `import`s in that file, so nothing is missing) and agrees with `omni
+   check`. `parser.om` can't be checked *standalone* the same way (its
+   `import "./lexer.om"` is unresolved input, so `Token`/`tokenize`/etc.
+   are genuinely undefined from `types.om`'s point of view — not a false
+   rejection, an accurate one given the input it was actually handed).
+   To confirm this is *only* the import gap and not a real weakness in
+   the checker, `lexer.om` and `parser.om` were manually concatenated
+   (simulating what real splicing would produce) and re-checked: the
+   combined ~1,400-line file — real classes, `Result`/`?`, string
+   interpolation, loops, arrays, maps, recursive parsing logic — type-checks
+   cleanly under `types.om` and agrees with `omni check` on the same
+   file.
+
+## `codegen.om`: Omni -> Python, structured like the interpreter itself
+
+Same subset scope as `types.om` (see its own header) — a program is
+type-checked by `types.om` *before* `codegen.om` ever runs, so codegen
+itself never derives or consults static types; it's a purely syntactic
+transformation, structurally almost identical to `interpreter.py`'s own
+`_eval_X`/`_exec_X` tree-walk — the only difference is that codegen
+produces a *string of Python source that computes the value*, instead of
+computing the value directly. That similarity turned out to be a genuine
+design aid: whenever a translation decision was unclear, "what does
+`interpreter.py` actually do here" was usually the right question to ask
+first, checked empirically rather than assumed — see the two examples
+below.
+
+### Two things verified empirically before committing to a design
+
+- **`Int / Int` in the reference interpreter is Python's own true
+  division**, not integer division — `println(7 / 2)` prints `3.5`,
+  confirmed by actually running it, *despite* `infer.py`'s
+  `numeric_result` claiming `Int op Int -> Int` even for `/`. This is a
+  real, pre-existing static/dynamic mismatch in the Phase A
+  implementation, not something `codegen.om` introduces or should
+  silently "fix" — its job is to faithfully reproduce the interpreter's
+  actual runtime behavior. Emitting plain Python `/` reproduces this
+  exactly, for free, since Python's `/` already IS true division.
+- **Structural enum equality survives nested payloads**, confirmed the
+  same way before building `types.om`'s `OmniType` representation on top
+  of it — see that file's own section above.
+
+### The trickiest translation: `?` as a Python exception, not statement-hoisting
+
+The obvious-looking approach — when an expression contains `expr?`,
+hoist `expr`'s evaluation into a preceding temporary-variable statement
+so the early-return check can happen before the surrounding expression
+finishes — was considered and rejected *after checking real usage
+first*: grepping `lexer.om`/`parser.om`/`types.om` shows `?` nested
+inside call arguments throughout (`push(statements, p.declaration()?)`,
+`Ok(Some(self.type_expr()?))`), not just as a bare `let x = f()?` — so a
+narrower "only handle the bare-statement case" shortcut wouldn't have
+covered the code this actually needs to compile, and the general case
+(a full statement-hoisting/"ANF" pass, threading preceding-statement
+lists through every expression kind) is real, nontrivial compiler
+engineering.
+
+The simpler alternative: port how `expr?` is *already* implemented at
+runtime by `interpreter.py` itself — an internal signal
+(`_PropagateErr`) raised on `Err`, caught at the nearest enclosing
+function call. `expr?` becomes a plain function call, `omni_try(expr)`,
+which either returns the unwrapped value or raises `_OmniPropagateErr` —
+a real Python exception, which unwinds through arbitrarily nested
+expressions, call arguments, and control flow for free, using Python's
+own exception mechanism instead of a bespoke lowering pass. Every
+generated function body is wrapped in `try: ... except
+_OmniPropagateErr as _pe: return _pe.err_value`, whether or not that
+function actually uses `?` (harmless when it doesn't — `?` is only legal
+inside a function that could plausibly need it anyway, per the type
+checker). This is not a novel idea invented for codegen — it's a direct
+transplant of a mechanism already designed, implemented, and tested in
+`interpreter.py`, just targeting generated code instead of the tree-walk
+loop.
+
+`??`'s right-hand side is lazy in the reference interpreter too (only
+evaluated if the left side is `none`) — ported the same
+lean-on-Python's-own-semantics way, via a lambda:
+`omni_nil_coalesce(left, lambda: right)`, relying on Python only calling
+the thunk when it's actually needed.
+
+### Classes as `@dataclass`, traits as plain base classes
+
+A class translates to a Python `@dataclass` specifically because it
+generates a correct `__init__` *and* a correct **structural** `__eq__`
+for free. This matters for real correctness, not just brevity: raw
+Python classes get *identity* equality by default, but
+`ClassInstance.__eq__` in `values.py` compares by class name and field
+values — `hero == Player { name: "Aria", health: 100 }` must be `True`
+in Omni, and would silently be `False` under naive, undecorated Python
+classes. `@dataclass` was chosen after confirming this distinction
+mattered, not by default.
+
+A trait (method signatures only, no fields — Omni traits never carry
+state) translates to a *plain* Python class used as a base class:
+`class Person(Greeter):`. Python's own method-resolution order then
+implements "a class inherits the trait's default method unless it
+overrides it" with zero bespoke dispatch logic in codegen — the same
+free ride classes get from `@dataclass`.
+
+### `==`/`!=` are not raw Python `==`/`!=`
+
+`interpreter.py`'s own `_equals` special-cases `Bool` before comparing
+anything else — `True == 1` is `True` in raw Python (Python bools are
+ints underneath), but must be `False` in Omni — and special-cases
+`Option`/`Result` (type-checked before their payloads are compared).
+Ported faithfully as an `omni_equals` runtime helper, verified against
+exactly these cases directly (`omni_equals(True, 1)` -> `False`,
+`omni_equals(SomeValue(5), NONE)` -> `False`) before it was ever wired
+into `emit_binary`. Class instances, lists, dicts, and plain scalars
+*do* fall through to Python's native `==` inside `omni_equals` — correct
+specifically because generated classes are `@dataclass`es (see above).
+
+### Known, accepted narrow gaps
+
+- **Failure-path error *text*** doesn't always match the reference
+  interpreter exactly — e.g. an out-of-range Python list index raises
+  Python's own `IndexError` rather than Omni's specific message. The
+  *happy path* (what a valid, successful run actually computes and
+  prints) is what's been verified to match exactly; a few failure-path
+  message strings weren't chased down to the letter, since they don't
+  affect whether a correct program's output is correct.
+- **Identifiers/field names that collide with a Python reserved word**
+  (e.g. a variable literally named `lambda`) aren't escaped or renamed —
+  none of `lexer.om`/`parser.om`/`types.om` happen to use one, and
+  general identifier hygiene wasn't built for v1.
+- **`AssignExpr` nested inside a larger expression** (not its own
+  statement) only works for a plain-variable target, via Python's
+  walrus operator (`x := value`) — `obj.attr := value`/`arr[i] :=
+  value` aren't legal Python at all, so those specific cases are a
+  clear compile error rather than a silent miscompile. Assignment used
+  as an ordinary statement (the overwhelming common case, and the only
+  one `lexer.om`/`parser.om`/`types.om` actually use) is unaffected —
+  it's emitted directly as a real Python assignment statement, not
+  routed through this path at all.
+
+### Testing
+
+Three layers, same shape as `types.om`'s own verification:
+
+1. **`compiler/omnic/codegen_self_test.om`** — 13 `expect_compiles`/
+   `expect_compile_error` cases, no Python oracle. Necessarily narrower
+   than it could be: Omni has no subprocess/exec builtin, so a
+   self-hosted test running under the Phase A interpreter can check
+   "does `compile_source` succeed or fail the way it should," but *not*
+   "does the generated Python, actually run, produce the right output" —
+   that requires actually invoking `python3`, done in the next layer.
+2. **Real `examples/*.om`, compiled and *actually executed*.** Every
+   example compatible with the scope cuts (`01`–`07`, `14`) was
+   transpiled, run with a real `python3` subprocess, and diffed byte-for-
+   byte against `omni run`'s own output — including exit code, not just
+   stdout. All matched exactly. Every example exercising a scope cut
+   (`08` async, `09` `map`, `10` generics, `15` sized ints) fails at the
+   type-checking step, before codegen ever runs, with the same message
+   `types.om` already gives for it.
+3. **`lexer.om`, and the combined `lexer.om`+`parser.om`, actually
+   executed via generated Python.** `lexer.om` (with a `lexer_main()`
+   call appended, since the file itself deliberately never calls its
+   own driver — see the `lexer_main`/`parser_main` note above) was
+   compiled and used, as *generated Python*, to tokenize its own
+   ~580-line source — 3,051 output lines, byte-for-byte identical to
+   `omni run`'s. The same test, one layer up: `lexer.om`+`parser.om`
+   manually concatenated (working around the same import-splicing gap
+   `types.om`'s verification hit), compiled, and used to *parse*
+   `lexer.om` — 79 top-level statements, again identical. (Compiling
+   `types.om` or `codegen.om` themselves the same way isn't possible
+   yet, for the same pre-existing reason noted in `types.om`'s own
+   section: they use M13's `enum`/`match`, which `parser.om` — written
+   before M13 — can't parse at all, a gap in the self-hosted *parser*,
+   independent of and unrelated to anything in this file.)

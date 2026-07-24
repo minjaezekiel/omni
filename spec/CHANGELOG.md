@@ -255,3 +255,116 @@
   `compute(pure)` (halting the whole process is about as observable a
   side effect as exists). See spec/07-error-handling.md for the full
   writeup, `examples/14_exit_and_panic_model.om` for a worked example.
+- M17 (Phase A2, continued): sized integer types — `Int8`/`Int16`/
+  `Int32`/`Int64`/`UInt8`/`UInt16`/`UInt32`/`UInt64`
+  (`SizedIntType(bits, signed)` in types.py). `Int` is deliberately *not*
+  made an alias for `Int64` — that would have meant overflow-checking
+  every existing arithmetic operation in the language, a sweeping change
+  to already-shipped code disproportionate to this milestone's actual
+  goal (explicit-width types for FFI/systems use). Type-erased at
+  runtime, the same pattern M6b's generics already established — zero
+  interpreter.py changes, and the honest, documented consequence:
+  runtime arithmetic overflow is **not** checked (`UInt8(200) +
+  UInt8(100)` silently prints 300, doesn't panic or wrap). What **is**
+  checked, statically: an out-of-range integer literal assigned directly
+  to a sized-int-typed `let`/`var` (handles a negated literal too, since
+  `-100` parses as `UnaryExpr("-", IntLiteral(100))`); and two
+  *different* sized types never implicitly mix in arithmetic (`Int8 +
+  Int16`, `Int8 + Int`, `Int8 * Float` are all compile errors, via a
+  `numeric_result()` extension reusing the exact existing "cannot
+  add"/"expects numbers" error paths — no new error strings needed
+  there). Comparisons are deliberately more lenient than arithmetic — a
+  sized int comparing against the ordinary unsized `Int` (`x < 0`, a bare
+  literal) is allowed, since a comparison's result is always `Bool`
+  regardless of operand types, unlike arithmetic where the result type
+  would be genuinely ambiguous between two different sized types.
+  `assignable()` treats sized-int-to-plain-Int as bidirectional (same
+  runtime representation) — this is also the mechanism that makes `let
+  x: Int8 = 5` possible at all, since an `IntLiteral` always synthesizes
+  as plain `IntType`. See spec/03-types-and-inference.md for the full
+  writeup, `examples/15_sized_integers.om` for a worked example.
+- M18 (Phase A2, final milestone): `extern def sqrt(x: Float) -> Float
+  from "libm"` — foreign function *declarations*, parse and statically
+  validate only (the same scope cut `compute(gpu)` used in M9) — real
+  native linking has no meaning until Phase C's LLVM backend exists.
+  `ExternFunctionDecl` (signature only, no body) hoisted into global
+  scope exactly like an ordinary function; a call type-checks through the
+  *exact same* `CallExpr`/`FunctionType` path a plain function call does
+  (arity/argument-type checking, zero new checker logic). At runtime,
+  calling one is a **deliberate error, not a silent no-op** — unlike
+  `compute(gpu)`, which still has a real Omni body to execute in Phase
+  A/B, an `extern` declaration has no body at all, so there's nothing to
+  fall back to running; `Interpreter._exec_ExternFunctionDecl` registers
+  a `NativeFunction` that unconditionally raises a clear "not linkable
+  yet" runtime error naming the function and its library. Not
+  combinable with `async`/`compute(...)` in v1 (no Omni body for either
+  to apply to). New token: `extern` (reuses the existing `from` token
+  from M14 — no ambiguity, since it appears in a completely different
+  syntactic position). **This closes out Phase A2** — every gating item
+  from the language-completeness audit (M13–M18) is now landed; Phase B
+  (self-hosting) resumes at `compiler/omnic/types.om` next. Full
+  writeup: spec/11-ffi.md (new file — FFI's own subsystem, not folded
+  into 03-types-and-inference.md, since it's conceptually distinct even
+  though the type-checker changes were thin). Worked example:
+  `examples/16_ffi_extern_declarations.om`.
+- Phase B: `compiler/omnic/types.om` — a *subset* self-hosted type
+  checker, ported from `types.py`/`infer.py` but deliberately not full
+  parity (per docs/roadmap.md's Phase B framing). Scoped against what
+  `lexer.om`/`parser.om` themselves actually use: no user-defined
+  generics, no `enum`/`match`/`weak`/`unowned`/sized-ints/`extern` as
+  target-program features (each a clear, specific rejection — and
+  `parser.om` itself can't parse M13–M18 syntax yet either, a separate
+  pre-existing gap), no `async`/`await`/`spawn`, no import splicing, no
+  `compute(pure)` enforcement. Represents the type system itself as a
+  recursive Omni `enum` (`ArrayT(OmniType)`, `FunctionT(Array<OmniType>,
+  OmniType)`, ...) — M13's `enum`/`match` landed after `lexer.om`/
+  `parser.om` were written, so this is the first `omnic` file free to
+  use it, and a much better fit than the AST's own `Node`-style
+  `Map<String, Any>` workaround. Verified via a 23-case self-hosted test
+  driver (`types_self_test.om`), the real `examples/*.om` sweep, and —
+  the actual bar for this milestone — `lexer.om` checking cleanly
+  standalone plus a manual `lexer.om`+`parser.om` concatenation (to work
+  around the import-splicing gap) confirming the combined ~1,400-line
+  file type-checks cleanly and agrees with `omni check`. Found and fixed
+  a real pre-existing bug along the way: `lexer.om` and `parser.om` each
+  independently declared a driver function named `main` — silently
+  shadowed before M14's collision detection landed, never caught until
+  three files were combined into one namespace for the first time here
+  — renamed to `lexer_main`/`parser_main`. Full writeup:
+  spec/10-self-hosting.md.
+- Phase B: `compiler/omnic/codegen.om` — the Omni → Python transpiler.
+  Same subset scope as `types.om`; a program is type-checked first, so
+  codegen never re-derives static types, it's a purely syntactic
+  transform structured almost identically to `interpreter.py`'s own
+  `_eval_X`/`_exec_X` tree-walk (producing a Python-source string
+  instead of computing the value directly). Two things checked
+  empirically before committing to a design, not assumed: `Int / Int`
+  in the reference interpreter is Python's own true division (`7 / 2`
+  is `3.5`, despite the type checker claiming `Int` — a real,
+  pre-existing static/dynamic mismatch, faithfully reproduced rather
+  than silently "fixed" here), and nested/recursive `enum` equality
+  (reused from `types.om`'s own verification). `?` propagation is
+  ported as a real Python exception (`_OmniPropagateErr`, every
+  generated function body wrapped in a matching `try/except`) rather
+  than a general statement-hoisting pass — chosen after grepping real
+  usage first and finding `?` nested inside call arguments throughout
+  `lexer.om`/`parser.om`/`types.om`, not just as a bare `let x = f()?`;
+  this directly transplants how `interpreter.py` already implements `?`
+  at runtime, rather than inventing a new mechanism. Classes compile to
+  Python `@dataclass` (free correct `__init__` and, importantly,
+  correct *structural* `__eq__` — matching `ClassInstance.__eq__`, which
+  plain undecorated Python classes would get wrong via identity
+  equality instead); traits compile to plain base classes, letting
+  Python's own method resolution implement trait-default inheritance
+  with no bespoke dispatch logic. `==`/`!=` route through a ported
+  `omni_equals` helper (not raw Python `==`), since raw Python's `True
+  == 1` is `True` but must be `False` in Omni — verified directly
+  against that exact case before being wired in. Verified three ways: a
+  13-case self-hosted test suite (`codegen_self_test.om`); the real
+  `examples/*.om` compatible with the scope cuts, each compiled and
+  **actually executed** via a real `python3` subprocess and diffed
+  byte-for-byte (including exit code) against `omni run` — all matched;
+  and `lexer.om` (plus the combined `lexer.om`+`parser.om`) compiled and
+  used, as generated Python, to actually tokenize/parse `lexer.om`
+  itself, matching the reference exactly (3,051 tokens; 79 top-level
+  statements). Full writeup: spec/10-self-hosting.md.

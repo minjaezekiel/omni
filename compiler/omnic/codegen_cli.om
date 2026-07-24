@@ -1,0 +1,7 @@
+// Standalone CLI entry point for codegen.om — see lexer_cli.om's note.
+//
+// Usage: omni run compiler/omnic/codegen_cli.om -- <input.om> <output.py>
+
+import "./codegen.om"
+
+codegen_main()

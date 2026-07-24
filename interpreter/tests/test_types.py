@@ -913,3 +913,114 @@ def test_exit_inside_compute_pure_is_an_error():
             }
             """
         )
+
+
+# -- M17: sized integers ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "name,lo,hi",
+    [
+        ("Int8", -128, 127),
+        ("Int16", -32768, 32767),
+        ("Int32", -2147483648, 2147483647),
+        ("Int64", -9223372036854775808, 9223372036854775807),
+        ("UInt8", 0, 255),
+        ("UInt16", 0, 65535),
+        ("UInt32", 0, 4294967295),
+        ("UInt64", 0, 18446744073709551615),
+    ],
+)
+def test_sized_int_literal_at_bounds_is_accepted(name, lo, hi):
+    check(f"let lo: {name} = {lo}\nlet hi: {name} = {hi}")
+
+
+def test_sized_int_literal_one_over_bound_is_rejected():
+    with pytest.raises(OmniTypeError, match="doesn't fit its range \\(-128..127\\)"):
+        check("let x: Int8 = 128")
+
+
+def test_sized_int_literal_one_under_bound_is_rejected():
+    with pytest.raises(OmniTypeError, match="doesn't fit its range \\(-128..127\\)"):
+        check("let x: Int8 = -129")
+
+
+def test_unsigned_sized_int_rejects_negative_literal():
+    with pytest.raises(OmniTypeError, match="doesn't fit its range \\(0..255\\)"):
+        check("let x: UInt8 = -1")
+
+
+def test_same_sized_type_arithmetic_type_checks():
+    check("let a: Int8 = 100\nlet b: Int8 = 27\nlet c: Int8 = a + b")
+
+
+def test_mismatched_sized_types_cannot_add():
+    with pytest.raises(OmniTypeError, match="cannot add Int8 and Int16"):
+        check("let a: Int8 = 1\nlet b: Int16 = 1\nlet c = a + b")
+
+
+def test_sized_int_cannot_mix_with_plain_int_in_arithmetic():
+    with pytest.raises(OmniTypeError, match="cannot add Int8 and Int"):
+        check("let a: Int8 = 1\nlet b: Int = 1\nlet c = a + b")
+
+
+def test_sized_int_cannot_mix_with_float_in_arithmetic():
+    with pytest.raises(OmniTypeError, match="operator '\\*' expects numbers, got Int8 and Float"):
+        check("let a: Int8 = 1\nlet b: Float = 1.0\nlet c = a * b")
+
+
+def test_mismatched_sized_types_cannot_compare():
+    with pytest.raises(OmniTypeError, match="operator '<' expects matching sized-integer types"):
+        check("let a: Int8 = 1\nlet b: UInt8 = 1\nprintln(a < b)")
+
+
+def test_sized_int_compares_against_plain_int_literal():
+    check("let a: Int8 = 5\nprintln(a < 10)\nprintln(a == 5)")
+
+
+def test_sized_int_widens_to_plain_int():
+    check("let a: Int8 = 5\nlet b: Int = a")
+
+
+def test_plain_int_narrows_to_sized_int():
+    check("let a: Int = 5\nlet b: Int8 = a")
+
+
+def test_unary_minus_on_sized_int():
+    check("let a: Int8 = 5\nlet b: Int8 = -a")
+
+
+def test_sized_int_as_function_param_and_return():
+    check(
+        """
+        def add8(a: Int8, b: Int8) -> Int8 {
+            return a + b
+        }
+        let x: Int8 = add8(1, 2)
+        """
+    )
+
+
+# -- M18: extern (FFI) -------------------------------------------------------
+
+
+def test_extern_decl_type_checks():
+    check('extern def sqrt(x: Float) -> Float from "libm"')
+
+
+def test_extern_call_checks_argument_types():
+    check('extern def sqrt(x: Float) -> Float from "libm"\nlet y: Float = sqrt(4.0)')
+
+
+def test_extern_call_with_wrong_argument_type_is_an_error():
+    with pytest.raises(OmniTypeError, match="'sqrt' argument 1 expects Float, got String"):
+        check('extern def sqrt(x: Float) -> Float from "libm"\nsqrt("nope")')
+
+
+def test_extern_call_with_wrong_arity_is_an_error():
+    with pytest.raises(OmniTypeError, match="'sqrt' expects 1 argument"):
+        check('extern def sqrt(x: Float) -> Float from "libm"\nsqrt(1.0, 2.0)')
+
+
+def test_extern_without_return_type_is_any():
+    check('extern def getpid() -> Int from "libc"\nlet p: Int = getpid()')

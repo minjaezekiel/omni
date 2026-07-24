@@ -1,0 +1,4 @@
+error: 'x' is declared as Int8, but -200 doesn't fit its range (-128..127)
+  --> line 1, column 1
+let x: Int8 = -200
+^

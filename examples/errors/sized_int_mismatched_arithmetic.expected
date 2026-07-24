@@ -1,0 +1,4 @@
+error: cannot add Int8 and Int16
+  --> line 3, column 1
+let c = a + b
+^

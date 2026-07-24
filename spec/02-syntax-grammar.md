@@ -1,7 +1,7 @@
 # 02 — Syntax Grammar (EBNF)
 
 Implemented in `../interpreter/omnilang/parser.py`. Grows with every
-milestone — current coverage: M1–M13 (class/trait bodies fully evaluated,
+milestone — current coverage: M1–M18 (class/trait bodies fully evaluated,
 see [05-traits-and-classes.md](./05-traits-and-classes.md); `typeExpr` now
 accepts generic arguments for the built-in `Array`/`Map`/`Result`/`Task`/
 `Option`, *and* for user-defined generic classes, see
@@ -13,7 +13,8 @@ accepts generic arguments for the built-in `Array`/`Map`/`Result`/`Task`/
 lists, `T?`/`.?`/`??` Option sugar, M6b, see 03-types-and-inference.md;
 `enum`/`match`, M13, see 03-types-and-inference.md; `export`/`from...import`,
 M14, see 03-types-and-inference.md; `weak`/`unowned` field modifiers, M15,
-see 04-memory-model-arc.md).
+see 04-memory-model-arc.md; sized integer type names, M17, see
+03-types-and-inference.md; `extern` declarations, M18, see 11-ffi.md).
 `?` (bare, unquoted) = optional (grammar metacharacter); `"?"` (quoted) is
 the literal try-operator token. `*` = zero or more, `|` = alternative.
 
@@ -52,7 +53,7 @@ exportDecl     := "export" (letStmt | varStmt | functionDecl | classDecl
                   # 03-types-and-inference.md for why). M14.
 
 declaration    := letStmt | varStmt | functionDecl | classDecl | traitDecl
-                 | enumDecl | statement
+                 | enumDecl | externDecl | statement
 statement      := returnStmt | ifStmt | whileStmt | forStmt | matchStmt
                  | "break" ";"? | "continue" ";"?
                  | block | exprStmt
@@ -80,7 +81,11 @@ typeExpr       := IDENT ("<" typeExpr ("," typeExpr)* ">")? "?"?
                   # "Array"/"Map"/"Result"/"Task"/"Option" resolve generic
                   # args as hardcoded built-ins (M6, M7, M10, M11); a
                   # user-defined generic class resolves its own type
-                  # params the same way (M6b). Trailing "?" is T? sugar
+                  # params the same way (M6b). "Int8"/"Int16"/"Int32"/
+                  # "Int64"/"UInt8"/"UInt16"/"UInt32"/"UInt64" resolve as
+                  # sized integer types (M17, no generic args) — just new
+                  # recognized IDENTs, no new grammar production; see
+                  # 03-types-and-inference.md. Trailing "?" is T? sugar
                   # for Option<T>, desugared here (M6b) — never reaches
                   # the checker/interpreter as anything but Option<T>.
 
@@ -97,6 +102,14 @@ enumVariant    := IDENT ("(" typeExpr ("," typeExpr)* ")")?
                   # payload-carrying (Circle(Float)) or payload-less
                   # (North) — non-generic in v1, unlike classDecl. M13,
                   # see 03-types-and-inference.md.
+
+externDecl     := "extern" "def" IDENT "(" paramList? ")" ("->" typeExpr)?
+                  "from" STRING ";"?
+                  # a signature only — no block, unlike functionDecl.
+                  # Parse + validate only (M18): calling one type-checks
+                  # through the ordinary FunctionType/CallExpr path, but
+                  # is a deliberate runtime error until Phase C has
+                  # native codegen to link against. See 11-ffi.md.
 
 matchStmt      := "match" expression "{" matchArm* "}"
                   # a statement, not an expression, in v1. "expression"
@@ -190,3 +203,7 @@ be followed by another name.
   qualified `Module.name` spelling. See 03-types-and-inference.md.
 - Package imports (`import http`, no path) — reserved syntax space, a
   clear parse error until a package manager exists. M14.
+- Real FFI linking, calling conventions, or ABI concerns — `extern` (M18)
+  is parse + validate only; see 11-ffi.md. Also not supported: `extern`
+  combined with `async`/`compute(...)`, or `extern` on anything but a
+  free function (no extern class methods, fields, or constants).

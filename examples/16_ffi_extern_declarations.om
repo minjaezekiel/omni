@@ -1,0 +1,21 @@
+// FFI (M18) — `extern` declarations are parsed and statically validated
+// (signature, argument types at every call site), but not yet
+// linkable: Phase A/B have no native codegen to link against, so
+// *calling* one is a deliberate runtime error rather than a silent
+// no-op (see examples/errors/extern_call_is_a_runtime_error.om). This
+// example only exercises the declaration + type-checking side, which is
+// this milestone's actual scope — real linking arrives in Phase C.
+
+extern def sqrt(x: Float) -> Float from "libm"
+extern def pow(base: Float, exponent: Float) -> Float from "libm"
+extern def getpid() -> Int from "libc"
+extern def c_abs(x: Int) -> Int from "libc"
+
+def describe(name: String, lib: String) -> String {
+    return "${name} — declared from \"${lib}\", not yet linkable (Phase C)"
+}
+
+println(describe("sqrt", "libm"))
+println(describe("pow", "libm"))
+println(describe("getpid", "libc"))
+println(describe("c_abs", "libc"))

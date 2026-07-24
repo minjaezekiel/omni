@@ -1,10 +1,14 @@
 # 03 — Types & Inference
 
 Implemented in `../interpreter/omnilang/types.py` and
-`../interpreter/omnilang/infer.py` (M6, extended through M6b and M13; M14
-is parser-only, see "Modules" below — no types.py/infer.py changes).
-Invoked automatically by `omni run` (before execution) and standalone via
-`omni check`.
+`../interpreter/omnilang/infer.py` (M6, extended through M6b, M13, and
+M17; M14 is parser-only, see "Modules" below — no types.py/infer.py
+changes). Invoked automatically by `omni run` (before execution) and
+standalone via `omni check`. M18 (`extern` declarations) is a thin
+extension too — signature hoisting reuses the exact same `FunctionType`
+machinery a plain function does; see
+[11-ffi.md](./11-ffi.md) for the full writeup, kept as its own spec file
+rather than a section here since FFI is conceptually its own subsystem.
 
 ## Scope of this milestone
 
@@ -336,6 +340,69 @@ M14; they never consult a declaration's `exported` field. See
   with a confusing "expected a string literal" message — forward-compat
   syntax space for the (not-yet-built, non-gating) package manager
   tracked in `docs/roadmap.md`.
+
+## Sized integers (M17)
+
+`Int8`/`Int16`/`Int32`/`Int64`/`UInt8`/`UInt16`/`UInt32`/`UInt64` —
+`SizedIntType(bits, signed)` in `types.py`.
+
+**`Int` is deliberately *not* an alias for `Int64`**, despite that being
+the roadmap's original one-line sketch. Making them the same type would
+mean overflow-checking *every* existing arithmetic operation in the
+language (since `Int` is used everywhere today), a sweeping, high-risk
+change to already-shipped, heavily-tested code, disproportionate to what
+"sized integers" was actually meant to deliver: explicit-width types for
+when you need them (FFI signatures — see M18 — systems code, matching an
+external format's exact width). `Int` stays exactly what it always was:
+Omni's ordinary, ergonomic, unsized default, with no width tracking and
+no overflow checking, unaffected by this milestone.
+
+**Type-erased at runtime — the same established pattern M6b's
+user-defined generics already use.** A `SizedIntType` value is a plain
+Python `int` underneath, identical in representation to a plain `Int`
+value; zero `interpreter.py` changes were needed. This has one real,
+honestly-documented consequence: **runtime arithmetic overflow is not
+checked.** `let x: UInt8 = 200; let y: UInt8 = 100; println(x + y)`
+prints `300`, not a panic — genuinely catching that would require sized
+ints to carry their width at *runtime* (a new wrapped value
+representation touched by arithmetic, comparison, and stringify alike),
+a much larger change than this milestone's actual scope. What **is**
+checked, both statically:
+
+- **An out-of-range integer literal assigned directly to a sized-int-typed
+  `let`/`var`** — the one case where the actual value is known at compile
+  time (`_check_literal_fits_sized_int`, called from `_check_LetStmt`/
+  `_check_VarStmt`; handles a negated literal too, since `-100` parses as
+  `UnaryExpr("-", IntLiteral(100))`, never a negative `IntLiteral`
+  directly). `let x: Int8 = 300` is a compile-time error naming the exact
+  range. Not wired into class-literal fields, call arguments, or `return`
+  — a deliberate, narrower scope than "everywhere a value could flow into
+  a sized-int slot," since those are individually less common than a
+  direct `let`/`var` and adding the check to every one of them was
+  judged not worth the extra surface for v1.
+- **Two *different* sized types never implicitly mix in arithmetic** —
+  `Int8 + Int16`, or `Int8 + Int`, or `Int8 * Float` are all compile-time
+  errors (`numeric_result()` in `types.py` returns `None` for any
+  sized-type mismatch, reusing the exact same "cannot add"/"expects
+  numbers" error paths plain `Int`/`Float` mismatches already use — no
+  new error strings needed there). No implicit widening/narrowing
+  between distinct sized types, matching Rust's strictness.
+- **Comparisons are more lenient than arithmetic on purpose**: a sized
+  int compared against the *ordinary* unsized `Int` (`x < 0`, `x == 5` —
+  a bare literal always synthesizes as plain `IntType`, with no
+  surrounding context to push it into a sized type) is allowed, since a
+  comparison's result is always `Bool` regardless of operand types — no
+  result-type ambiguity to protect against, unlike arithmetic. Two
+  *different* sized types still can't compare against each other.
+- **`assignable()`**: a sized int always flows into a plain `Int`
+  slot, and a plain `Int`-typed value (most commonly a literal) always
+  flows into a sized-int slot — bidirectional, since they're
+  representationally identical at runtime. This is also what makes `let
+  x: Int8 = 5` possible at all: `5` synthesizes as plain `IntType`
+  (`_synth_IntLiteral` doesn't know it's being assigned into an `Int8`
+  slot), and it's this widening rule — not some literal-specific
+  mechanism — that lets it through; the *range* check above is a
+  separate, additional pass specifically for literals.
 
 ## Class & trait checking
 

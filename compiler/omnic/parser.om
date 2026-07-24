@@ -828,7 +828,10 @@ def parse_source(source: String) -> Result<Array<Node>, String> {
 
 // -- Stage 0 driver -----------------------------------------------------
 
-def main() {
+// Named `parser_main`, not `main` — see lexer.om's `lexer_main` for why
+// (a plain `main` from two different spliced files collides the moment
+// they're combined into one flat namespace, as types.om now does).
+def parser_main() {
     if len(args) < 1 {
         println("usage: omni run parser.om -- <file.om>")
         return
@@ -849,4 +852,4 @@ def main() {
     }
 }
 
-// No `main()` call here — see lexer.om's note and parser_cli.om.
+// No driver call here — see lexer.om's note and parser_cli.om.

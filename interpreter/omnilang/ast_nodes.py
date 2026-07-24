@@ -254,6 +254,22 @@ class FunctionDecl(Stmt):
 
 
 @dataclass(frozen=True)
+class ExternFunctionDecl(Stmt):
+    """`extern def sqrt(x: Float) -> Float from "libm"` — a foreign
+    function *signature*, no body (there's nothing to type-check the way
+    an ordinary FunctionDecl's body is). Parsed and statically validated
+    (M18) but not actually linkable until Phase C has native codegen —
+    calling one from the Phase A/B interpreter is a clear runtime error,
+    not a silent no-op (unlike `compute(gpu)`, which still has a real
+    Omni body to execute). See spec/03-types-and-inference.md."""
+
+    name: str
+    params: tuple[Param, ...]
+    return_type: TypeExpr | None
+    lib: str
+
+
+@dataclass(frozen=True)
 class ClassField:
     name: str
     type_annotation: TypeExpr

@@ -4,4 +4,4 @@
 
 import "./parser.om"
 
-main()
+parser_main()

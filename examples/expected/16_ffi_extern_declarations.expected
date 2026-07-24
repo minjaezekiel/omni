@@ -1,0 +1,4 @@
+sqrt — declared from "libm", not yet linkable (Phase C)
+pow — declared from "libm", not yet linkable (Phase C)
+getpid — declared from "libc", not yet linkable (Phase C)
+c_abs — declared from "libc", not yet linkable (Phase C)

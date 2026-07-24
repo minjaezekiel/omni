@@ -1,0 +1,2 @@
+extern def sqrt(x: Float) -> Float from "libm"
+println(sqrt("nope"))

@@ -150,12 +150,26 @@ detailed in `docs/roadmap.md` Phase A2:
   function/loop/`asyncio.TaskGroup` boundary up to the CLI, which uses it
   as the real process exit code; rejected inside `compute(pure)`.
   **Landed in M16** — see spec/07-error-handling.md.
-- **Sized integers**: `Int8/16/32/64`, `UInt8/16/32/64` (`Int` = alias for
-  `Int64`). Overflow panics by default everywhere; no silent wraparound.
-  Lands in **M17**.
+- **Sized integers**: `Int8/16/32/64`, `UInt8/16/32/64`. Adjusted from the
+  original sketch: `Int` is **not** an alias for `Int64` — aliasing them
+  would have meant overflow-checking every existing arithmetic operation
+  in the language, a sweeping change disproportionate to this milestone's
+  goal; `Int` stays exactly the ordinary, unsized default it always was.
+  Type-erased at runtime (same pattern as M6b's generics, zero
+  interpreter changes). "Overflow panics by default everywhere" landed as
+  a **static-only** check — an out-of-range literal in a sized-int
+  `let`/`var` is a compile error, and two different sized types can't
+  implicitly mix in arithmetic — not runtime-checked arithmetic (would
+  need sized ints to carry their width at runtime, out of scope here).
+  **Landed in M17** — see spec/03-types-and-inference.md.
 - **FFI**: `extern def sqrt(x: Float) -> Float from "libm"`. Parse +
   validate only until Phase C has native codegen (same scope cut as
-  `compute(gpu)` in M9). Lands in **M18**.
+  `compute(gpu)` in M9) — a call type-checks through the ordinary
+  `FunctionType` path with zero new checker logic, but calling one at
+  runtime is a deliberate error (not a silent no-op — `extern` has no
+  Omni body to fall back to running, unlike `compute(gpu)`). **Landed in
+  M18** — see spec/11-ffi.md. This was the last Phase A2 gating item;
+  Phase B resumes at `types.om` next.
 
 ---
 
@@ -190,5 +204,6 @@ detailed in `docs/roadmap.md` Phase A2:
   `Diagnostic` structured object (span, severity, message, related-info),
   built from M6 onward, is what all of these build on.
 - **Enums/pattern matching, `weak`/`unowned`, panic recovery, sized
-  integers, FFI**: **resolved — see ADR #11 and #16.** All land in Phase
-  A2 (`docs/roadmap.md`), M13–M18, before Phase B resumes.
+  integers, FFI**: **resolved — see ADR #11 and #16.** All landed in
+  Phase A2 (`docs/roadmap.md`), M13–M18 — Phase A2 is complete, Phase B
+  has resumed.

@@ -551,7 +551,12 @@ def tokenize(source: String) -> Result<Array<Token>, String> {
 // source file and prints its token stream — a standalone way to exercise
 // and verify this file before parser.om/etc exist to build on top of it.
 
-def main() {
+// Named `lexer_main`, not `main` — a plain `main` would collide with
+// parser.om's own driver the moment both get spliced into the same flat
+// namespace (as types.om now does, importing parser.om which imports
+// this file) — a real instance of the "one flat global namespace" cost
+// M14's `export`/`from...import` docs already flagged, not a new gap.
+def lexer_main() {
     if len(args) < 1 {
         println("usage: omni run lexer.om -- <file.om>")
         return

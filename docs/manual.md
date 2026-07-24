@@ -445,20 +445,77 @@ type an unresolved identifier, get a completion suggestion that inserts
 the right `from "..." import name` line automatically or on accept — see
 `docs/roadmap.md`'s Ecosystem & Process section.
 
-### 3.12 FFI — **PLANNED (roadmap M18)**
+### 3.12 FFI
 
 ```
 extern def sqrt(x: Float) -> Float from "libm"
+extern def getpid() -> Int from "libc"
 ```
 
-Not implemented yet, and parse/validate-only even once M18 lands — real
-linking has no meaning until Phase C's native codegen exists.
+`extern def NAME(params) -> ReturnType from "libname"` — a signature
+only, no body. **Parse and statically validate only** — the same scope
+cut `compute(gpu)` used: real linking has no meaning until Phase C's
+native codegen exists. A call type-checks through the exact same
+`CallExpr`/`FunctionType` path an ordinary function call does (arity and
+argument types checked with zero special-casing) — but *calling* one at
+runtime is a deliberate error, not a silent no-op:
 
-### 3.13 Sized integers — **PLANNED (roadmap M17)**
+```
+error: 'sqrt' is an extern function (from "libm") — FFI calls aren't
+linkable yet; Phase A/B have no native codegen to link against (see Phase C)
+```
 
-`Int8/16/32/64`, `UInt8/16/32/64` alongside the existing `Int` (an alias
-for `Int64`) and `Float`. Overflow panics by default (no silent
-wraparound) — consistent with Omni's "hard to misuse by default" pitch.
+Unlike `compute(gpu)`, which still executes as ordinary Omni code today
+(the GPU intent is just a hint the interpreter currently ignores), an
+`extern` declaration has no Omni body at all — there's nothing to fall
+back to running, so a clear runtime error is more honest than a silent
+no-op or a made-up return value. Not combinable with `async`/
+`compute(...)`. See `spec/11-ffi.md`, `examples/16_ffi_extern_declarations.om`.
+
+### 3.13 Sized integers
+
+`Int8`/`Int16`/`Int32`/`Int64`/`UInt8`/`UInt16`/`UInt32`/`UInt64`,
+alongside the existing `Int` and `Float`:
+
+```
+let small: Int8 = 100
+let also_small: Int8 = 27
+println(small + also_small)     // 127
+
+let byte: UInt8 = 200
+println(byte + 55)              // 255
+
+def sum32(a: Int32, b: Int32) -> Int32 {
+    return a + b
+}
+```
+
+**`Int` is not an alias for `Int64`**, despite an earlier version of this
+plan sketching it that way — making them literally the same type would
+mean overflow-checking *every* arithmetic operation in the language,
+since `Int` is used everywhere already; `Int` stays exactly the ordinary,
+unsized default it always was, unaffected by this feature.
+
+Two *different* sized types never implicitly mix — `Int8 + Int16`,
+`Int8 + Int`, and `Int8 * Float` are all compile errors; a sized int
+always widens to/from the ordinary `Int` though (same representation
+underneath), which is also what makes `let x: Int8 = 5` work at all.
+Comparisons are more lenient than arithmetic on purpose: `x < 0` or
+`x == 5` against a bare literal is fine (a comparison's result is always
+`Bool` either way, unlike arithmetic where the result type would be
+ambiguous).
+
+**Honest limit**: "overflow panics by default" only landed as a
+**compile-time** check — an out-of-range literal in a sized-int `let`/
+`var` (`let x: Int8 = 300`) is a compile error, but *runtime* arithmetic
+overflow is not caught (`UInt8(200) + UInt8(100)` silently produces 300,
+doesn't panic). Sized integers are type-erased at runtime, the same
+pattern M6b's generics already use — a genuine runtime overflow check
+would need sized ints to carry their width at runtime, which is a
+meaningfully bigger change than this feature's actual goal (explicit-
+width types that don't silently mix). See
+`docs/decisions.md`/`spec/03-types-and-inference.md` for the full
+reasoning.
 
 ## 4. Standard library
 
@@ -516,11 +573,12 @@ Three phases, each a real milestone in `docs/roadmap.md`:
   [spec/10-self-hosting.md](../spec/10-self-hosting.md) for the full
   methodology and the real language gaps this surfaced — file I/O, a
   spellable `Any` type, string indexing, `import`, trailing commas, a
-  class-method-scoping bug, and more). Paused after `parser.om` until the
-  rest of Phase A2 lands — enums/`match` (M13), modules (M14),
-  `weak`/`unowned` (M15), and panic/`exit` (M16) are done; sized ints and
-  FFI (M17–M18, `docs/roadmap.md`) remain — so `types.om`/`codegen.om`
-  aren't written once now and rewritten again for the new grammar. Target output:
+  class-method-scoping bug, and more). Deliberately paused there through
+  Phase A2 (enums/`match`, modules, `weak`/`unowned`, panic/`exit`, sized
+  integers, `extern` — M13–M18, all now complete, see
+  `docs/roadmap.md`), so `types.om`/`codegen.om` get written once against
+  the language's settled grammar rather than early and retrofitted six
+  milestones later. Resumes at `types.om` next. Target output:
   Omni → Python transpilation, reusing the trusted Python substrate
   rather than building a new execution engine.
 - **Phase C** (outline only, not started) — an LLVM native backend:

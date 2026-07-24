@@ -1,0 +1,909 @@
+// omnic — the self-hosted Omni compiler. Phase B, Stage 0.
+// Omni -> Python transpiler — ported in spirit from
+// ../../interpreter/omnilang/interpreter.py (which this mirrors closely:
+// codegen's job is structurally the same tree-walk as _eval_X/_exec_X,
+// except it produces a *string of Python source* that computes the
+// value/effect, instead of computing the value/effect directly). See
+// docs/roadmap.md's Phase B section and spec/10-self-hosting.md.
+//
+// Scope: the exact same subset types.om already accepts (see its own
+// header) — no user generics, no enum/match/weak-unowned/sized-ints/
+// extern as target-program features, no async, no import splicing. A
+// program is type-checked (via types.om) *before* codegen ever runs, so
+// codegen itself never needs to re-derive or consult static types — it's
+// a purely syntactic transformation, targeting a dynamically-typed
+// output language, exactly like the reference interpreter is itself
+// dynamically typed underneath its own static checking pass.
+//
+// -- Design: how the trickiest bits map onto Python -----------------------
+//
+// `?` (Result propagation) is ported as a *Python exception*, not by
+// hoisting expressions into preceding statements — this is a direct
+// port of how the reference interpreter itself already implements it
+// (interpreter.py's `_PropagateErr`, caught at the nearest enclosing
+// function call). `expr?` becomes `omni_try(expr)`, which either returns
+// the unwrapped Ok value or raises `_OmniPropagateErr` — and *every*
+// generated function body is wrapped in one `try/except
+// _OmniPropagateErr: return _pe.err_value`, whether or not it actually
+// uses `?` (harmless when it doesn't; `?` is only legal, per the type
+// checker, inside a function that could plausibly need it anyway). This
+// sidesteps needing a general expression-hoisting ("ANF") pass entirely
+// — verified necessary by grepping real usage first: `?` shows up nested
+// inside call arguments throughout `parser.om`/`types.om`
+// (`push(statements, p.declaration()?)`), not just as a bare
+// `let x = f()?`, so a narrower "only bare let-statements" shortcut
+// wouldn't have covered the actual code this needs to compile.
+//
+// `??` is lazy on its right-hand side in the reference interpreter (only
+// evaluated if the left side is `none`) — replicated with a lambda
+// (`omni_nil_coalesce(left, lambda: right)`), not Python's eager
+// function-call semantics directly.
+//
+// `==`/`!=` are **not** plain Python `==`/`!=` — the reference
+// interpreter's own `_equals` special-cases `Bool` (`True == 1` is `True`
+// in raw Python, but must be `False` in Omni) and `Option`/`Result`
+// (type-checked before comparing payloads). Ported faithfully as
+// `omni_equals`. Class instances, lists, dicts, and plain scalars *do*
+// fall through to Python's native `==` inside it — verified this is
+// correct because generated classes are Python `@dataclass`es, which get
+// structural (not identity) equality for free, matching
+// `ClassInstance.__eq__`'s own field-by-field comparison.
+//
+// Classes translate to `@dataclass` — chosen specifically because it
+// generates a correct `__init__` *and* a correct structural `__eq__` for
+// free, with zero extra codegen logic; traits (method-signatures-only,
+// no fields) translate to plain classes used as Python base classes, so
+// Python's own MRO implements "inherit the trait's default method
+// unless the class overrides it" with no bespoke dispatch logic needed.
+//
+// `Int / Int` is emitted as plain Python `/` (true division, always
+// producing a Float) — **not** a bug in this file: verified empirically
+// against the reference interpreter first (`println(7 / 2)` prints
+// `3.5`), which is itself a real, pre-existing static/dynamic mismatch
+// (`infer.py`'s `numeric_result` claims `Int op Int -> Int` even for
+// `/`) predating this milestone. Codegen's job is to faithfully
+// reproduce the *interpreter's actual runtime behavior*, not to silently
+// correct a divergence from the type checker's claims — that's a
+// separate, pre-existing issue, out of scope here.
+//
+// Indexing errors, `assert`/`panic` messages, and similar *failure-path*
+// text will not always match the reference interpreter's exact wording
+// (Python's own `IndexError`/`KeyError` fire instead of Omni's own
+// messages in a few spots) — the happy path (what a valid, successful
+// run actually computes and prints) is what's been verified to match
+// exactly; see spec/10-self-hosting.md's testing section for what that
+// verification actually covered.
+
+import "./types.om"
+
+// -- Python identifier / literal helpers -----------------------------------
+
+def python_string_literal(s: String) -> String {
+    var out = "\""
+    var i = 0
+    while i < len(s) {
+        let c = s[i]
+        if c == "\\" {
+            out = out + "\\\\"
+        } else if c == "\"" {
+            out = out + "\\\""
+        } else if c == "\n" {
+            out = out + "\\n"
+        } else if c == "\t" {
+            out = out + "\\t"
+        } else if c == "\r" {
+            out = out + "\\r"
+        } else {
+            out = out + c
+        }
+        i = i + 1
+    }
+    out = out + "\""
+    return out
+}
+
+def indent_str(level: Int) -> String {
+    var out = ""
+    var i = 0
+    while i < level {
+        out = out + "    "
+        i = i + 1
+    }
+    return out
+}
+
+def join_lines(lines: Array<String>) -> String {
+    var out = ""
+    var first = true
+    for line in lines {
+        if !first {
+            out = out + "\n"
+        }
+        out = out + line
+        first = false
+    }
+    return out
+}
+
+// -- the Python runtime prelude --------------------------------------------
+// Prepended to every generated file. Ports values.py's OkValue/ErrValue/
+// SomeValue/NoneValue (as @dataclass, for free structural __eq__ — see
+// header) and builtins.py/interpreter.py's free-function stdlib. Every
+// line is a real, standalone piece of Python source; no Omni-level
+// interpolation happens here (this is just string data).
+
+def python_prelude() -> String {
+    var lines: Array<String> = []
+    push(lines, "from dataclasses import dataclass")
+    push(lines, "")
+    push(lines, "@dataclass")
+    push(lines, "class OkValue:")
+    push(lines, "    value: object")
+    push(lines, "")
+    push(lines, "@dataclass")
+    push(lines, "class ErrValue:")
+    push(lines, "    error: object")
+    push(lines, "")
+    push(lines, "@dataclass")
+    push(lines, "class SomeValue:")
+    push(lines, "    value: object")
+    push(lines, "")
+    push(lines, "@dataclass")
+    push(lines, "class NoneValue:")
+    push(lines, "    pass")
+    push(lines, "")
+    push(lines, "NONE = NoneValue()")
+    push(lines, "")
+    push(lines, "class _OmniPropagateErr(Exception):")
+    push(lines, "    def __init__(self, err_value):")
+    push(lines, "        self.err_value = err_value")
+    push(lines, "")
+    push(lines, "def omni_try(result):")
+    push(lines, "    if isinstance(result, ErrValue):")
+    push(lines, "        raise _OmniPropagateErr(result)")
+    push(lines, "    return result.value")
+    push(lines, "")
+    push(lines, "def omni_repr(value):")
+    push(lines, "    if isinstance(value, str):")
+    push(lines, "        return '\"' + value + '\"'")
+    push(lines, "    return omni_stringify(value)")
+    push(lines, "")
+    push(lines, "def omni_stringify(value):")
+    push(lines, "    if isinstance(value, bool):")
+    push(lines, "        return \"true\" if value else \"false\"")
+    push(lines, "    if value is None:")
+    push(lines, "        return \"nil\"")
+    push(lines, "    if isinstance(value, str):")
+    push(lines, "        return value")
+    push(lines, "    if isinstance(value, list):")
+    push(lines, "        return \"[\" + \", \".join(omni_repr(v) for v in value) + \"]\"")
+    push(lines, "    if isinstance(value, dict):")
+    push(lines, "        return \"{\" + \", \".join(omni_repr(k) + \": \" + omni_repr(v) for k, v in value.items()) + \"}\"")
+    push(lines, "    if isinstance(value, OkValue):")
+    push(lines, "        return \"Ok(\" + omni_repr(value.value) + \")\"")
+    push(lines, "    if isinstance(value, ErrValue):")
+    push(lines, "        return \"Err(\" + omni_repr(value.error) + \")\"")
+    push(lines, "    if isinstance(value, SomeValue):")
+    push(lines, "        return \"Some(\" + omni_repr(value.value) + \")\"")
+    push(lines, "    if isinstance(value, NoneValue):")
+    push(lines, "        return \"none\"")
+    push(lines, "    if hasattr(value, \"__dict__\"):")
+    push(lines, "        fields = \", \".join(k + \": \" + omni_repr(v) for k, v in vars(value).items())")
+    push(lines, "        return type(value).__name__ + \" { \" + fields + \" }\"")
+    push(lines, "    return str(value)")
+    push(lines, "")
+    push(lines, "def omni_equals(left, right):")
+    push(lines, "    if isinstance(left, bool) != isinstance(right, bool):")
+    push(lines, "        return False")
+    push(lines, "    if isinstance(left, OkValue) or isinstance(right, OkValue) or isinstance(left, ErrValue) or isinstance(right, ErrValue):")
+    push(lines, "        if type(left) is not type(right):")
+    push(lines, "            return False")
+    push(lines, "        if isinstance(left, OkValue):")
+    push(lines, "            return omni_equals(left.value, right.value)")
+    push(lines, "        return omni_equals(left.error, right.error)")
+    push(lines, "    if isinstance(left, (SomeValue, NoneValue)) or isinstance(right, (SomeValue, NoneValue)):")
+    push(lines, "        if type(left) is not type(right):")
+    push(lines, "            return False")
+    push(lines, "        if isinstance(left, SomeValue):")
+    push(lines, "            return omni_equals(left.value, right.value)")
+    push(lines, "        return True")
+    push(lines, "    return left == right")
+    push(lines, "")
+    push(lines, "def omni_push(arr, value):")
+    push(lines, "    arr.append(value)")
+    push(lines, "    return None")
+    push(lines, "")
+    push(lines, "def omni_pop(arr):")
+    push(lines, "    return arr.pop()")
+    push(lines, "")
+    push(lines, "def omni_keys(m):")
+    push(lines, "    return list(m.keys())")
+    push(lines, "")
+    push(lines, "def omni_values(m):")
+    push(lines, "    return list(m.values())")
+    push(lines, "")
+    push(lines, "def omni_has(m, k):")
+    push(lines, "    return k in m")
+    push(lines, "")
+    push(lines, "def omni_remove(m, k):")
+    push(lines, "    if k in m:")
+    push(lines, "        del m[k]")
+    push(lines, "    return None")
+    push(lines, "")
+    push(lines, "def omni_assert(cond, msg):")
+    push(lines, "    if not cond:")
+    push(lines, "        raise RuntimeError(\"assertion failed: \" + omni_stringify(msg))")
+    push(lines, "    return None")
+    push(lines, "")
+    push(lines, "def omni_panic(msg):")
+    push(lines, "    raise RuntimeError(\"panic: \" + omni_stringify(msg))")
+    push(lines, "")
+    push(lines, "def omni_exit(code):")
+    push(lines, "    import sys")
+    push(lines, "    sys.exit(code)")
+    push(lines, "")
+    push(lines, "def omni_print(*args):")
+    push(lines, "    print(\" \".join(omni_stringify(a) for a in args))")
+    push(lines, "")
+    push(lines, "def omni_is_some(opt):")
+    push(lines, "    return isinstance(opt, SomeValue)")
+    push(lines, "")
+    push(lines, "def omni_is_none(opt):")
+    push(lines, "    return isinstance(opt, NoneValue)")
+    push(lines, "")
+    push(lines, "def omni_unwrap(v):")
+    push(lines, "    if isinstance(v, SomeValue):")
+    push(lines, "        return v.value")
+    push(lines, "    if isinstance(v, NoneValue):")
+    push(lines, "        raise RuntimeError(\"called 'unwrap' on a 'none' value\")")
+    push(lines, "    if isinstance(v, OkValue):")
+    push(lines, "        return v.value")
+    push(lines, "    if isinstance(v, ErrValue):")
+    push(lines, "        raise RuntimeError(\"called 'unwrap' on an Err value: \" + omni_stringify(v.error))")
+    push(lines, "    raise RuntimeError(\"'unwrap' expects an Option or Result value\")")
+    push(lines, "")
+    push(lines, "def omni_is_ok(r):")
+    push(lines, "    return isinstance(r, OkValue)")
+    push(lines, "")
+    push(lines, "def omni_is_err(r):")
+    push(lines, "    return isinstance(r, ErrValue)")
+    push(lines, "")
+    push(lines, "def omni_unwrap_err(r):")
+    push(lines, "    if isinstance(r, ErrValue):")
+    push(lines, "        return r.error")
+    push(lines, "    raise RuntimeError(\"called 'unwrap_err' on an 'Ok' value\")")
+    push(lines, "")
+    push(lines, "def omni_read_file(path):")
+    push(lines, "    try:")
+    push(lines, "        with open(path, \"r\") as f:")
+    push(lines, "            return OkValue(f.read())")
+    push(lines, "    except OSError as e:")
+    push(lines, "        return ErrValue(str(e))")
+    push(lines, "")
+    push(lines, "def omni_write_file(path, contents):")
+    push(lines, "    try:")
+    push(lines, "        with open(path, \"w\") as f:")
+    push(lines, "            f.write(contents)")
+    push(lines, "        return OkValue(None)")
+    push(lines, "    except OSError as e:")
+    push(lines, "        return ErrValue(str(e))")
+    push(lines, "")
+    push(lines, "def omni_nil_coalesce(left, right_thunk):")
+    push(lines, "    if isinstance(left, SomeValue):")
+    push(lines, "        return left.value")
+    push(lines, "    return right_thunk()")
+    push(lines, "")
+    push(lines, "def omni_optional_chain(obj, name):")
+    push(lines, "    if isinstance(obj, NoneValue):")
+    push(lines, "        return obj")
+    push(lines, "    if isinstance(obj, SomeValue):")
+    push(lines, "        return SomeValue(getattr(obj.value, name))")
+    push(lines, "    raise RuntimeError(\"'.?' can only be used on an Option value\")")
+    push(lines, "")
+    push(lines, "import sys as _omni_sys")
+    push(lines, "_omni_argv = _omni_sys.argv[1:]")
+    push(lines, "if _omni_argv and _omni_argv[0] == \"--\":")
+    push(lines, "    _omni_argv = _omni_argv[1:]")
+    push(lines, "omni_args = _omni_argv")
+    return join_lines(lines)
+}
+
+def join(items: Array<String>, sep: String) -> String {
+    var out = ""
+    var first = true
+    for item in items {
+        if !first {
+            out = out + sep
+        }
+        out = out + item
+        first = false
+    }
+    return out
+}
+
+// -- expressions -------------------------------------------------------
+// Every expression kind maps to exactly *one* Python expression string —
+// no statement-hoisting pass needed, thanks to `?`'s exception-based
+// design and `??`'s lambda-based laziness (see header).
+
+def emit_expr(e: Node) -> Result<String, String> {
+    if e.kind == "IntLiteral" {
+        let v: Int = e.fields["value"]
+        return Ok("${v}")
+    }
+    if e.kind == "FloatLiteral" {
+        let v: Float = e.fields["value"]
+        return Ok("${v}")
+    }
+    if e.kind == "StringLiteral" {
+        let v: String = e.fields["value"]
+        return Ok(python_string_literal(v))
+    }
+    if e.kind == "BoolLiteral" {
+        let v: Bool = e.fields["value"]
+        if v {
+            return Ok("True")
+        }
+        return Ok("False")
+    }
+    if e.kind == "Identifier" {
+        let name: String = e.fields["name"]
+        if name == "none" {
+            return Ok("NONE")
+        }
+        if name == "args" {
+            return Ok("omni_args")
+        }
+        return Ok(name)
+    }
+    if e.kind == "InterpolatedStringExpr" {
+        return emit_interpolated_string(e)
+    }
+    if e.kind == "UnaryExpr" {
+        let operand: Node = e.fields["operand"]
+        let op: String = e.fields["op"]
+        let operand_str = emit_expr(operand)?
+        if op == "-" {
+            return Ok("(-${operand_str})")
+        }
+        return Ok("(not ${operand_str})")
+    }
+    if e.kind == "BinaryExpr" {
+        return emit_binary(e)
+    }
+    if e.kind == "AssignExpr" {
+        return emit_assign_expr(e)
+    }
+    if e.kind == "CallExpr" {
+        return emit_call(e)
+    }
+    if e.kind == "ArrayLiteral" {
+        let elements: Array<Node> = e.fields["elements"]
+        var strs: Array<String> = []
+        for el in elements {
+            let s = emit_expr(el)?
+            push(strs, s)
+        }
+        return Ok("[" + join(strs, ", ") + "]")
+    }
+    if e.kind == "MapLiteral" {
+        let keys_list: Array<Node> = e.fields["keys"]
+        let values_list: Array<Node> = e.fields["values"]
+        var pairs: Array<String> = []
+        var i = 0
+        while i < len(keys_list) {
+            let k = emit_expr(keys_list[i])?
+            let v = emit_expr(values_list[i])?
+            push(pairs, "${k}: ${v}")
+            i = i + 1
+        }
+        return Ok("{" + join(pairs, ", ") + "}")
+    }
+    if e.kind == "IndexExpr" {
+        let obj: Node = e.fields["object"]
+        let idx: Node = e.fields["index"]
+        let obj_str = emit_expr(obj)?
+        let idx_str = emit_expr(idx)?
+        return Ok("${obj_str}[${idx_str}]")
+    }
+    if e.kind == "RangeExpr" {
+        let start: Node = e.fields["start"]
+        let end_n: Node = e.fields["end"]
+        let start_str = emit_expr(start)?
+        let end_str = emit_expr(end_n)?
+        return Ok("range(${start_str}, ${end_str})")
+    }
+    if e.kind == "MemberExpr" {
+        let obj: Node = e.fields["object"]
+        let name: String = e.fields["name"]
+        let obj_str = emit_expr(obj)?
+        return Ok("${obj_str}.${name}")
+    }
+    if e.kind == "ClassLiteral" {
+        return emit_class_literal(e)
+    }
+    if e.kind == "TryExpr" {
+        let inner: Node = e.fields["expr"]
+        let inner_str = emit_expr(inner)?
+        return Ok("omni_try(${inner_str})")
+    }
+    if e.kind == "OptionalChainExpr" {
+        let obj: Node = e.fields["object"]
+        let name: String = e.fields["name"]
+        let obj_str = emit_expr(obj)?
+        return Ok("omni_optional_chain(${obj_str}, ${python_string_literal(name)})")
+    }
+    if e.kind == "NilCoalesceExpr" {
+        let left: Node = e.fields["left"]
+        let right: Node = e.fields["right"]
+        let left_str = emit_expr(left)?
+        let right_str = emit_expr(right)?
+        return Ok("omni_nil_coalesce(${left_str}, lambda: ${right_str})")
+    }
+    return Err("the self-hosted codegen doesn't support expression '${e.kind}' yet")
+}
+
+def emit_interpolated_string(e: Node) -> Result<String, String> {
+    let parts: Array<Node> = e.fields["parts"]
+    var pieces: Array<String> = []
+    for p in parts {
+        if p.kind == "StringLiteral" {
+            let v: String = p.fields["value"]
+            push(pieces, python_string_literal(v))
+        } else {
+            let inner = emit_expr(p)?
+            push(pieces, "omni_stringify(${inner})")
+        }
+    }
+    if len(pieces) == 0 {
+        return Ok("\"\"")
+    }
+    return Ok("(" + join(pieces, " + ") + ")")
+}
+
+def emit_binary(e: Node) -> Result<String, String> {
+    let op: String = e.fields["op"]
+    let left: Node = e.fields["left"]
+    let right: Node = e.fields["right"]
+    let left_str = emit_expr(left)?
+    let right_str = emit_expr(right)?
+    if op == "&&" {
+        return Ok("(${left_str} and ${right_str})")
+    }
+    if op == "||" {
+        return Ok("(${left_str} or ${right_str})")
+    }
+    if op == "==" {
+        return Ok("omni_equals(${left_str}, ${right_str})")
+    }
+    if op == "!=" {
+        return Ok("(not omni_equals(${left_str}, ${right_str}))")
+    }
+    // +, -, *, /, %, <, >, <=, >= — the exact same textual operator in
+    // both languages, so it's spliced straight through. `/` between two
+    // Ints deliberately stays Python's true division — see header.
+    return Ok("(${left_str} ${op} ${right_str})")
+}
+
+def emit_assign_expr(e: Node) -> Result<String, String> {
+    // The common case (assignment used as a standalone statement) is
+    // handled directly by emit_stmt/emit_expr_stmt with a plain Python
+    // `target = value` — this path is only reached for the rarer case of
+    // an AssignExpr nested inside a larger expression (e.g. a call
+    // argument), where Python's walrus operator (`:=`) can stand in for
+    // a plain-variable target but has no equivalent for a field/index
+    // target (`obj.attr := val` isn't legal Python).
+    let target: Node = e.fields["target"]
+    let value: Node = e.fields["value"]
+    let value_str = emit_expr(value)?
+    if target.kind == "Identifier" {
+        let name: String = target.fields["name"]
+        return Ok("(${name} := ${value_str})")
+    }
+    return Err("assigning to a field or index expression isn't supported here — only as its own statement, not nested inside a larger expression")
+}
+
+def emit_class_literal(e: Node) -> Result<String, String> {
+    let class_name: String = e.fields["class_name"]
+    let field_names: Array<String> = e.fields["field_names"]
+    let field_values: Array<Node> = e.fields["field_values"]
+    var kwargs: Array<String> = []
+    var i = 0
+    while i < len(field_names) {
+        let v = emit_expr(field_values[i])?
+        push(kwargs, "${field_names[i]}=${v}")
+        i = i + 1
+    }
+    return Ok("${class_name}(" + join(kwargs, ", ") + ")")
+}
+
+def emit_call(e: Node) -> Result<String, String> {
+    let callee: Node = e.fields["callee"]
+    let call_args: Array<Node> = e.fields["args"]
+    var arg_strs: Array<String> = []
+    for a in call_args {
+        let s = emit_expr(a)?
+        push(arg_strs, s)
+    }
+    let joined_args = join(arg_strs, ", ")
+
+    if callee.kind == "Identifier" {
+        let fname: String = callee.fields["name"]
+        if fname == "Ok" { return Ok("OkValue(${joined_args})") }
+        if fname == "Err" { return Ok("ErrValue(${joined_args})") }
+        if fname == "Some" { return Ok("SomeValue(${joined_args})") }
+        if fname == "push" { return Ok("omni_push(${joined_args})") }
+        if fname == "pop" { return Ok("omni_pop(${joined_args})") }
+        if fname == "len" { return Ok("len(${joined_args})") }
+        if fname == "keys" { return Ok("omni_keys(${joined_args})") }
+        if fname == "values" { return Ok("omni_values(${joined_args})") }
+        if fname == "has" { return Ok("omni_has(${joined_args})") }
+        if fname == "remove" { return Ok("omni_remove(${joined_args})") }
+        if fname == "assert" { return Ok("omni_assert(${joined_args})") }
+        if fname == "panic" { return Ok("omni_panic(${joined_args})") }
+        if fname == "exit" { return Ok("omni_exit(${joined_args})") }
+        if fname == "is_some" { return Ok("omni_is_some(${joined_args})") }
+        if fname == "is_none" { return Ok("omni_is_none(${joined_args})") }
+        if fname == "unwrap" { return Ok("omni_unwrap(${joined_args})") }
+        if fname == "is_ok" { return Ok("omni_is_ok(${joined_args})") }
+        if fname == "is_err" { return Ok("omni_is_err(${joined_args})") }
+        if fname == "unwrap_err" { return Ok("omni_unwrap_err(${joined_args})") }
+        if fname == "read_file" { return Ok("omni_read_file(${joined_args})") }
+        if fname == "write_file" { return Ok("omni_write_file(${joined_args})") }
+        if fname == "print" { return Ok("omni_print(${joined_args})") }
+        if fname == "println" { return Ok("omni_print(${joined_args})") }
+        if fname == "map" || fname == "filter" || fname == "reduce" {
+            return Err("'${fname}' isn't supported by the self-hosted codegen yet")
+        }
+    }
+
+    let callee_str = emit_expr(callee)?
+    return Ok("${callee_str}(${joined_args})")
+}
+
+// -- statements ----------------------------------------------------------
+// Each statement kind emits a list of already-indented Python source
+// lines (a statement like `if`/`while`/`for`/`def`/`class` spans several
+// lines: a header line plus its body's own lines, indented one level
+// deeper).
+
+def ensure_nonempty(lines: Array<String>, level: Int) -> Array<String> {
+    // Python requires a non-empty block body — an empty Omni `{}` would
+    // otherwise emit a header line with nothing after it.
+    if len(lines) == 0 {
+        var out: Array<String> = []
+        push(out, indent_str(level) + "pass")
+        return out
+    }
+    return lines
+}
+
+def emit_block_lines(block: Node, level: Int) -> Result<Array<String>, String> {
+    let statements: Array<Node> = block.fields["statements"]
+    var lines: Array<String> = []
+    for inner in statements {
+        let inner_lines = emit_stmt(inner, level)?
+        for l in inner_lines {
+            push(lines, l)
+        }
+    }
+    return Ok(lines)
+}
+
+def emit_assign_stmt(e: Node, level: Int) -> Result<Array<String>, String> {
+    let target: Node = e.fields["target"]
+    let value: Node = e.fields["value"]
+    let value_str = emit_expr(value)?
+    // Reuses the ordinary expression emitter for the target — `obj.attr`
+    // and `arr[i]` are valid Python on the left of `=` too, so no
+    // separate "assignable target" emission logic is needed.
+    let target_str = emit_expr(target)?
+    var out: Array<String> = []
+    push(out, indent_str(level) + "${target_str} = ${value_str}")
+    return Ok(out)
+}
+
+def emit_expr_stmt(e: Node, level: Int) -> Result<Array<String>, String> {
+    if e.kind == "AssignExpr" {
+        return emit_assign_stmt(e, level)
+    }
+    let value_str = emit_expr(e)?
+    var out: Array<String> = []
+    push(out, indent_str(level) + value_str)
+    return Ok(out)
+}
+
+def emit_if_stmt(stmt: Node, level: Int) -> Result<Array<String>, String> {
+    let condition: Node = stmt.fields["condition"]
+    let cond_str = emit_expr(condition)?
+    let then_block: Node = stmt.fields["then_block"]
+    var then_lines = emit_block_lines(then_block, level + 1)?
+    then_lines = ensure_nonempty(then_lines, level + 1)
+    var lines: Array<String> = []
+    push(lines, indent_str(level) + "if ${cond_str}:")
+    for l in then_lines {
+        push(lines, l)
+    }
+    if has(stmt.fields, "else_block") {
+        let else_block: Node = stmt.fields["else_block"]
+        if else_block.kind == "IfStmt" {
+            // `else if` — Python's `elif` has to share a line with the
+            // condition, which is fiddlier to splice correctly than
+            // just nesting `else:` + a fresh `if:` one level deeper.
+            // Semantically identical Python, one extra indent level.
+            push(lines, indent_str(level) + "else:")
+            let nested = emit_if_stmt(else_block, level + 1)?
+            for l in nested {
+                push(lines, l)
+            }
+        } else {
+            var else_lines = emit_block_lines(else_block, level + 1)?
+            else_lines = ensure_nonempty(else_lines, level + 1)
+            push(lines, indent_str(level) + "else:")
+            for l in else_lines {
+                push(lines, l)
+            }
+        }
+    }
+    return Ok(lines)
+}
+
+def emit_function_decl(stmt: Node, level: Int, is_method: Bool) -> Result<Array<String>, String> {
+    let name: String = stmt.fields["name"]
+    let params: Array<Node> = stmt.fields["params"]
+    var param_names: Array<String> = []
+    if is_method {
+        push(param_names, "self")
+    }
+    for p in params {
+        let pname: String = p.fields["name"]
+        push(param_names, pname)
+    }
+    var lines: Array<String> = []
+    push(lines, indent_str(level) + "def ${name}(" + join(param_names, ", ") + "):")
+    push(lines, indent_str(level + 1) + "try:")
+    let body: Node = stmt.fields["body"]
+    var body_lines = emit_block_lines(body, level + 2)?
+    body_lines = ensure_nonempty(body_lines, level + 2)
+    for l in body_lines {
+        push(lines, l)
+    }
+    // Every function body is wrapped in this, whether or not it actually
+    // uses `?` — harmless when it doesn't, and it's only legal (per the
+    // type checker) inside a function that could plausibly need it
+    // anyway. See header for why this is preferred over hoisting `?`'s
+    // operand into preceding statements.
+    push(lines, indent_str(level + 1) + "except _OmniPropagateErr as _pe:")
+    push(lines, indent_str(level + 2) + "return _pe.err_value")
+    return Ok(lines)
+}
+
+def emit_class_decl(stmt: Node, level: Int) -> Result<Array<String>, String> {
+    let name: String = stmt.fields["name"]
+    let field_nodes: Array<Node> = stmt.fields["fields"]
+    let methods: Array<Node> = stmt.fields["methods"]
+
+    var lines: Array<String> = []
+    push(lines, indent_str(level) + "@dataclass")
+    if has(stmt.fields, "trait_name") {
+        let trait_name: String = stmt.fields["trait_name"]
+        push(lines, indent_str(level) + "class ${name}(${trait_name}):")
+    } else {
+        push(lines, indent_str(level) + "class ${name}:")
+    }
+
+    var body_lines: Array<String> = []
+    for f in field_nodes {
+        let fname: String = f.fields["name"]
+        push(body_lines, indent_str(level + 1) + "${fname}: object")
+    }
+    for m in methods {
+        let method_lines = emit_function_decl(m, level + 1, true)?
+        for l in method_lines {
+            push(body_lines, l)
+        }
+    }
+    body_lines = ensure_nonempty(body_lines, level + 1)
+    for l in body_lines {
+        push(lines, l)
+    }
+    return Ok(lines)
+}
+
+def emit_trait_decl(stmt: Node, level: Int) -> Result<Array<String>, String> {
+    let name: String = stmt.fields["name"]
+    let methods: Array<Node> = stmt.fields["methods"]
+    var lines: Array<String> = []
+    push(lines, indent_str(level) + "class ${name}:")
+    var body_lines: Array<String> = []
+    for m in methods {
+        let method_lines = emit_function_decl(m, level + 1, true)?
+        for l in method_lines {
+            push(body_lines, l)
+        }
+    }
+    body_lines = ensure_nonempty(body_lines, level + 1)
+    for l in body_lines {
+        push(lines, l)
+    }
+    return Ok(lines)
+}
+
+def emit_stmt(stmt: Node, level: Int) -> Result<Array<String>, String> {
+    if stmt.kind == "LetStmt" || stmt.kind == "VarStmt" {
+        let name: String = stmt.fields["name"]
+        let value: Node = stmt.fields["value"]
+        let value_str = emit_expr(value)?
+        var out: Array<String> = []
+        push(out, indent_str(level) + "${name} = ${value_str}")
+        return Ok(out)
+    }
+    if stmt.kind == "ExprStmt" {
+        let inner: Node = stmt.fields["expr"]
+        return emit_expr_stmt(inner, level)
+    }
+    if stmt.kind == "Block" {
+        return emit_block_lines(stmt, level)
+    }
+    if stmt.kind == "IfStmt" {
+        return emit_if_stmt(stmt, level)
+    }
+    if stmt.kind == "WhileStmt" {
+        let condition: Node = stmt.fields["condition"]
+        let cond_str = emit_expr(condition)?
+        let body: Node = stmt.fields["body"]
+        var body_lines = emit_block_lines(body, level + 1)?
+        body_lines = ensure_nonempty(body_lines, level + 1)
+        var lines: Array<String> = []
+        push(lines, indent_str(level) + "while ${cond_str}:")
+        for l in body_lines {
+            push(lines, l)
+        }
+        return Ok(lines)
+    }
+    if stmt.kind == "ForStmt" {
+        let var_name: String = stmt.fields["var_name"]
+        let iterable: Node = stmt.fields["iterable"]
+        let iterable_str = emit_expr(iterable)?
+        let body: Node = stmt.fields["body"]
+        var body_lines = emit_block_lines(body, level + 1)?
+        body_lines = ensure_nonempty(body_lines, level + 1)
+        var lines: Array<String> = []
+        push(lines, indent_str(level) + "for ${var_name} in ${iterable_str}:")
+        for l in body_lines {
+            push(lines, l)
+        }
+        return Ok(lines)
+    }
+    if stmt.kind == "BreakStmt" {
+        var out: Array<String> = []
+        push(out, indent_str(level) + "break")
+        return Ok(out)
+    }
+    if stmt.kind == "ContinueStmt" {
+        var out: Array<String> = []
+        push(out, indent_str(level) + "continue")
+        return Ok(out)
+    }
+    if stmt.kind == "ReturnStmt" {
+        var out: Array<String> = []
+        if has(stmt.fields, "value") {
+            let value: Node = stmt.fields["value"]
+            let value_str = emit_expr(value)?
+            push(out, indent_str(level) + "return ${value_str}")
+        } else {
+            push(out, indent_str(level) + "return None")
+        }
+        return Ok(out)
+    }
+    if stmt.kind == "FunctionDecl" {
+        return emit_function_decl(stmt, level, false)
+    }
+    if stmt.kind == "ClassDecl" {
+        return emit_class_decl(stmt, level)
+    }
+    if stmt.kind == "TraitDecl" {
+        return emit_trait_decl(stmt, level)
+    }
+    if stmt.kind == "Import" {
+        var out: Array<String> = []
+        return Ok(out)
+    }
+    return Err("the self-hosted codegen doesn't support statement '${stmt.kind}' yet")
+}
+
+// -- entry point ------------------------------------------------------------
+// Trait/class/function declarations are hoisted ahead of the program's
+// own top-level statements regardless of source order (matching how
+// Omni itself hoists them) — and traits specifically *before* classes,
+// since Python (unlike Omni) resolves a class's base-class list
+// immediately when the `class` statement executes, not lazily.
+
+def generate_program(statements: Array<Node>) -> Result<String, String> {
+    var lines: Array<String> = []
+    push(lines, python_prelude())
+    push(lines, "")
+
+    for stmt in statements {
+        if stmt.kind == "TraitDecl" {
+            let decl_lines = emit_trait_decl(stmt, 0)?
+            for l in decl_lines {
+                push(lines, l)
+            }
+            push(lines, "")
+        }
+    }
+    for stmt in statements {
+        if stmt.kind == "ClassDecl" {
+            let decl_lines = emit_class_decl(stmt, 0)?
+            for l in decl_lines {
+                push(lines, l)
+            }
+            push(lines, "")
+        }
+    }
+    for stmt in statements {
+        if stmt.kind == "FunctionDecl" {
+            let decl_lines = emit_function_decl(stmt, 0, false)?
+            for l in decl_lines {
+                push(lines, l)
+            }
+            push(lines, "")
+        }
+    }
+
+    var top_lines: Array<String> = []
+    for stmt in statements {
+        if stmt.kind != "TraitDecl" && stmt.kind != "ClassDecl" && stmt.kind != "FunctionDecl" {
+            let stmt_lines = emit_stmt(stmt, 1)?
+            for l in stmt_lines {
+                push(top_lines, l)
+            }
+        }
+    }
+    push(lines, "try:")
+    top_lines = ensure_nonempty(top_lines, 1)
+    for l in top_lines {
+        push(lines, l)
+    }
+    push(lines, "except _OmniPropagateErr:")
+    push(lines, indent_str(1) + "raise RuntimeError(\"'?' can only be used inside a function\")")
+
+    return Ok(join_lines(lines))
+}
+
+def compile_source(source: String) -> Result<String, String> {
+    let statements = parse_source(source)?
+    let checker = checker_new()
+    check_program(checker, statements)?
+    return generate_program(statements)
+}
+
+// -- Stage 0 driver -----------------------------------------------------
+
+def codegen_main() {
+    if len(args) < 2 {
+        println("usage: omni run codegen.om -- <input.om> <output.py>")
+        return
+    }
+    let input_path = args[0]
+    let output_path = args[1]
+    let source = read_file(input_path)
+    if is_err(source) {
+        println("error reading ${input_path}: ${unwrap_err(source)}")
+        return
+    }
+    let result = compile_source(source?)
+    if is_err(result) {
+        println("compile error: ${unwrap_err(result)}")
+        return
+    }
+    let write_result = write_file(output_path, result?)
+    if is_err(write_result) {
+        println("error writing ${output_path}: ${unwrap_err(write_result)}")
+        return
+    }
+    println("wrote ${output_path}")
+}
+
+// No driver call here — see lexer.om's note and parser_cli.om/codegen_cli.om.

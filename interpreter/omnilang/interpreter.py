@@ -189,7 +189,7 @@ class Interpreter:
             if isinstance(stmt, ast.EnumDecl):
                 await self._exec(stmt, self.globals)
         for stmt in program.statements:
-            if isinstance(stmt, (ast.ClassDecl, ast.FunctionDecl)):
+            if isinstance(stmt, (ast.ClassDecl, ast.FunctionDecl, ast.ExternFunctionDecl)):
                 await self._exec(stmt, self.globals)
 
         try:
@@ -292,6 +292,22 @@ class Interpreter:
         for f in stmt.fields:  # M15
             if f.weak or f.unowned:
                 self.arc.mark_non_owning(stmt.name, f.name)
+
+    async def _exec_ExternFunctionDecl(self, stmt: ast.ExternFunctionDecl, env: Environment) -> None:
+        """M18 — registers the name so calls resolve (and get a clear,
+        deliberate runtime error) rather than "undefined variable". There
+        is no Omni body to run in its place — unlike `compute(gpu)`,
+        which still executes as ordinary Omni code, an extern declaration
+        genuinely cannot do anything at all until Phase C's native
+        codegen exists to link against the real library."""
+
+        def _unavailable(*args: Any) -> Any:
+            raise OmniRuntimeError(
+                f"'{stmt.name}' is an extern function (from \"{stmt.lib}\") — FFI calls aren't "
+                f"linkable yet; Phase A/B have no native codegen to link against (see Phase C)"
+            )
+
+        env.define(stmt.name, NativeFunction(stmt.name, len(stmt.params), _unavailable), mutable=False)
 
     def _field_kind(self, class_name: str, field_name: str) -> str | None:
         """"weak"/"unowned"/None for a class field — M15. Consulted at

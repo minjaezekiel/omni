@@ -18,6 +18,7 @@ from .types import (
     OptionType,
     RangeType,
     ResultType,
+    SizedIntType,
     StringType,
     ClassTypeRef,
     TaskType,
@@ -27,12 +28,24 @@ from .types import (
     assignable,
     is_numeric,
     numeric_result,
+    sized_int_bounds,
     substitute,
 )
 
 _EQUALITY_OPS = ("==", "!=")
 _COMPARISON_OPS = ("<", ">", "<=", ">=")
 _ARITH_OPS = ("-", "*", "/", "%")
+# M17 — sized integer type names, each mapping to SizedIntType(bits, signed).
+_SIZED_INT_NAMES: dict[str, tuple[int, bool]] = {
+    "Int8": (8, True),
+    "Int16": (16, True),
+    "Int32": (32, True),
+    "Int64": (64, True),
+    "UInt8": (8, False),
+    "UInt16": (16, False),
+    "UInt32": (32, False),
+    "UInt64": (64, False),
+}
 
 
 class TypeEnv:
@@ -201,6 +214,15 @@ class TypeChecker:
                 self._define_global_once(global_env, stmt.name, fn_type, False, "a function name")
                 if stmt.type_params:
                     self.function_type_params[stmt.name] = stmt.type_params
+            elif isinstance(stmt, ast.ExternFunctionDecl):
+                # M18 — signature only, hoisted the same way; calls
+                # type-check through the ordinary FunctionType path with
+                # zero special-casing (arity/argument checks are already
+                # generic). See _exec_ExternFunctionDecl in interpreter.py
+                # for why *calling* one is still a runtime error.
+                self._current_stmt = stmt
+                fn_type = self._extern_function_type(stmt)
+                self._define_global_once(global_env, stmt.name, fn_type, False, "an extern function name")
 
         for stmt in program.statements:
             self._check_stmt(stmt, global_env, AnyType())
@@ -253,6 +275,8 @@ class TypeChecker:
             return AnyType()
         if name == "Int":
             return IntType()
+        if name in _SIZED_INT_NAMES:
+            return SizedIntType(*_SIZED_INT_NAMES[name])
         if name == "Float":
             return FloatType()
         if name == "Bool":
@@ -316,6 +340,15 @@ class TypeChecker:
         ret = self._declared_return_type(decl)
         if decl.is_async:
             ret = TaskType(ret)
+        return FunctionType(params, ret)
+
+    def _extern_function_type(self, decl: ast.ExternFunctionDecl) -> FunctionType:
+        """M18 — same shape as _function_type, minus the async/Task
+        wrapping (an extern declaration can't be `async`)."""
+        params = tuple(
+            self._resolve_type(p.type_annotation) if p.type_annotation else AnyType() for p in decl.params
+        )
+        ret = self._resolve_type(decl.return_type) if decl.return_type else AnyType()
         return FunctionType(params, ret)
 
     # -- class/trait registration ----------------------------------------
@@ -454,6 +487,7 @@ class TypeChecker:
                 raise self._error(
                     f"'{stmt.name}' is declared as {declared} but assigned a {value_type} value"
                 )
+            self._check_literal_fits_sized_int(declared, stmt.value, f"'{stmt.name}'")
             env.define(stmt.name, declared, False)
         else:
             env.define(stmt.name, value_type, False)
@@ -466,9 +500,28 @@ class TypeChecker:
                 raise self._error(
                     f"'{stmt.name}' is declared as {declared} but assigned a {value_type} value"
                 )
+            self._check_literal_fits_sized_int(declared, stmt.value, f"'{stmt.name}'")
             env.define(stmt.name, declared, True)
         else:
             env.define(stmt.name, value_type, True)
+
+    def _check_literal_fits_sized_int(self, declared: Type, value_expr: ast.Expr, what: str) -> None:
+        """M17 — an out-of-range integer *literal* assigned directly to a
+        sized-int-typed `let`/`var` is caught here, at compile time (the
+        one case where the actual value is known statically). General
+        runtime arithmetic overflow is not checked — see SizedIntType's
+        docstring in types.py for why."""
+        if not isinstance(declared, SizedIntType):
+            return
+        literal_value = _literal_int_value(value_expr)
+        if literal_value is None:
+            return
+        lo, hi = sized_int_bounds(declared)
+        if not (lo <= literal_value <= hi):
+            raise self._error(
+                f"{what} is declared as {declared}, but {literal_value} doesn't fit "
+                f"its range ({lo}..{hi})"
+            )
 
     def _check_ExprStmt(self, stmt: ast.ExprStmt, env: TypeEnv, expected_return: Type) -> None:
         self._synth(stmt.expr, env)
@@ -553,6 +606,9 @@ class TypeChecker:
 
     def _check_EnumDecl(self, stmt: ast.EnumDecl, env: TypeEnv, expected_return: Type) -> None:
         pass  # signature already registered, variants already hoisted — see check_program
+
+    def _check_ExternFunctionDecl(self, stmt: ast.ExternFunctionDecl, env: TypeEnv, expected_return: Type) -> None:
+        pass  # signature already hoisted, and there's no body to check — see check_program
 
     def _all_variant_names(self, t: Type) -> set[str] | None:
         """The full set of variant names a `match` over type `t` needs to
@@ -669,7 +725,7 @@ class TypeChecker:
     def _synth_UnaryExpr(self, expr: ast.UnaryExpr, env: TypeEnv) -> Type:
         operand = self._synth(expr.operand, env)
         if expr.op == "-":
-            if not is_numeric(operand) and not isinstance(operand, AnyType):
+            if not is_numeric(operand) and not isinstance(operand, (AnyType, SizedIntType)):
                 raise self._error(f"operator '-' expects a number, got {operand}")
             return operand
         if not isinstance(operand, (BoolType, AnyType)):
@@ -715,12 +771,37 @@ class TypeChecker:
             return result
 
         if op in _EQUALITY_OPS:
-            comparable = left == right or (is_numeric(left) and is_numeric(right)) or either_any
+            # M17 — same leniency as the ordered comparisons below: a
+            # sized int compared against the ordinary unsized Int (e.g.
+            # `x == 0`) is fine; two *different* sized types aren't.
+            sized_ok = (isinstance(left, SizedIntType) or isinstance(right, SizedIntType)) and (
+                isinstance(left, IntType) or isinstance(right, IntType)
+            )
+            comparable = left == right or (is_numeric(left) and is_numeric(right)) or sized_ok or either_any
             if not comparable:
                 raise self._error(f"cannot compare {left} and {right} — they're different types")
             return BoolType()
 
         if op in _COMPARISON_OPS:
+            if isinstance(left, SizedIntType) or isinstance(right, SizedIntType):
+                # M17 — unlike arithmetic (where the result type would be
+                # ambiguous between two different sized types), a
+                # comparison always produces Bool regardless of operand
+                # types, so a sized int comparing against the *ordinary*
+                # unsized Int (e.g. `x < 0`, a bare literal) is allowed —
+                # same leniency assignable() already gives that pair.
+                # Two *different* sized types still can't compare.
+                ok = (
+                    left == right
+                    or isinstance(left, IntType)
+                    or isinstance(right, IntType)
+                    or either_any
+                )
+                if not ok:
+                    raise self._error(
+                        f"operator '{op}' expects matching sized-integer types, got {left} and {right}"
+                    )
+                return BoolType()
             if not ((is_numeric(left) and is_numeric(right)) or either_any):
                 raise self._error(f"operator '{op}' expects numbers, got {left} and {right}")
             return BoolType()
@@ -1362,3 +1443,16 @@ def _callee_name(expr: ast.Expr) -> str:
     if isinstance(expr, (ast.Identifier, ast.MemberExpr)):
         return expr.name
     return "<expression>"
+
+
+def _literal_int_value(expr: ast.Expr) -> int | None:
+    """The literal integer value of `expr`, if it statically *is* one —
+    a bare IntLiteral, or a negated one (`-100` parses as
+    `UnaryExpr("-", IntLiteral(100))`, never a negative IntLiteral
+    directly). None for anything else (a variable, a call, ...). M17,
+    used only for the sized-int literal-range check above."""
+    if isinstance(expr, ast.IntLiteral):
+        return expr.value
+    if isinstance(expr, ast.UnaryExpr) and expr.op == "-" and isinstance(expr.operand, ast.IntLiteral):
+        return -expr.operand.value
+    return None

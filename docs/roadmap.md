@@ -39,18 +39,18 @@ golden-file pair, run via `interpreter/tests/test_examples.py`.
 Landed as pure type-checker work — type erasure means the interpreter
 needed zero changes for generics themselves. Phase B is now unblocked.
 
-## Phase A2 — Language completeness pass (gates resuming Phase B)
+## Phase A2 — Language completeness pass (complete — gated resuming Phase B)
 
 Added after an audit of what Omni still needs to be "complete and ready
 ... stable with long term support" (full discussion + keyword rationale
-in `docs/decisions.md` ADR #11–#16). These six items change what `omnic`
-itself needs to parse and typecheck, so they land **before** Phase B
-resumes past `lexer.om`/`parser.om` — otherwise `types.om`/`codegen.om`
-get written once now and rewritten again once these features exist.
+in `docs/decisions.md` ADR #11–#16). These six items changed what `omnic`
+itself needs to parse and typecheck, so they landed **before** Phase B
+resumed past `lexer.om`/`parser.om` — otherwise `types.om`/`codegen.om`
+would get written once and rewritten again once these features existed.
 Non-gating items from the same audit (package manager, testing framework,
 formatter, doc generator, governance, LICENSE, security model, IDE
 auto-import) are tracked separately below, under "Ecosystem & Process" —
-none of those block this phase.
+none of those blocked this phase, and most are still open.
 
 - [x] M13 — Enums + pattern matching. `enum Shape { Circle(Float),
   Square(Float) }` (payload-carrying variants). `match value { case
@@ -120,16 +120,36 @@ none of those block this phase.
   (including from inside a `spawn`ed async task, verified). Rejected
   inside `compute(pure)`. See spec/07-error-handling.md,
   `examples/14_exit_and_panic_model.om`.
-- [ ] M17 — Sized integers. `Int8/16/32/64`, `UInt8/16/32/64` as new
-  builtin type names (`Int` documented as an alias for `Int64`, default
-  unchanged). Overflow panics by default everywhere (no silent
-  wraparound) — an explicit `wrapping_add`-style opt-in can relax this
-  later without a breaking change.
-- [ ] M18 — FFI. `extern def sqrt(x: Float) -> Float from "libm"`. Parse
+- [x] M17 — Sized integers. `Int8/16/32/64`, `UInt8/16/32/64` as new
+  builtin type names. **`Int` was deliberately NOT made an alias for
+  `Int64`** — that would have meant overflow-checking every existing
+  arithmetic operation in the language (a sweeping, high-risk change to
+  already-shipped code); `Int` stays exactly the ordinary, unsized
+  default it always was. Type-erased at runtime (zero interpreter.py
+  changes, same pattern as M6b's generics) — the honest consequence:
+  "overflow panics by default everywhere" landed as a **static-only**
+  check (an out-of-range literal assigned to a sized-int `let`/`var` is
+  a compile error; two different sized types can't implicitly mix in
+  arithmetic), not runtime-checked arithmetic — genuinely catching
+  runtime overflow would need sized ints to carry their width at
+  runtime, a much bigger change than this milestone's actual scope. See
+  spec/03-types-and-inference.md, `examples/15_sized_integers.om`.
+- [x] M18 — FFI. `extern def sqrt(x: Float) -> Float from "libm"`. Parse
   + validate only in this pass (same scope cut as `compute(gpu)` in M9)
   — real linking has no meaning until Phase C has native codegen; the
-  grammar and type signature just need to exist now so later phases
-  aren't retrofitting syntax.
+  grammar and type signature exist now so later phases aren't
+  retrofitting syntax. A call type-checks through the exact same
+  `CallExpr`/`FunctionType` path a plain function call does (zero new
+  checker logic beyond signature registration) — but calling one at
+  runtime is a **deliberate error, not a silent no-op**: unlike
+  `compute(gpu)`, which still has a real Omni body to execute in Phase
+  A/B, `extern` has no body at all, so there's nothing to fall back to
+  running. New token: `extern` (reuses the existing `from` token from
+  M14 — different syntactic position, no ambiguity). See spec/11-ffi.md
+  (new spec file — FFI's own subsystem), `examples/16_ffi_extern_declarations.om`.
+
+**Phase A2 is complete as of M18 — every gating item from the
+completeness audit has landed.** Phase B resumes below.
 
 ## Ecosystem & Process (tracked, non-gating)
 
@@ -168,13 +188,15 @@ including in parallel with Phase A2/B.
   `completionItem.additionalTextEdits`). Shares its LSP groundwork with
   the Linter below — sequenced after M14.
 
-## Phase B — Self-hosting (paused until Phase A2 is complete)
+## Phase B — Self-hosting (resumed — Phase A2 is complete)
 
-M6b (above) is done — Phase B is unblocked and underway, but **paused**
-after `lexer.om`/`parser.om` until every Phase A2 box above is checked:
-`types.om`/`codegen.om` need the enum/module/weak-ref/sized-int/FFI
-grammar to exist first so they aren't written once now and rewritten
-again once Phase A2 lands.
+M6b and Phase A2 (M13–M18) are both done — `lexer.om`/`parser.om` were
+written and paused there deliberately, so that resuming now with
+`types.om` means writing the self-hosted type checker *once*, against
+the language's now-settled grammar (enums/`match`, real modules,
+`weak`/`unowned`, sized ints, `extern`), instead of writing it early and
+having to retrofit six milestones' worth of new syntax into it
+afterward.
 
 - Write `omnic` (the Omni compiler) in Omni itself, restricted to the subset
   the Phase A interpreter supports.
@@ -209,13 +231,69 @@ again once Phase A2 lands.
   test driver (no Python oracle) checking operator precedence, generics,
   `.?`/`??`, string interpolation, trailing commas, and the `.?`-vs-`?.`
   regression specifically. See `spec/10-self-hosting.md`.
-- [ ] `compiler/omnic/types.om` — a *subset* type checker (full parity
+- [x] `compiler/omnic/types.om` — a *subset* type checker (full parity
   with infer.py's M6b generics is not required for Stage 0/1 to work; the
   Phase A interpreter remains the source of truth for anything omnic's
-  own checker doesn't yet cover).
-- [ ] `compiler/omnic/codegen.om` — Omni → Python transpiler. New
+  own checker doesn't yet cover). Scoped against what `lexer.om`/
+  `parser.om` themselves actually use: no user-defined generics, no
+  `enum`/`match`/`weak`/`unowned`/sized-ints/`extern` as target-program
+  features (a target program using one is rejected with a clear,
+  specific message, not silently mishandled — and `parser.om` itself
+  can't even *parse* M13–M18 syntax yet, a separate, pre-existing gap),
+  no `async`/`await`/`spawn`, no import splicing (an `"Import"` node is
+  an inert no-op), no `compute(pure)` enforcement. Uses Omni's own
+  `enum`/`match` (M13) for the Type representation itself — a natural
+  fit the AST's own `Node`-style `Map<String, Any>` workaround doesn't
+  need to share. Verified three ways: a 23-case self-hosted test driver
+  (`compiler/omnic/types_self_test.om`, no Python oracle); the real
+  `examples/*.om` sweep (every pre-scope-cut example type-checks
+  cleanly and agrees with `omni check`; every example exercising a scope
+  cut fails naming exactly that cut); and `lexer.om` itself (no
+  `import`s, checks cleanly standalone) plus a manual concatenation of
+  `lexer.om`+`parser.om` (simulating real import-splicing) to confirm
+  the ~1,400-line combined file — classes, `Result`/`?`, string
+  interpolation, recursive parsing logic — type-checks cleanly and
+  agrees with the Python reference. Along the way, found and fixed a
+  real pre-existing bug: `lexer.om` and `parser.om` each independently
+  declared a driver function named `main`, silently shadowed before
+  M14's collision detection landed and never caught until three files
+  were combined for the first time here — renamed to `lexer_main`/
+  `parser_main`. See `spec/10-self-hosting.md` for the full writeup.
+- [x] `compiler/omnic/codegen.om` — Omni → Python transpiler. New
   territory; Phase A never needed a codegen (it's a tree-walking
-  interpreter, not a compiler).
+  interpreter, not a compiler). Same subset scope as `types.om` (a
+  program is type-checked first; codegen never re-derives static types,
+  it's a purely syntactic transform). Structured almost identically to
+  `interpreter.py`'s own `_eval_X`/`_exec_X` tree-walk — the difference
+  is producing a *string of Python source* instead of computing the
+  value directly, and that similarity was a real design aid throughout
+  (e.g. discovering, by actually running it, that the reference
+  interpreter's `Int / Int` is Python's own true division — `7 / 2` is
+  `3.5` — despite the type checker claiming `Int`; codegen faithfully
+  reproduces that, doesn't "fix" it). The trickiest piece, `?`
+  propagation, is ported as a **Python exception** (`_OmniPropagateErr`,
+  every generated function body wrapped in a matching `try/except`) —
+  a direct transplant of how `interpreter.py` already implements it at
+  runtime, chosen over a general statement-hoisting pass after
+  confirming real usage needs it: `?` appears nested inside call
+  arguments throughout `lexer.om`/`parser.om`/`types.om`
+  (`push(statements, p.declaration()?)`), not just as a bare
+  `let x = f()?`. Classes compile to Python `@dataclass` (free correct
+  `__init__` *and* correct **structural** `__eq__`, matching
+  `ClassInstance.__eq__` — plain Python classes would get wrong,
+  identity-based equality instead); traits compile to plain base
+  classes, so Python's own method resolution implements trait-default
+  inheritance with no bespoke dispatch code. `==`/`!=` route through a
+  ported `omni_equals` (not raw Python `==`), since raw Python considers
+  `True == 1`. Verified three ways: a 13-case self-hosted test suite;
+  the real `examples/*.om` compatible with the scope cuts, each compiled
+  and **actually executed** with a real `python3` subprocess, diffed
+  byte-for-byte (including exit code) against `omni run` — all matched
+  exactly; and — the real bar — `lexer.om` compiled and used, as
+  generated Python, to tokenize its own ~580-line source (3,051 lines,
+  identical to the reference), plus the same test one layer up for the
+  combined `lexer.om`+`parser.om` parsing `lexer.om` (79 statements,
+  identical). See spec/10-self-hosting.md for the full writeup.
 - [ ] `compiler/bootstrap.sh` (or `.py`) — orchestrates Stage 0/1/2 and
   the fixed-point diff.
 - [ ] Stage 0 run of the complete `omnic.om` on itself.

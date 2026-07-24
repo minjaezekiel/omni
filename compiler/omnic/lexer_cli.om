@@ -6,4 +6,4 @@
 
 import "./lexer.om"
 
-main()
+lexer_main()

@@ -1,0 +1,7 @@
+// Standalone CLI entry point for types.om — see lexer_cli.om's note.
+//
+// Usage: omni run compiler/omnic/types_cli.om -- <file.om>
+
+import "./types.om"
+
+types_main()
