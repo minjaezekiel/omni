@@ -43,6 +43,66 @@ def test_division_by_zero_is_a_runtime_error():
         run("print(1 / 0)")
 
 
+def test_modulo_by_zero_is_a_runtime_error():
+    with pytest.raises(OmniRuntimeError, match="division by zero"):
+        run("print(1 % 0)")
+
+
+def test_int_division_truncates_toward_zero_not_python_float_division(capsys):
+    # Stabilization pass, S4 (ADR #19): Int/Int used to silently run
+    # real Python float division (`7 / 2 == 3.5`) despite the static
+    # checker calling the result Int -- a genuine soundness bug. Now
+    # matches C/Rust/Java: truncating division, and a genuine Int
+    # value, not a mistyped Float.
+    run(
+        """
+        println(7 / 2)
+        println(-7 / 2)
+        println(7 / -2)
+        println(-7 / -2)
+        """
+    )
+    assert capsys.readouterr().out == "3\n-3\n-3\n3\n"
+
+
+def test_int_modulo_truncates_consistently_with_division(capsys):
+    # The remainder's sign always matches the dividend's (C convention,
+    # LLVM's `srem`), not Python's `%` (which floors and matches the
+    # *divisor*'s sign) -- and `a == (a/b)*b + a%b` holds throughout.
+    run(
+        """
+        println(7 % 2)
+        println(-7 % 2)
+        println(7 % -2)
+        println(-7 % -2)
+        """
+    )
+    assert capsys.readouterr().out == "1\n-1\n1\n-1\n"
+
+
+def test_let_int_declared_type_matches_the_actual_runtime_value():
+    # The exact bug that motivated S4: `let x: Int = 7 / 2` used to
+    # type-check as Int but hold 3.5 (a Float) at runtime. Now x is a
+    # genuine Int.
+    run(
+        """
+        let x: Int = 7 / 2
+        assert(x == 3, "expected a truncated Int, not a Float")
+        """
+    )
+
+
+def test_float_division_and_modulo_are_unaffected_by_the_int_truncation_fix(capsys):
+    run(
+        """
+        println(7.0 / 2)
+        println(-7.0 / 2)
+        println(7.0 % 2)
+        """
+    )
+    assert capsys.readouterr().out == "3.5\n-3.5\n1.0\n"
+
+
 def test_calling_a_non_function_is_a_runtime_error():
     with pytest.raises(OmniRuntimeError, match="is not callable"):
         run("let x = 1\nx()")
@@ -66,6 +126,163 @@ def test_function_call_and_recursion(capsys):
         """
     )
     assert capsys.readouterr().out == "120\n"
+
+
+def test_let_var_int_to_float_widening_actually_converts_at_runtime(capsys):
+    # Found while resuming M23: native codegen's new Float-parameter
+    # support performed a real `sitofp` widening while the interpreter
+    # silently left the value as a Python int -- `let x: Float = 5`
+    # used to print "5", not "5.0", despite being statically Float.
+    run(
+        """
+        let a: Float = 5
+        var b: Float = 3
+        println(a)
+        println(b)
+        """
+    )
+    assert capsys.readouterr().out == "5.0\n3.0\n"
+
+
+def test_function_parameter_int_to_float_widening_actually_converts(capsys):
+    run(
+        """
+        def describe(x: Float) -> String {
+            return "${x}"
+        }
+        println(describe(5))
+        """
+    )
+    assert capsys.readouterr().out == "5.0\n"
+
+
+def test_function_return_int_to_float_widening_actually_converts(capsys):
+    run(
+        """
+        def widen(n: Int) -> Float {
+            return n
+        }
+        println(widen(7))
+        """
+    )
+    assert capsys.readouterr().out == "7.0\n"
+
+
+def test_constructor_parameter_int_to_float_widening_actually_converts(capsys):
+    run(
+        """
+        class Point {
+            x: Float
+            def __init__(x: Float) { self.x = x }
+        }
+        let p = Point(5)
+        println(p.x)
+        """
+    )
+    assert capsys.readouterr().out == "5.0\n"
+
+
+def test_method_parameter_int_to_float_widening_actually_converts(capsys):
+    run(
+        """
+        class Adder {
+            def addToFloat(base: Float) -> Float { return base + 1 }
+        }
+        let a = Adder { }
+        println(a.addToFloat(5))
+        """
+    )
+    assert capsys.readouterr().out == "6.0\n"
+
+
+def test_array_float_literal_elements_widen_at_runtime(capsys):
+    # The broader gap named in ADR #20's follow-up, now closed:
+    # `_coerce_int_to_declared_float` recurses into Array<T> so element
+    # widening comes for free from the same let/var/param/return fix.
+    run(
+        """
+        let xs: Array<Float> = [1, 2, 3]
+        println(xs)
+        """
+    )
+    assert capsys.readouterr().out == "[1.0, 2.0, 3.0]\n"
+
+
+def test_nested_array_float_elements_widen_at_runtime(capsys):
+    run(
+        """
+        let xs: Array<Array<Float>> = [[1, 2], [3]]
+        println(xs)
+        """
+    )
+    assert capsys.readouterr().out == "[[1.0, 2.0], [3.0]]\n"
+
+
+def test_map_float_values_widen_at_runtime(capsys):
+    run(
+        """
+        let m: Map<String, Float> = {"a": 1, "b": 2}
+        println(m)
+        """
+    )
+    assert capsys.readouterr().out == '{"a": 1.0, "b": 2.0}\n'
+
+
+def test_class_float_field_widens_at_construction(capsys):
+    run(
+        """
+        class Point { x: Float }
+        let p = Point { x: 5 }
+        println(p.x)
+        """
+    )
+    assert capsys.readouterr().out == "5.0\n"
+
+
+def test_class_float_field_widens_on_reassignment(capsys):
+    run(
+        """
+        class Point { x: Float }
+        var p = Point { x: 1 }
+        p.x = 10
+        println(p.x)
+        """
+    )
+    assert capsys.readouterr().out == "10.0\n"
+
+
+def test_array_int_elements_are_unaffected_by_the_widening_fix(capsys):
+    # A declared Array<Int>/Array<String> must not be touched at all —
+    # the coercion is a no-op whenever Float isn't the declared type.
+    run(
+        """
+        let xs: Array<Int> = [1, 2, 3]
+        println(xs)
+        """
+    )
+    assert capsys.readouterr().out == "[1, 2, 3]\n"
+
+
+def test_function_returning_a_function_type_does_not_crash_the_widening_fix(capsys):
+    # A real bug, found by stress-testing: a function-typed return
+    # annotation (`-> () -> Int`, a FunctionTypeExpr, not a plain
+    # TypeExpr -- it has `params`/`ret`, no `.name`) crashed
+    # `_coerce_int_to_declared_float` with a raw AttributeError instead
+    # of just passing the function value through unchanged (a function
+    # value is never itself something to Float-widen).
+    run(
+        """
+        def makeAdder(base: Int) -> (Int) -> Int {
+            def addBase(x: Int) -> Int {
+                return x + base
+            }
+            return addBase
+        }
+        let add10 = makeAdder(10)
+        println(add10(5))
+        """
+    )
+    assert capsys.readouterr().out == "15\n"
 
 
 def test_closures_capture_enclosing_scope(capsys):
@@ -312,7 +529,9 @@ def test_try_unwraps_ok(capsys):
         print(run_it())
         """
     )
-    assert capsys.readouterr().out == "5.0\nOk(5.0)\n"
+    # 10 / 2 is Int/Int truncating division (stabilization pass, S4) —
+    # a real Int result (5), not the old, unsound real-float division.
+    assert capsys.readouterr().out == "5\nOk(5)\n"
 
 
 def test_try_propagates_err_immediately(capsys):
@@ -486,6 +705,63 @@ def test_map_keys_values_has_remove(capsys):
     assert capsys.readouterr().out == '["a", "b"]\n[1, 2]\ntrue\n{"b": 2}\n'
 
 
+def test_map_has_uses_structural_equality_not_raw_python_equality(capsys):
+    # A previously-flagged, real bug (ADR #17): raw Python dict lookup
+    # treats `1` and `true` as the same key (`hash(True) == hash(1)`
+    # and `True == 1`), so `key in dict` would wrongly report a match
+    # for a Bool query against an Int-keyed entry. `has`/`in`/index
+    # access must agree with Omni's own structural `equals`, which
+    # treats Bool and Int as distinct types.
+    run(
+        """
+        var m: Map<Any, String> = {}
+        m[1] = "int-one"
+        println(has(m, true))
+        println(has(m, 1))
+        println(1 in m)
+        println(true in m)
+        """
+    )
+    assert capsys.readouterr().out == "false\ntrue\ntrue\nfalse\n"
+
+
+def test_map_index_read_uses_structural_equality(capsys):
+    run(
+        """
+        var m: Map<Any, String> = {}
+        m[1] = "int-one"
+        """
+    )
+    with pytest.raises(OmniRuntimeError, match="key true not found in Map"):
+        run(
+            """
+            var m: Map<Any, String> = {}
+            m[1] = "int-one"
+            println(m[true])
+            """
+        )
+
+
+def test_map_literal_with_unhashable_key_is_a_clean_runtime_error():
+    # Array/ClassInstance/EnumInstance have no __hash__, so a raw
+    # `dict[key] = value` used to crash with an unhandled Python
+    # TypeError instead of a typed Omni error — the same "internal
+    # exception leaks straight through" bug class already fixed
+    # elsewhere this session for RecursionError.
+    with pytest.raises(OmniRuntimeError, match="Map keys must be Int, Float, String, or Bool"):
+        run('let m = {[1, 2]: "x"}')
+
+
+def test_map_index_assignment_with_unhashable_key_is_a_clean_runtime_error():
+    with pytest.raises(OmniRuntimeError, match="Map keys must be Int, Float, String, or Bool"):
+        run(
+            """
+            var m: Map<Array<Int>, String> = {}
+            m[[1, 2]] = "x"
+            """
+        )
+
+
 def test_map_filter_reduce(capsys):
     run(
         """
@@ -569,6 +845,21 @@ def test_string_interpolation_stringifies_non_string_values(capsys):
 def test_plain_string_without_interpolation_still_works(capsys):
     run('print("no interpolation here")')
     assert capsys.readouterr().out == "no interpolation here\n"
+
+
+def test_escaped_dollar_prints_literal_interpolation_syntax(capsys):
+    run(r'print("price: \${5}")')
+    assert capsys.readouterr().out == "price: ${5}\n"
+
+
+def test_escaped_dollar_and_real_interpolation_together(capsys):
+    run(
+        r"""
+        let name = "Aria"
+        print("literal \${x}, real ${name}")
+        """
+    )
+    assert capsys.readouterr().out == "literal ${x}, real Aria\n"
 
 
 def test_spawn_outside_task_scope_is_a_runtime_error():
@@ -1071,3 +1362,200 @@ def test_cli_run_exit_from_spawned_async_task_still_propagates(tmp_path, capsys)
         """
     )
     assert cmd_run(str(path)) == 9
+
+
+# -- and/or/in: additive syntax (docs/decisions.md ADR) -------------------
+
+
+def test_and_or_produce_identical_results_to_symbol_forms(capsys):
+    run("println(true and false)\nprintln(true && false)")
+    a, b = capsys.readouterr().out.splitlines()
+    assert a == b == "false"
+
+
+def test_and_or_short_circuit_like_the_symbol_forms(capsys):
+    # A right-hand side that would error if evaluated must not run when
+    # the left side already determines the result.
+    run(
+        """
+        def boom() -> Bool {
+            panic("should not run")
+        }
+        println(false and boom())
+        println(true or boom())
+        """
+    )
+    assert capsys.readouterr().out == "false\ntrue\n"
+
+
+def test_in_against_array(capsys):
+    run("let numbers = [1, 2, 3]\nprintln(2 in numbers)\nprintln(5 in numbers)")
+    assert capsys.readouterr().out == "true\nfalse\n"
+
+
+def test_in_against_array_uses_equals_not_raw_python_equality(capsys):
+    # True == 1 in raw Python — _equals (and therefore `in`) must not
+    # conflate them, the same guarantee `==` already has.
+    run(
+        """
+        def check(nums: Any, x: Any) -> Bool {
+            return x in nums
+        }
+        println(check([0, 1, 2], true))
+        """
+    )
+    assert capsys.readouterr().out == "false\n"
+
+
+def test_in_against_map_tests_keys(capsys):
+    run('let m = {"a": 1, "b": 2}\nprintln("a" in m)\nprintln("z" in m)')
+    assert capsys.readouterr().out == "true\nfalse\n"
+
+
+def test_in_against_string_tests_substring(capsys):
+    run('println("ell" in "hello")\nprintln("xyz" in "hello")')
+    assert capsys.readouterr().out == "true\nfalse\n"
+
+
+def test_in_against_unsupported_right_side_is_a_runtime_error():
+    with pytest.raises(OmniRuntimeError, match="'in' expects an Array, Map, or String"):
+        run("let x: Any = 5\nlet y: Any = 1\nprintln(y in x)")
+
+
+# -- M22: real encapsulation, __init__ constructors, nested classes -------
+
+
+def test_init_constructor_runs_end_to_end(capsys):
+    run("""
+    class Player {
+        private name: String
+        private health: Int
+        def __init__(name: String, health: Int) {
+            self.name = name
+            self.health = health
+        }
+        def show() {
+            println(self.name)
+            println(self.health)
+        }
+        def takeDamage(amount: Int) {
+            self.health = self.health - amount
+        }
+    }
+    let p = Player("Aria", 100)
+    p.show()
+    p.takeDamage(25)
+    p.show()
+    """)
+    assert capsys.readouterr().out == "Aria\n100\nAria\n75\n"
+
+
+def test_trait_private_helper_runs_end_to_end(capsys):
+    run("""
+    trait Greeter {
+        private def helper() -> String { return "hi" }
+        def greet() -> String { return self.helper() }
+    }
+    class Person: Greeter {
+        name: String
+    }
+    let p = Person { name: "A" }
+    println(p.greet())
+    """)
+    assert capsys.readouterr().out == "hi\n"
+
+
+def test_nested_class_used_inside_its_enclosing_function(capsys):
+    run("""
+    def make() -> Int {
+        class Box {
+            value: Int
+        }
+        let b = Box { value: 42 }
+        return b.value
+    }
+    println(make())
+    """)
+    assert capsys.readouterr().out == "42\n"
+
+
+def test_class_with_no_private_fields_is_unaffected_by_m22(capsys):
+    # Default/public behavior is completely unchanged -- no __init__, no
+    # private fields, literal construction and external field mutation
+    # both still work exactly as before M22.
+    run("""
+    class Player {
+        name: String
+        health: Int
+    }
+    var p = Player { name: "Aria", health: 100 }
+    p.health = p.health - 25
+    println(p.health)
+    """)
+    assert capsys.readouterr().out == "75\n"
+
+
+# -- deep recursion (found while stress-testing) --------------------------
+
+
+def test_moderate_deep_recursion_succeeds_via_cli_run(tmp_path, capsys):
+    # Found by stress testing: an ordinary (not pathological) ~2000-deep
+    # recursive function used to leak a raw RecursionError straight out
+    # of `omni run` -- measured empirically that this needs ~40000 real
+    # Python stack frames (the tree-walking interpreter passes through
+    # many nested Python calls per single Omni-level recursive step).
+    from omnilang.cli import cmd_run
+
+    path = tmp_path / "prog.om"
+    path.write_text(
+        """
+        def sum_to(n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return n + sum_to(n - 1)
+        }
+        println(sum_to(2000))
+        """
+    )
+    assert cmd_run(str(path)) == 0
+    assert capsys.readouterr().out == "2001000\n"
+
+
+def test_pathologically_deep_recursion_fails_cleanly_via_cli_run(tmp_path, capsys):
+    # Genuinely runaway recursion must still fail -- but cleanly (a typed
+    # error message), not a raw Python traceback.
+    from omnilang.cli import cmd_run
+
+    path = tmp_path / "prog.om"
+    path.write_text(
+        """
+        def sum_to(n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return n + sum_to(n - 1)
+        }
+        println(sum_to(500000))
+        """
+    )
+    assert cmd_run(str(path)) == 1
+    assert "recursed too deeply" in capsys.readouterr().err
+
+
+def test_pathologically_deep_recursion_inside_async_fails_cleanly(tmp_path, capsys):
+    # Same check through the BaseExceptionGroup path (async/spawn wraps
+    # exceptions escaping a task scope) -- see _unwrap_exception_group.
+    from omnilang.cli import cmd_run
+
+    path = tmp_path / "prog.om"
+    path.write_text(
+        """
+        async def sum_to(n: Int) -> Int {
+            if n <= 0 { return 0 }
+            return n + await sum_to(n - 1)
+        }
+        async def main_task() -> Int {
+            return await sum_to(500000)
+        }
+        println(main_task())
+        """
+    )
+    assert cmd_run(str(path)) == 1
+    assert "recursed too deeply" in capsys.readouterr().err

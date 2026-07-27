@@ -25,6 +25,13 @@ below is called the same way `Ok`/`Err`/`print` already are:
 [03-types-and-inference.md](./03-types-and-inference.md). Strings support
 `"${expr}"` interpolation (below).
 
+`/` and `%` on two `Int`s truncate toward zero (C/Rust/Java convention,
+matching native codegen's `sdiv`/`srem` exactly) — `-7 / 2 == -3`, not
+`-4`; the remainder always has the same sign as the dividend
+(`-7 % 2 == -1`), satisfying `a == (a/b)*b + a%b`. Any `Float` operand
+(`Int` widens to `Float` when mixed) gets real, non-truncating
+division/modulo instead.
+
 ## String interpolation
 
 ```
@@ -37,6 +44,10 @@ stringified the same way `print`/`println` stringify their arguments
 (`_stringify` in interpreter.py). Interpolations can nest arbitrarily
 (`"${ "inner ${x}" }"` works) because the lexer's interpolation scanner
 recursively re-enters string scanning.
+
+A literal `${` (not an interpolation) is written `\${` — `println("price:
+\${5}")` prints `price: ${5}`. `\$` on its own (not followed by `{`) is
+also just a literal `$`.
 
 Implemented entirely at the lexer level: a string containing `${` is
 tokenized as an `ISTRING_PART` / `INTERP_START` (real tokens for the
@@ -67,6 +78,25 @@ and expressions); a plain string with no `${` is completely unaffected
 | `values(m)` | `(Map<K,V>) -> Array<V>` | |
 | `has(m, k)` | `(Map<K,V>, K) -> Bool` | |
 | `remove(m, k)` | `(Map<K,V>, K) -> nil` | mutates; no-op if the key isn't present |
+
+## `in` — membership test operator
+
+`x in collection` (an infix operator, not a function — see
+`02-syntax-grammar.md`'s `comparison` rule, same precedence tier as
+`<`/`>`/`<=`/`>=`) — always returns `Bool`:
+
+| Right side | Meaning | Left side must be |
+|---|---|---|
+| `Array<T>` | element membership (uses the same equality `==` uses — `true in [0, 1, 2]` is `false`, not conflated with `1`) | assignable to `T` |
+| `Map<K,V>` | key membership — identical to `has(m, k)` | assignable to `K` |
+| `String` | substring test | `String` |
+
+Shares its keyword (`in`) with `for x in collection { ... }`, but
+they're unrelated grammar productions — the for-loop's `in` is a fixed
+separator in the for-statement itself, never parsed as this operator.
+See `docs/decisions.md` ADR #17 for the full rationale, including why
+`is` (Python's identity operator) was deliberately *not* added
+alongside this — Omni has no reference-identity concept for it to mean.
 
 ## `Option<T>`
 

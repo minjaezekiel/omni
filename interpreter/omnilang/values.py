@@ -129,3 +129,36 @@ class BoundMethod:
     @property
     def arity(self) -> int:
         return len(self.decl.params)
+
+
+def equals(left: Any, right: Any) -> bool:
+    """Structural equality used throughout the interpreter and builtins
+    (`==`, Array/Map membership, `has()`) — not raw Python `==`, which
+    would treat `True == 1` as equal (Python's own `bool`-is-an-`int`
+    quirk) and wouldn't know how to compare ClassInstance/EnumInstance/
+    Option/Result payloads structurally. Lives here (not interpreter.py)
+    so builtins.py can use it too without a circular import — builtins.py
+    is imported BY interpreter.py, so the reverse import isn't possible."""
+    if isinstance(left, bool) != isinstance(right, bool):
+        return False
+    if isinstance(left, ClassInstance) and isinstance(right, ClassInstance):
+        return left.class_name == right.class_name and left.fields == right.fields
+    if isinstance(left, EnumInstance) and isinstance(right, EnumInstance):
+        return (
+            left.enum_name == right.enum_name
+            and left.variant_name == right.variant_name
+            and left.values == right.values
+        )
+    if isinstance(left, OkValue) or isinstance(right, OkValue) or isinstance(left, ErrValue) or isinstance(right, ErrValue):
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, OkValue):
+            return equals(left.value, right.value)
+        return equals(left.error, right.error)
+    if isinstance(left, (SomeValue, NoneValue)) or isinstance(right, (SomeValue, NoneValue)):
+        if type(left) is not type(right):
+            return False
+        if isinstance(left, SomeValue):
+            return equals(left.value, right.value)
+        return True  # both NoneValue
+    return left == right

@@ -7,7 +7,7 @@ from typing import Any
 
 from . import ast_nodes as ast
 from .arc import ArcSimulator
-from .builtins import BUILTINS
+from .builtins import BUILTINS, _map_has
 from .errors import OmniRuntimeError
 from .values import (
     BoundMethod,
@@ -23,6 +23,7 @@ from .values import (
     SomeValue,
     TaskValue,
     UndefinedVariable,
+    equals,
 )
 
 # A placeholder CallExpr for map/filter/reduce's internal callback
@@ -207,13 +208,13 @@ class Interpreter:
         await method(stmt, env)
 
     async def _exec_LetStmt(self, stmt: ast.LetStmt, env: Environment) -> None:
-        value = await self._eval(stmt.value, env)
+        value = _coerce_int_to_declared_float(await self._eval(stmt.value, env), stmt.type_annotation)
         if self.arc:
             self.arc.retain(value, f"bind let '{stmt.name}'")
         env.define(stmt.name, value, mutable=False)
 
     async def _exec_VarStmt(self, stmt: ast.VarStmt, env: Environment) -> None:
-        value = await self._eval(stmt.value, env)
+        value = _coerce_int_to_declared_float(await self._eval(stmt.value, env), stmt.type_annotation)
         if self.arc:
             self.arc.retain(value, f"bind var '{stmt.name}'")
         env.define(stmt.name, value, mutable=True)
@@ -326,6 +327,20 @@ class Interpreter:
                 return None
         return None
 
+    def _field_type_annotation(self, class_name: str, field_name: str) -> ast.TypeExpr | None:
+        """A field's declared type — consulted at both construction
+        (`_eval_ClassLiteral`) and assignment (`_eval_AssignExpr`'s
+        MemberExpr branch) so `self.x = 5` on a declared-`Float` field
+        gets the same Int-to-Float runtime widening `let`/`var`/params/
+        returns already get (see `_coerce_int_to_declared_float`)."""
+        class_def = self.classes.get(class_name)
+        if class_def is None:
+            return None
+        for f in class_def.fields:
+            if f.name == field_name:
+                return f.type_annotation
+        return None
+
     async def _exec_TraitDecl(self, stmt: ast.TraitDecl, env: Environment) -> None:
         self.traits[stmt.name] = stmt
 
@@ -434,6 +449,9 @@ class Interpreter:
             field_name = expr.target.name
             if field_name not in receiver.fields:
                 raise OmniRuntimeError(f"'{receiver.class_name}' has no field '{field_name}'")
+            value = _coerce_int_to_declared_float(
+                value, self._field_type_annotation(receiver.class_name, field_name)
+            )
             old_value = receiver.fields[field_name]
             kind = self._field_kind(receiver.class_name, field_name)
             if kind == "weak":
@@ -455,7 +473,9 @@ class Interpreter:
     async def _eval_MapLiteral(self, expr: ast.MapLiteral, env: Environment) -> Any:
         result: dict[Any, Any] = {}
         for key_expr, value_expr in expr.pairs:
-            result[await self._eval(key_expr, env)] = await self._eval(value_expr, env)
+            key = await self._eval(key_expr, env)
+            value = await self._eval(value_expr, env)
+            _map_insert(result, key, value)
         return result
 
     async def _eval_IndexExpr(self, expr: ast.IndexExpr, env: Environment) -> Any:
@@ -479,7 +499,10 @@ class Interpreter:
 
         provided: dict[str, Any] = {}
         for field_name, value_expr in expr.fields:
-            provided[field_name] = await self._eval(value_expr, env)
+            value = await self._eval(value_expr, env)
+            provided[field_name] = _coerce_int_to_declared_float(
+                value, self._field_type_annotation(expr.class_name, field_name)
+            )
 
         expected_names = {f.name for f in class_def.fields}
         provided_names = set(provided.keys())
@@ -624,20 +647,89 @@ class Interpreter:
                 return left * right
             if right == 0:
                 raise OmniRuntimeError(f"division by zero in '{op}'")
+            if isinstance(left, int) and isinstance(right, int):
+                # Int/Int: truncating division/modulo (C/Rust/Java
+                # convention, and LLVM's own `sdiv`/`srem`), not
+                # Python's `/` (real/float) or `%` (floors) — see
+                # _truncating_divmod's docstring.
+                quotient, remainder = _truncating_divmod(left, right)
+                return quotient if op == "/" else remainder
+            # Any Float operand: real division/modulo, unchanged.
             return left / right if op == "/" else left % right
         if op == "==":
             return _equals(left, right)
         if op == "!=":
             return not _equals(left, right)
+        if op == "in":
+            return _contains(left, right)
         if op in _COMPARISON_OPS:
             _check_numbers(left, right, op)
             return _COMPARISON_OPS[op](left, right)
         raise OmniRuntimeError(f"unknown binary operator '{op}'")
 
     async def _eval_CallExpr(self, expr: ast.CallExpr, env: Environment) -> Any:
+        # M22 — `Player(args)` construction syntax. A bare class name is
+        # never a bound value in any Environment (same as the type
+        # checker's own reasoning in infer.py's _synth_CallExpr) — this
+        # must be intercepted before the ordinary `self._eval(expr.callee,
+        # env)` below, which would otherwise fail with "undefined
+        # variable".
+        if isinstance(expr.callee, ast.Identifier) and expr.callee.name in self.classes:
+            return await self._construct_instance(expr, env)
+
         callee = await self._eval(expr.callee, env)
         args = [await self._eval(arg, env) for arg in expr.args]
         return await self._call(callee, args, expr)
+
+    async def _construct_instance(self, expr: ast.CallExpr, env: Environment) -> Any:
+        """`Player(args)` -> runs `__init__`, mirroring exactly how an
+        ordinary method call already works (`_invoke_function_body`, the
+        same helper the BoundMethod path below uses) — so ARC retain/
+        release around 'self' and the returned value follow the same
+        already-correct rules, nothing new needed there. M22."""
+        class_name = expr.callee.name  # type: ignore[union-attr]
+        class_def = self.classes[class_name]
+        init_method = self._resolve_init(class_name)
+        if init_method is None:
+            raise OmniRuntimeError(
+                f"'{class_name}' has no constructor — use '{class_name} {{ field: value, ... }}' instead"
+            )
+        if len(expr.args) != len(init_method.params):
+            raise OmniRuntimeError(
+                f"'{class_name}' constructor expects {len(init_method.params)} argument(s), got {len(expr.args)}"
+            )
+        args = [await self._eval(arg, env) for arg in expr.args]
+
+        # Every declared field gets a placeholder key up front — never
+        # itself observable, since infer.py's definite-assignment check
+        # already guarantees `__init__` overwrites every one of these
+        # with a real value before it returns (see
+        # _check_init_definite_assignment). Needed because ordinary
+        # field assignment (`self.field = value`, reused here as-is —
+        # no new assignment machinery) requires the key to already
+        # exist on the receiver.
+        instance = ClassInstance(class_name, {f.name: None for f in class_def.fields})
+
+        call_env = Environment(self.globals)
+        call_env.define("self", instance, mutable=False)
+        if self.arc:
+            self.arc.retain(instance, f"bind 'self' in {class_name}.__init__")
+        for param, arg in zip(init_method.params, args):
+            arg = _coerce_int_to_declared_float(arg, param.type_annotation)
+            call_env.define(param.name, arg, mutable=True)
+            if self.arc:
+                self.arc.retain(arg, f"bind param '{param.name}'")
+        await self._invoke_function_body(init_method, call_env, "constructor scope exit")
+        return instance
+
+    def _resolve_init(self, class_name: str) -> ast.FunctionDecl | None:
+        class_def = self.classes.get(class_name)
+        if class_def is None:
+            return None
+        for method in class_def.methods:
+            if method.name == "__init__":
+                return method
+        return None
 
     async def _call(self, callee: Any, args: list[Any], expr: ast.CallExpr) -> Any:
         if isinstance(callee, NativeFunction):
@@ -660,6 +752,7 @@ class Interpreter:
                 )
             call_env = Environment(callee.closure)
             for param, arg in zip(callee.decl.params, args):
+                arg = _coerce_int_to_declared_float(arg, param.type_annotation)
                 call_env.define(param.name, arg, mutable=True)
                 if self.arc:
                     self.arc.retain(arg, f"bind param '{param.name}'")
@@ -675,6 +768,7 @@ class Interpreter:
             if self.arc:
                 self.arc.retain(callee.receiver, "bind 'self'")
             for param, arg in zip(callee.decl.params, args):
+                arg = _coerce_int_to_declared_float(arg, param.type_annotation)
                 call_env.define(param.name, arg, mutable=True)
                 if self.arc:
                     self.arc.retain(arg, f"bind param '{param.name}'")
@@ -720,7 +814,7 @@ class Interpreter:
 
         if propagate is not None:
             return propagate.err_value
-        return result
+        return _coerce_int_to_declared_float(result, decl.return_type)
 
 
 def _enum_constructor(enum_name: str, variant_name: str) -> Any:
@@ -758,30 +852,29 @@ def _truthy(value: Any) -> bool:
     raise OmniRuntimeError(f"expected a Bool here, got {_type_name(value)}")
 
 
-def _equals(left: Any, right: Any) -> bool:
-    if isinstance(left, bool) != isinstance(right, bool):
-        return False
-    if isinstance(left, ClassInstance) and isinstance(right, ClassInstance):
-        return left.class_name == right.class_name and left.fields == right.fields
-    if isinstance(left, EnumInstance) and isinstance(right, EnumInstance):
-        return (
-            left.enum_name == right.enum_name
-            and left.variant_name == right.variant_name
-            and left.values == right.values
-        )
-    if isinstance(left, OkValue) or isinstance(right, OkValue) or isinstance(left, ErrValue) or isinstance(right, ErrValue):
-        if type(left) is not type(right):
-            return False
-        if isinstance(left, OkValue):
-            return _equals(left.value, right.value)
-        return _equals(left.error, right.error)
-    if isinstance(left, (SomeValue, NoneValue)) or isinstance(right, (SomeValue, NoneValue)):
-        if type(left) is not type(right):
-            return False
-        if isinstance(left, SomeValue):
-            return _equals(left.value, right.value)
-        return True  # both NoneValue
-    return left == right
+_equals = equals  # local alias — see values.equals for the real implementation
+
+
+def _contains(left: Any, right: Any) -> bool:
+    """`x in collection` — Array/Map/String membership. Array uses
+    `_equals` (not raw Python `in`, which would use `==` directly and
+    reintroduce the `True == 1`-style mismatch `_equals` exists to
+    avoid). Map delegates to `_map_has`, which now also uses `_equals`
+    internally (fixed — see values.equals), so `in` and `has()` agree
+    exactly. String uses Python's own substring `in`, which is correct
+    as-is — substring matching isn't an element-wise-equality
+    operation."""
+    if isinstance(right, list):
+        return any(_equals(left, item) for item in right)
+    if isinstance(right, dict):
+        return _map_has(right, left)
+    if isinstance(right, str):
+        if not isinstance(left, str):
+            raise OmniRuntimeError(
+                f"'in' expects a String on the left when testing membership in a String, got {_type_name(left)}"
+            )
+        return left in right
+    raise OmniRuntimeError(f"'in' expects an Array, Map, or String on the right, got {_type_name(right)}")
 
 
 def _add(left: Any, right: Any) -> Any:
@@ -803,6 +896,75 @@ def _check_number(value: Any, op: str) -> None:
 def _check_numbers(left: Any, right: Any, op: str) -> None:
     _check_number(left, op)
     _check_number(right, op)
+
+
+def _truncating_divmod(a: int, b: int) -> tuple[int, int]:
+    """C/Rust/Java-style Int division/modulo — truncates toward zero
+    (`-7 / 2 == -3`, not Python `//`'s `-4`), satisfying `a == (a/b)*b +
+    a%b` with a remainder that always has the same sign as `a`. Done via
+    pure integer arithmetic (not `int(a / b)`) since Omni's `Int` is
+    unsized/arbitrary-precision, matching Python's own `int` — a float
+    round-trip would silently lose precision for values beyond a
+    double's exact-integer range. Matches LLVM's `sdiv`/`srem` exactly,
+    which is what makes native codegen for `/`/`%` sound (see ADR #19)."""
+    quotient = abs(a) // abs(b)
+    if (a < 0) != (b < 0):
+        quotient = -quotient
+    remainder = a - quotient * b
+    return quotient, remainder
+
+
+def _coerce_int_to_declared_float(value: Any, type_expr: ast.TypeExpr | ast.FunctionTypeExpr | None) -> Any:
+    """A declared `Float` slot (a `let`/`var` annotation, a function
+    parameter, a function's return type, a class field) statically
+    accepts an `Int` value via widening (`assignable()` in types.py) —
+    but until this fix, nothing ever performed the actual runtime
+    conversion: `let x: Float = 5` held the Python `int` 5, not `5.0`,
+    printing `5` instead of `5.0`. Found while resuming M23 (native
+    codegen now correctly performs `sitofp` widening for Float
+    parameters/returns — see llvm_codegen.py's `_coerce_to` — which
+    surfaced this exact divergence: the two backends disagreed for the
+    very first Float-parameter checkpoint program tried). Same bug
+    class as S4's Int/Int division (a static type promise not honored
+    at runtime).
+
+    Recurses into `Array<T>`/`Map<K, V>` so `let xs: Array<Float> =
+    [1, 2, 3]` and `let m: Map<String, Float> = {"a": 1}` also convert
+    their elements/values (and, for Map, keys) — this is what actually
+    closes the broader gap named when this function was first added
+    (Array<Float> elements and class Float fields didn't get this
+    conversion): rather than threading an `expected` type through every
+    array/map-literal evaluation site the way `infer.py` does for
+    static checking (a distinct, larger piece of work), generalizing
+    this one shared helper to walk into declared container types
+    reaches every existing call site (let/var, params, returns, class
+    fields) for free, with no new call sites needed.
+
+    A declared type isn't always a plain `TypeExpr` — a function-typed
+    slot (`f: (Int) -> Int`, or a function *returning* a function, e.g.
+    `-> () -> Int`) is a `FunctionTypeExpr` instead, which has no
+    `.name` at all (`params`/`ret` instead — see ast_nodes.py). Found
+    by stress-testing (a closure-returning function crashed with a raw
+    `AttributeError` instead of just passing the function value
+    through unchanged, exactly as `type_expr is None` already does) —
+    a function value is never itself something to Float-widen, so this
+    is always a safe no-op, not a case needing real handling."""
+    if type_expr is None or not isinstance(type_expr, ast.TypeExpr):
+        return value
+    if type_expr.name == "Float" and not type_expr.args:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return float(value)
+        return value
+    if type_expr.name == "Array" and len(type_expr.args) == 1 and isinstance(value, list):
+        element_type = type_expr.args[0]
+        return [_coerce_int_to_declared_float(v, element_type) for v in value]
+    if type_expr.name == "Map" and len(type_expr.args) == 2 and isinstance(value, dict):
+        key_type, value_type = type_expr.args
+        return {
+            _coerce_int_to_declared_float(k, key_type): _coerce_int_to_declared_float(v, value_type)
+            for k, v in value.items()
+        }
+    return value
 
 
 def _type_name(value: Any) -> str:
@@ -887,9 +1049,10 @@ def _read_index(container: Any, index: Any) -> Any:
             raise OmniRuntimeError(f"index {index} out of range for Array of length {len(container)}")
         return container[index]
     if isinstance(container, dict):
-        if index not in container:
-            raise OmniRuntimeError(f"key {_repr(index)} not found in Map")
-        return container[index]
+        for k, v in container.items():
+            if equals(index, k):
+                return v
+        raise OmniRuntimeError(f"key {_repr(index)} not found in Map")
     if isinstance(container, str):
         # Character access only (read-only, no s[i] = "x", no slicing) —
         # a length-1 String, since Omni has no separate Char type. Added
@@ -902,6 +1065,26 @@ def _read_index(container: Any, index: Any) -> Any:
     raise OmniRuntimeError(f"{_type_name(container)} is not indexable")
 
 
+def _map_insert(m: dict[Any, Any], key: Any, value: Any) -> None:
+    """Insert/overwrite `key -> value` in a Map's backing dict. A raw
+    `m[key] = value` would let an unhashable key (Array, ClassInstance,
+    EnumInstance — none of these define `__hash__`) crash with a raw
+    Python `TypeError` instead of a clean Omni error — the same bug
+    class (an internal Python exception leaking straight through)
+    already found and fixed elsewhere this session for RecursionError.
+    Checks for an existing equals()-match first (consistent with
+    `_map_has`/`_read_index`) so overwriting an existing key updates
+    it in place rather than depending on raw dict identity."""
+    for k in m:
+        if equals(key, k):
+            m[k] = value
+            return
+    try:
+        m[key] = value
+    except TypeError:
+        raise OmniRuntimeError(f"Map keys must be Int, Float, String, or Bool — got {_type_name(key)}") from None
+
+
 def _assign_index(container: Any, index: Any, value: Any) -> None:
     if isinstance(container, list):
         if not isinstance(index, int) or isinstance(index, bool):
@@ -911,6 +1094,6 @@ def _assign_index(container: Any, index: Any, value: Any) -> None:
         container[index] = value
         return
     if isinstance(container, dict):
-        container[index] = value
+        _map_insert(container, index, value)
         return
     raise OmniRuntimeError(f"{_type_name(container)} is not indexable")

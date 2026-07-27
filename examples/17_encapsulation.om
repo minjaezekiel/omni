@@ -1,0 +1,61 @@
+// Real encapsulation (M22) — private fields/methods, trait-private
+// helpers, `__init__` constructors, and nested classes. See
+// spec/03-types-and-inference.md's "Real encapsulation"/"Nested
+// classes" sections and docs/decisions.md ADR #18 for the full design.
+
+trait Describable {
+    // Trait-private (Java 9's interface-private-method pattern): usable
+    // only from this trait's own other default methods, never part of
+    // the contract a conforming class exposes.
+    private def prefix() -> String { return "Player: " }
+    def describe() -> String { return self.prefix() + self.name() }
+}
+
+class Player: Describable {
+    // Private fields (class-not-file boundary, matching Java): reachable
+    // only from Player's own method bodies.
+    private name_: String
+    private health: Int
+
+    // Defining __init__ disables `Player { ... }` literal construction
+    // from outside this class entirely — one construction path.
+    def __init__(name: String, health: Int) {
+        self.name_ = name
+        self.health = health
+    }
+
+    def name() -> String { return self.name_ }
+    def isAlive() -> Bool { return self.health > 0 }
+
+    def takeDamage(amount: Int) {
+        self.health = self.health - amount
+    }
+
+    // The boundary is "this class," not "this instance" — a method can
+    // read a *different* Player's private fields too.
+    def sameNameAs(other: Player) -> Bool {
+        return self.name_ == other.name_
+    }
+}
+
+// A nested class, scoped to this function — order-sensitive (must be
+// declared before use, unlike top-level classes) and sharing the same
+// flat namespace top-level classes use (two same-named nested classes
+// in unrelated functions would collide).
+def makeStarterPlayer() -> Player {
+    class Stats {
+        baseHealth: Int
+    }
+    let s = Stats { baseHealth: 100 }
+    return Player("Aria", s.baseHealth)
+}
+
+let p = makeStarterPlayer()
+println(p.describe())
+println(p.isAlive())
+
+p.takeDamage(150)
+println(p.isAlive())
+
+let p2 = Player("Aria", 50)
+println(p.sameNameAs(p2))

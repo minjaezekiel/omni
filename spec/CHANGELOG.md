@@ -422,3 +422,470 @@
   making the DFS iterative (explicit stack), same behavior, no
   recursion. Both fixes get regression tests, same standard as every
   other bug found this session. Full pytest suite: 484 passing.
+- Phase C, M19: the first LLVM native-codegen milestone — Omni's first
+  real machine code, not just Python either way. New
+  `interpreter/omnilang/llvm_codegen.py`: lowers the existing AST (the
+  same one `Parser.parse_program()`/`TypeChecker.check_program()`
+  already produce/validate) to an LLVM module via `llvmlite.ir
+  .IRBuilder`. Deliberately tiny subset — string literals and
+  `print`/`println` (-> libc `puts`) only, matching Phase A's own
+  M1–M3 checkpoint bar (`omni run examples/01_hello.om`'s equivalent
+  for native codegen) — everything else raises a clear
+  `LLVMCodegenError`. New `omni build file.om -o out` CLI subcommand:
+  parse, type-check, codegen, verify (`llvmlite.binding
+  .parse_assembly(...).verify()`), emit a native object file, link via
+  the system linker (`cc`). Verified against the real bar, not just
+  "it compiled": the resulting binary's stdout matches `omni run`'s
+  byte-for-byte. Tooling picked after two rejected approaches, both
+  real risks, not hypothetical: hand-written textual IR + whatever
+  `clang` is on PATH (version-skew risk between LLVM majors) was
+  rejected first in favor of `llvmlite` (a specific, pinned, bundled
+  LLVM version) — which then turned out to have no prebuilt wheel for
+  this machine's own platform (x86_64 macOS), requiring `brew install
+  llvm` (LLVM 22, matching what `llvmlite` 0.48.0 actually needs — an
+  initial `llvm@18` guess was wrong) and a from-source `llvmlite`
+  build against it. `llvmlite` is the project's first native
+  dependency (`interpreter/pyproject.toml`). Also found and fixed a
+  real macOS-specific linking bug empirically: the default LLVM
+  relocation model produces object code with illegal text relocations
+  on modern macOS `ld` — fixed via explicit `reloc="pic"`. Full
+  scope-cut list and the "Toolchain distribution" future-work writeup
+  (Windows/Linux/macOS installers, Android/iOS as cross-compile
+  targets, a pinned-LLVM-per-release policy) are in `docs/roadmap.md`'s
+  new Phase C section. Full pytest suite: 495 passing.
+- Phase C, M20: arithmetic, variables, and Int/Bool `print` in native
+  codegen — the point where compiled Omni programs start actually
+  *computing*, not just printing fixed text. `let`/`var` both lower to
+  a stack `alloca` (store/load), uniformly — LLVM's own `mem2reg`
+  passes (`opt=2`, already set in M19) clean this up in the emitted
+  machine code regardless. `Int` -> `i64`, `Bool` -> `i1`; `+ - * % <
+  > <= >= == !=` map to LLVM's integer instructions; `&&`/`||` get real
+  short-circuit evaluation via basic blocks + `phi`, not eager `and`/
+  `or` — matching the interpreter's actual semantics and the correct
+  pattern once side-effecting operands exist later. `print`/`println`
+  extended to Int (`printf` + `"%lld\n"`) and Bool (`select` between
+  "true"/"false" constants + `puts`). Three things deliberately *not*
+  done, each named rather than silently skipped: `/` (interpreter.py
+  does real float division for `Int / Int` despite the static `Int`
+  type — needs its own deliberate lowering decision, not an assumed
+  integer division); `%`'s negative-operand sign convention (LLVM's
+  `srem` truncates toward zero, Python's `%` floors — a known,
+  documented gap, not exercised by M20's checkpoint); and Float
+  entirely (Python's `str()` always shows a decimal point for floats,
+  `printf("%g", ...)` doesn't for whole numbers, and matching Python's
+  shortest-round-trip digit algorithm is real, separate work — its own
+  future milestone, not rushed into M20). Also documents a new, real,
+  honestly-stated divergence from the reference interpreter: `Int` as
+  `i64` has a range limit the arbitrary-precision-backed interpreter
+  doesn't. Verified against the real bar: a hand-written checkpoint
+  program (no existing `examples/*.om` file avoids Float while covering
+  this subset) compiled via `omni build`, run natively, diffed
+  byte-for-byte against `omni run` on the same source — identical. 12
+  new unit tests in `interpreter/tests/test_llvm_codegen.py`. Full
+  pytest suite: 505 passing.
+- `and`/`or` keyword synonyms for `&&`/`||`, plus a new `in` membership-
+  test operator — a language-readability addition, not a Phase C
+  milestone. `and`/`or` are additive, permanent synonyms (not a
+  replacement — `&&`/`||` stay valid); turned out to be a
+  single-keyword-table-entry change in `tokens.py`, since
+  `TokenType.AND`/`TokenType.OR` already existed and the parser only
+  ever checks the token type, not the source spelling — zero changes
+  needed anywhere else. `in` (`x in collection`, `Array<T>`/`Map<K,V>`/
+  `String`, always `Bool`) is a real new operator: parser (`_comparison`
+  level, same precedence tier as `<`/`>`/`<=`/`>=`, matching Python's
+  own grouping — doesn't conflict with the pre-existing `for x in y`
+  loop syntax, which consumes `in` at a fixed grammatical position
+  never reached through expression parsing), `infer.py` (new `op ==
+  "in"` type rule), `interpreter.py` (new `_contains` helper — Array
+  membership uses `_equals`, not raw Python `==`, so `true in [0,1,2]`
+  is correctly `false`, not conflated with `1`; Map membership
+  delegates to the existing `_map_has` so `in`/`has()` agree exactly).
+  Deliberately excluded, after checking what it would actually require
+  first: `is` — Omni has no reference-identity concept at all (`==` is
+  always structural equality by design), so aliasing `is` to `==` would
+  teach Python developers the wrong thing about their own new language;
+  skipped rather than shipped misleading. Also flags, without fixing
+  (a separate, pre-existing issue, out of scope here): `_map_has`
+  itself does raw `key in dict`, not `_equals`-based comparison — the
+  same class of gap `omni_equals` was built to avoid elsewhere. Full
+  writeup: `docs/decisions.md` ADR #17. New tests across
+  `test_lexer.py`/`test_parser.py`/`test_types.py`/`test_interpreter.py`
+  (21 new cases, including a for-loop-`in`-still-works regression check
+  and the `true`/`1` equality-safety case for Array membership). Full
+  pytest suite: 526 passing.
+- Phase C, M21: `if`/`while` control flow in native codegen. `if`/
+  `else`/`else if` lowered via the existing `else_block: Block | IfStmt
+  | None` shape (else-if is already a nested IfStmt, recursion handles
+  it for free); `while` with `break`/`continue` via a stack of
+  `(continue_target, break_target)` block pairs — `continue`'s target
+  is the condition block, not the body, confirmed against
+  `interpreter.py`'s real `_exec_WhileStmt` behavior before assuming
+  it. The real new problem this milestone had to solve: once `break`/
+  `continue` exist, a basic block can end early, and LLVM allows only
+  one terminator per block — every bridging branch now checks
+  `builder.block.is_terminated` first, and a new `_lower_stmts` helper
+  skips dead code after an early terminator instead of producing
+  invalid IR. Named, not silently accepted: M20's flat variable symbol
+  table is unchanged, so `let`/`var` declared inside an `if`/`while`
+  body isn't correctly scoped out afterward — deferred to a later
+  milestone once function parameter scopes make a real scope chain
+  worth building all at once. `and`/`or`/`in` (landed in Phase A just
+  before this milestone) needed zero codegen changes. Verified against
+  the real bar: a checkpoint program (nested `if`s with `break`/
+  `continue` inside a `while`, plus `if`/`else if`/`else`) compiled,
+  run natively, diffed byte-for-byte against `omni run` — identical.
+  14 new unit tests in `interpreter/tests/test_llvm_codegen.py`,
+  including direct IR-level checks that `break`/`continue` target the
+  right blocks and that early-terminated blocks don't get a bogus
+  second terminator. Full pytest suite: 540 passing.
+- M22: real encapsulation — raised directly (does Omni have true
+  Java-like encapsulation?), checked first rather than assumed (it
+  didn't — `export`, ADR #12, is file-level visibility only). A Phase A
+  feature; `llvm_codegen.py` doesn't support classes yet, so zero Phase
+  C changes. `private` on class fields/methods: public by default,
+  opt-in, scoped to *the class, not the file* (Java's model — a method
+  can read a different same-class instance's private members too),
+  enforced statically only (matching every other real, not cosmetic,
+  Omni guarantee). `private` inside `trait { }` bodies: Java 9's
+  interface-private-method pattern (a helper for a trait's own other
+  default methods, never part of the public contract) — `protected`
+  deliberately not added, since Omni has no subclassing for it to mean
+  anything. Constructors: `def __init__(...) { self.field = value }`,
+  chosen over an initially-drafted `static def factory(...)` design
+  specifically because that was real, ongoing boilerplate with no
+  single obvious idiom; adapted to Omni's own conventions (no explicit
+  `self` param, positional-only args) rather than copied from Python.
+  Defining `__init__` disables class-literal construction for that
+  class from outside it. Making this actually safe (not Python's
+  version, which enforces nothing) needed a real, scoped **definite-
+  assignment check** — every field must be provably assigned on every
+  path through `__init__`, conservative by design (`while`/`for`/
+  `match` bodies never count toward "assigned after," the same
+  standard Java's own definite-assignment rules hold to in their own
+  edge cases). Also fixed a real, pre-existing bug found while scoping
+  this: nested classes (a `class { }` inside a function/method body)
+  parsed fine but failed type-checking with "unknown class" — testing
+  the *interpreter* directly (bypassing the type checker) showed it
+  already handled them correctly, so this was purely a type-checker
+  registration gap, fixed with two explicit scope cuts (order-sensitive
+  registration matching the interpreter's real sequential behavior —
+  not hoisted, to avoid a genuine static/dynamic soundness gap — and a
+  flat, global namespace shared with top-level classes) rather than
+  building full Java-style non-static inner classes. Nested (inner)
+  functions were checked too and already worked correctly, including
+  recursion — no gap there. Verified end to end: a real combined
+  program (private fields, `__init__`, a trait-private helper, a nested
+  class, cross-instance private-field comparison) actually run via
+  `omni run`, not just type-checked. 33 new unit tests across
+  `test_lexer.py`/`test_parser.py`/`test_types.py`/`test_interpreter
+  .py`, plus a new `examples/17_encapsulation.om` golden example. Full
+  writeup: `docs/decisions.md` ADR #18. Full pytest suite: 576 passing.
+- Stress-testing pass: six real, complex programs (a BST with weak
+  parent refs/`private`/`__init__`, generic containers/higher-order
+  functions, a recursive enum-AST expression evaluator with `match`/
+  `Result`, sorting algorithms at scale plus `match` on `Option`/
+  `Result` directly, `async`/`spawn`/sized-integers/`compute(pure)`
+  combined, and a parent/child graph with a real `weak`-broken cycle
+  plus chained traits) — not unit tests, genuine multi-feature programs
+  meant to combine as much of the language as possible at once. Found
+  and fixed two real bugs:
+  - **No function-type annotation syntax existed at all** (`f: (Int) ->
+    Int`) — a user's own higher-order function had no way to type its
+    callback parameter (only `map`/`filter`/`reduce`, special-cased
+    builtins, could accept one). Added `FunctionTypeExpr` (`ast_nodes
+    .py`), parser support in `_type_expr`, and `infer.py` resolution
+    into the same `FunctionType` every ordinary signature already uses
+    — no interpreter changes needed (call dispatch was never the
+    problem, only the missing annotation syntax was).
+  - **Generic type-variable unification never had a case for
+    `FunctionType`** — surfaced immediately by the fix above making
+    `FunctionType` reachable through user annotations for the first
+    time: `map_array<T, U>(xs: Array<T>, f: (T) -> U)` silently left
+    `U` unbound (defaulting to `Any`) instead of inferring it from the
+    callback's actual return type. `_unify_type_var` gained a
+    `FunctionType` case (unify params + return, same recursive pattern
+    already used for `Array`/`Map`/`Option`/`Result`/`Task`/
+    `ClassTypeRef`); `substitute()` already handled it correctly.
+  - **A third occurrence of the "raw `RecursionError` leaks to the
+    user" bug class** (previously found and fixed in the parser's
+    deep-nesting case, and in `ArcSimulator.find_cycles`) — this time
+    in the interpreter's own tree-walking evaluator: an entirely
+    ordinary ~2000-deep recursive function (nothing pathological)
+    crashed `omni run` with a raw Python traceback. Measured
+    empirically (not guessed) that this needs ~40000 real Python stack
+    frames — this interpreter passes through many nested Python calls
+    per single Omni-level recursive step. Rewriting the evaluator to be
+    non-recursive would be a disproportionate rearchitecture, so the
+    same precedent as the parser fix applies: `cmd_run` (`cli.py`) now
+    raises Python's recursion limit to 50000 for the duration of the
+    run (checked in a subprocess that even 200000 still raises a clean,
+    catchable `RecursionError` rather than segfaulting on this
+    machine, before picking a safer, still-generous value) and catches
+    any `RecursionError` that still occurs — including through the
+    `BaseExceptionGroup` path `spawn`ed/async code already unwraps —
+    reporting it as a clean, typed message instead of a raw traceback.
+  - All six stress programs re-verified passing after both fixes
+    (nothing regressed). 10 new regression tests across `test_parser
+    .py`/`test_types.py`/`test_interpreter.py`. Full pytest suite:
+    586 passing.
+
+- **Stabilization pass, S1 — `_map_has`'s raw-equality bug, actually
+  fixed** (see ADR #19 for the full write-up). Moved `_equals` out of
+  `interpreter.py` into `values.py` as `equals()` (zero behavior
+  change) so `builtins.py` can use it too. `_map_has`, `_map_remove`,
+  `_read_index`, and `_assign_index` now compare Map keys via
+  `equals()` instead of raw `key in dict`/`dict[key]`. Fixes a real,
+  previously-reachable bug: `has(m, true)` used to wrongly match an
+  `Int`-keyed entry (`hash(True) == hash(1)` in raw Python) — now
+  correctly `false`. Also fixed, same bug class, same area: an
+  unhashable Map key (`Array`, `ClassInstance`, `EnumInstance`) used to
+  crash with a raw Python `TypeError`; now raises a clean
+  `OmniRuntimeError`. A narrower, pre-existing storage-representation
+  limitation (a single Map can't hold both an `Int` and a
+  Python-equal `Bool` key as separate entries) is named in ADR #19 as
+  a documented, out-of-scope residual, not silently left. 4 new
+  regression tests in `test_interpreter.py`. Full pytest suite:
+  590 passing.
+
+- **Stabilization pass, S2 — `\$` escape for a literal `${` in string
+  interpolation** (see ADR #19). There was previously no way to write
+  a literal `${` in an Omni string — it was always read as the start
+  of an interpolation. Added `"$": "$"` to `lexer.py`'s `_ESCAPES`
+  table, matching the existing `\n`/`\t`/`\r`/`\"`/`\\` pattern exactly
+  — no other code needed to change, since the escape branch already
+  consumes the backslash and the following character together before
+  the interpolation-start check ever sees it. 4 new tests across
+  `test_lexer.py`/`test_interpreter.py`. Full pytest suite: 594
+  passing.
+
+- **Stabilization pass, S3 — native codegen's block-scoping gap,
+  closed** (see ADR #19; roadmap.md's M21 section has the full
+  write-up). `llvm_codegen.py`'s `self._vars`, a single flat
+  `dict[str, ir.AllocaInstr]` since M20, let a `let`/`var` declared
+  inside an `if`/`while` body stay visible (and re-assignable) after
+  the block ended — a named, documented gap since M21. Replaced with a
+  real scope chain (`self._scopes: list[dict[str, ir.AllocaInstr]]`),
+  pushed in `_lower_block` for every `{ ... }` and popped on exit
+  (including early exit via `break`/`continue`/`return`), resolved
+  innermost-to-outermost via a new `_lookup_var` — mirroring `infer
+  .py`'s own `TypeEnv`. 6 new tests in `test_llvm_codegen.py`
+  (structural/error-raising cases, matching this file's own established
+  style — the real semantic proof, that shadowing correctly resolves to
+  the *outer* variable's value, was verified manually as a real
+  compiled binary against `omni run` on the same source, identical
+  output, per this project's standing verification bar). Full pytest
+  suite: 600 passing.
+
+- **Stabilization pass, S4 — Int/Int truncating division and modulo, a
+  real soundness fix** (see ADR #19 for the full write-up). `let x:
+  Int = 7 / 2` used to type-check as `Int` but hold `3.5` (real Python
+  float division) at runtime — a value violating its own declared
+  type. Now performs real C/Rust/Java-style truncating division/modulo
+  for Int/Int (`_truncating_divmod` in `interpreter.py`, pure integer
+  arithmetic — not `int(a / b)`, to preserve Omni's unsized-Int
+  precision), matching LLVM's `sdiv`/`srem` exactly. `llvm_codegen.py`
+  no longer excludes `/` (`_ARITH_OPS` now maps it to `sdiv`) — the
+  fix closes both the soundness bug and native codegen's stated reason
+  for the exclusion at once. Float operands are unaffected. A
+  deliberate breaking runtime-semantics change: audited all existing
+  `/`/`%` usages on Int operands across `examples/*.om` and the test
+  suite; one existing test encoded the old behavior and was updated.
+  10 new regression tests across `test_interpreter.py`/
+  `test_llvm_codegen.py`, including a real compiled binary verified
+  byte-for-byte identical to `omni run` for negative-operand `/`/`%`.
+  Full pytest suite: 607 passing.
+
+- **Stabilization pass, S5 — bidirectional container-literal type
+  synthesis** (see ADR #19 for the full write-up). Previously flagged
+  during the self-hosted parser port as "worked around, not fixed —
+  not worth the risk mid-Phase-B": `let m: Map<String, Any> = {"a": 1,
+  "b": "text"}` used to raise a spurious "map values must all have the
+  same type" error, because `_synth_ArrayLiteral`/`_synth_MapLiteral`
+  only ever unified a literal's elements against *each other*, never
+  against a known expected type. Added `_synth_with_expected` as a
+  small, additive entry point (not a change to `_synth`'s own generic
+  dispatch table, used by all ~44 expression kinds) wired up at every
+  call site with a concrete expected type available: `let`/`var`
+  annotations, `return`, call arguments, class-literal fields. A real
+  regression (generic calls like `map_array([1, 2, 3], double)` broke,
+  since `assignable()` has no case for a bare `TypeVar`) was caught and
+  fixed with a `_contains_type_var` guard before landing. The old
+  indexed-assignment workaround still works unchanged. New example:
+  `examples/18_container_literal_inference.om`. 12 new regression
+  tests in `test_types.py`. Full pytest suite: 620 passing.
+
+- **Stabilization pass, S6a — Float in native codegen: values,
+  arithmetic, comparisons** (see ADR #19 for the full write-up). Float
+  was entirely absent from `llvm_codegen.py` before this. Added `_F64`,
+  `FloatLiteral` lowering, `fadd`/`fsub`/`fmul`/`fdiv` arithmetic (Float
+  `/` is always real division, independent of S4's Int-only truncating
+  `/`), and `fcmp_ordered` comparisons. A mixed Int/Float operand widens
+  the Int side via `sitofp`, matching `numeric_result()`'s existing
+  rule. `%` on two Floats and Float *printing* both stay explicitly
+  unsupported (no `frem` yet; printing is S6b, its own milestone). 7
+  new tests in `test_llvm_codegen.py`; verified as a real compiled
+  binary (mixed Int/Float arithmetic feeding a comparison feeding an
+  `if` branch) byte-for-byte identical to `omni run`. Full pytest
+  suite: 626 passing.
+
+- **Stabilization pass, S6b — Float print formatting, matching
+  Python's `str(float)` exactly** (see ADR #19 for the full write-up).
+  `printf("%g", ...)` alone can't do this — its fixed-vs-scientific
+  choice is driven by precision vs. exponent, not the value's actual
+  magnitude, found to mismatch Python for values like `100.0`
+  (`"1e+02"` vs `"100.0"`). `_print_float` picks `%f` or `%e` based on
+  the value's own magnitude (matching Python's fixed/scientific
+  threshold), searches increasing precision via new `snprintf`/
+  `strtod` externs until the formatted string round-trips exactly, and
+  appends `.0` via a new `strpbrk` extern when the result has no
+  `.`/`e`/`E`/`n`/`i` (the last two correctly leaving `nan`/`inf`/
+  `-inf` bare). Verified their exact lowercase spelling matches
+  Python's on this platform's libc. 6 new tests in
+  `test_llvm_codegen.py`; verified against a broad value spread
+  (fixed/scientific boundaries, an irrational quotient, whole numbers,
+  `0.0`, `-0.0`, `inf`/`nan`) as a real compiled binary, byte-for-byte
+  identical to both Python's `str(float)` and `omni run`. This closes
+  the stabilization pass — every item scoped in (S1-S6) is landed.
+  Full pytest suite: 631 passing.
+
+- **M23 — user-defined functions + recursion in native codegen** (see
+  ADR #20 for the full write-up). Two-pass compilation: every top-level
+  `FunctionDecl`'s signature is declared first, then every body is
+  defined — the only change needed for forward references and
+  self-/mutual recursion to work, with zero special-casing. Each
+  function gets a fresh top-level scope (built on ADR #19's S3 real
+  scope chain). A value-returning function must provably return on
+  every path (checked via the existing `is_terminated` tracking, free);
+  a void function gets an implicit `ret void`. Only `Int`/`Bool`/
+  `Float` params/returns are supported; `async def`, generic functions,
+  nested function declarations, and non-scalar params/returns all raise
+  `LLVMCodegenError` cleanly. An Int value flowing into a Float
+  parameter/return widens via `sitofp`.
+
+  **Found and fixed along the way**: verifying Float-parameter support
+  against `omni run` surfaced a real, previously-undiscovered runtime
+  bug — the interpreter never actually performed the Int-to-Float
+  runtime conversion its own static types promise (`let x: Float = 5`
+  printed `5`, not `5.0`; same for function parameters/returns). The
+  same bug class as the stabilization pass's S4 (a static type promise
+  not honored at runtime), just for widening instead of division.
+  Fixed via `_coerce_int_to_declared_float` (`interpreter.py`), applied
+  at `let`/`var` annotations and function/constructor/method
+  parameter/return sites — native codegen's new, honest widening
+  surfaced this and now leads; the interpreter was brought in line. A
+  related, broader gap (`Array<Float>` elements, class `Float` fields)
+  was confirmed but deliberately left as a named, still-open follow-up
+  — fixing it properly needs the same expected-type-threading approach
+  `infer.py` gained for container literals (S5), ported to runtime
+  evaluation, a distinct larger piece of work.
+
+  Verified as real compiled binaries: self-recursion (factorial),
+  forward-referenced mutual recursion (`isEven`/`isOdd`), a void helper
+  function, and Int-to-Float widening at both a call site and a return
+  site — each byte-for-byte identical to `omni run`, including after
+  the widening fix. New tests in `test_llvm_codegen.py` and
+  `test_interpreter.py`. Full pytest suite: 653 passing.
+
+- **Closing ADR #20's Float-widening follow-up** (see ADR #21). Done
+  immediately after M23, before M24: generalized
+  `_coerce_int_to_declared_float` to recurse into `Array<T>`/`Map<K,
+  V>` declared types, closing the Array<Float>/Map<_, Float> element
+  gap for free at every existing call site (let/var, params, returns,
+  now also class-literal field construction) — no new call sites
+  needed for the container case. Also found and fixed a related gap
+  ADR #20 hadn't named: `self.x = value` field *reassignment* had the
+  same problem as construction (a new `_field_type_annotation` helper,
+  mirroring the existing `_field_kind`, backs both). Verified against
+  `Array<Float>`, nested `Array<Array<Float>>`, `Map<String, Float>`,
+  class fields at both construction and reassignment, and a
+  regression guard confirming non-Float declared types are untouched.
+  8 new tests. Full pytest suite: 659 passing.
+
+- **M24a — String as a real value in native codegen** (see ADR #22
+  for the full write-up). A prioritization pass (ranking native
+  codegen's remaining language-coverage gaps by importance/impact)
+  found only 3 of 18 example programs would compile via `omni build`
+  at all, and picked String as the top priority — previously it could
+  only appear as a direct literal argument to `print`/`println`, never
+  a variable, parameter, return value, or comparison operand. Added a
+  general `StringLiteral` case to `_lower_expr` (the representation —
+  an `i8*` into a global constant — already existed via
+  `_string_constant`; the gap was purely that nothing routed through
+  it generally), removing `print`'s old special case as redundant. `+`
+  concatenates via new `malloc`/`strcpy`/`strcat` externs; `==`/`!=`
+  compare via a new `strcmp` extern (content comparison, not pointer
+  comparison). Renamed `_resolve_scalar_type`/`_LLVM_SCALAR_TYPES` to
+  `_resolve_value_type`/`_LLVM_VALUE_TYPES` (a pointer isn't a
+  "scalar"). Deliberate, named scope cut: concatenation's buffer is
+  never freed, pending real Classes/ARC memory management in a later
+  milestone. String interpolation is a separate follow-up, M24b.
+  Verified as a real compiled binary, byte-for-byte identical to
+  `omni run`. New tests in `test_llvm_codegen.py`; two M23-era tests
+  updated to verify the new capability. Full pytest suite: 665
+  passing.
+
+- **M24b — string interpolation in native codegen** (see ADR #23 for
+  the full write-up). `"${expr}"` needed each non-String part turned
+  into a real `i8*` value before concatenating. Rather than new
+  formatting logic, `_print_int`/`_print_bool`/`_print_float` were
+  each split into a thin print wrapper plus a `_stringify_*` sibling
+  returning the formatted buffer instead of printing it —
+  `_stringify_float` reuses the entire existing round-trip-search
+  machinery unchanged. Verified this refactor alone was
+  behavior-preserving (665 tests, unchanged) before adding new logic.
+  A new `_stringify_value` dispatches by LLVM type; a new
+  `_lower_interpolated_string` folds parts together via
+  `_concat_strings` (extracted from M24a's `+`, which now shares it
+  too, rather than duplicating the logic). Verified as a real compiled
+  binary mixing String/Int/Float/Bool interpolated parts, byte-for-byte
+  identical to `omni run`. New tests in `test_llvm_codegen.py`. Full
+  pytest suite: 669 passing.
+
+- **Real bug fix, found while checking example coverage after M24**
+  (see ADR #23's addendum). `examples/03`'s `classify` — an
+  `if`/`else if`/`else` where every branch `return`s — was wrongly
+  rejected as "doesn't return on every path": `_lower_if`'s
+  `merge_block` is created unconditionally, and when both branches
+  terminate, nothing branches into it, leaving it empty (not itself
+  "terminated," despite being genuinely unreachable). Fixed by
+  emitting `unreachable` into `merge_block` exactly when there's an
+  `else` and both branches terminated. Verified against `omni run`. 2
+  new tests. Full pytest suite: 671 passing.
+
+- **Stress-testing pass: global variables in native codegen, a real,
+  significant gap found and fixed** (see ADR #24 for the full
+  write-up). A function referencing *any* top-level `let`/`var` — an
+  ordinary pattern (counters, loggers, config) and ordinary Omni
+  semantics (every top-level function's closure is the global
+  environment) — unconditionally raised "doesn't support this use of
+  X yet," since M23's fresh-per-function-scope design had no way to
+  represent it, untested until a real stress-test program (a global
+  accumulator mutated from inside functions) surfaced it. Fixed via a
+  new `_declare_globals` pass: every directly-top-level `let`/`var`
+  with a literal initializer becomes a real `ir.GlobalVariable`,
+  `_lookup_var` falls back to it after local scopes are exhausted. A
+  real correctness trap was caught before landing: checking "already
+  promoted" by name alone would have silently turned a legitimate
+  nested shadowing declaration into a no-op — fixed by checking the
+  exact statement object (`id(stmt)`) instead. A non-literal top-level
+  initializer referenced by a function remains a narrower, honestly-
+  scoped remaining gap. Verified as a real compiled binary (global
+  counter mutation across functions, short-circuit `&&` with real
+  function-call operands, deep nested shadowing) byte-for-byte
+  identical to `omni run`. 6 new tests in `test_llvm_codegen.py`. Full
+  pytest suite: 677 passing.
+
+- **Stress-testing pass: a real crash fixed in the interpreter's
+  Float-widening fix** (see ADR #25). A closure-returning-a-closure
+  program (`def makeAdder(base: Int) -> (Int) -> Int { ... }`, an
+  ordinary pattern) crashed with a raw `AttributeError:
+  'FunctionTypeExpr' object has no attribute 'name'`.
+  `_coerce_int_to_declared_float` assumed every declared type was a
+  plain `TypeExpr`, but a function-typed annotation is a distinct
+  `FunctionTypeExpr` node with no `.name`. Fixed by guarding with
+  `isinstance(type_expr, ast.TypeExpr)` — a function value is never
+  itself Float-widenable, so treating any non-`TypeExpr` as a no-op is
+  always correct. Verified the exact failing program (closures
+  returning closures, independent counter closures, nested closures in
+  a loop each correctly capturing their own per-iteration state) now
+  runs correctly. 1 new test. Full pytest suite: 678 passing.

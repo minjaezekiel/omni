@@ -47,6 +47,116 @@ def test_array_generic_requires_exactly_one_arg():
         check("let xs: Array<Int, String> = []")
 
 
+# -- Stabilization pass, S5: bidirectional container-literal synthesis --
+# (ADR #19) — `_synth_ArrayLiteral`/`_synth_MapLiteral` used to be purely
+# bottom-up: a mixed-type literal was checked by unifying its own
+# elements against *each other* first, which fails for a genuinely mixed
+# literal even when a known expected type (e.g. an `Any`-typed slot)
+# would trivially accept every element. `_synth_with_expected` now
+# threads the expected type down from `let`/`var` annotations, `return`,
+# call arguments, and class-literal fields so each element is checked
+# against *that* instead.
+
+
+def test_mixed_type_map_literal_against_any_typed_let_annotation():
+    # Previously an error: `_unify_all` rejected Int/String/Bool map
+    # values as "must all have the same type" even though the
+    # annotation says every value is `Any`.
+    check('let m: Map<String, Any> = {"a": 1, "b": "text", "c": true}')
+
+
+def test_mixed_type_array_literal_against_any_typed_let_annotation():
+    check('let xs: Array<Any> = [1, "two", true]')
+
+
+def test_empty_array_literal_returned_from_a_typed_function():
+    check(
+        """
+        def make_list() -> Array<Int> {
+            return []
+        }
+        """
+    )
+
+
+def test_empty_map_literal_returned_from_a_typed_function():
+    check(
+        """
+        def make_map() -> Map<String, Int> {
+            return {}
+        }
+        """
+    )
+
+
+def test_mixed_type_array_literal_passed_as_a_call_argument():
+    check(
+        """
+        def describe(xs: Array<Any>) -> Int { return len(xs) }
+        describe([1, "two", true])
+        """
+    )
+
+
+def test_mixed_type_array_literal_as_a_class_literal_field():
+    check(
+        """
+        class Bag { items: Array<Any> }
+        let b = Bag { items: [1, "two", true] }
+        """
+    )
+
+
+def test_nested_container_literal_benefits_from_expected_type():
+    check('let xss: Array<Array<Any>> = [[1, "two"], [true]]')
+
+
+def test_generic_function_with_array_literal_argument_still_infers_type_var():
+    # Regression guard: the naive version of this fix broke generic
+    # calls like `map_array([1, 2, 3], describe)` where the parameter
+    # type is `Array<T>` with `T` still unbound at the call site --
+    # `assignable()` has no case for a bare TypeVar, so checking a
+    # literal's elements against one directly raised. `expected` must
+    # be fully concrete (no unbound TypeVar anywhere inside it, see
+    # `_contains_type_var`) before bidirectional checking kicks in;
+    # otherwise this falls back to the original bottom-up synthesis +
+    # `_unify_type_var` binding, exactly as before this milestone.
+    check(
+        """
+        def map_array<T, U>(xs: Array<T>, f: (T) -> U) -> Array<U> {
+            var result: Array<U> = []
+            for x in xs { push(result, f(x)) }
+            return result
+        }
+        def double(n: Int) -> Int { return n * 2 }
+        let ys: Array<Int> = map_array([1, 2, 3], double)
+        """
+    )
+
+
+def test_bottom_up_synthesis_still_works_with_no_expected_type_available():
+    # No annotation/return/param type in scope for this literal at
+    # all -- must still fall back to ordinary bottom-up unification,
+    # unaffected by S5.
+    check("println([1, 2, 3])")
+    with pytest.raises(OmniTypeError, match="array elements must all have the same type"):
+        check('println([1, "two"])')
+
+
+def test_indexed_assignment_into_empty_map_workaround_still_works():
+    # The CHANGELOG-documented old workaround for building a mixed-type
+    # map (assigning into an Any-typed slot one key at a time) must
+    # keep working unchanged as an alternate path, not just the new
+    # direct-literal form.
+    check(
+        """
+        var m: Map<String, Any> = {}
+        m["a"] = 1
+        m["b"] = "text"
+        """
+    )
+
+
 def test_unknown_type_name_is_an_error():
     with pytest.raises(OmniTypeError, match="unknown type 'Nope'"):
         check("let x: Nope = 1")
@@ -1024,3 +1134,387 @@ def test_extern_call_with_wrong_arity_is_an_error():
 
 def test_extern_without_return_type_is_any():
     check('extern def getpid() -> Int from "libc"\nlet p: Int = getpid()')
+
+
+def test_and_or_keywords_type_check_like_symbols():
+    check("let ok: Bool = true and false")
+    check("let ok: Bool = true or false")
+
+
+def test_in_against_array_of_matching_element_type():
+    check("let numbers: Array<Int> = [1, 2, 3]\nlet ok: Bool = 5 in numbers")
+
+
+def test_in_against_array_of_mismatched_element_type_is_an_error():
+    with pytest.raises(OmniTypeError, match="doesn't match the Array's element type"):
+        check('let numbers: Array<Int> = [1, 2, 3]\nlet ok: Bool = "x" in numbers')
+
+
+def test_in_against_map_checks_the_key_type():
+    check('let m: Map<String, Int> = {"a": 1}\nlet ok: Bool = "a" in m')
+
+
+def test_in_against_map_of_mismatched_key_type_is_an_error():
+    with pytest.raises(OmniTypeError, match="doesn't match the Map's key type"):
+        check('let m: Map<String, Int> = {"a": 1}\nlet ok: Bool = 1 in m')
+
+
+def test_in_against_string_requires_a_string_on_the_left():
+    check('let ok: Bool = "ell" in "hello"')
+
+
+def test_in_against_string_with_non_string_left_is_an_error():
+    with pytest.raises(OmniTypeError, match="expects a String on the left"):
+        check('let ok: Bool = 1 in "hello"')
+
+
+def test_in_against_a_non_container_right_side_is_an_error():
+    with pytest.raises(OmniTypeError, match="'in' expects an Array, Map, or String"):
+        check("let ok: Bool = 1 in 5")
+
+
+# -- M22: real encapsulation -----------------------------------------------
+
+
+def test_private_field_accessible_from_own_method():
+    check("""
+    class Player {
+        private health: Int
+        def show() { print(self.health) }
+    }
+    """)
+
+
+def test_private_field_accessible_from_a_different_same_class_instance():
+    # The boundary is "this class," not "this instance" -- matches Java.
+    check("""
+    class Player {
+        private health: Int
+        def sameHealth(other: Player) -> Bool { return self.health == other.health }
+    }
+    """)
+
+
+def test_private_field_access_from_outside_the_class_is_an_error():
+    # Constructed via __init__ (external construction with a private
+    # field and no __init__ is its own, separately-tested rejection —
+    # see test_external_literal_construction_once_init_exists_is_an_error
+    # and the private-field-no-init case below) so this test isolates
+    # the *read* boundary specifically.
+    with pytest.raises(OmniTypeError, match="'health' is a private field of 'Player'"):
+        check("""
+        class Player {
+            private health: Int
+            def __init__(h: Int) { self.health = h }
+        }
+        let p = Player(100)
+        print(p.health)
+        """)
+
+
+def test_private_field_class_with_no_init_cannot_be_constructed_from_outside():
+    with pytest.raises(OmniTypeError, match="cannot construct 'Player' with a literal from here"):
+        check("""
+        class Player {
+            private health: Int
+        }
+        let p = Player { health: 100 }
+        """)
+
+
+def test_private_method_access_from_outside_the_class_is_an_error():
+    with pytest.raises(OmniTypeError, match="'secret' is a private method of 'Player'"):
+        check("""
+        class Player {
+            private def secret() -> Int { return 1 }
+            def show() { print(self.secret()) }
+        }
+        let p = Player { }
+        print(p.secret())
+        """)
+
+
+def test_private_method_accessible_from_own_class():
+    check("""
+    class Player {
+        private def secret() -> Int { return 1 }
+        def show() { print(self.secret()) }
+    }
+    """)
+
+
+def test_trait_private_method_is_unreachable_from_outside():
+    with pytest.raises(OmniTypeError, match="'Person' has no field or method 'helper'"):
+        check("""
+        trait Greeter {
+            private def helper() -> String { return "hi" }
+            def greet() -> String { return self.helper() }
+        }
+        class Person: Greeter {
+            name: String
+        }
+        let p = Person { name: "A" }
+        print(p.helper())
+        """)
+
+
+def test_trait_public_method_using_private_helper_internally_type_checks():
+    check("""
+    trait Greeter {
+        private def helper() -> String { return "hi" }
+        def greet() -> String { return self.helper() }
+    }
+    class Person: Greeter {
+        name: String
+    }
+    let p = Person { name: "A" }
+    print(p.greet())
+    """)
+
+
+# -- M22: __init__ constructors ---------------------------------------------
+
+
+def test_init_straight_line_assignment_type_checks():
+    check("""
+    class Player {
+        private name: String
+        private health: Int
+        def __init__(name: String, health: Int) {
+            self.name = name
+            self.health = health
+        }
+    }
+    let p = Player("Aria", 100)
+    """)
+
+
+def test_init_missing_field_at_end_is_an_error():
+    with pytest.raises(OmniTypeError, match="doesn't definitely assign field\\(s\\) health"):
+        check("""
+        class Player {
+            private name: String
+            private health: Int
+            def __init__(name: String, health: Int) {
+                self.name = name
+            }
+        }
+        """)
+
+
+def test_init_both_if_else_branches_assign_type_checks():
+    check("""
+    class Player {
+        private health: Int
+        def __init__(h: Int) {
+            if h > 0 {
+                self.health = h
+            } else {
+                self.health = 0
+            }
+        }
+    }
+    """)
+
+
+def test_init_only_one_branch_assigns_with_no_else_is_an_error():
+    with pytest.raises(OmniTypeError, match="doesn't definitely assign field\\(s\\) health"):
+        check("""
+        class Player {
+            private health: Int
+            def __init__(h: Int) {
+                if h > 0 {
+                    self.health = h
+                }
+            }
+        }
+        """)
+
+
+def test_init_panic_branch_is_excluded_from_the_intersection():
+    check("""
+    class Player {
+        private health: Int
+        def __init__(h: Int) {
+            if h < 0 {
+                panic("bad")
+            } else {
+                self.health = h
+            }
+        }
+    }
+    """)
+
+
+def test_init_field_assigned_only_inside_a_while_loop_is_an_error():
+    # Conservative by design -- see infer.py's _check_init_definite_assignment.
+    with pytest.raises(OmniTypeError, match="doesn't definitely assign field\\(s\\) health"):
+        check("""
+        class Player {
+            private health: Int
+            def __init__(h: Int) {
+                while h > 0 {
+                    self.health = h
+                }
+            }
+        }
+        """)
+
+
+def test_init_return_before_full_assignment_is_an_error():
+    with pytest.raises(OmniTypeError, match="doesn't definitely assign field\\(s\\) health before this 'return'"):
+        check("""
+        class Player {
+            private health: Int
+            def __init__(h: Int) {
+                if h > 0 {
+                    return
+                }
+                self.health = h
+            }
+        }
+        """)
+
+
+def test_literal_construction_from_own_methods_still_works_once_init_exists():
+    check("""
+    class Player {
+        private health: Int
+        private name: String
+        def __init__(name: String, health: Int) {
+            self.name = name
+            self.health = health
+        }
+        def clone() -> Player {
+            return Player { name: self.name, health: self.health }
+        }
+    }
+    let p = Player("Aria", 100)
+    let p2 = p.clone()
+    """)
+
+
+def test_external_literal_construction_once_init_exists_is_an_error():
+    with pytest.raises(OmniTypeError, match="has a constructor"):
+        check("""
+        class Player {
+            private health: Int
+            def __init__(h: Int) { self.health = h }
+        }
+        let p = Player { health: 5 }
+        """)
+
+
+def test_calling_a_class_with_no_init_as_a_function_is_an_error():
+    with pytest.raises(OmniTypeError, match="has no constructor"):
+        check("""
+        class Player {
+            health: Int
+        }
+        let p = Player(5)
+        """)
+
+
+def test_init_wrong_argument_count_is_an_error():
+    with pytest.raises(OmniTypeError, match="constructor expects 1 argument"):
+        check("""
+        class Player {
+            private health: Int
+            def __init__(h: Int) { self.health = h }
+        }
+        let p = Player(1, 2)
+        """)
+
+
+def test_init_wrong_argument_type_is_an_error():
+    with pytest.raises(OmniTypeError, match="constructor argument 1 expects Int"):
+        check("""
+        class Player {
+            private health: Int
+            def __init__(h: Int) { self.health = h }
+        }
+        let p = Player("nope")
+        """)
+
+
+# -- M22: nested classes/traits/enums ----------------------------------------
+
+
+def test_nested_class_registers_and_is_usable_within_its_enclosing_function():
+    check("""
+    def make() -> Int {
+        class Box {
+            value: Int
+        }
+        let b = Box { value: 42 }
+        return b.value
+    }
+    """)
+
+
+def test_two_same_named_nested_classes_in_unrelated_functions_collide():
+    # Flat, global namespace -- same collision rule as two top-level
+    # classes sharing a name (a deliberate, narrower scope cut; see
+    # docs/decisions.md's ADR).
+    with pytest.raises(OmniTypeError, match="'Box' is already declared elsewhere"):
+        check("""
+        def a() -> Int {
+            class Box { value: Int }
+            return Box { value: 1 }.value
+        }
+        def b() -> Int {
+            class Box { value: Int }
+            return Box { value: 2 }.value
+        }
+        """)
+
+
+# -- function-type annotations (found missing during stress testing) -------
+
+
+def test_function_type_parameter_type_checks():
+    check("""
+    def apply(f: (Int) -> Int, x: Int) -> Int { return f(x) }
+    def double(x: Int) -> Int { return x * 2 }
+    print(apply(double, 5))
+    """)
+
+
+def test_function_type_parameter_wrong_signature_is_an_error():
+    with pytest.raises(OmniTypeError):
+        check("""
+        def apply(f: (Int) -> Int, x: Int) -> Int { return f(x) }
+        def describe(x: Int) -> String { return "n" }
+        print(apply(describe, 5))
+        """)
+
+
+def test_generic_higher_order_function_infers_return_type_var():
+    # Regression test: _unify_type_var previously had no case for
+    # FunctionType, so U silently defaulted to Any instead of being
+    # inferred from the callback argument's actual return type.
+    check("""
+    def map_array<T, U>(xs: Array<T>, f: (T) -> U) -> Array<U> {
+        var out: Array<U> = []
+        for x in xs {
+            push(out, f(x))
+        }
+        return out
+    }
+    def double(x: Int) -> Int { return x * 2 }
+    let ys: Array<Int> = map_array([1, 2, 3], double)
+    """)
+
+
+def test_generic_higher_order_function_infers_a_string_return_type_var():
+    check("""
+    def map_array<T, U>(xs: Array<T>, f: (T) -> U) -> Array<U> {
+        var out: Array<U> = []
+        for x in xs {
+            push(out, f(x))
+        }
+        return out
+    }
+    def describe(x: Int) -> String { return "n=${x}" }
+    let ys: Array<String> = map_array([1, 2, 3], describe)
+    """)

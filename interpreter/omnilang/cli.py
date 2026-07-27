@@ -31,8 +31,42 @@ def _unwrap_exception_group(exc: BaseException) -> BaseException:
     return exc
 
 
+_RECURSION_ERROR_MESSAGE = (
+    "error: this program recursed too deeply to continue "
+    "(Python's own recursion limit was exceeded) — check for unbounded "
+    "or runaway recursion"
+)
+
+# Found by stress-testing real recursive programs (a plain, unremarkable
+# ~2000-deep recursive function — nothing pathological) after a raw
+# Python RecursionError leaked straight through as an unhandled
+# traceback instead of a clean, typed error. The same class of bug
+# already found and fixed twice elsewhere (the parser's deep-nesting
+# case, ARC's find_cycles) — this is the tree-walking interpreter's own
+# turn: rewriting the whole evaluator to be non-recursive would be a
+# disproportionate rearchitecture for this fix, so the same precedent
+# applies here as the parser fix — raise the ceiling so ordinary deep
+# recursion succeeds, and catch what's still too deep to report
+# cleanly rather than crash. Scoped to this CLI entry point (not inside
+# Interpreter itself), matching bootstrap.sh's own precedent for the
+# exact same reason: `sys.setrecursionlimit` is global, process-wide
+# state, reasonable to flex around a one-shot CLI invocation but not to
+# bake into a reusable library class.
+
+
 def cmd_run(path: str, trace_arc: bool = False, program_args: list[str] | None = None) -> int:
     source = _read_source(path)
+    old_limit = sys.getrecursionlimit()
+    # 50000, not a smaller round number: measured empirically (not
+    # guessed) that an ordinary ~2000-deep *Omni-level* recursive call
+    # already needs ~40000 real Python stack frames (this tree-walking
+    # interpreter passes through many nested Python calls —
+    # _eval/_exec/_call/_invoke_function_body/... — per single Omni
+    # recursive step). Also checked in a subprocess that 200000 still
+    # raises a clean, catchable RecursionError rather than segfaulting
+    # the process on this machine — 50000 leaves real headroom below
+    # that without approaching it.
+    sys.setrecursionlimit(max(old_limit, 50000))
     try:
         program, positions = _parse(source, Path(path))
         TypeChecker().check_program(program, positions, source)
@@ -42,6 +76,9 @@ def cmd_run(path: str, trace_arc: bool = False, program_args: list[str] | None =
     except (OmniError, OmniRuntimeError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    except RecursionError:
+        print(_RECURSION_ERROR_MESSAGE, file=sys.stderr)
+        return 1
     except BaseExceptionGroup as eg:
         leaf = _unwrap_exception_group(eg)
         if isinstance(leaf, ExitSignal):
@@ -49,7 +86,12 @@ def cmd_run(path: str, trace_arc: bool = False, program_args: list[str] | None =
         if isinstance(leaf, (OmniError, OmniRuntimeError)):
             print(str(leaf), file=sys.stderr)
             return 1
+        if isinstance(leaf, RecursionError):
+            print(_RECURSION_ERROR_MESSAGE, file=sys.stderr)
+            return 1
         raise
+    finally:
+        sys.setrecursionlimit(old_limit)
     return 0
 
 
@@ -73,6 +115,51 @@ def cmd_tokens(path: str) -> int:
     except OmniError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    return 0
+
+
+def cmd_build(path: str, out_path: str) -> int:
+    """Phase C, M19: type-check, then compile to a real native binary
+    via the LLVM backend (`llvm_codegen.py`) — `llvmlite` is imported
+    lazily here, not at module load, so `run`/`check`/`tokens`/`ast`
+    keep working even on a setup that never installed the native
+    toolchain (see interpreter/pyproject.toml's llvmlite comment)."""
+    source = _read_source(path)
+    try:
+        program, positions = _parse(source, Path(path))
+        TypeChecker().check_program(program, positions, source)
+    except OmniError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    from .llvm_codegen import LLVMCodegenError, compile_to_object
+
+    try:
+        object_bytes = compile_to_object(program, module_name=Path(path).stem)
+    except LLVMCodegenError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    import subprocess
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(object_bytes)
+        object_path = f.name
+    try:
+        result = subprocess.run(["cc", object_path, "-o", out_path], capture_output=True, text=True)
+    except FileNotFoundError:
+        print("error: no system linker ('cc') found — required to link the native binary", file=sys.stderr)
+        return 1
+    finally:
+        Path(object_path).unlink(missing_ok=True)
+
+    if result.returncode != 0:
+        print("error: linking failed:", file=sys.stderr)
+        print(result.stderr, file=sys.stderr)
+        return 1
+
+    print(f"wrote {out_path}")
     return 0
 
 
@@ -104,6 +191,12 @@ def main(argv: list[str] | None = None) -> int:
     check_p = sub.add_parser("check", help="type-check an Omni program without running it")
     check_p.add_argument("file")
 
+    build_p = sub.add_parser(
+        "build", help="type-check, then compile to a native binary (Phase C, M19 — a minimal subset only)"
+    )
+    build_p.add_argument("file")
+    build_p.add_argument("-o", dest="out", required=True, help="output binary path")
+
     tokens_p = sub.add_parser("tokens", help="print the token stream for a file (debug)")
     tokens_p.add_argument("file")
 
@@ -118,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_run(args.file, trace_arc=args.trace_arc, program_args=program_args)
     if args.command == "check":
         return cmd_check(args.file)
+    if args.command == "build":
+        return cmd_build(args.file, args.out)
     if args.command == "tokens":
         return cmd_tokens(args.file)
     if args.command == "ast":

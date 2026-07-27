@@ -37,6 +37,21 @@ def test_string_literal_with_escapes():
     assert tokens[0].literal == "hello\nworld"
 
 
+def test_escaped_dollar_produces_literal_dollar_not_interpolation():
+    # \$ escapes to a literal '$' before the '${' interpolation check
+    # ever runs, so `\${` never starts an interpolation — previously
+    # there was no way to write a literal "${" in a string at all.
+    tokens = tokenize(r'"price: \${5}"')
+    assert tokens[0].type == TokenType.STRING
+    assert tokens[0].literal == "price: ${5}"
+
+
+def test_escaped_dollar_not_followed_by_brace():
+    tokens = tokenize(r'"just a dollar: \$"')
+    assert tokens[0].type == TokenType.STRING
+    assert tokens[0].literal == "just a dollar: $"
+
+
 def test_bool_keywords_carry_literal_value():
     tokens = tokenize("true false")
     assert tokens[0].type == TokenType.TRUE and tokens[0].literal is True
@@ -252,3 +267,24 @@ def test_try_operator_then_dot_access_is_unaffected_by_optional_chaining():
 
 def test_plain_dot_is_unaffected():
     assert token_types("a.b") == [TokenType.IDENT, TokenType.DOT, TokenType.IDENT, TokenType.EOF]
+
+
+def test_and_or_tokenize_identically_to_symbol_forms():
+    # `and`/`or` are additive synonyms for `&&`/`||` (both stay valid —
+    # see docs/decisions.md's ADR). Same token types either way, so
+    # every downstream stage (parser/infer/interpreter/llvm_codegen)
+    # needs zero changes to support the word form.
+    assert token_types("true and false") == token_types("true && false")
+    assert token_types("true or false") == token_types("true || false")
+
+
+def test_in_still_tokenizes_correctly_for_a_for_loop():
+    assert token_types("for x in y") == [
+        TokenType.FOR, TokenType.IDENT, TokenType.IN, TokenType.IDENT, TokenType.EOF,
+    ]
+
+
+def test_private_tokenizes_as_its_own_keyword():
+    assert token_types("private health: Int") == [
+        TokenType.PRIVATE, TokenType.IDENT, TokenType.COLON, TokenType.IDENT, TokenType.EOF,
+    ]

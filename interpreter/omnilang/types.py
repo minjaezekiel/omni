@@ -210,6 +210,15 @@ def numeric_result(left: Type, right: Type) -> Type | None:
     (widening, matching the interpreter's existing runtime behavior).
     Returns None if either side isn't numeric.
 
+    For `/` and `%` specifically: Int/Int truly is Int at runtime too
+    (not just statically) — `interpreter.py`'s `_eval_BinaryExpr`
+    performs C/Rust/Java-style truncating division/modulo (via
+    `_truncating_divmod`) whenever both operands are Int, matching this
+    type. Any Float operand still gets real float `/`/`%`. See ADR #19
+    (stabilization pass, S4) for why this changed from the previous,
+    unsound behavior (Int/Int silently ran real float division at
+    runtime despite being typed Int here).
+
     M17 — a SizedIntType operand requires an *exact* match on the other
     side (same bits and signedness) and produces that same type; mixed
     sized types, or a sized type mixed with plain Int/Float, return None

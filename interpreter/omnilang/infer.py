@@ -123,6 +123,28 @@ class TypeChecker:
         self._current_expected_return: Type = AnyType()
         self._purity_boundary: TypeEnv | None = None
         self._is_async_context: bool = False
+        # M22 — real encapsulation. `_current_class` names whichever
+        # class's own method bodies are being checked right now (None
+        # everywhere else) — the boundary `_member_type`/literal-
+        # construction checks compare against ("this class," not "this
+        # instance," matching Java). class_field_privacy/
+        # class_method_privacy are parallel to class_fields/class_methods
+        # (not folded in, to avoid touching their substitution logic). A
+        # trait-private method (Java 9's interface-private-method
+        # pattern) needs no separate tracking here — it's simply never
+        # merged into class_methods in the first place, so it's already
+        # unreachable via instance/external access; see
+        # _register_class_signature.
+        self._current_class: str | None = None
+        self.class_field_privacy: dict[str, set[str]] = {}
+        self.class_method_privacy: dict[str, set[str]] = {}
+        # M22 — `__init__` is recognized by name, not a new AST node or
+        # flag. Kept out of class_methods entirely (so `p.__init__(...)`/
+        # `self.__init__(...)` is a plain "no such method" error, not
+        # something callable a second time) and tracked here instead,
+        # purely for constructor-call argument checking.
+        self.class_init: dict[str, FunctionType] = {}
+        self._global_env: TypeEnv | None = None
         # The type params currently in scope (of whichever generic
         # function/class is being declared, instantiated, or body-checked
         # right now), keyed by name — this is what makes `T` resolve to
@@ -203,6 +225,12 @@ class TypeChecker:
         # spec/03-types-and-inference.md), so variant constructors are
         # hoisted first and function hoisting checks against them too.
         global_env = TypeEnv(self._builtin_env)
+        # M22 — nested classes/traits/enums (discovered lazily, see
+        # _check_ClassDecl/_check_TraitDecl/_check_EnumDecl) register
+        # against this same top-level scope, not whatever local function
+        # scope they're textually nested inside — "static nested class,"
+        # no implicit capture of the enclosing function's own locals.
+        self._global_env = global_env
         for stmt in program.statements:
             if isinstance(stmt, ast.EnumDecl):
                 self._hoist_enum_variants(stmt, global_env)
@@ -261,7 +289,16 @@ class TypeChecker:
 
     # -- types ----------------------------------------------------------
 
-    def _resolve_type(self, type_expr: ast.TypeExpr) -> Type:
+    def _resolve_type(self, type_expr: "ast.TypeExpr | ast.FunctionTypeExpr") -> Type:
+        if isinstance(type_expr, ast.FunctionTypeExpr):
+            # `(Int, String) -> Bool` — found missing entirely while
+            # stress-testing generic higher-order functions; see
+            # FunctionTypeExpr's own docstring in ast_nodes.py. Resolves
+            # to the same FunctionType every ordinary function/method
+            # signature already uses — no new Type variant needed.
+            params = tuple(self._resolve_type(p) for p in type_expr.params)
+            ret = self._resolve_type(type_expr.ret)
+            return FunctionType(params, ret)
         name = type_expr.name
         if name in self._current_type_params:
             return TypeVar(name)
@@ -370,16 +407,33 @@ class TypeChecker:
             self.class_fields[stmt.name] = {f.name: self._resolve_type(f.type_annotation) for f in stmt.fields}
             for f in stmt.fields:
                 self._check_weak_unowned_field(stmt.name, f)
+            # M22 — real encapsulation.
+            self.class_field_privacy[stmt.name] = {f.name for f in stmt.fields if f.private}
 
             method_types: dict[str, FunctionType] = {}
             if stmt.trait_name is not None:
                 trait_def = self.traits.get(stmt.trait_name)
                 if trait_def is not None:
                     for m in trait_def.methods:
+                        # A trait-private method (Java 9's interface-
+                        # private-method pattern) is never merged in at
+                        # all — usable only from that trait's own other
+                        # default method bodies (which aren't
+                        # type-checked, an existing scope cut), never
+                        # part of what a conforming class exposes.
+                        if m.private:
+                            continue
                         method_types[m.name] = self._function_type(m)
             for m in stmt.methods:
+                if m.name == "__init__":
+                    # M22 — a constructor, not an ordinary method: kept
+                    # out of method_types entirely (see class_init's own
+                    # comment for why), tracked separately instead.
+                    self.class_init[stmt.name] = self._function_type(m)
+                    continue
                 method_types[m.name] = self._function_type(m)
             self.class_methods[stmt.name] = method_types
+            self.class_method_privacy[stmt.name] = {m.name for m in stmt.methods if m.private}
 
     def _check_weak_unowned_field(self, class_name: str, f: ast.ClassField) -> None:
         """`weak` must be Optional-of-a-class-type (auto-nils on target
@@ -412,6 +466,11 @@ class TypeChecker:
         it actually can at runtime (methods only ever run after the whole
         top-level file has executed)."""
         self._current_stmt = stmt
+        # M22 — "this class" is the boundary private-member access and
+        # literal-construction checks compare against. Set for the whole
+        # duration of this class's own method bodies, reset after —
+        # exactly like _purity_boundary/_is_async_context right below.
+        self._current_class = stmt.name
         with self._type_param_scope(stmt.type_params):
             # Inside the class's own methods, `self` is generic-over-itself
             # — its type_args are the class's own TypeVars, symbolically
@@ -433,8 +492,120 @@ class TypeChecker:
                 self._purity_boundary = body_env if m.compute == "pure" else None
                 self._is_async_context = m.is_async
                 self._check_stmt(m.body, body_env, ret_type)
+                if m.name == "__init__":
+                    self._check_init_definite_assignment(stmt, m)
             self._purity_boundary = None
             self._is_async_context = False
+        self._current_class = None
+
+    # -- M22: __init__ definite-assignment ---------------------------------
+    #
+    # "As tight and secure as Java" (not Python's __init__, which enforces
+    # nothing): every declared field must be provably assigned on every
+    # path through __init__ before it returns or falls off the end.
+    # Deliberately conservative (sound, not maximally precise) — the same
+    # standard Java's own definite-assignment rules hold to in their own
+    # edge cases: `while`/`for`/`match` bodies never contribute to the
+    # "assigned after" set, even if a field is clearly assigned there in
+    # practice. A developer needing loop/match-assigned fields assigns a
+    # placeholder before, or restructures. See docs/decisions.md's ADR.
+
+    def _check_init_definite_assignment(self, stmt: ast.ClassDecl, init_method: ast.FunctionDecl) -> None:
+        all_fields = frozenset(f.name for f in stmt.fields)
+        self._current_stmt = init_method
+        assigned, falls_through = self._walk_init_stmt(init_method.body, frozenset(), all_fields, stmt.name)
+        if falls_through and assigned != all_fields:
+            missing = ", ".join(sorted(all_fields - assigned))
+            raise self._error(
+                f"'{stmt.name}.__init__' doesn't definitely assign field(s) {missing} "
+                "on every path before it returns"
+            )
+
+    def _walk_init_stmt(
+        self, node: ast.Stmt, assigned: frozenset[str], all_fields: frozenset[str], class_name: str
+    ) -> tuple[frozenset[str], bool]:
+        """Returns (assigned-after, falls-through) — falls-through is
+        False for a statement that never reaches whatever textually
+        follows it (a `return`, or an `if`/`else` where both branches
+        are themselves non-falling-through)."""
+        if isinstance(node, ast.Block):
+            current = assigned
+            for inner in node.statements:
+                current, falls = self._walk_init_stmt(inner, current, all_fields, class_name)
+                if not falls:
+                    return current, False
+            return current, True
+
+        if isinstance(node, ast.ExprStmt) and self._is_self_field_assign(node.expr):
+            field_name = node.expr.target.name  # type: ignore[union-attr]
+            return assigned | {field_name}, True
+
+        if isinstance(node, ast.ExprStmt) and self._is_panic_or_exit_call(node.expr):
+            return assigned, False
+
+        if isinstance(node, ast.ReturnStmt):
+            if assigned != all_fields:
+                missing = ", ".join(sorted(all_fields - assigned))
+                raise self._error(
+                    f"'{class_name}.__init__' doesn't definitely assign field(s) {missing} "
+                    "before this 'return'"
+                )
+            return assigned, False
+
+        if isinstance(node, ast.IfStmt):
+            then_assigned, then_falls = self._walk_init_stmt(node.then_block, assigned, all_fields, class_name)
+            if node.else_block is not None:
+                else_assigned, else_falls = self._walk_init_stmt(node.else_block, assigned, all_fields, class_name)
+            else:
+                else_assigned, else_falls = assigned, True
+            if then_falls and else_falls:
+                return then_assigned & else_assigned, True
+            if then_falls:
+                return then_assigned, True
+            if else_falls:
+                return else_assigned, True
+            return assigned, False
+
+        if isinstance(node, (ast.WhileStmt, ast.ForStmt)):
+            # Conservative: still walk the body (to validate any `return`
+            # inside it), but its assignments never count toward "after
+            # the loop" — proving a loop runs at least once isn't
+            # attempted here. See this section's module-level note.
+            self._walk_init_stmt(node.body, assigned, all_fields, class_name)
+            return assigned, True
+
+        if isinstance(node, ast.MatchStmt):
+            # Same conservatism as loops — walk each arm (for internal
+            # `return` validation) without trusting any arm's
+            # assignments toward the post-match set.
+            for arm in node.arms:
+                self._walk_init_stmt(arm.body, assigned, all_fields, class_name)
+            return assigned, True
+
+        # Every other statement kind (LetStmt/VarStmt, a non-self.field
+        # ExprStmt, BreakStmt/ContinueStmt, ...) neither assigns a field
+        # nor stops control flow from falling through, for this analysis'
+        # purposes — see the loop-level conservatism above for why an
+        # imprecise break/continue treatment here still can't make the
+        # overall check unsound.
+        return assigned, True
+
+    @staticmethod
+    def _is_self_field_assign(expr: ast.Expr) -> bool:
+        return (
+            isinstance(expr, ast.AssignExpr)
+            and isinstance(expr.target, ast.MemberExpr)
+            and isinstance(expr.target.object, ast.Identifier)
+            and expr.target.object.name == "self"
+        )
+
+    @staticmethod
+    def _is_panic_or_exit_call(expr: ast.Expr) -> bool:
+        return (
+            isinstance(expr, ast.CallExpr)
+            and isinstance(expr.callee, ast.Identifier)
+            and expr.callee.name in ("panic", "exit")
+        )
 
     # -- enum registration (M13) ------------------------------------------
 
@@ -480,9 +651,9 @@ class TypeChecker:
         method(stmt, env, expected_return)
 
     def _check_LetStmt(self, stmt: ast.LetStmt, env: TypeEnv, expected_return: Type) -> None:
-        value_type = self._synth(stmt.value, env)
         if stmt.type_annotation is not None:
             declared = self._resolve_type(stmt.type_annotation)
+            value_type = self._synth_with_expected(stmt.value, env, declared)
             if not assignable(declared, value_type):
                 raise self._error(
                     f"'{stmt.name}' is declared as {declared} but assigned a {value_type} value"
@@ -490,12 +661,13 @@ class TypeChecker:
             self._check_literal_fits_sized_int(declared, stmt.value, f"'{stmt.name}'")
             env.define(stmt.name, declared, False)
         else:
+            value_type = self._synth(stmt.value, env)
             env.define(stmt.name, value_type, False)
 
     def _check_VarStmt(self, stmt: ast.VarStmt, env: TypeEnv, expected_return: Type) -> None:
-        value_type = self._synth(stmt.value, env)
         if stmt.type_annotation is not None:
             declared = self._resolve_type(stmt.type_annotation)
+            value_type = self._synth_with_expected(stmt.value, env, declared)
             if not assignable(declared, value_type):
                 raise self._error(
                     f"'{stmt.name}' is declared as {declared} but assigned a {value_type} value"
@@ -503,6 +675,7 @@ class TypeChecker:
             self._check_literal_fits_sized_int(declared, stmt.value, f"'{stmt.name}'")
             env.define(stmt.name, declared, True)
         else:
+            value_type = self._synth(stmt.value, env)
             env.define(stmt.name, value_type, True)
 
     def _check_literal_fits_sized_int(self, declared: Type, value_expr: ast.Expr, what: str) -> None:
@@ -568,7 +741,9 @@ class TypeChecker:
         pass
 
     def _check_ReturnStmt(self, stmt: ast.ReturnStmt, env: TypeEnv, expected_return: Type) -> None:
-        value_type = self._synth(stmt.value, env) if stmt.value is not None else NilType()
+        value_type = (
+            self._synth_with_expected(stmt.value, env, expected_return) if stmt.value is not None else NilType()
+        )
         if not isinstance(expected_return, AnyType) and not assignable(expected_return, value_type):
             raise self._error(
                 f"function is declared to return {expected_return}, but this returns {value_type}"
@@ -599,13 +774,50 @@ class TypeChecker:
                 self._is_async_context = outer_is_async
 
     def _check_ClassDecl(self, stmt: ast.ClassDecl, env: TypeEnv, expected_return: Type) -> None:
-        pass  # signature already registered; methods are body-checked in a later pass — see check_program
+        if self.classes.get(stmt.name) is stmt:
+            return  # top-level — already registered + body-checked via check_program's bulk passes
+        # M22 — a nested class (inside a function/method body), first
+        # encountered here. Registered/checked *now*, not hoisted —
+        # matching the interpreter's own sequential `_exec_ClassDecl`,
+        # which only ever defines a nested class when its statement
+        # actually runs. Hoisting this for type-checking while the
+        # interpreter stays order-sensitive would let a program type-check
+        # cleanly and then crash at runtime referencing a not-yet-defined
+        # class — see docs/decisions.md's ADR. Same flat, global
+        # namespace as top-level classes ("static nested classes," no
+        # implicit enclosing-instance reference) — a name collision here
+        # is reported the same way two top-level classes colliding
+        # already are.
+        if stmt.name in self.classes or stmt.name in self.enums:
+            raise self._error(f"'{stmt.name}' is already declared elsewhere")
+        self.classes[stmt.name] = stmt
+        self.class_type_params[stmt.name] = stmt.type_params
+        self._register_class_signature(stmt)
+        assert self._global_env is not None
+        self._check_class_methods(stmt, self._global_env)
 
     def _check_TraitDecl(self, stmt: ast.TraitDecl, env: TypeEnv, expected_return: Type) -> None:
-        pass  # default method bodies are not type-checked (see class docstring)
+        if self.traits.get(stmt.name) is stmt:
+            return  # top-level — already registered
+        # M22 — a nested trait, same order-sensitive treatment as nested
+        # classes above. Trait default bodies still aren't type-checked
+        # either way (existing scope cut, unchanged) — registering the
+        # name is all that's needed here.
+        if stmt.name in self.traits:
+            raise self._error(f"'{stmt.name}' is already declared elsewhere")
+        self.traits[stmt.name] = stmt
 
     def _check_EnumDecl(self, stmt: ast.EnumDecl, env: TypeEnv, expected_return: Type) -> None:
-        pass  # signature already registered, variants already hoisted — see check_program
+        if self.enums.get(stmt.name) is stmt:
+            return  # top-level — already registered, variants already hoisted
+        # M22 — a nested enum, same order-sensitive/flat-namespace
+        # treatment as nested classes above.
+        if stmt.name in self.enums or stmt.name in self.classes:
+            raise self._error(f"'{stmt.name}' is already declared elsewhere")
+        self.enums[stmt.name] = stmt
+        self._register_enum(stmt)
+        assert self._global_env is not None
+        self._hoist_enum_variants(stmt, self._global_env)
 
     def _check_ExternFunctionDecl(self, stmt: ast.ExternFunctionDecl, env: TypeEnv, expected_return: Type) -> None:
         pass  # signature already hoisted, and there's no body to check — see check_program
@@ -782,6 +994,27 @@ class TypeChecker:
                 raise self._error(f"cannot compare {left} and {right} — they're different types")
             return BoolType()
 
+        if op == "in":
+            if either_any:
+                return BoolType()
+            if isinstance(right, ArrayType):
+                if not assignable(right.element, left):
+                    raise self._error(
+                        f"'in' left side ({left}) doesn't match the Array's element type {right.element}"
+                    )
+                return BoolType()
+            if isinstance(right, MapType):
+                if not assignable(right.key, left):
+                    raise self._error(
+                        f"'in' left side ({left}) doesn't match the Map's key type {right.key}"
+                    )
+                return BoolType()
+            if isinstance(right, StringType):
+                if not isinstance(left, StringType):
+                    raise self._error(f"'in' expects a String on the left when testing membership in a String, got {left}")
+                return BoolType()
+            raise self._error(f"'in' expects an Array, Map, or String on the right, got {right}")
+
         if op in _COMPARISON_OPS:
             if isinstance(left, SizedIntType) or isinstance(right, SizedIntType):
                 # M17 — unlike arithmetic (where the result type would be
@@ -884,6 +1117,78 @@ class TypeChecker:
             self._unify_all(value_types, "map values"),
         )
 
+    def _synth_with_expected(self, expr: ast.Expr, env: TypeEnv, expected: Type | None) -> Type:
+        """Bidirectional entry point for the handful of expression
+        positions that already know a target type before synthesizing
+        their value: a `let`/`var` type annotation, a `return`'s
+        declared return type, a call argument's declared parameter
+        type, a class-literal field's declared type (see the call
+        sites of this method). Only Array/Map literals actually use
+        `expected` — every other expression kind, and an Array/Map
+        literal whose `expected` isn't a matching *fully concrete*
+        container type (e.g. `expected` is `None`, `AnyType`, or still
+        contains an unbound generic `TypeVar` — `_contains_type_var`
+        guards exactly this: `assignable()` has no case for a bare
+        `TypeVar`, so checking a literal's elements against one
+        directly would raise, where the existing bottom-up synthesis +
+        `_unify_type_var` machinery at the call site already handles
+        binding `T` correctly), falls straight through to the ordinary
+        bottom-up `_synth`. Deliberately doesn't touch `_synth`'s own
+        generic dispatch table (used by all ~44 expression kinds) —
+        this closes the "container-literal synthesis isn't
+        bidirectional" gap (see ADR #19) as a small, additive entry
+        point instead of a change to that shared, most-traveled path."""
+        if expected is not None and not self._contains_type_var(expected):
+            if isinstance(expr, ast.ArrayLiteral) and isinstance(expected, ArrayType):
+                return self._synth_ArrayLiteral_expected(expr, env, expected)
+            if isinstance(expr, ast.MapLiteral) and isinstance(expected, MapType):
+                return self._synth_MapLiteral_expected(expr, env, expected)
+        return self._synth(expr, env)
+
+    def _contains_type_var(self, type_: Type) -> bool:
+        """Mirrors `substitute()`'s recursive structure (types.py), but
+        detects rather than replaces — an unbound generic parameter
+        anywhere inside `type_` means it isn't concrete enough for
+        `_synth_with_expected`'s bidirectional checking (see there)."""
+        if isinstance(type_, TypeVar):
+            return True
+        if isinstance(type_, ArrayType):
+            return self._contains_type_var(type_.element)
+        if isinstance(type_, MapType):
+            return self._contains_type_var(type_.key) or self._contains_type_var(type_.value)
+        if isinstance(type_, ResultType):
+            return self._contains_type_var(type_.ok) or self._contains_type_var(type_.err)
+        if isinstance(type_, OptionType):
+            return self._contains_type_var(type_.some)
+        if isinstance(type_, TaskType):
+            return self._contains_type_var(type_.inner)
+        if isinstance(type_, ClassTypeRef):
+            return any(self._contains_type_var(a) for a in type_.type_args)
+        if isinstance(type_, FunctionType):
+            return any(self._contains_type_var(p) for p in type_.params) or self._contains_type_var(type_.ret)
+        return False
+
+    def _synth_ArrayLiteral_expected(self, expr: ast.ArrayLiteral, env: TypeEnv, expected: ArrayType) -> Type:
+        if not expr.elements:
+            return expected
+        for e in expr.elements:
+            element_type = self._synth_with_expected(e, env, expected.element)
+            if not assignable(expected.element, element_type):
+                raise self._error(f"array elements must all be {expected.element} — found {element_type}")
+        return expected
+
+    def _synth_MapLiteral_expected(self, expr: ast.MapLiteral, env: TypeEnv, expected: MapType) -> Type:
+        if not expr.pairs:
+            return expected
+        for k, v in expr.pairs:
+            key_type = self._synth_with_expected(k, env, expected.key)
+            if not assignable(expected.key, key_type):
+                raise self._error(f"map keys must all be {expected.key} — found {key_type}")
+            value_type = self._synth_with_expected(v, env, expected.value)
+            if not assignable(expected.value, value_type):
+                raise self._error(f"map values must all be {expected.value} — found {value_type}")
+        return expected
+
     def _unify_all(self, types_: list[Type], what: str) -> Type:
         result = types_[0]
         for t in types_[1:]:
@@ -945,6 +1250,17 @@ class TypeChecker:
         ):
             for e, a in zip(expected.type_args, actual.type_args):
                 self._unify_type_var(e, a, bindings, label, context)
+        elif isinstance(expected, FunctionType) and isinstance(actual, FunctionType):
+            # Found missing while stress-testing generic higher-order
+            # functions: a callback parameter typed `(T) -> U` needs its
+            # own params/return unified against the actual function
+            # passed in, the same as every other TypeVar-bearing
+            # container shape above — without this, `map_array(nums,
+            # double)` silently left `U` unbound (defaulting to `Any`)
+            # instead of inferring `Int`.
+            for e, a in zip(expected.params, actual.params):
+                self._unify_type_var(e, a, bindings, label, context)
+            self._unify_type_var(expected.ret, actual.ret, bindings, label, context)
         # else: not a type-var-bearing shape, or a structural mismatch —
         # nothing to bind; the caller's assignable() check reports it.
 
@@ -1000,11 +1316,29 @@ class TypeChecker:
     def _synth_ClassLiteral(self, expr: ast.ClassLiteral, env: TypeEnv) -> Type:
         if expr.class_name not in self.class_fields:
             raise self._error(f"unknown class '{expr.class_name}'")
+        # M22 — a class with a constructor, or any private field, has
+        # exactly one construction path from outside it: `__init__`
+        # (or, for private-field-only classes with no `__init__` at all,
+        # none from outside — see docs/decisions.md's ADR). Literal
+        # syntax stays available *inside* the class's own methods either
+        # way (used by `__init__` itself, or a private-field class with
+        # no constructor that only ever builds itself internally).
+        if self._current_class != expr.class_name:
+            if expr.class_name in self.class_init:
+                raise self._error(
+                    f"'{expr.class_name}' has a constructor — use '{expr.class_name}(...)' instead of a literal"
+                )
+            if self.class_field_privacy.get(expr.class_name):
+                private_names = ", ".join(sorted(self.class_field_privacy[expr.class_name]))
+                raise self._error(
+                    f"cannot construct '{expr.class_name}' with a literal from here — "
+                    f"private field(s): {private_names}"
+                )
         fields = self.class_fields[expr.class_name]
 
         provided: dict[str, Type] = {}
         for field_name, value_expr in expr.fields:
-            provided[field_name] = self._synth(value_expr, env)
+            provided[field_name] = self._synth_with_expected(value_expr, env, fields.get(field_name))
 
         expected_names = set(fields)
         provided_names = set(provided)
@@ -1052,14 +1386,27 @@ class TypeChecker:
         """Field/method lookup for a (possibly generic) class type,
         substituting the receiver's concrete type_args in — e.g. on a
         `Box<Int>` receiver, a field declared as `T` resolves to `Int`
-        here, not the symbolic TypeVar it's stored as in class_fields."""
+        here, not the symbolic TypeVar it's stored as in class_fields.
+
+        M22 — the single chokepoint every field/method access already
+        flows through (reads, assignment targets, and `.?` optional
+        chaining alike), so it's also the one place privacy needs
+        enforcing: private + accessed from outside this class's own
+        method bodies (`self._current_class`) is a clear compile error.
+        The boundary is "this class," not "this instance" — a method
+        comparing `self.x` to `other.x` (both this same class) can read
+        `other`'s private fields too, matching Java."""
         type_params = self.class_type_params.get(obj_type.name, ())
         bindings = {tp.name: ta for tp, ta in zip(type_params, obj_type.type_args)}
         fields = self.class_fields.get(obj_type.name, {})
         if name in fields:
+            if name in self.class_field_privacy.get(obj_type.name, ()) and self._current_class != obj_type.name:
+                raise self._error(f"'{name}' is a private field of '{obj_type.name}' — cannot access it from here")
             return substitute(fields[name], bindings)
         methods = self.class_methods.get(obj_type.name, {})
         if name in methods:
+            if name in self.class_method_privacy.get(obj_type.name, ()) and self._current_class != obj_type.name:
+                raise self._error(f"'{name}' is a private method of '{obj_type.name}' — cannot call it from here")
             return substitute(methods[name], bindings)
         raise self._error(f"'{obj_type.name}' has no field or method '{name}'")
 
@@ -1360,7 +1707,47 @@ class TypeChecker:
             raise self._error("'reduce' expects a function taking exactly 2 arguments (accumulator, item)")
         return init_t
 
+    def _synth_constructor_call(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """`Player(args...)` — resolves to `__init__`, positional-only
+        (matching every other Omni call site; no named-argument calling
+        convention exists anywhere else in the language). M22. Arguments
+        are evaluated in the caller's own scope (`env`), same as any
+        other call — only the callee itself is special-resolved here."""
+        class_name = expr.callee.name  # type: ignore[union-attr]
+        init_type = self.class_init.get(class_name)
+        if init_type is None:
+            raise self._error(
+                f"'{class_name}' has no constructor — use '{class_name} {{ field: value, ... }}' instead"
+            )
+        if self.class_type_params.get(class_name):
+            raise self._error(
+                f"'{class_name}' is generic — __init__ on a generic class isn't supported yet"
+            )
+        if len(expr.args) != len(init_type.params):
+            raise self._error(
+                f"'{class_name}' constructor expects {len(init_type.params)} argument(s), got {len(expr.args)}"
+            )
+        for i, (arg_expr, param_type) in enumerate(zip(expr.args, init_type.params), start=1):
+            arg_type = self._synth_with_expected(arg_expr, env, param_type)
+            if not assignable(param_type, arg_type):
+                raise self._error(
+                    f"'{class_name}' constructor argument {i} expects {param_type}, got {arg_type}"
+                )
+        return ClassTypeRef(class_name)
+
     def _synth_CallExpr(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        if (
+            isinstance(expr.callee, ast.Identifier)
+            and expr.callee.name in self.classes
+            and env.lookup(expr.callee.name) is None
+        ):
+            # M22 — `Player(...)` construction syntax, resolved here
+            # rather than falling through to `_synth(expr.callee, env)`
+            # below (which would otherwise fail with "undefined
+            # variable" — a bare class name is never a bound value in
+            # `env` at all, it lives in the separate class registry).
+            return self._synth_constructor_call(expr, env)
+
         if isinstance(expr.callee, ast.Identifier) and expr.callee.name in ("Ok", "Err"):
             if len(expr.args) != 1:
                 raise self._error(
@@ -1415,7 +1802,7 @@ class TypeChecker:
             arg_types = []
             bindings: dict[str, Type] = {}
             for i, (arg_expr, param_type) in enumerate(zip(expr.args, callee_type.params), start=1):
-                arg_type = self._synth(arg_expr, env)
+                arg_type = self._synth_with_expected(arg_expr, env, param_type)
                 arg_types.append(arg_type)
                 self._unify_type_var(param_type, arg_type, bindings, f"argument {i}", f"call to '{name}'")
             for i, (param_type, arg_type) in enumerate(zip(callee_type.params, arg_types), start=1):

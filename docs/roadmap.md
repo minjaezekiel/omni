@@ -188,6 +188,60 @@ including in parallel with Phase A2/B.
   `completionItem.additionalTextEdits`). Shares its LSP groundwork with
   the Linter below — sequenced after M14.
 
+## M22 — Real encapsulation (complete)
+
+Raised directly: does Omni have true (Java-like) encapsulation?
+Checked first, not assumed — it didn't (`export`, ADR #12, is
+*file*-level visibility only). Landed as a Phase A (reference
+interpreter/type-checker) feature — `llvm_codegen.py` (Phase C)
+doesn't support classes at all yet, so native codegen needed zero
+changes. Full reasoning and every tradeoff actually weighed: `docs/
+decisions.md` ADR #18. Full semantics/examples: `spec/03-types-and-
+inference.md`'s "Real encapsulation" and "Nested classes" sections.
+
+- [x] `private` on class fields/methods — public by default, opt-in,
+  scoped to *the class, not the file* (Java's model — a method can read
+  a different same-class instance's private members too), enforced
+  statically only.
+- [x] `private` inside `trait { }` bodies — Java 9's interface-private-
+  method pattern, a helper for a trait's own other default methods,
+  never part of the public contract. `protected` deliberately not
+  added — no subclassing exists for it to mean anything.
+- [x] `def __init__(...) { self.field = value }` constructors — chosen
+  over an initially-drafted `static def factory(...)` design
+  specifically because it was real, ongoing boilerplate for the common
+  case with no single obvious idiom. Adapted to Omni's own conventions
+  (no explicit `self` param, positional-only args), not copied verbatim
+  from Python. Defining `__init__` disables class-literal construction
+  for that class from outside it.
+- [x] A real, scoped **definite-assignment check** for `__init__` —
+  every field must be provably assigned on every path before it
+  returns, conservative by design (`while`/`for`/`match` bodies don't
+  count toward "assigned after," matching Java's own similarly
+  conservative edge-case rules) rather than maximally precise.
+- [x] **Fixed a real, pre-existing bug found while scoping this**:
+  nested classes (a `class { }` inside a function/method body) parsed
+  fine but failed type-checking with "unknown class" — the interpreter
+  already handled them correctly (confirmed by testing it directly,
+  bypassing the type checker), so this was purely a type-checker
+  registration gap. Fixed with two explicit, narrower scope cuts
+  (order-sensitive registration, matching the interpreter's own
+  sequential behavior — not hoisted, to avoid a real static/dynamic
+  soundness gap; and a flat, global namespace shared with top-level
+  classes) rather than building full Java-style non-static inner
+  classes (implicit outer-instance reference, real ARC/reference-cycle
+  complexity) — flagged as a distinct, bigger future feature if ever
+  wanted.
+- [x] Nested (inner) functions were checked too, empirically — already
+  worked correctly, including recursion. No gap, nothing to do there.
+- [x] Verified end to end, not just via unit tests: a real combined
+  program (private fields, `__init__`, a trait-private helper, a nested
+  class used inside its enclosing function, and cross-instance private-
+  field comparison) compiled, type-checked, and actually run via `omni
+  run` — correct output, and captured as a new golden example
+  (`examples/17_encapsulation.om`). Full pytest suite: see
+  spec/CHANGELOG.md.
+
 ## Phase B — Self-hosting (complete)
 
 M6b and Phase A2 (M13–M18) are both done — `lexer.om`/`parser.om` were
@@ -416,19 +470,446 @@ just the Python reference interpreter, and priorities may shift once
 `omnic` can actually produce output. Revisit this ordering once Phase B
 is further along.
 
-## Phase C — LLVM native backend (outline)
+## Phase C — LLVM native backend
 
-- ARC lowering: explicit retain/release around copies/drops, modeled on
-  Swift's approach; optimization pass to elide redundant pairs comes later.
-- Cycle collection: no runtime cycle collector — require explicit
-  `weak`/`unowned` annotations to break cycles (Swift model), consistent
-  with the opt-in-`unsafe` philosophy.
-- Runtime library: refcount primitives, panic/abort on unwrap failure, and a
-  native task scheduler for structured async (highest-risk component).
-- Trait dispatch: static dispatch/monomorphization by default; vtable
-  dispatch only for explicit `dyn Trait` objects.
-- `compute(gpu)`: parse-and-validate only in Phase C v1; real GPU codegen is
-  out of scope (Phase D).
-- Stdlib rewritten in Omni + thin native primitives.
-- Carry the Phase A `examples/` golden-file suite forward as a three-way
-  oracle: interpreter vs. self-hosted VM vs. native binary.
+The first time Omni produces real machine code instead of leaning on
+Python. Scoped the same way every milestone before it was: the
+smallest checkpointable vertical slice first (M19), broader language
+coverage as later, separately planned M2x milestones — not one giant
+"build the whole backend" push. `docs/decisions.md` ADR #9 already
+committed to LLVM as the backend; everything below is how.
+
+### M19 — first native binary (complete)
+
+- [x] `interpreter/omnilang/llvm_codegen.py` — lowers Omni's AST (the
+  same one `Parser.parse_program()`/`TypeChecker.check_program()`
+  already produce and validate, reused as-is) to an LLVM module via
+  `llvmlite.ir.IRBuilder`. Deliberately tiny subset, matching Phase A's
+  own M1–M3 checkpoint bar ("`omni run examples/01_hello.om` works"):
+  string literals and `print`/`println` (lowered to libc's `puts`) are
+  *all* it supports — everything else raises a clear, named
+  `LLVMCodegenError` rather than silently mishandling it, the same
+  standard `compiler/omnic/{types,codegen}.om` hold themselves to.
+- [x] `omni build file.om -o out` (new CLI subcommand,
+  `interpreter/omnilang/cli.py`) — parses + type-checks (reused as-is;
+  a program that fails type-checking never reaches codegen), builds the
+  LLVM module, verifies it (`llvmlite.binding.parse_assembly(...)
+  .verify()`), emits a native object file, then links it into a real
+  executable via the system linker (`cc`).
+- [x] **Tooling decision, reached after two false starts this
+  milestone** (both worth recording — real, not hypothetical, risks):
+  hand-writing textual `.ll` and shelling out to whatever `clang`
+  happens to be on the host's PATH was rejected first — real
+  version-skew risk, different LLVM majors can disagree on IR/
+  target-datalayout details. `llvmlite` (bundles a specific, pinned
+  LLVM version inside the wheel) was chosen instead — but has **no
+  prebuilt wheel for x86_64 macOS** (only `arm64` macOS wheels are on
+  PyPI), so installing it here needed `brew install llvm` (Homebrew's
+  plain `llvm` formula — currently LLVM 22, which is specifically what
+  `llvmlite` 0.48.0 requires; an initially-tried `llvm@18` pin was
+  wrong and had to be corrected) plus a from-source build:
+  `LLVM_CONFIG=.../llvm-config LLVM_DIR=.../lib/cmake/llvm pip install
+  llvmlite`. `llvmlite` is now the project's first native
+  (non-pure-Python) dependency — see `interpreter/pyproject.toml`'s
+  comment for the exact setup recipe.
+- [x] A real, macOS-specific linking gotcha found and fixed empirically
+  (not assumed): the default LLVM relocation model produces object code
+  with text relocations that modern macOS `ld` rejects ("Illegal
+  text-relocations") — fixed by requesting `reloc="pic"` explicitly
+  when creating the `TargetMachine`.
+- [x] Verified the real bar, not just "it compiled": `omni build
+  examples/01_hello.om -o /tmp/hello_native`, ran the resulting binary,
+  diffed its stdout byte-for-byte against `omni run
+  examples/01_hello.om` — identical. Unit tests in
+  `interpreter/tests/test_llvm_codegen.py` cover module structure,
+  string-constant deduplication, and that every unsupported construct
+  raises `LLVMCodegenError` cleanly.
+
+### M20 — arithmetic, variables, Int/Bool `print` (complete)
+
+- [x] `let`/`var` — both lowered identically to a stack `alloca` in
+  `main`'s entry block (`store` at declaration/assignment, `load` at
+  each use), the standard "unoptimized-but-correct" LLVM codegen
+  pattern. `compile_to_object`'s existing `opt=2` runs LLVM's own
+  `mem2reg`-family passes over this automatically, so the emitted
+  *machine code* isn't actually alloca-heavy despite the IR looking
+  that way — no separate optimization work needed for this.
+- [x] `Int` -> `i64`, `Bool` -> `i1`. `+ - * % < > <= >= == !=` map
+  directly to LLVM's integer instructions. **A real, new, honestly-
+  documented divergence**: `spec/03-types-and-inference.md` (M17) is
+  explicit that `Int` is *not* `Int64` — it's the interpreter's
+  unsized, arbitrary-precision default. Native code has no
+  arbitrary-precision integer without a bignum runtime (real, further-
+  out scope) — `i64` is the practical default (same call Swift's `Int`
+  makes), correct for every value any milestone's checkpoint produces
+  so far, but a real gap vs. the interpreter for values beyond `i64`'s
+  range that doesn't exist there today.
+- [x] `&&`/`||` get **real short-circuit evaluation** (basic blocks +
+  a final `phi`), not eager `and`/`or` on both operands — matches the
+  reference interpreter's actual semantics and is the correct pattern
+  once side-effecting operands (function calls) exist in a later
+  milestone, not a shortcut that would need redoing then.
+- [x] `print`/`println` extended beyond M19's string-literal-only path
+  to Int (`printf` with a `"%lld\n"` format string — `puts` alone can't
+  format a number) and Bool (`select` between "true"/"false" string
+  constants, then `puts`, no `printf` needed).
+- [x] **`/` explicitly excluded**, carrying forward Phase B's own
+  `codegen.om` finding: `interpreter.py` performs real Python true
+  (float) division for `Int / Int` despite the static checker calling
+  the result `Int` — correctly lowering that mismatch is its own
+  deliberate design decision, not something to silently assume away as
+  integer division. **`%`'s negative-operand sign convention is a
+  known, documented gap**: LLVM's `srem` truncates toward zero (C's
+  rule); Python's `%` (what the interpreter executes) floors — they
+  disagree for negative operands. M20's checkpoint only exercises
+  positive operands, so this doesn't block verification, but it's real
+  and not swept under.
+- [x] **Float deliberately excluded**, not just "later" — its own
+  future milestone. `_stringify` (`interpreter.py`) falls through to
+  Python's shortest-round-trip `str()` for floats (`str(10.0) ==
+  "10.0"`, always a decimal point); C's natural equivalent,
+  `printf("%g", ...)`, does *not* show a trailing `.0` for whole-number
+  floats, and matching Python's exact digit-count algorithm in general
+  needs more than a bigger `%.Ng` — real, distinct work, not folded
+  into M20 where it'd be rushed.
+- [x] Verified the real bar, not just "it compiled": a hand-written
+  checkpoint program (`let`/`var`/arithmetic/comparisons/short-circuit
+  `&&`/`||`/Int+Bool `print` — deliberately Float-free, since no
+  existing `examples/*.om` file avoids Float while covering this
+  subset) compiled via `omni build`, run as a real native binary,
+  diffed byte-for-byte against `omni run` on the same source —
+  identical. 12 new unit tests in `interpreter/tests/test_llvm_codegen
+  .py` (arithmetic/comparison coverage, real short-circuit branching —
+  not eager `and`/`or` — confirmed via IR inspection, `printf`/`select`
+  call-site checks, and that `/`, `Float`, undefined variables, index-
+  target assignment, and control flow all still raise
+  `LLVMCodegenError` cleanly).
+
+**Explicitly deferred to later M2x milestones** (none started): Float
+(own milestone, see above), `if`/`while` control flow, functions/
+recursion; classes/traits and therefore ARC lowering + cycle collection
+(Swift's model: no runtime cycle collector, `weak`/`unowned` required
+to break cycles); arrays/maps (need a real allocator strategy);
+`Result`/`Option`, enums/`match`, generics, async/await (a native task
+scheduler is flagged as the highest-risk future component), weak/
+unowned, sized integers (`i8`/`i16`/.../`i128` — a natural extension of
+M20's operator-lowering infrastructure once built, not a redesign),
+real `extern`/FFI linking; trait dispatch (static/monomorphized by
+default, vtables only for explicit `dyn Trait`); `compute(gpu)`/
+`compute(pure)` real codegen (parse-and-validate only through all of
+Phase C so far — see `spec/08-compute-modifiers.md` — real GPU codegen
+is Phase D; `compute(pure)` eventually becoming real LLVM function
+attributes like `readnone`/`nounwind` is a natural future optimization
+lever once there's more to optimize); `/` division and correct
+negative-operand `%`; stdlib rewritten in Omni + thin native
+primitives; carrying `examples/*.om` forward as a standing oracle
+(interpreter vs. native binary, and eventually a three-way check
+once/if the self-hosted compiler grows its own native backend); and
+any self-hosted-in-Omni LLVM backend at all (`compiler/omnic/` stays
+Omni→Python-only — Phase B's own roadmap entry already flagged
+"self-hosting correctness vs. LLVM codegen correctness are two separate
+risks," and M19/M20 followed that: `llvm_codegen.py` lives in the
+Python reference toolchain, the same order Phase A's `interpreter.py`
+preceded Phase B's `codegen.om`).
+
+### M21 — `if`/`while` control flow (complete)
+
+- [x] `if`/`else`/`else if` — `ast_nodes.py`'s `else_block: Block |
+  IfStmt | None` already models `else if` as a nested `IfStmt`, so
+  lowering it recursively fell out for free (no special-casing).
+  Standard three-block pattern (`then`/`else`/`merge`), `cbranch` on
+  the condition, both arms bridge to `merge` unless they already ended
+  in a terminator.
+- [x] `while` with `break`/`continue` — three blocks (`cond`/`body`/
+  `after`); a small stack of `(continue_target, break_target)` block
+  pairs, pushed on loop entry and popped on exit, lets `break`/
+  `continue` reach the right target regardless of nesting depth.
+  `continue`'s target is the *condition* block, not the body's start —
+  confirmed against `interpreter.py`'s `_exec_WhileStmt` (Python's own
+  `continue` inside `while _truthy(...)` does exactly this) before
+  assuming it, not after.
+- [x] **The terminator problem, solved once and reused everywhere**: an
+  LLVM basic block can have only one terminator, and `break`/`continue`
+  mean a block can now end early — every "bridge to the next block"
+  branch checks `builder.block.is_terminated` first, and a new
+  `_lower_stmts` helper skips lowering anything after a block is
+  already terminated (dead code following `break`/`continue`), rather
+  than crashing or producing invalid IR. Both have direct regression
+  tests, not just incidental coverage.
+- [x] **A named, narrow scope cut, not a silent gap** — **closed by the
+  stabilization pass's S3 (see ADR #19)**: M20's flat
+  `dict[str, ir.AllocaInstr]` symbol table let a `let`/`var` declared
+  *inside* an `if`/`while` body codegen correctly but stay visible after
+  the block ended, disagreeing with the type checker's own scoping.
+  Replaced with a real scope chain (`self._scopes`, pushed per `{ ... }`
+  in `_lower_block`, popped on exit including early exit via
+  `break`/`continue`/`return`), looked up innermost-to-outermost.
+- [x] Verified the real bar: a checkpoint program (a `while` loop with
+  nested `if`s using `break`/`continue`, plus `if`/`else if`/`else`,
+  reusing M20's arithmetic/variables/print) compiled via `omni build`,
+  run as a real native binary, diffed byte-for-byte against `omni run`
+  on the same source — identical. 14 new unit tests in
+  `interpreter/tests/test_llvm_codegen.py`, including direct IR-level
+  checks that `break` targets the after-block (not the condition
+  block), `continue` targets the condition block (not the body), and
+  that a block ending in `break` doesn't get a bogus second terminator.
+- [x] `and`/`or`/`in` (landed in Phase A between M20 and M21) needed
+  zero native-codegen work: `and`/`or` already lower identically to
+  `&&`/`||` (this module dispatches on `expr.op`, never the source
+  spelling); `in` needs array/string runtime representations this
+  backend still doesn't have.
+
+**Explicitly deferred to later M2x milestones**: `for` loops (need
+arrays/ranges with a real runtime representation), functions/
+recursion, and everything else M20's own deferred list already named
+(classes/traits + ARC, `Result`/`Option`, generics, async/await,
+sized integers, `extern` linking, `compute(gpu)`/`compute(pure)` real
+codegen, stdlib, self-hosted-in-Omni native codegen). **Float, `/`
+division, negative-operand `%`, and proper lexical scoping — resolved
+by the stabilization pass, see below.**
+
+## Stabilization pass (complete) — fixing known gaps before M23
+
+M23 (user-defined functions/recursion in native codegen) was fully
+designed and ready to start, then explicitly paused: Omni should be
+stable long-term (Java-style LTS), so every known, worth-fixing gap —
+"even if its decimal/floats" — gets fixed before more compiler work,
+not after. A full audit of every "deferred/scope cut/known gap" marker
+across this file, `docs/decisions.md`, `spec/CHANGELOG.md`, and
+`interpreter/omnilang/*.py` separated real bugs from permanent design
+decisions (untouched: `is` excluded, sized-int overflow unchecked,
+`compute(gpu/pure/unsafe)` inert, trait default-method bodies
+unchecked, enums non-generic/`match`-as-statement) and unbuilt
+features. See ADR #19 in `docs/decisions.md` for the full write-up of
+each item; summarized here:
+
+- [x] **S1** — `_map_has`'s raw-equality bug, actually fixed (`in`/
+  `has()`/Map indexing now use structural `equals()`, not raw Python
+  dict semantics); a same-area unhashable-key crash fixed alongside it.
+- [x] **S2** — `\$` escapes a literal `${` in string interpolation
+  (previously impossible to write at all).
+- [x] **S3** — native codegen's block-scoping gap, closed (see the M21
+  section above for the full write-up).
+- [x] **S4** — Int/Int truncating division and modulo (a real
+  soundness bug: `let x: Int = 7 / 2` type-checked as `Int` but held a
+  `Float` at runtime), plus the matching native-codegen unlock for `/`
+  and `%` (`sdiv`/`srem`, no longer excluded).
+- [x] **S5** — bidirectional container-literal type synthesis in
+  `infer.py`: a mixed-type literal (e.g. `{"a": 1, "b": "text"}`
+  against a `Map<String, Any>` annotation) now checks each element
+  against a known expected type instead of only unifying its own
+  elements against each other.
+- [x] **S6a** — Float support in native codegen: values, arithmetic
+  (`fadd`/`fsub`/`fmul`/`fdiv`, `sitofp` widening for mixed Int/Float),
+  ordered comparisons (`fcmp_ordered`). Printing stays unsupported.
+- [x] **S6b** — Float print formatting matching Python's `str(float)`
+  exactly: magnitude-based `%f`/`%e` format choice (not `%g`, whose
+  fixed/scientific switchover mismatched Python for values like
+  `100.0`), a `snprintf`/`strtod` round-trip precision search, and a
+  `strpbrk`-based `.0`-append that correctly leaves `nan`/`inf`/`-inf`
+  bare. Verified as a real compiled binary against a broad value
+  spread, byte-for-byte identical to both Python's `str(float)` and
+  `omni run`.
+
+**Stabilization pass complete — all six items (S1-S6) landed and
+verified, 631 tests passing.** M23 (user-defined functions/recursion
+in native codegen) resumes next.
+
+## M23 — user-defined functions + recursion in native codegen (complete)
+
+See ADR #20 for the full write-up. Resumed after the stabilization
+pass; design checked two things empirically first (does native code
+need stricter "returns on every path" than the interpreter enforces —
+yes; are function parameters mutable at runtime — yes), matching every
+prior milestone's discipline of verifying rather than assuming.
+
+- [x] Two-pass compilation: `_declare_function` registers every
+  top-level `FunctionDecl`'s signature first, `_define_function` builds
+  each body after — forward references and self-/mutual recursion need
+  zero special-casing beyond this. `main` compiles last, from whatever
+  top-level statements aren't `FunctionDecl`s.
+- [x] Each function gets a fresh top-level scope, built on the
+  stabilization pass's S3 real scope chain (superseding the originally-
+  planned "reset a flat dict," which predated S3's existence).
+  Parameters get their own `alloca` (mutable in Omni, matching
+  `let`/`var`).
+- [x] A value-returning function must provably return on every path
+  (`is_terminated`, already tracked for free by `_lower_if`/
+  `_lower_while`) — a deliberate divergence from the interpreter's more
+  permissive fall-through-to-`nil` behavior, confirmed empirically
+  during planning, not assumed. A void function gets an implicit
+  `ret void`.
+- [x] Calls to a known function become a real `call` instruction,
+  arity-checked; `return` lowers to `ret`/`ret void`; an Int value
+  flowing into a Float parameter/return widens via `sitofp`.
+- [x] Explicit scope cuts, each raising `LLVMCodegenError` cleanly:
+  nested (inner) function declarations (needs closure-capture semantics
+  not built yet — confirmed nested functions already work in Phase A's
+  interpreter, so this is codegen-only), `async def` (needs a real
+  native task scheduler — already flagged as the highest-risk future
+  Phase C component), generic (`<T>`) functions, and non-scalar
+  (String/Array/Map/class) params/returns. `compute(...)` modifiers
+  ignored entirely, matching every other construct.
+- [x] **Found and fixed along the way**: verifying Float-parameter
+  support against `omni run` surfaced a real, previously-undiscovered
+  bug — the interpreter never actually performed the Int-to-Float
+  runtime conversion its own static types promise (`let x: Float = 5`
+  printed `5`, not `5.0`). Same bug class as S4 (a static type promise
+  unhonored at runtime). Fixed via `_coerce_int_to_declared_float`,
+  applied to `let`/`var` annotations and function/constructor/method
+  parameter/return sites. A broader, related gap (`Array<Float>`
+  elements, class `Float` fields) was confirmed and — **closed
+  immediately after, see ADR #21** — fixed by generalizing the same
+  coercion helper to recurse into `Array<T>`/`Map<K, V>` instead of
+  needing full expected-type threading.
+- [x] Verified the real bar: self-recursion (factorial),
+  forward-referenced mutual recursion (`isEven`/`isOdd`), a void helper
+  function, and Int-to-Float widening at both a call site and a return
+  site — each compiled via a real system linker, run as a native
+  binary, diffed byte-for-byte against `omni run` — identical
+  throughout, including after the widening fix. New tests in
+  `test_llvm_codegen.py`/`test_interpreter.py`. 653 tests passing.
+
+## Native codegen language-coverage priority order (confirmed)
+
+A dedicated planning pass audited native codegen's actual coverage: of
+18 numbered example programs, only 3 (`01_hello`, `02_variables_and
+_arithmetic`, `07_compute_modifiers`) would compile via `omni build` —
+every other example needs String, Array/Map, or classes as real
+values, none of which existed yet. Confirmed with the user: close this
+gap before ecosystem tooling (package manager/formatter/LSP — all 0%
+built) or toolchain distribution, both of which this project's own
+docs already say to defer until native-codegen coverage broadens.
+Priority order: **String (M24) → Array/Map (M25) → Classes/ARC (M26)
+→ for-loops → enums/match → generics → extern/FFI → async** (async
+last, on purpose — the only construct flagged "highest-risk future
+component" three separate times across this file).
+
+## M24a — String as a real value in native codegen (complete)
+
+See ADR #22 for the full write-up.
+
+- [x] `String` landed as a real, general value — previously only a
+  *direct literal argument to `print`/`println`*. The representation
+  (`i8*` into a global constant, via `_string_constant`) already
+  existed; the gap was structural — nothing else routed through it. A
+  general `StringLiteral` case in `_lower_expr` closes this;
+  `print`'s old inline special case was removed as redundant.
+- [x] `+` concatenates via new `malloc`/`strcpy`/`strcat` externs
+  (result length isn't known at compile time); `==`/`!=` compare via
+  a new `strcmp` extern — content comparison, not `icmp eq i8*, i8*`
+  (which would compare addresses).
+- [x] **Deliberate, named scope cut**: concatenation's buffer is
+  `malloc`'d and never freed — real memory management needs a real
+  ownership story, deferred until Classes/ARC (M26) gives this
+  backend one to hook into.
+- [x] Renamed `_resolve_scalar_type`/`_LLVM_SCALAR_TYPES` to
+  `_resolve_value_type`/`_LLVM_VALUE_TYPES` while touching this code —
+  a pointer isn't a "scalar," fixed now rather than compounding it
+  once Array/Map join the same table.
+- [x] Verified the real bar: String `let`, concatenation (including
+  inside a function returning a String), equality/inequality on
+  matching and non-matching content, printing a String held in a
+  variable — compiled via a real system linker, run natively,
+  byte-for-byte identical to `omni run`. New tests in
+  `test_llvm_codegen.py`. 665 tests passing.
+- [x] **M24b — String interpolation (`"${expr}"`) (complete)** — see
+  ADR #23. `_print_int`/`_print_bool`/`_print_float` split into a thin
+  print wrapper plus a `_stringify_*` sibling returning the formatted
+  buffer instead of printing it (`_stringify_float` reuses the entire
+  existing round-trip-search machinery unchanged — verified the split
+  alone was behavior-preserving, 665 tests unchanged, before adding
+  any new logic). A new `_stringify_value` dispatches by LLVM type; a
+  new `_lower_interpolated_string` folds parts together via
+  `_concat_strings` (extracted from M24a's `+`, now shared rather than
+  duplicated). Verified as a real compiled binary mixing String/Int/
+  Float/Bool interpolated parts, byte-for-byte identical to
+  `omni run`. New tests in `test_llvm_codegen.py`. 669 tests passing.
+- [x] **Real bug found and fixed while checking example coverage**
+  (unrelated to String itself): `examples/03_functions_and_control
+  _flow.om`'s `classify` — an `if`/`else if`/`else` where *every*
+  branch `return`s — was wrongly rejected as "doesn't return on every
+  path." `_lower_if`'s `merge_block` is created unconditionally; when
+  both branches terminate, nothing ever branches into it, leaving it
+  empty (and an empty block isn't itself "terminated," even though
+  it's genuinely unreachable dead code, not a real fall-through path).
+  Fixed by emitting `unreachable` (a real LLVM terminator) into
+  `merge_block` exactly when there's an `else` and both branches
+  terminated — correctly recurses through arbitrarily deep `else if`
+  chains too, since a nested `_lower_if` already leaves its own merge
+  block terminated the same way before returning. Found by actually
+  trying to compile a real, pre-existing example program, not by
+  guessing at edge cases — the same discipline this project holds
+  itself to throughout. (`examples/03` still doesn't fully compile
+  after this fix — it also needs `UnaryExpr`/negation support, a
+  separate, smaller, not-yet-prioritized gap, not part of M24's own
+  scope.)
+
+## Stress-testing pass (post-M24): global variables in native codegen
+
+Per explicit directive: stress-test for long-term stability, fix real
+errors found. See ADR #24 for the full write-up.
+
+- [x] **A real, significant gap found and fixed**: a function
+  referencing *any* top-level `let`/`var` (an ordinary pattern —
+  counters, loggers, config — and ordinary Omni semantics, confirmed
+  against `interpreter.py`) unconditionally raised "doesn't support
+  this use of X yet." M23's fresh-per-function-scope design had no way
+  to represent it; untested until a real stress-test program (a global
+  accumulator mutated from inside functions) surfaced it.
+- [x] Fixed via a new `_declare_globals` pass: every directly-top-level
+  `let`/`var` with a literal initializer becomes a real
+  `ir.GlobalVariable`; `_lookup_var` falls back to it after local
+  scopes are exhausted. A real correctness trap was caught before
+  landing: checking "already promoted" by name alone would have
+  silently turned a legitimate nested shadowing declaration into a
+  no-op — fixed by checking the exact statement object instead.
+- [x] Non-literal top-level initializers referenced by a function
+  remain a narrower, honestly-scoped remaining gap — not silently
+  assumed away.
+- [x] Verified the real bar: a global counter mutated across multiple
+  functions, short-circuit `&&` with real function-call operands
+  (confirming the RHS is genuinely skipped — meaningfully testable now
+  that real function calls exist), and deep nested block-scope
+  shadowing — compiled via a real system linker, run natively,
+  byte-for-byte identical to `omni run`. 6 new tests in
+  `test_llvm_codegen.py`. 677 tests passing.
+
+**M24 complete (both checkpoints), plus this stress-testing pass.**
+Next in the confirmed priority order: **M25 — Array/Map as real
+values** (see the priority-order section above).
+
+## Toolchain distribution (future, not started)
+
+Not a near-term milestone — written down now, while fresh, so it's
+tracked rather than lost. The actual end goal (stated directly by the
+user during M19's planning): Omni should be buildable/installable/
+usable on **any target device — Windows, Linux, Android, iOS, macOS**
+— with long-term stability, efficiency, and easy adoption (end users
+shouldn't face developer-level install complexity, e.g. M19's own
+`brew install llvm` + from-source `llvmlite` build is a *developer*
+setup step, not something an end user of Omni should ever need to do).
+
+That splits into genuinely different problems:
+
+- **Desktop developers (Windows/Linux/macOS) writing/compiling Omni
+  programs** need a *self-contained* released toolchain — an installer/
+  package that bundles LLVM + a linker internally, so `omni build` just
+  works after installing "Omni," with nothing installed separately.
+  This is what mature toolchains do (Rust's `rustc` links LLVM directly
+  into itself; Go/Zig ship a fully bundled toolchain per release).
+- **Mobile (Android/iOS) as compile *targets*, never compile *hosts*.**
+  No end user compiles on-device — a developer/CI cross-compiles on a
+  desktop machine targeting the platform's ABI (Android NDK triples,
+  iOS SDK triples) and ships the *result* as an app bundle/APK/IPA.
+- **Stability/maintainability** means a deliberate, pinned-LLVM-
+  version-per-release policy (Rust's model), not "whatever the
+  developer's machine happens to have" — the exact fragility M19's own
+  tooling decision (above) already had to navigate once.
+
+This is real, substantial release-engineering work (per-platform
+installer builds, CI release infrastructure, defined cross-compilation
+target triples) — deliberately sequenced *after* the compiler handles
+more than hello-world (M19). There's little point packaging a compiler
+that can't yet compile real programs. Revisit once M2x has broadened
+native-codegen coverage meaningfully.

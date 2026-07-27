@@ -3,6 +3,18 @@ name = "omnilang"
 version = "0.1.0"
 description = "Reference tree-walking interpreter for the Omni language"
 requires-python = ">=3.11"
+# llvmlite: Phase C's (M19+) LLVM native-codegen backend (`omni build`).
+# The project's first native (non-pure-Python) dependency. Needs an LLVM
+# matching whatever llvmlite itself was built against to build from
+# source (llvmlite 0.48.0 -> LLVM 22; check `pip show llvmlite` and
+# llvmlite's own release notes if this ever needs bumping) -- if no
+# prebuilt wheel exists for your platform, `brew install llvm` (macOS)
+# or your distro's llvm-22-dev package, then:
+#   LLVM_CONFIG=<path>/llvm-config LLVM_DIR=<path>/lib/cmake/llvm \
+#       pip install llvmlite
+# See spec/CHANGELOG.md's M19 entry and docs/roadmap.md's "Toolchain
+# distribution" section for the full story.
+dependencies = ["llvmlite>=0.48.0"]
 
 [project.scripts]
 omni = "omnilang.cli:main"

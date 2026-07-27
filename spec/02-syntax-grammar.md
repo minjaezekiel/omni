@@ -130,10 +130,21 @@ expression     := assignment
 assignment     := nilCoalesce ( ("=" | "+=" | "-=" | "*=" | "/=" | "%=") assignment )?
                   # left side must reduce to an Identifier or IndexExpr
 nilCoalesce    := logicOr ( "??" logicOr )*     # M6b — left-associative
-logicOr        := logicAnd ("||" logicAnd)*
-logicAnd       := equality ("&&" equality)*
+logicOr        := logicAnd (("||" | "or") logicAnd)*
+logicAnd       := equality (("&&" | "and") equality)*
+                  # "and"/"or" are additive keyword synonyms for "&&"/
+                  # "||" — both spellings compile to the exact same
+                  # BinaryExpr("&&"/"||", ...), permanently, not a
+                  # deprecation. See docs/decisions.md ADR #17.
 equality       := comparison (("==" | "!=") comparison)*
-comparison     := term (("<" | ">" | "<=" | ">=") term)*
+comparison     := term (("<" | ">" | "<=" | ">=" | "in") term)*
+                  # "in" (membership test, e.g. "5 in numbers") shares
+                  # this precedence tier with the comparisons, matching
+                  # Python's own grouping — see 09-standard-library.md
+                  # for its Array/Map/String semantics. Distinct from
+                  # "for IDENT in expr { ... }"'s "in", which is
+                  # consumed at a fixed position in the for-statement
+                  # grammar above, never through this expression rule.
 term           := factor (("+" | "-") factor)*
 factor         := unary (("*" | "/" | "%") unary)*
 unary          := ("!" | "-") unary | "await" unary | "spawn" unary | call

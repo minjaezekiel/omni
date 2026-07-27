@@ -12,6 +12,21 @@ class TypeExpr:
     args: tuple["TypeExpr", ...] = ()
 
 
+@dataclass(frozen=True)
+class FunctionTypeExpr:
+    """`(Int, String) -> Bool` — a function-type annotation, e.g. for a
+    higher-order function's callback parameter (`f: (Int) -> Int`).
+    Found missing entirely while stress-testing generic higher-order
+    functions — `map`/`filter`/`reduce` accept function-valued arguments
+    as special-cased builtins, but a user's own function had no way to
+    spell that type at all before this. A distinct node (not another
+    `TypeExpr` variant) since its shape (params list + one return type)
+    doesn't fit `TypeExpr`'s `name`+`args` convention cleanly."""
+
+    params: tuple[TypeExpr, ...]
+    ret: TypeExpr
+
+
 # -- expressions ---------------------------------------------------------
 
 
@@ -251,6 +266,19 @@ class FunctionDecl(Stmt):
     is_async: bool = False
     type_params: tuple[TypeParam, ...] = ()
     exported: bool = False  # M14 — `export def ...` at top level; see spec/03
+    # M22 — real encapsulation. Meaningful only on a method declared
+    # directly inside a `class { }` or `trait { }` body (parser-rejected
+    # on top-level functions, which have no enclosing class/trait to be
+    # private *to*). Inside a class: callable only from method bodies
+    # declared directly in that same class's own body (the boundary is
+    # "this class," not "this instance" — see infer.py's
+    # `_current_class`). Inside a trait: callable only from that trait's
+    # own other default method bodies (Java 9's private-interface-method
+    # pattern) — never part of the public contract a conforming class
+    # exposes. See docs/decisions.md's ADR for the full reasoning,
+    # including why `protected` was deliberately not added (no
+    # subclassing exists for it to mean anything).
+    private: bool = False
 
 
 @dataclass(frozen=True)
@@ -280,6 +308,10 @@ class ClassField:
     # gone). See spec/04-memory-model-arc.md.
     weak: bool = False
     unowned: bool = False
+    # M22 — orthogonal to weak/unowned, freely combinable (e.g. `private
+    # weak parent: Node?`). See FunctionDecl.private for the full
+    # boundary rules (same "this class, not this instance" model).
+    private: bool = False
 
 
 @dataclass(frozen=True)

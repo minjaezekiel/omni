@@ -1,0 +1,41 @@
+// Stabilization pass, S5: bidirectional container-literal type
+// synthesis (ADR #19) — a mixed-type Array/Map literal now checks
+// each element against a known expected type (a let/var annotation,
+// a function's declared return type, a call argument's parameter
+// type, a class-literal field's declared type) instead of only
+// unifying the literal's own elements against each other.
+
+let mixedMap: Map<String, Any> = {"name": "Aria", "age": 30, "active": true}
+println(mixedMap)
+
+let mixedArray: Array<Any> = [1, "two", true]
+println(mixedArray)
+
+def makeEmptyList() -> Array<Int> {
+    return []
+}
+println(makeEmptyList())
+
+def makeEmptyMap() -> Map<String, Int> {
+    return {}
+}
+println(makeEmptyMap())
+
+def describe(xs: Array<Any>) -> Int {
+    return len(xs)
+}
+println(describe([1, "two", true]))
+
+class Bag {
+    items: Array<Any>
+}
+let b = Bag { items: [1, "two", true] }
+println(b.items)
+
+// The old workaround (documented in spec/CHANGELOG.md) still works
+// unchanged as an alternate path — building a mixed-type map via
+// indexed assignment into an empty literal.
+var built: Map<String, Any> = {}
+built["a"] = 1
+built["b"] = "text"
+println(built)

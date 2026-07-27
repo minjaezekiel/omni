@@ -16,7 +16,7 @@ _SINGLE_CHAR = {
     "?": TokenType.QUESTION,
 }
 
-_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}
+_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "$": "$"}
 
 
 class Lexer:
@@ -210,7 +210,11 @@ class Lexer:
         emits a sequence of ISTRING_PART tokens (the literal segments)
         interleaved with INTERP_START ... (real tokens for the embedded
         expression) ... INTERP_END — see parser.py's _interpolated_string
-        for how these get reassembled."""
+        for how these get reassembled. `\\$` escapes a literal `$` (see
+        _ESCAPES) — since it's consumed together with the backslash in
+        the same iteration that handles escapes, the `{` that may follow
+        is examined fresh on the next iteration as an ordinary character,
+        so `\\${` never triggers interpolation."""
         seg_line, seg_col = line, col
         seg_start = self.pos
         chars: list[str] = []

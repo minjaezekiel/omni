@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .errors import OmniRuntimeError
-from .values import ErrValue, NoneValue, OkValue, SomeValue
+from .values import ErrValue, NoneValue, OkValue, SomeValue, equals
 
 
 def _type_name(value: Any) -> str:
@@ -69,15 +69,24 @@ def _map_values(m: Any) -> list[Any]:
 
 
 def _map_has(m: Any, key: Any) -> bool:
+    """Structural membership via `equals`, not raw `key in m` — a plain
+    dict lookup uses Python's own `__eq__`/hash on the key, which would
+    treat two structurally-equal-but-distinct values (e.g. two separate
+    ClassInstances with the same fields, or `True`/`1`) inconsistently
+    with how `==` and Array membership already work everywhere else in
+    Omni (fixes a previously flagged, long-open gap)."""
     if not isinstance(m, dict):
         raise OmniRuntimeError(f"'has' expects a Map, got {_type_name(m)}")
-    return key in m
+    return any(equals(key, k) for k in m)
 
 
 def _map_remove(m: Any, key: Any) -> None:
     if not isinstance(m, dict):
         raise OmniRuntimeError(f"'remove' expects a Map, got {_type_name(m)}")
-    m.pop(key, None)
+    for k in list(m):
+        if equals(key, k):
+            del m[k]
+            break
     return None
 
 

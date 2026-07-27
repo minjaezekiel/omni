@@ -23,6 +23,7 @@ from .ast_nodes import (
     FloatLiteral,
     ForStmt,
     FunctionDecl,
+    FunctionTypeExpr,
     Identifier,
     IfStmt,
     IndexExpr,
@@ -513,7 +514,7 @@ class Parser:
         self._skip_optional_semicolon()
         return ExprStmt(expr)
 
-    def _function_decl(self) -> FunctionDecl:
+    def _function_decl(self, private: bool = False) -> FunctionDecl:
         compute_modifier = self._optional_compute_modifier()
         is_async = bool(self._match(TokenType.ASYNC))
         self._consume(TokenType.DEF, "expected 'def'")
@@ -526,7 +527,9 @@ class Parser:
         if self._match(TokenType.ARROW):
             return_type = self._type_expr()
         body = self._block()
-        return FunctionDecl(name, tuple(params), return_type, body, compute_modifier, is_async, type_params)
+        return FunctionDecl(
+            name, tuple(params), return_type, body, compute_modifier, is_async, type_params, private=private
+        )
 
     def _optional_type_param_list(self) -> tuple[TypeParam, ...]:
         """`<T>` or `<T: Trait, U>` after a function/class name — declaration
@@ -583,24 +586,47 @@ class Parser:
             return self._type_expr()
         return None
 
-    def _type_expr(self) -> TypeExpr:
-        name = self._consume(TokenType.IDENT, "expected a type name").lexeme
-        args: list[TypeExpr] = []
-        if self._match(TokenType.LT):
-            while True:
-                args.append(self._type_expr())
-                if not self._match(TokenType.COMMA):
-                    break
-                if self._check(TokenType.GT):  # trailing comma
-                    break
-            self._consume(TokenType.GT, "expected '>' to close generic type arguments")
-        result = TypeExpr(name, tuple(args))
+    def _type_expr(self) -> TypeExpr | FunctionTypeExpr:
+        result: TypeExpr | FunctionTypeExpr
+        if self._check(TokenType.LPAREN):
+            result = self._function_type_expr()
+        else:
+            name = self._consume(TokenType.IDENT, "expected a type name").lexeme
+            args: list[TypeExpr] = []
+            if self._match(TokenType.LT):
+                while True:
+                    args.append(self._type_expr())
+                    if not self._match(TokenType.COMMA):
+                        break
+                    if self._check(TokenType.GT):  # trailing comma
+                        break
+                self._consume(TokenType.GT, "expected '>' to close generic type arguments")
+            result = TypeExpr(name, tuple(args))
         if self._match(TokenType.QUESTION):
             # `T?` sugar for `Option<T>` — desugared entirely here, so the
             # rest of the checker/interpreter never has to know it wasn't
             # spelled out as Option<T> in the first place. M6b.
             result = TypeExpr("Option", (result,))
         return result
+
+    def _function_type_expr(self) -> FunctionTypeExpr:
+        """`(Int, String) -> Bool` — a function-type annotation, e.g. for
+        a higher-order function's callback parameter. Found missing
+        entirely while stress-testing generic higher-order functions —
+        see FunctionTypeExpr's own docstring."""
+        self._consume(TokenType.LPAREN, "expected '(' to start a function type")
+        params: list[TypeExpr] = []
+        if not self._check(TokenType.RPAREN):
+            while True:
+                params.append(self._type_expr())
+                if not self._match(TokenType.COMMA):
+                    break
+                if self._check(TokenType.RPAREN):  # trailing comma
+                    break
+        self._consume(TokenType.RPAREN, "expected ')' to close a function type's parameter list")
+        self._consume(TokenType.ARROW, "expected '->' after a function type's parameter list")
+        ret = self._type_expr()
+        return FunctionTypeExpr(tuple(params), ret)
 
     def _class_decl(self) -> ClassDecl:
         self._advance()  # 'class'
@@ -613,17 +639,23 @@ class Parser:
         fields: list[ClassField] = []
         methods: list[FunctionDecl] = []
         while not self._check(TokenType.RBRACE) and not self._at_end():
+            # M22 — `private` prefixes either a field or a method; which
+            # one is decided by what follows it, same as `weak`/`unowned`
+            # already only make sense on fields.
+            is_private = bool(self._match(TokenType.PRIVATE))
             if self._check(TokenType.DEF) or self._check(TokenType.COMPUTE) or self._check(TokenType.ASYNC):
-                methods.append(self._function_decl())
+                methods.append(self._function_decl(private=is_private))
             else:
                 # M15 — `weak`/`unowned` field modifiers, mutually
-                # exclusive; see spec/04-memory-model-arc.md.
+                # exclusive; see spec/04-memory-model-arc.md. Orthogonal
+                # to `private` (M22) — combinable, e.g. `private weak
+                # parent: Node?`.
                 is_weak = bool(self._match(TokenType.WEAK))
                 is_unowned = False if is_weak else bool(self._match(TokenType.UNOWNED))
                 fname = self._consume(TokenType.IDENT, "expected a field name or 'def' inside class body").lexeme
                 self._consume(TokenType.COLON, f"expected ':' after field name '{fname}'")
                 ftype = self._type_expr()
-                fields.append(ClassField(fname, ftype, weak=is_weak, unowned=is_unowned))
+                fields.append(ClassField(fname, ftype, weak=is_weak, unowned=is_unowned, private=is_private))
                 self._match(TokenType.COMMA)
         self._consume(TokenType.RBRACE, f"expected '}}' to close class '{name}'")
         return ClassDecl(name, trait_name, tuple(fields), tuple(methods), type_params)
@@ -634,7 +666,12 @@ class Parser:
         self._consume(TokenType.LBRACE, f"expected '{{' to start trait '{name}' body")
         methods: list[FunctionDecl] = []
         while not self._check(TokenType.RBRACE) and not self._at_end():
-            methods.append(self._function_decl())
+            # M22 — `private` methods inside a trait are Java 9's
+            # interface-private-method pattern: usable only from this
+            # trait's own other default method bodies, never part of the
+            # public contract implementers/callers see. See infer.py.
+            is_private = bool(self._match(TokenType.PRIVATE))
+            methods.append(self._function_decl(private=is_private))
         self._consume(TokenType.RBRACE, f"expected '}}' to close trait '{name}'")
         return TraitDecl(name, tuple(methods))
 
@@ -770,10 +807,19 @@ class Parser:
         return expr
 
     def _comparison(self) -> Expr:
+        # `in` (membership test, e.g. `5 in numbers`) shares this
+        # precedence tier with `<`/`>`/`<=`/`>=`, matching Python's own
+        # grouping. Doesn't conflict with `for x in y`'s `in` — that
+        # one is consumed directly by `_for_statement()` right after
+        # the loop variable, never through expression parsing at all.
         expr = self._term()
-        while self._peek().type in _COMPARISON_OPS:
-            op = _COMPARISON_OPS[self._advance().type]
-            expr = BinaryExpr(op, expr, self._term())
+        while self._peek().type in _COMPARISON_OPS or self._check(TokenType.IN):
+            if self._check(TokenType.IN):
+                self._advance()
+                expr = BinaryExpr("in", expr, self._term())
+            else:
+                op = _COMPARISON_OPS[self._advance().type]
+                expr = BinaryExpr(op, expr, self._term())
         return expr
 
     def _term(self) -> Expr:

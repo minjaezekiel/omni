@@ -60,16 +60,30 @@ value.
 
 `Int` and `Float` are distinct types, but `Int` widens to `Float` wherever a
 `Float` is expected — in assignments, arithmetic, comparisons, and equality.
-`Float` never narrows to `Int` implicitly. This matches what the interpreter
-already did at runtime before M6 existed (Python's native `int`/`float`
-coercion), so no example program needed to change when the checker was
-added.
+`Float` never narrows to `Int` implicitly. Arithmetic widening (`1 + 2.5`)
+matches what the interpreter already did at runtime before M6 existed
+(Python's native `int`/`float` coercion inside the operator itself), so no
+example program needed to change when the checker was added.
+
+A *bare* assignment into a declared-`Float` slot (a `let`/`var` annotation, a
+function parameter, a return value) is different: no arithmetic operator is
+involved, so nothing coerced the value automatically — until a real bug
+(found while building M23's native-codegen function support, see ADR #20)
+was fixed: `let x: Float = 5` used to silently keep `x` holding the `Int`
+value `5`, not `5.0`, despite type-checking as `Float`. The interpreter now
+performs the actual runtime conversion at these sites, matching what the
+static type promises.
 
 ```
-let x: Float = 5        // OK — Int widens to Float
+let x: Float = 5        // OK — Int widens to Float, x really holds 5.0
 let y: Int = 5.0         // error — Float does not narrow to Int
 print(1 + 2.5)            // OK — result is Float
 ```
+
+`Array<Float>` elements, `Map<_, Float>` values, and class `Float` fields
+(both at construction and later reassignment) had the same underlying gap —
+also fixed, immediately after M23 (see ADR #21): `let xs: Array<Float> =
+[1, 2, 3]` really holds `[1.0, 2.0, 3.0]`, not a mix of Int/Float values.
 
 ## `Any` as a spellable type, and String indexing (Phase B)
 
@@ -430,6 +444,145 @@ checked, both statically:
   final pass, after every top-level statement — matching what a method
   can actually see at runtime, since it's only ever invoked after the
   whole top-level file has already executed.
+
+## Real encapsulation: `private` and `__init__` (M22)
+
+Public by default, unchanged from every earlier milestone — everything
+below is opt-in, and a class with no `private` field/method and no
+`__init__` behaves exactly as it always has.
+
+**`private` (class fields and methods).** Prefix a field or method
+declared directly inside a `class { }` body:
+
+```
+class Player {
+    private health: Int
+    name: String
+
+    def show() { print(self.health) }        // fine — inside Player
+    def sameHealth(other: Player) -> Bool {
+        return self.health == other.health   // fine — other is a Player too
+    }
+}
+```
+
+The boundary is **the class, not the instance** — matching Java, not a
+looser "only via `self`" rule. A method can read a *different* instance
+of the same class's private members (as `sameHealth` does above), but
+no code outside `Player`'s own method bodies can. This is enforced
+statically only, the same standard every other "real, not cosmetic"
+guarantee in Omni already holds to (sized-integer overflow,
+`compute(pure)`) — and it's exactly how Java's own `private` works too:
+there's no runtime check there either.
+
+`private` inside a `trait { }` body means something narrower (Java 9's
+interface-private-method pattern): usable only from that trait's own
+other default methods, never part of the public contract a conforming
+class exposes:
+
+```
+trait Greeter {
+    private def prefix() -> String { return "Hello, " }
+    def greet(name: String) -> String { return self.prefix() + name }
+}
+```
+
+Calling `.prefix()` on a `Greeter`-conforming instance from outside the
+trait is a checked error (`.greet(...)` is the only thing that's public).
+
+**No `protected`.** It means "visible to subclasses" everywhere it
+exists in other languages, and Omni has no subclasses — composition
+over inheritance is unchanged by any of this. Adding `protected` would
+be borrowing a term with no real boundary behind it to encode.
+
+**`__init__` constructors.** The only way to build an instance is
+otherwise class-literal syntax (`Player { health: 100, name: "Aria" }`),
+which needs every field supplied by name — a private field removes the
+only way external code had to supply it. Defining `__init__` solves
+this and, as a direct consequence, **disables class-literal
+construction for that class from outside it** (one construction path,
+not two that could quietly disagree):
+
+```
+class Player {
+    private health: Int
+    private name: String
+
+    def __init__(name: String, health: Int) {
+        self.name = name
+        self.health = health
+    }
+}
+
+let p = Player("Aria", 100)   // calls __init__
+let bad = Player { name: "x", health: 1 }   // checked error from outside Player
+```
+
+Two things deliberately don't match Python's `__init__`, adapted to
+Omni's own conventions instead of copied verbatim:
+- **No explicit `self` parameter** — `self` is already implicit inside
+  every Omni method body; `__init__` isn't special here.
+- **Positional-only arguments** — matching every other call site in the
+  language (there's no named-argument calling convention anywhere else
+  to be inconsistent with).
+
+**Definite assignment.** Making `__init__` actually safe (not Python's
+version, which enforces nothing — a forgotten `self.x = ...` there just
+means `x` doesn't exist until it's read and crashes) means every
+declared field must be provably assigned on every path through
+`__init__` before it returns — checked at compile time. This is
+**conservative** (sound, not maximally precise), the same standard
+Java's own definite-assignment rules hold to in their own edge cases:
+
+- An `if`/`else` with both branches present contributes the
+  *intersection* of what each branch assigns — unless a branch
+  unconditionally `panic`s, `return`s, or `exit`s, in which case it's
+  excluded from the intersection (it never falls through, so it needs
+  nothing assigned).
+- `while`/`for`/`match` bodies contribute **nothing** toward the
+  assigned-set after them, even if a field is clearly assigned there in
+  every practical run — proving a loop runs at least once, or that a
+  `match` covers every case in a way that guarantees assignment, isn't
+  attempted. Assign a placeholder before the loop, or restructure.
+
+```
+class Player {
+    private health: Int
+    def __init__(h: Int) {
+        if h < 0 {
+            panic("negative health")
+        } else {
+            self.health = h        // fine: the panic branch is excluded
+        }
+    }
+}
+```
+
+`__init__` itself can only run via `Player(...)` construction syntax —
+calling `self.__init__(...)` again later is a checked error (it isn't
+merged into the class's ordinary method table at all).
+
+## Nested classes (M22)
+
+A `class { }` declared inside a function or method body now works (it
+previously parsed but failed at type-check time with "unknown class" —
+a real, pre-existing bug, not a designed scope cut). Two deliberate,
+narrower limitations, both worth knowing:
+
+- **Order-sensitive, not hoisted.** Unlike top-level classes (which can
+  forward-reference each other regardless of declaration order), a
+  nested class must be declared *before* it's used within its enclosing
+  function — matching how the class actually becomes real at runtime
+  (when its own statement executes), not before.
+- **Flat, global namespace.** A nested class shares the same namespace
+  top-level classes do — two same-named nested classes in unrelated
+  functions collide, exactly like two top-level classes sharing a name
+  already do.
+
+These are "static nested classes" (no implicit reference to an
+enclosing instance, unlike Java's non-static inner classes) — a
+standalone, independently-constructed class that merely happens to be
+name-scoped to where it's declared.
 
 ## Diagnostic positions
 

@@ -17,6 +17,7 @@ from omnilang.ast_nodes import (
     ExternFunctionDecl,
     ForStmt,
     FunctionDecl,
+    FunctionTypeExpr,
     Identifier,
     IfStmt,
     IndexExpr,
@@ -83,6 +84,42 @@ def test_comparison_and_logic_precedence():
     assert isinstance(stmt.value, BinaryExpr) and stmt.value.op == "&&"
     assert stmt.value.left == BinaryExpr("<", IntLiteral(1), IntLiteral(2))
     assert stmt.value.right == BinaryExpr(">", IntLiteral(3), IntLiteral(2))
+
+
+def test_and_or_keywords_produce_the_same_ast_as_symbols():
+    assert parse("let ok = true and false").statements[0].value == parse(
+        "let ok = true && false"
+    ).statements[0].value
+    assert parse("let ok = true or false").statements[0].value == parse(
+        "let ok = true || false"
+    ).statements[0].value
+
+
+def test_in_membership_operator_produces_a_binary_expr():
+    program = parse("let ok = 5 in numbers")
+    stmt = program.statements[0]
+    assert stmt.value == BinaryExpr("in", IntLiteral(5), Identifier("numbers"))
+
+
+def test_in_shares_precedence_with_comparisons():
+    # `1 < 2 and 3 in numbers` should group as (1 < 2) and (3 in numbers),
+    # matching Python's own grouping of `in` alongside comparisons.
+    program = parse("let ok = 1 < 2 and 3 in numbers")
+    value = program.statements[0].value
+    assert value.op == "&&"
+    assert value.left == BinaryExpr("<", IntLiteral(1), IntLiteral(2))
+    assert value.right == BinaryExpr("in", IntLiteral(3), Identifier("numbers"))
+
+
+def test_for_loop_in_is_unaffected_by_the_new_membership_operator():
+    # The for-loop's own `in` is consumed directly by _for_statement(),
+    # a separate grammatical position from expression-level `in` — this
+    # is the direct regression check that the two don't conflict.
+    program = parse("for x in numbers { print(x) }")
+    stmt = program.statements[0]
+    assert isinstance(stmt, ForStmt)
+    assert stmt.var_name == "x"
+    assert stmt.iterable == Identifier("numbers")
 
 
 def test_unary_not_and_negation():
@@ -302,6 +339,73 @@ def test_class_decl_with_trait_conformance_parses():
     """)
     decl = program.statements[0]
     assert decl.trait_name == "PlayerActions"
+
+
+# -- M22: real encapsulation (private fields/methods) --------------------
+
+
+def test_private_field_is_recorded_on_class_field():
+    program = parse("class Player { private health: Int\nname: String }")
+    decl = program.statements[0]
+    fields = {f.name: f for f in decl.fields}
+    assert fields["health"].private is True
+    assert fields["name"].private is False
+
+
+def test_private_combines_with_weak():
+    program = parse("class Node { private weak parent: Node? }")
+    field = program.statements[0].fields[0]
+    assert field.private is True
+    assert field.weak is True
+
+
+def test_private_method_is_recorded_on_class_method():
+    program = parse("class Player { private def secret() -> Int { return 1 } }")
+    method = program.statements[0].methods[0]
+    assert isinstance(method, FunctionDecl)
+    assert method.private is True
+
+
+def test_public_method_defaults_to_not_private():
+    program = parse("class Player { def show() { } }")
+    method = program.statements[0].methods[0]
+    assert method.private is False
+
+
+def test_private_method_inside_a_trait_is_recorded():
+    program = parse("trait Helper { private def util() -> Int { return 1 } }")
+    method = program.statements[0].methods[0]
+    assert isinstance(method, FunctionDecl)
+    assert method.private is True
+
+
+# -- function-type annotations (found missing during stress testing) -----
+
+
+def test_function_type_annotation_on_a_parameter():
+    program = parse("def apply(f: (Int) -> Int, x: Int) -> Int { return f(x) }")
+    param = program.statements[0].params[0]
+    assert param.type_annotation == FunctionTypeExpr((TypeExpr("Int"),), TypeExpr("Int"))
+
+
+def test_function_type_annotation_with_no_parameters():
+    program = parse("def call(f: () -> Bool) -> Bool { return f() }")
+    param = program.statements[0].params[0]
+    assert param.type_annotation == FunctionTypeExpr((), TypeExpr("Bool"))
+
+
+def test_function_type_annotation_with_multiple_parameters():
+    program = parse("def combine(f: (Int, Int) -> Int) -> Int { return f(1, 2) }")
+    param = program.statements[0].params[0]
+    assert param.type_annotation == FunctionTypeExpr((TypeExpr("Int"), TypeExpr("Int")), TypeExpr("Int"))
+
+
+def test_private_on_a_top_level_function_is_a_parse_error():
+    # `private` only makes sense on a field/method declared directly
+    # inside a class/trait body — there's no enclosing class/trait for a
+    # top-level function to be private *to*.
+    with pytest.raises(ParseError):
+        parse("private def f() { }")
 
 
 def test_try_operator_on_call():

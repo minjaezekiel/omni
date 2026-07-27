@@ -44,6 +44,7 @@ class TokenType(Enum):
     WEAK = auto()
     UNOWNED = auto()
     EXTERN = auto()
+    PRIVATE = auto()
 
     # Punctuation
     LBRACE = auto()
@@ -117,6 +118,20 @@ KEYWORDS: dict[str, TokenType] = {
     "weak": TokenType.WEAK,
     "unowned": TokenType.UNOWNED,
     "extern": TokenType.EXTERN,
+    # `and`/`or` — additive synonyms for `&&`/`||` (both stay valid;
+    # this isn't a replacement). TokenType.AND/OR already existed,
+    # produced only by the `&&`/`||` symbols in lexer.py — the parser
+    # only ever checks the token type, always building the same
+    # BinaryExpr("&&"/"||", ...) regardless of surface spelling, so
+    # this keyword-table entry is the entire change needed. See
+    # docs/decisions.md's ADR for the full rationale, including why
+    # `is` was deliberately *not* added alongside these.
+    "and": TokenType.AND,
+    "or": TokenType.OR,
+    # M22 — real encapsulation. Field/method modifier, only meaningful
+    # inside a `class { }` or `trait { }` body — see ast_nodes.py's
+    # FunctionDecl.private/ClassField.private for the full rules.
+    "private": TokenType.PRIVATE,
 }
 
 
