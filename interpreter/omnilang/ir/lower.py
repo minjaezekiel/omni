@@ -1,0 +1,1365 @@
+"""AST -> OmniIR.
+
+Phase D, D2. This is the pass that turns Omni's tree-shaped, scoped,
+mutable-variable AST into typed SSA with ownership written down.
+
+Three jobs, and they are worth naming separately because each replaces
+something the old backend did implicitly:
+
+1. **Types come from the type checker.** `llvm_codegen._static_type_of`
+   re-derived types from LLVM values, which meant it could only recover
+   what survived the trip to machine types — `Array<Int>` and
+   `Array<Any>` look the same once both are a pointer. Here every
+   expression's type is read from `TypedProgram`, the record the checker
+   already produced.
+
+2. **Control flow becomes a real CFG.** `if`, `while`, `for`, `break`,
+   `continue` and short-circuit `&&`/`||` all become blocks and branches,
+   and mutable locals become SSA values via `build.py`'s SSA
+   construction. Nothing lives in a stack slot.
+
+3. **Ownership becomes explicit `dup`/`drop`.** The rules are M26b's,
+   unchanged — producers hand back +1, loads are +0, storing into a slot
+   takes ownership, a scope exit releases what it declared. What changes
+   is that they are now *instructions in the IR* rather than emissions
+   buried in the backend, which is the whole precondition for D3 being
+   able to remove them.
+
+The scope cuts are deliberately identical to the existing backend's: an
+unsupported construct raises with the same wording it always did, so a
+program that could not be compiled natively before still cannot be, and
+says so the same way.
+"""
+
+from __future__ import annotations
+
+from typing import Iterable
+
+from .. import ast_nodes as ast
+from ..infer import TypedProgram
+from ..types import (
+    AnyType,
+    ArrayType,
+    BoolType,
+    ClassTypeRef,
+    FloatType,
+    IntType,
+    MapType,
+    SizedIntType,
+    StringType,
+    Type,
+)
+from .build import IRBuilder
+from .core import (
+    VOID,
+    Block,
+    ClassLayout,
+    Const,
+    FuncRef,
+    Function,
+    Global,
+    GlobalRef,
+    Module,
+    Param,
+    Value,
+    is_managed,
+)
+
+INT = IntType()
+FLOAT = FloatType()
+BOOL = BoolType()
+STRING = StringType()
+
+PRINT_BUILTINS = ("print", "println")
+
+#: Container free functions. Omni has no `arr.push(x)` method syntax —
+#: dot dispatch exists only for user-defined classes.
+CONTAINER_BUILTINS = {"len": 1, "push": 2, "pop": 1, "has": 2, "keys": 1, "values": 1, "remove": 2}
+
+ARITH_OPS = {"+": "iadd", "-": "isub", "*": "imul", "/": "idiv", "%": "imod"}
+FLOAT_ARITH_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv"}
+ORDER_OPS = frozenset({"<", ">", "<=", ">="})
+EQ_OPS = frozenset({"==", "!="})
+
+
+class LoweringError(Exception):
+    """A construct the native pipeline does not support.
+
+    Deliberately message-compatible with the errors `llvm_codegen` has
+    always raised: the backend re-raises these unchanged, so the user
+    sees the same sentence for the same gap regardless of which stage
+    noticed it.
+    """
+
+
+class _Local:
+    """One declared local variable: its SSA key, its declared type, and
+    whether it may be reassigned."""
+
+    __slots__ = ("key", "type", "mutable")
+
+    def __init__(self, key: str, type_: Type, mutable: bool) -> None:
+        self.key = key
+        self.type = type_
+        self.mutable = mutable
+
+
+class ASTToIR:
+    def __init__(self, typed: TypedProgram, module_name: str = "omni_module") -> None:
+        self.typed = typed
+        self.module = Module(module_name)
+
+        self.class_decls: dict[str, ast.ClassDecl] = {}
+        self.trait_decls: dict[str, ast.TraitDecl] = {}
+        self.function_decls: dict[str, ast.FunctionDecl] = {}
+        self.function_types: dict[str, tuple[tuple[Type, ...], Type]] = {}
+
+        # Per-function state, reset by `_in_function`.
+        self.builder: IRBuilder | None = None
+        self.function: Function | None = None
+        self._scopes: list[dict[str, _Local]] = []
+        self._scope_drops: list[list[str]] = []
+        self._temporaries: list[list[Value]] = []
+        self._loop_stack: list[tuple[Block, Block, int]] = []
+        self._return_type: Type = VOID
+        self._counter = 0
+
+    # -- entry point ------------------------------------------------------
+
+    def lower(self) -> Module:
+        program = self.typed.program
+        statements = program.statements
+
+        self._collect_declarations(statements)
+        self._declare_classes()
+
+        function_decls = [s for s in statements if isinstance(s, ast.FunctionDecl)]
+        main_statements = tuple(
+            s for s in statements if not isinstance(s, (ast.FunctionDecl, ast.ClassDecl, ast.TraitDecl))
+        )
+
+        for decl in function_decls:
+            self._declare_function(decl)
+        self._declare_methods()
+        self._declare_globals(main_statements)
+
+        for decl in function_decls:
+            self._define_function(decl)
+        self._define_methods()
+        self._define_main(main_statements)
+        return self.module
+
+    # -- declarations -------------------------------------------------------
+
+    def _collect_declarations(self, statements: Iterable[ast.Stmt]) -> None:
+        # Nested declarations count too: a class declared inside a
+        # function body is a top-level *type* (see spec/03 — "static
+        # nested class"), so it has to be registered before anything that
+        # names it is lowered.
+        for stmt in statements:
+            if isinstance(stmt, ast.ClassDecl):
+                self.class_decls[stmt.name] = stmt
+            elif isinstance(stmt, ast.TraitDecl):
+                self.trait_decls[stmt.name] = stmt
+            elif isinstance(stmt, ast.FunctionDecl):
+                self.function_decls[stmt.name] = stmt
+                self._collect_declarations(stmt.body.statements)
+            elif isinstance(stmt, ast.Block):
+                self._collect_declarations(stmt.statements)
+            elif isinstance(stmt, ast.IfStmt):
+                self._collect_declarations(stmt.then_block.statements)
+                if stmt.else_block is not None:
+                    self._collect_declarations(self._statements_of(stmt.else_block))
+            elif isinstance(stmt, (ast.WhileStmt, ast.ForStmt)):
+                self._collect_declarations(stmt.body.statements)
+
+    @staticmethod
+    def _statements_of(node) -> tuple[ast.Stmt, ...]:
+        if isinstance(node, ast.Block):
+            return node.statements
+        return (node,)
+
+    def _declare_classes(self) -> None:
+        for name, decl in self.class_decls.items():
+            resolved = self.typed.class_fields.get(name, {})
+            # Order from the declaration, types from the checker: the
+            # order is a layout decision (D9 will change it), the types
+            # are already-resolved work that must not be redone.
+            fields = tuple(
+                (field.name, resolved[field.name])
+                for field in decl.fields
+                if field.name in resolved
+            )
+            self.module.classes[name] = ClassLayout(name, fields, self._method_names(decl))
+
+    def _method_names(self, decl: ast.ClassDecl) -> tuple[str, ...]:
+        names = [m.name for m in decl.methods if m.name != "__init__"]
+        # A trait default the class doesn't override is monomorphized
+        # into the class, exactly as M26a does it — composition, so there
+        # is no vtable and no shared body to dispatch through.
+        trait = self.trait_decls.get(decl.trait_name) if decl.trait_name else None
+        if trait is not None:
+            for method in trait.methods:
+                if method.body is not None and method.name not in names:
+                    names.append(method.name)
+        return tuple(names)
+
+    def _resolve_method(self, class_name: str, method_name: str) -> ast.FunctionDecl | None:
+        decl = self.class_decls.get(class_name)
+        if decl is None:
+            return None
+        for method in decl.methods:
+            if method.name == method_name:
+                return method
+        trait = self.trait_decls.get(decl.trait_name) if decl.trait_name else None
+        if trait is not None:
+            for method in trait.methods:
+                if method.name == method_name and method.body is not None:
+                    return method
+        return None
+
+    @staticmethod
+    def method_symbol(class_name: str, method_name: str) -> str:
+        return f"{class_name}.{method_name}"
+
+    def _declare_function(self, decl: ast.FunctionDecl) -> Function:
+        signature = self.typed.function_types.get(decl.name)
+        if signature is None:
+            raise LoweringError(
+                f"the native backend has no signature for '{decl.name}'"
+            )
+        params = [
+            Param(param_type, index, p.name)
+            for index, (p, param_type) in enumerate(zip(decl.params, signature.params))
+        ]
+        function = Function(decl.name, params, signature.ret, origin=decl)
+        self.function_types[decl.name] = (tuple(signature.params), signature.ret)
+        return self.module.add_function(function)
+
+    def _declare_methods(self) -> None:
+        for class_name, layout in self.module.classes.items():
+            self_type = ClassTypeRef(class_name)
+            signatures = self.typed.class_methods.get(class_name, {})
+            class_decl = self.class_decls[class_name]
+            trait_signatures = self.typed.trait_method_types.get(class_decl.trait_name or "", {})
+            for method_name in layout.methods:
+                decl = self._resolve_method(class_name, method_name)
+                # A trait-*private* default is absent from `class_methods`
+                # by design (it is not part of what the class exposes),
+                # but it is still monomorphized into the class, so its
+                # signature comes from the trait's own table.
+                signature = signatures.get(method_name) or trait_signatures.get(method_name)
+                if decl is None or signature is None:
+                    continue
+                self._declare_method(
+                    class_name, self_type, decl, tuple(signature.params), signature.ret
+                )
+            init_decl = self._resolve_method(class_name, "__init__")
+            init_signature = self.typed.class_init.get(class_name)
+            if init_decl is not None and init_signature is not None:
+                # `__init__` hands back the instance it initialized, so a
+                # constructor call is one instruction rather than an
+                # allocation plus a separate initialization step. M26a's
+                # convention, kept.
+                self._declare_method(
+                    class_name, self_type, init_decl, tuple(init_signature.params), self_type
+                )
+
+    def _declare_method(
+        self,
+        class_name: str,
+        self_type: Type,
+        decl: ast.FunctionDecl,
+        param_types: tuple[Type, ...],
+        return_type: Type,
+    ) -> None:
+        symbol = self.method_symbol(class_name, decl.name)
+        if symbol in self.module.functions:
+            return
+        params = [Param(self_type, 0, "self")]
+        for index, (p, param_type) in enumerate(zip(decl.params, param_types), start=1):
+            params.append(Param(param_type, index, p.name))
+        self.function_types[symbol] = (tuple(p.type for p in params), return_type)
+        self.module.add_function(Function(symbol, params, return_type, is_method=True, origin=decl))
+
+    def _declare_globals(self, main_statements: tuple[ast.Stmt, ...]) -> None:
+        # Only *directly* top-level bindings, matching what the reference
+        # interpreter puts in its own globals environment — one nested
+        # inside an `if` or a block belongs to that block's scope.
+        for stmt in main_statements:
+            if not isinstance(stmt, (ast.LetStmt, ast.VarStmt)):
+                continue
+            declared = self._declared_type(stmt)
+            if declared is None:
+                continue
+            self.module.globals[stmt.name] = Global(
+                stmt.name,
+                declared,
+                initializer=self._constant_of(stmt.value),
+                mutable=isinstance(stmt, ast.VarStmt),
+            )
+
+    def _declared_type(self, stmt: ast.LetStmt | ast.VarStmt) -> Type | None:
+        """The type of the slot this declaration introduces — the checker's
+        own answer, which is the annotation where there is one and the
+        value's inferred type otherwise."""
+        return self.typed.stmt_types.get(id(stmt))
+
+    @staticmethod
+    def _constant_of(expr: ast.Expr) -> object | None:
+        if isinstance(expr, (ast.IntLiteral, ast.FloatLiteral, ast.BoolLiteral)):
+            return expr.value
+        if isinstance(expr, ast.UnaryExpr) and expr.op == "-":
+            inner = ASTToIR._constant_of(expr.operand)
+            return -inner if isinstance(inner, (int, float)) and not isinstance(inner, bool) else None
+        return None
+
+    # -- function bodies ------------------------------------------------------
+
+    def _define_function(self, decl: ast.FunctionDecl) -> None:
+        function = self.module.functions[decl.name]
+        with self._in_function(function):
+            for param in function.params:
+                self._bind_param(param)
+            self._lower_body(decl.body.statements)
+
+    def _define_methods(self) -> None:
+        for class_name, layout in self.module.classes.items():
+            names = list(layout.methods)
+            if self._resolve_method(class_name, "__init__") is not None:
+                names.append("__init__")
+            for method_name in names:
+                decl = self._resolve_method(class_name, method_name)
+                symbol = self.method_symbol(class_name, method_name)
+                function = self.module.functions.get(symbol)
+                if decl is None or function is None or function.blocks:
+                    continue
+                with self._in_function(function):
+                    for param in function.params:
+                        self._bind_param(param)
+                    self._lower_body(decl.body.statements, init_self=method_name == "__init__")
+
+    def _define_main(self, main_statements: tuple[ast.Stmt, ...]) -> None:
+        main = self.module.add_function(Function("main", [], INT))
+        with self._in_function(main):
+            self._lower_body(main_statements, implicit_return=Const(INT, 0))
+
+    def _bind_param(self, param: Param) -> None:
+        assert self.builder is not None
+        key = self._fresh(param.name)
+        self._scopes[-1][param.name] = _Local(key, param.type, mutable=False)
+        self.builder.write_variable(key, param, display=param.name)
+        # Parameters are borrowed (see `core.Param`), so they are *not*
+        # registered for a scope-exit drop: the caller still owns them.
+
+    def _lower_body(
+        self,
+        statements: tuple[ast.Stmt, ...],
+        *,
+        init_self: bool = False,
+        implicit_return: Value | None = None,
+    ) -> None:
+        assert self.builder is not None and self.function is not None
+        self._lower_statements(statements)
+        if self.builder.block is not None and not self.builder.block.is_terminated:
+            self._drop_scopes(0)
+            if init_self:
+                self.builder.ret(self._read_self_at_plus_one())
+            elif implicit_return is not None:
+                self.builder.ret(implicit_return)
+            elif isinstance(self.function.return_type, VOID.__class__):
+                self.builder.ret()
+            else:
+                # A non-void function that can fall off its end. The type
+                # checker rejects this, so it marks a path it proved
+                # unreachable rather than a program that could run here.
+                self.builder.emit("unreachable")
+
+    def _read_self_at_plus_one(self) -> Value:
+        assert self.builder is not None and self.function is not None
+        return self.builder.emit("dup", (self.function.params[0],), self.function.params[0].type)
+
+    class _FunctionContext:
+        def __init__(self, lowering: "ASTToIR", function: Function) -> None:
+            self.lowering = lowering
+            self.function = function
+
+        def __enter__(self) -> None:
+            low = self.lowering
+            low.function = self.function
+            low.builder = IRBuilder(self.function)
+            entry = low.builder.new_block("entry")
+            low.builder.seal(entry)
+            low.builder.position_at(entry)
+            low._scopes = [{}]
+            low._scope_drops = [[]]
+            low._temporaries = [[]]
+            low._loop_stack = []
+            low._return_type = self.function.return_type
+
+        def __exit__(self, *exc) -> None:
+            low = self.lowering
+            low.builder = None
+            low.function = None
+
+    def _in_function(self, function: Function) -> "_FunctionContext":
+        return ASTToIR._FunctionContext(self, function)
+
+    def _fresh(self, name: str) -> str:
+        self._counter += 1
+        return f"{name}#{self._counter}"
+
+    # -- scopes and ownership --------------------------------------------------
+
+    def _push_scope(self) -> None:
+        self._scopes.append({})
+        self._scope_drops.append([])
+
+    def _pop_scope(self) -> None:
+        assert self.builder is not None
+        if self.builder.block is not None and not self.builder.block.is_terminated:
+            self._drop_scope_at(len(self._scopes) - 1)
+        self._scopes.pop()
+        self._scope_drops.pop()
+
+    def _drop_scope_at(self, depth: int) -> None:
+        assert self.builder is not None
+        for key in reversed(self._scope_drops[depth]):
+            self.builder.emit("drop", (self.builder.read_variable(key),))
+
+    def _drop_scopes(self, down_to: int) -> None:
+        """Release every managed local from the innermost scope down to
+        (and including) `down_to`. Used at a scope exit, a `return`, and
+        a `break`/`continue` that jumps out of scopes."""
+        for depth in range(len(self._scopes) - 1, down_to - 1, -1):
+            self._drop_scope_at(depth)
+
+    def _lookup(self, name: str) -> _Local | None:
+        for scope in reversed(self._scopes):
+            if name in scope:
+                return scope[name]
+        return None
+
+    def _own_temporary(self, value: Value) -> Value:
+        """Register a freshly produced +1 value as owned by the current
+        statement. If nothing claims it before the statement ends, it is
+        dropped there."""
+        if is_managed(value.type):
+            self._temporaries[-1].append(value)
+        return value
+
+    def _claim(self, value: Value) -> bool:
+        """Take an unclaimed temporary's +1, if this value is one."""
+        for pending in self._temporaries:
+            if any(existing is value for existing in pending):
+                pending[:] = [existing for existing in pending if existing is not value]
+                return True
+        return False
+
+    def _as_owned(self, value: Value) -> Value:
+        """A +1 reference to `value`, for storing into a slot.
+
+        A fresh temporary already carries the +1 and is simply claimed —
+        this is the move. Anything else (a variable's value, a loaded
+        field, a borrowed parameter) is still owned by somebody, so a
+        `dup` is needed. Every one of those `dup`s is a candidate for D3
+        to prove unnecessary; the point of D2 is that they are now
+        written down where a pass can see them.
+        """
+        assert self.builder is not None
+        if not is_managed(value.type):
+            return value
+        if self._claim(value):
+            return value
+        return self.builder.emit("dup", (value,), value.type)
+
+    def _drop_temporaries(self, keeping: Value | None = None) -> None:
+        assert self.builder is not None
+        pending = self._temporaries[-1]
+        self._temporaries[-1] = []
+        for value in pending:
+            if value is keeping:
+                continue
+            self.builder.emit("drop", (value,))
+
+    # -- statements -------------------------------------------------------------
+
+    def _lower_statements(self, statements: Iterable[ast.Stmt]) -> None:
+        assert self.builder is not None
+        for stmt in statements:
+            if self.builder.block is None or self.builder.block.is_terminated:
+                # Dead code after a `return`/`break`/`continue`.
+                break
+            self._temporaries.append([])
+            self._lower_stmt(stmt)
+            if self.builder.block is not None and not self.builder.block.is_terminated:
+                self._drop_temporaries()
+            self._temporaries.pop()
+
+    def _lower_stmt(self, stmt: ast.Stmt) -> None:
+        if isinstance(stmt, ast.ExprStmt):
+            self._lower_expr(stmt.expr)
+        elif isinstance(stmt, (ast.LetStmt, ast.VarStmt)):
+            self._lower_let_or_var(stmt)
+        elif isinstance(stmt, ast.Block):
+            self._push_scope()
+            self._lower_statements(stmt.statements)
+            self._pop_scope()
+        elif isinstance(stmt, ast.IfStmt):
+            self._lower_if(stmt)
+        elif isinstance(stmt, ast.WhileStmt):
+            self._lower_while(stmt)
+        elif isinstance(stmt, ast.ForStmt):
+            self._lower_for(stmt)
+        elif isinstance(stmt, ast.BreakStmt):
+            self._lower_break_or_continue(is_break=True)
+        elif isinstance(stmt, ast.ContinueStmt):
+            self._lower_break_or_continue(is_break=False)
+        elif isinstance(stmt, ast.ReturnStmt):
+            self._lower_return(stmt)
+        elif isinstance(stmt, (ast.ClassDecl, ast.TraitDecl, ast.FunctionDecl)):
+            # Declarations, already hoisted. A *nested* one reaches here
+            # and lowering it is correctly a no-op.
+            return
+        else:
+            raise LoweringError(
+                f"the native backend doesn't support '{type(stmt).__name__}' yet"
+            )
+
+    def _lower_let_or_var(self, stmt: ast.LetStmt | ast.VarStmt) -> None:
+        assert self.builder is not None
+        declared = self._declared_type(stmt)
+        if declared is None:
+            raise LoweringError(
+                f"the native backend can't work out the type of '{stmt.name}' yet — "
+                f"add a type annotation"
+            )
+        value = self._coerce(self._lower_expr(stmt.value, declared), declared)
+
+        is_global = len(self._scopes) == 1 and self.function is not None and self.function.name == "main"
+        if is_global and stmt.name in self.module.globals:
+            slot = GlobalRef(declared, stmt.name)
+            self.builder.emit("global_store", (slot, self._as_owned(value)))
+            self._scopes[-1][stmt.name] = _Local(f"@{stmt.name}", declared, isinstance(stmt, ast.VarStmt))
+            return
+
+        key = self._fresh(stmt.name)
+        self.builder.write_variable(key, self._as_owned(value), display=stmt.name)
+        self._scopes[-1][stmt.name] = _Local(key, declared, isinstance(stmt, ast.VarStmt))
+        if is_managed(declared):
+            self._scope_drops[-1].append(key)
+
+    def _lower_if(self, stmt: ast.IfStmt) -> None:
+        assert self.builder is not None
+        condition = self._as_bool(self._lower_expr(stmt.condition))
+        then_block = self.builder.new_block("if.then")
+        else_block = self.builder.new_block("if.else")
+        join = self.builder.new_block("if.join")
+
+        self.builder.cond_br(condition, then_block, else_block)
+        self.builder.seal(then_block)
+        self.builder.seal(else_block)
+
+        for block, body in (
+            (then_block, stmt.then_block.statements),
+            (else_block, self._statements_of(stmt.else_block) if stmt.else_block else ()),
+        ):
+            self.builder.position_at(block)
+            self._push_scope()
+            self._lower_statements(body)
+            self._pop_scope()
+            if not self.builder.block.is_terminated:
+                self.builder.br(join)
+
+        self.builder.seal(join)
+        self.builder.position_at(join)
+        if not join.preds:
+            # Both arms returned. Nothing reaches the join, but the
+            # builder still needs somewhere to put whatever follows, and
+            # an empty block is not valid IR.
+            self.builder.emit("unreachable")
+
+    def _lower_while(self, stmt: ast.WhileStmt) -> None:
+        assert self.builder is not None
+        header = self.builder.new_block("while.cond")
+        body = self.builder.new_block("while.body")
+        after = self.builder.new_block("while.after")
+
+        self.builder.br(header)
+        # The header stays unsealed until the back edge exists — the
+        # reason SSA construction defers, and the case `build.py`'s
+        # incomplete-argument machinery is for.
+        self.builder.position_at(header)
+        self.builder.cond_br(self._as_bool(self._lower_expr(stmt.condition)), body, after)
+
+        self.builder.seal(body)
+        self.builder.position_at(body)
+        self._loop_stack.append((header, after, len(self._scopes)))
+        self._push_scope()
+        self._lower_statements(stmt.body.statements)
+        self._pop_scope()
+        self._loop_stack.pop()
+        if not self.builder.block.is_terminated:
+            self.builder.br(header)
+        self.builder.seal(header)
+
+        self.builder.seal(after)
+        self.builder.position_at(after)
+
+    def _lower_for(self, stmt: ast.ForStmt) -> None:
+        """`for x in 0..n`, `for x in someArray`, `for k in someMap`.
+
+        All three are the same counted loop over an Int induction
+        variable; only the bound and what the loop variable is bound to
+        differ. A range is end-exclusive, and a Map iterates its keys —
+        both matching the reference interpreter exactly.
+        """
+        assert self.builder is not None
+        iterable_is_range = isinstance(stmt.iterable, ast.RangeExpr)
+
+        if iterable_is_range:
+            start = self._lower_expr(stmt.iterable.start)
+            limit_value = self._lower_expr(stmt.iterable.end)
+            if not self._is_int(start.type) or not self._is_int(limit_value.type):
+                raise LoweringError("a range's bounds must be Int")
+            sequence = None
+            element_type: Type = INT
+        else:
+            start = Const(INT, 0)
+            limit_value = None
+            sequence = self._lower_expr(stmt.iterable)
+            sequence_type = self.typed.type_of(stmt.iterable)
+            if isinstance(sequence_type, MapType):
+                # Snapshotting the keys into an Array up front matches
+                # `_iterate`'s `list(value.keys())` — a copy, so a body
+                # that mutates the map doesn't disturb the iteration.
+                sequence = self._own_temporary(
+                    self.builder.emit("map_keys", (sequence,), ArrayType(sequence_type.key))
+                )
+                element_type = sequence_type.key
+            elif isinstance(sequence_type, ArrayType):
+                element_type = sequence_type.element
+            else:
+                raise LoweringError(
+                    f"the native backend doesn't support iterating a "
+                    f"{sequence_type} yet"
+                )
+
+        index_key = self._fresh("for.index")
+        self.builder.write_variable(index_key, start, display="for.index")
+
+        header = self.builder.new_block("for.cond")
+        body = self.builder.new_block("for.body")
+        step = self.builder.new_block("for.step")
+        after = self.builder.new_block("for.after")
+
+        self.builder.br(header)
+        self.builder.position_at(header)
+        index = self.builder.read_variable(index_key)
+        # An array's length is re-read every iteration rather than
+        # snapshotted, matching how the interpreter iterates a live
+        # Python list, so a body that pushes or pops behaves identically
+        # under both backends.
+        limit = (
+            limit_value
+            if limit_value is not None
+            else self.builder.emit("array_len", (sequence,), INT)
+        )
+        self.builder.cond_br(
+            self.builder.emit("icmp", (index, limit), BOOL, {"pred": "<"}), body, after
+        )
+
+        self.builder.seal(body)
+        self.builder.position_at(body)
+        self._push_scope()
+        if sequence is None:
+            element: Value = index
+        else:
+            element = self._as_owned(
+                self.builder.emit("array_get", (sequence, index), element_type)
+            )
+        var_key = self._fresh(stmt.var_name)
+        self.builder.write_variable(var_key, element, display=stmt.var_name)
+        self._scopes[-1][stmt.var_name] = _Local(var_key, element_type, mutable=False)
+        if is_managed(element_type):
+            self._scope_drops[-1].append(var_key)
+
+        self._loop_stack.append((step, after, len(self._scopes) - 1))
+        self._lower_statements(stmt.body.statements)
+        self._loop_stack.pop()
+        self._pop_scope()
+        if not self.builder.block.is_terminated:
+            self.builder.br(step)
+
+        self.builder.seal(step)
+        self.builder.position_at(step)
+        self.builder.write_variable(
+            index_key,
+            self.builder.emit("iadd", (self.builder.read_variable(index_key), Const(INT, 1)), INT),
+        )
+        self.builder.br(header)
+        self.builder.seal(header)
+
+        self.builder.seal(after)
+        self.builder.position_at(after)
+        if sequence is not None and self._claim(sequence):
+            # The snapshotted key array (or a temporary the iterable
+            # produced) is released once the loop is done with it, not at
+            # the enclosing statement's end — the loop outlives that.
+            self.builder.emit("drop", (sequence,))
+
+    def _lower_break_or_continue(self, *, is_break: bool) -> None:
+        assert self.builder is not None
+        if not self._loop_stack:
+            raise LoweringError(
+                f"'{'break' if is_break else 'continue'}' outside of a loop"
+            )
+        continue_target, break_target, depth = self._loop_stack[-1]
+        self._drop_temporaries()
+        # Everything declared inside the loop is released before jumping
+        # out of it; `depth` is the scope level the loop body started at.
+        self._drop_scopes(depth)
+        self.builder.br(break_target if is_break else continue_target)
+
+    def _lower_return(self, stmt: ast.ReturnStmt) -> None:
+        assert self.builder is not None and self.function is not None
+        is_init = self.function.is_method and self.function.name.endswith(".__init__")
+
+        if stmt.value is None:
+            if is_init:
+                # A bare early `return` inside `__init__`. The
+                # constructor's signature hands back the instance, so a
+                # value-less return would be invalid.
+                instance = self._read_self_at_plus_one()
+                self._drop_temporaries()
+                self._drop_scopes(0)
+                self.builder.ret(instance)
+                return
+            if not isinstance(self._return_type, VOID.__class__):
+                raise LoweringError(
+                    f"the native backend doesn't support a bare 'return' from a function "
+                    f"declared to return {self._return_type} yet"
+                )
+            self._drop_temporaries()
+            self._drop_scopes(0)
+            self.builder.ret()
+            return
+
+        value = self._coerce(self._lower_expr(stmt.value, self._return_type), self._return_type)
+        # A managed result leaves at +1, per the convention spec/04
+        # names. Taking the `dup` *before* the scope drops is what makes
+        # `return localVariable` correct: the local's own release still
+        # happens, and the caller gets a reference that outlives it.
+        value = self._as_owned(value)
+        self._drop_temporaries(keeping=value)
+        self._drop_scopes(0)
+        self.builder.ret(value)
+
+    # -- expressions -----------------------------------------------------------
+
+    def _lower_expr(self, expr: ast.Expr, expected: Type | None = None) -> Value:
+        assert self.builder is not None
+        if isinstance(expr, ast.IntLiteral):
+            if isinstance(expected, FloatType):
+                return Const(FLOAT, float(expr.value))
+            return Const(expected if isinstance(expected, SizedIntType) else INT, expr.value)
+        if isinstance(expr, ast.FloatLiteral):
+            return Const(FLOAT, expr.value)
+        if isinstance(expr, ast.BoolLiteral):
+            return Const(BOOL, expr.value)
+        if isinstance(expr, ast.StringLiteral):
+            return Const(STRING, expr.value)
+        if isinstance(expr, ast.InterpolatedStringExpr):
+            return self._lower_interpolation(expr)
+        if isinstance(expr, ast.Identifier):
+            return self._lower_identifier(expr)
+        if isinstance(expr, ast.UnaryExpr):
+            return self._lower_unary(expr)
+        if isinstance(expr, ast.BinaryExpr):
+            return self._lower_binary(expr)
+        if isinstance(expr, ast.AssignExpr):
+            return self._lower_assign(expr)
+        if isinstance(expr, ast.ArrayLiteral):
+            return self._lower_array_literal(expr, expected)
+        if isinstance(expr, ast.MapLiteral):
+            return self._lower_map_literal(expr, expected)
+        if isinstance(expr, ast.ClassLiteral):
+            return self._lower_class_literal(expr)
+        if isinstance(expr, ast.MemberExpr):
+            return self._lower_member(expr)
+        if isinstance(expr, ast.IndexExpr):
+            return self._lower_index(expr)
+        if isinstance(expr, ast.CallExpr):
+            return self._lower_call(expr)
+        raise LoweringError(f"the native backend doesn't support '{type(expr).__name__}' yet")
+
+    def _lower_identifier(self, expr: ast.Identifier) -> Value:
+        assert self.builder is not None
+        local = self._lookup(expr.name)
+        if local is None:
+            global_ = self.module.globals.get(expr.name)
+            if global_ is None:
+                raise LoweringError(
+                    f"the native backend doesn't support this use of '{expr.name}' yet"
+                )
+            return self.builder.emit(
+                "global_load", (GlobalRef(global_.type, expr.name),), global_.type
+            )
+        if local.key.startswith("@"):
+            global_ = self.module.globals[expr.name]
+            return self.builder.emit(
+                "global_load", (GlobalRef(global_.type, expr.name),), global_.type
+            )
+        return self.builder.read_variable(local.key)
+
+    def _lower_unary(self, expr: ast.UnaryExpr) -> Value:
+        assert self.builder is not None
+        operand = self._lower_expr(expr.operand)
+        if expr.op == "!":
+            return self.builder.emit("not", (self._as_bool(operand),), BOOL)
+        if expr.op != "-":
+            raise LoweringError(f"the native backend doesn't support unary '{expr.op}' yet")
+        if isinstance(operand.type, FloatType):
+            return self.builder.emit("fneg", (operand,), FLOAT)
+        if self._is_int(operand.type):
+            if isinstance(operand, Const):
+                # Folded so that `let x = -5` stays a compile-time
+                # constant and keeps its promotion to a real global.
+                return Const(operand.type, -operand.value)
+            return self.builder.emit("ineg", (operand,), operand.type)
+        raise LoweringError(f"operator '-' expects a number, got {operand.type}")
+
+    def _lower_binary(self, expr: ast.BinaryExpr) -> Value:
+        assert self.builder is not None
+        if expr.op in ("&&", "||"):
+            return self._lower_short_circuit(expr)
+
+        if expr.op == "in":
+            return self._lower_membership(expr)
+
+        left = self._lower_expr(expr.left)
+        right = self._lower_expr(expr.right)
+        op = expr.op
+
+        if isinstance(left.type, ClassTypeRef) and left.type == right.type:
+            # Structural, field-by-field equality — never a pointer
+            # compare. `examples/05` prints `hero == Player { ... }`
+            # expecting fields to be compared, not identity.
+            if op not in EQ_OPS:
+                raise LoweringError(
+                    f"the native backend doesn't support '{op}' on class instances"
+                )
+            same = self.builder.emit(
+                "call",
+                (FuncRef(BOOL, self._class_eq_symbol(left.type.name)), left, right),
+                BOOL,
+            )
+            return same if op == "==" else self.builder.emit("not", (same,), BOOL)
+
+        if isinstance(left.type, (ArrayType, MapType)) or isinstance(right.type, (ArrayType, MapType)):
+            # An Array handle is a pointer, so comparing two of them
+            # would answer a different question than the interpreter's
+            # structural equality. Rejected outright rather than lowered
+            # wrong — a narrow, named gap.
+            raise LoweringError(
+                f"the native backend doesn't support '{op}' on Array or Map operands yet"
+            )
+
+        if isinstance(left.type, StringType) or isinstance(right.type, StringType):
+            return self._lower_string_binary(op, left, right)
+        if isinstance(left.type, FloatType) or isinstance(right.type, FloatType):
+            return self._lower_float_binary(op, left, right)
+
+        if not (self._is_int(left.type) and self._is_int(right.type)):
+            raise LoweringError(f"'{op}' only supports Int operands so far")
+        if op in ARITH_OPS:
+            return self.builder.emit(
+                ARITH_OPS[op], (left, right), self._wider_int(left.type, right.type)
+            )
+        if op in ORDER_OPS or op in EQ_OPS:
+            return self.builder.emit("icmp", (left, right), BOOL, {"pred": op})
+        raise LoweringError(f"the native backend doesn't support operator '{op}' yet")
+
+    def _lower_float_binary(self, op: str, left: Value, right: Value) -> Value:
+        assert self.builder is not None
+        left, right = self._to_float(left), self._to_float(right)
+        if op in FLOAT_ARITH_OPS:
+            return self.builder.emit(FLOAT_ARITH_OPS[op], (left, right), FLOAT)
+        if op in ORDER_OPS or op in EQ_OPS:
+            return self.builder.emit("fcmp", (left, right), BOOL, {"pred": op})
+        raise LoweringError(f"the native backend doesn't support '{op}' on Float operands yet")
+
+    def _lower_string_binary(self, op: str, left: Value, right: Value) -> Value:
+        assert self.builder is not None
+        if not isinstance(left.type, StringType) or not isinstance(right.type, StringType):
+            raise LoweringError(f"'{op}' needs two String operands")
+        if op == "+":
+            return self.builder.emit("str_concat", (left, right), STRING)
+        if op in EQ_OPS:
+            return self.builder.emit("str_eq", (left, right), BOOL, {"pred": op})
+        raise LoweringError(f"the native backend doesn't support '{op}' on String operands yet")
+
+    def _lower_short_circuit(self, expr: ast.BinaryExpr) -> Value:
+        """`&&`/`||` as real control flow.
+
+        The right operand genuinely must not be evaluated when the left
+        already decides the answer, so this is a branch and a join, not
+        a bitwise operation. In SSA the result is the join block's
+        argument, which is what a phi would have been.
+        """
+        assert self.builder is not None
+        is_and = expr.op == "&&"
+        left = self._as_bool(self._lower_expr(expr.left))
+        rhs_block = self.builder.new_block("and.rhs" if is_and else "or.rhs")
+        join = self.builder.new_block("and.join" if is_and else "or.join")
+        short = self.builder.new_block("and.short" if is_and else "or.short")
+
+        if is_and:
+            self.builder.cond_br(left, rhs_block, short)
+        else:
+            self.builder.cond_br(left, short, rhs_block)
+
+        self.builder.seal(short)
+        self.builder.position_at(short)
+        self.builder.br(join, (Const(BOOL, not is_and),))
+
+        self.builder.seal(rhs_block)
+        self.builder.position_at(rhs_block)
+        right = self._as_bool(self._lower_expr(expr.right))
+        self.builder.br(join, (right,))
+
+        result = join.add_arg(BOOL, "sc")
+        self.builder.seal(join)
+        self.builder.position_at(join)
+        return result
+
+    def _lower_membership(self, expr: ast.BinaryExpr) -> Value:
+        """`x in container` — the container on the *right* decides how
+        this lowers, not the element."""
+        assert self.builder is not None
+        element = self._lower_expr(expr.left)
+        container = self._lower_expr(expr.right)
+        container_type = container.type
+
+        if isinstance(container_type, StringType):
+            # Substring matching, not element-wise equality — the one
+            # case where `in` means something different.
+            if not isinstance(element.type, StringType):
+                raise LoweringError(
+                    "'in' expects a String on the left when testing membership in a String"
+                )
+            return self.builder.emit("str_contains", (container, element), BOOL)
+        if isinstance(container_type, ArrayType):
+            return self.builder.emit(
+                "array_contains", (container, self._coerce(element, container_type.element)), BOOL
+            )
+        if isinstance(container_type, MapType):
+            return self.builder.emit(
+                "map_has", (container, self._coerce(element, container_type.key)), BOOL
+            )
+        raise LoweringError(f"the native backend doesn't support 'in' on a {container_type} yet")
+
+    def _lower_interpolation(self, expr: ast.InterpolatedStringExpr) -> Value:
+        assert self.builder is not None
+        result: Value | None = None
+        for part in expr.parts:
+            piece = self._lower_expr(part)
+            if not isinstance(piece.type, StringType):
+                piece = self.builder.emit("to_str", (piece,), STRING)
+            result = piece if result is None else self.builder.emit(
+                "str_concat", (result, piece), STRING
+            )
+        return result if result is not None else Const(STRING, "")
+
+    # -- assignment ---------------------------------------------------------------
+
+    def _lower_assign(self, expr: ast.AssignExpr) -> Value:
+        assert self.builder is not None
+        target = expr.target
+
+        if isinstance(target, ast.Identifier):
+            return self._lower_variable_assign(target, expr.value)
+        if isinstance(target, ast.MemberExpr):
+            return self._lower_field_assign(target, expr.value)
+        if isinstance(target, ast.IndexExpr):
+            return self._lower_index_assign(target, expr.value)
+        raise LoweringError("invalid assignment target")
+
+    def _lower_variable_assign(self, target: ast.Identifier, value_expr: ast.Expr) -> Value:
+        assert self.builder is not None
+        local = self._lookup(target.name)
+        global_ = self.module.globals.get(target.name)
+        declared = local.type if local is not None else (global_.type if global_ else None)
+        if declared is None:
+            raise LoweringError(
+                f"the native backend doesn't support this use of '{target.name}' yet"
+            )
+        value = self._coerce(self._lower_expr(value_expr, declared), declared)
+        owned = self._as_owned(value)
+
+        if local is not None and not local.key.startswith("@"):
+            if is_managed(declared):
+                # The slot's previous occupant loses its owner. Released
+                # *after* the new value is at +1, so `p = p` — or
+                # anything else that aliases — can't free the object out
+                # from under itself.
+                self.builder.emit("drop", (self.builder.read_variable(local.key),))
+            self.builder.write_variable(local.key, owned, display=target.name)
+        else:
+            slot = GlobalRef(declared, target.name)
+            if is_managed(declared):
+                previous = self.builder.emit("global_load", (slot,), declared)
+                self.builder.emit("drop", (self.builder.emit("dup", (previous,), declared),))
+            self.builder.emit("global_store", (slot, owned))
+        return value
+
+    def _lower_field_assign(self, target: ast.MemberExpr, value_expr: ast.Expr) -> Value:
+        assert self.builder is not None
+        obj = self._lower_expr(target.object)
+        if not isinstance(obj.type, ClassTypeRef):
+            raise LoweringError(f"cannot assign a field on a {obj.type} value")
+        layout = self.module.classes[obj.type.name]
+        field_type = layout.field_type(target.name)
+        value = self._coerce(self._lower_expr(value_expr, field_type), field_type)
+        if is_managed(field_type):
+            previous = self.builder.emit(
+                "field_load", (obj,), field_type, {"field": target.name}
+            )
+            self.builder.emit("drop", (self.builder.emit("dup", (previous,), field_type),))
+        self.builder.emit(
+            "field_store", (obj, self._as_owned(value)), VOID, {"field": target.name}
+        )
+        return value
+
+    def _lower_index_assign(self, target: ast.IndexExpr, value_expr: ast.Expr) -> Value:
+        assert self.builder is not None
+        container = self._lower_expr(target.object)
+        container_type = container.type
+        if isinstance(container_type, ArrayType):
+            index = self._lower_expr(target.index)
+            if not self._is_int(index.type):
+                raise LoweringError("an Array index must be an Int")
+            value = self._coerce(
+                self._lower_expr(value_expr, container_type.element), container_type.element
+            )
+            self.builder.emit("array_set", (container, index, self._as_owned(value)))
+            return value
+        if isinstance(container_type, MapType):
+            key = self._coerce(
+                self._lower_expr(target.index, container_type.key), container_type.key
+            )
+            value = self._coerce(
+                self._lower_expr(value_expr, container_type.value), container_type.value
+            )
+            self.builder.emit(
+                "map_set", (container, self._as_owned(key), self._as_owned(value))
+            )
+            return value
+        raise LoweringError(f"the native backend doesn't support indexed assignment on {container_type}")
+
+    # -- containers and objects ------------------------------------------------------
+
+    def _lower_array_literal(self, expr: ast.ArrayLiteral, expected: Type | None) -> Value:
+        assert self.builder is not None
+        array_type = expected if isinstance(expected, ArrayType) else self.typed.type_of(expr)
+        if not isinstance(array_type, ArrayType):
+            raise LoweringError(
+                "the native backend can't work out this array literal's element type yet"
+            )
+        element_type = array_type.element
+        array = self._own_temporary(
+            self.builder.emit(
+                "array_new", (Const(INT, len(expr.elements)),), array_type, {"element": element_type}
+            )
+        )
+        for element in expr.elements:
+            value = self._coerce(self._lower_expr(element, element_type), element_type)
+            self.builder.emit("array_push", (array, self._as_owned(value)))
+        return array
+
+    def _lower_map_literal(self, expr: ast.MapLiteral, expected: Type | None) -> Value:
+        assert self.builder is not None
+        map_type = expected if isinstance(expected, MapType) else self.typed.type_of(expr)
+        if not isinstance(map_type, MapType):
+            raise LoweringError(
+                "the native backend can't work out this map literal's key/value types yet"
+            )
+        map_value = self._own_temporary(
+            self.builder.emit(
+                "map_new", (), map_type, {"key": map_type.key, "value": map_type.value}
+            )
+        )
+        for key_expr, value_expr in expr.pairs:
+            key = self._coerce(self._lower_expr(key_expr, map_type.key), map_type.key)
+            value = self._coerce(self._lower_expr(value_expr, map_type.value), map_type.value)
+            self.builder.emit(
+                "map_set", (map_value, self._as_owned(key), self._as_owned(value))
+            )
+        return map_value
+
+    def _lower_class_literal(self, expr: ast.ClassLiteral) -> Value:
+        assert self.builder is not None
+        layout = self.module.classes.get(expr.class_name)
+        if layout is None:
+            raise LoweringError(f"the native backend doesn't know the class '{expr.class_name}' yet")
+        provided = {name: value for name, value in expr.fields}
+        operands: list[Value] = []
+        for field_name, field_type in layout.fields:
+            if field_name not in provided:
+                raise LoweringError(
+                    f"'{expr.class_name}' literal is missing field '{field_name}'"
+                )
+            value = self._coerce(self._lower_expr(provided[field_name], field_type), field_type)
+            operands.append(self._as_owned(value))
+        return self._own_temporary(
+            self.builder.emit(
+                "class_new", tuple(operands), ClassTypeRef(expr.class_name), {"class": expr.class_name}
+            )
+        )
+
+    def _lower_member(self, expr: ast.MemberExpr) -> Value:
+        assert self.builder is not None
+        obj = self._lower_expr(expr.object)
+        if not isinstance(obj.type, ClassTypeRef):
+            raise LoweringError(
+                f"the native backend doesn't support reading '{expr.name}' on a {obj.type} yet"
+            )
+        layout = self.module.classes[obj.type.name]
+        field_type = layout.field_type(expr.name)
+        return self.builder.emit("field_load", (obj,), field_type, {"field": expr.name})
+
+    def _lower_index(self, expr: ast.IndexExpr) -> Value:
+        assert self.builder is not None
+        container = self._lower_expr(expr.object)
+        container_type = container.type
+        if isinstance(container_type, StringType):
+            # Read-only character access: a length-1 String, since Omni
+            # has no separate Char type.
+            index = self._lower_expr(expr.index)
+            if not self._is_int(index.type):
+                raise LoweringError("a String index must be an Int")
+            return self.builder.emit("str_index", (container, index), STRING)
+        if isinstance(container_type, ArrayType):
+            index = self._lower_expr(expr.index)
+            if not self._is_int(index.type):
+                raise LoweringError("an Array index must be an Int")
+            return self.builder.emit("array_get", (container, index), container_type.element)
+        if isinstance(container_type, MapType):
+            key = self._coerce(self._lower_expr(expr.index, container_type.key), container_type.key)
+            return self.builder.emit("map_get", (container, key), container_type.value)
+        raise LoweringError(f"the native backend doesn't support indexing a {container_type} yet")
+
+    # -- calls --------------------------------------------------------------------------
+
+    def _lower_call(self, expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        if isinstance(expr.callee, ast.MemberExpr):
+            return self._lower_method_call(expr)
+        if not isinstance(expr.callee, ast.Identifier):
+            raise LoweringError("the native backend doesn't support this call yet")
+
+        name = expr.callee.name
+        if name in self.class_decls:
+            return self._lower_construct(expr)
+        if name in PRINT_BUILTINS:
+            return self._lower_print(expr, newline=name == "println")
+        # A user-defined function wins over a same-named builtin, exactly
+        # as a top-level `def len(...)` shadows the builtin in the
+        # interpreter's globals.
+        if name in self.module.functions:
+            return self._lower_direct_call(name, expr.args, expr)
+        if name == "exit":
+            return self._lower_exit(expr)
+        if name in CONTAINER_BUILTINS:
+            return self._lower_container_builtin(name, expr)
+        raise LoweringError(f"the native backend doesn't support calling '{name}' yet")
+
+    def _lower_direct_call(self, symbol: str, args: tuple[ast.Expr, ...], expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        param_types, return_type = self.function_types[symbol]
+        if len(args) != len(param_types):
+            raise LoweringError(
+                f"'{symbol}' expects {len(param_types)} argument(s), got {len(args)}"
+            )
+        operands: list[Value] = [FuncRef(return_type, symbol)]
+        for arg, param_type in zip(args, param_types):
+            operands.append(self._coerce(self._lower_expr(arg, param_type), param_type))
+        # Arguments are passed +0; a managed *result* arrives at +1.
+        return self._own_temporary(
+            self.builder.emit("call", tuple(operands), return_type, origin=expr)
+        )
+
+    def _lower_method_call(self, expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        callee = expr.callee
+        assert isinstance(callee, ast.MemberExpr)
+        receiver = self._lower_expr(callee.object)
+        if not isinstance(receiver.type, ClassTypeRef):
+            raise LoweringError(
+                f"the native backend doesn't support calling '{callee.name}' on a "
+                f"{receiver.type} yet"
+            )
+        symbol = self.method_symbol(receiver.type.name, callee.name)
+        if symbol not in self.module.functions:
+            raise LoweringError(
+                f"'{receiver.type.name}' has no method '{callee.name}' the native backend can call"
+            )
+        param_types, return_type = self.function_types[symbol]
+        if len(expr.args) != len(param_types) - 1:
+            raise LoweringError(
+                f"'{callee.name}' expects {len(param_types) - 1} argument(s), got {len(expr.args)}"
+            )
+        operands: list[Value] = [FuncRef(return_type, symbol), receiver]
+        for arg, param_type in zip(expr.args, param_types[1:]):
+            operands.append(self._coerce(self._lower_expr(arg, param_type), param_type))
+        return self._own_temporary(
+            self.builder.emit("call", tuple(operands), return_type, origin=expr)
+        )
+
+    def _lower_construct(self, expr: ast.CallExpr) -> Value:
+        """`Point(1, 2)` — allocate, then run `__init__`, which hands the
+        instance back."""
+        assert self.builder is not None
+        assert isinstance(expr.callee, ast.Identifier)
+        class_name = expr.callee.name
+        symbol = self.method_symbol(class_name, "__init__")
+        if symbol not in self.module.functions:
+            raise LoweringError(
+                f"'{class_name}' has no '__init__' the native backend can call"
+            )
+        layout = self.module.classes[class_name]
+        class_type = ClassTypeRef(class_name)
+        # Fields start zeroed; `__init__` is what gives them values, and
+        # the type checker's definite-assignment check guarantees it does.
+        blank = self._own_temporary(
+            self.builder.emit("class_new", (), class_type, {"class": class_name})
+        )
+        param_types, _ = self.function_types[symbol]
+        if len(expr.args) != len(param_types) - 1:
+            raise LoweringError(
+                f"'{class_name}' expects {len(param_types) - 1} argument(s), got {len(expr.args)}"
+            )
+        operands: list[Value] = [FuncRef(class_type, symbol), blank]
+        for arg, param_type in zip(expr.args, param_types[1:]):
+            operands.append(self._coerce(self._lower_expr(arg, param_type), param_type))
+        result = self.builder.emit("call", tuple(operands), class_type, origin=expr)
+        # `__init__` returns the same object at +1, so the blank
+        # allocation's own +1 is now the returned value's.
+        self._claim(blank)
+        self.builder.emit("drop", (blank,))
+        return self._own_temporary(result)
+
+    def _lower_print(self, expr: ast.CallExpr, *, newline: bool) -> Value:
+        assert self.builder is not None
+        operands = tuple(self._lower_expr(arg) for arg in expr.args)
+        self.builder.emit("print", operands, VOID, {"newline": newline})
+        return Const(VOID, None)
+
+    def _lower_exit(self, expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        if len(expr.args) != 1:
+            raise LoweringError(f"'exit' expects 1 argument, got {len(expr.args)}")
+        code = self._lower_expr(expr.args[0])
+        if not self._is_int(code.type):
+            raise LoweringError("'exit' expects an Int status code")
+        self.builder.emit("exit", (code,))
+        return Const(VOID, None)
+
+    def _lower_container_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        arity = CONTAINER_BUILTINS[name]
+        if len(expr.args) != arity:
+            raise LoweringError(f"'{name}' expects {arity} argument(s), got {len(expr.args)}")
+        container = self._lower_expr(expr.args[0])
+        container_type = container.type
+
+        if name == "len":
+            if isinstance(container_type, StringType):
+                return self.builder.emit("str_len", (container,), INT)
+            if isinstance(container_type, ArrayType):
+                return self.builder.emit("array_len", (container,), INT)
+            if isinstance(container_type, MapType):
+                return self.builder.emit("map_len", (container,), INT)
+            raise LoweringError(f"'len' doesn't support a {container_type} yet")
+
+        if isinstance(container_type, ArrayType):
+            element = container_type.element
+            if name == "push":
+                value = self._coerce(self._lower_expr(expr.args[1], element), element)
+                self.builder.emit("array_push", (container, self._as_owned(value)))
+                return Const(VOID, None)
+            if name == "pop":
+                return self._own_temporary(self.builder.emit("array_pop", (container,), element))
+            raise LoweringError(f"'{name}' doesn't support an Array yet")
+
+        if isinstance(container_type, MapType):
+            if name == "has":
+                key = self._coerce(self._lower_expr(expr.args[1], container_type.key), container_type.key)
+                return self.builder.emit("map_has", (container, key), BOOL)
+            if name == "remove":
+                key = self._coerce(self._lower_expr(expr.args[1], container_type.key), container_type.key)
+                self.builder.emit("map_remove", (container, key))
+                return Const(VOID, None)
+            if name == "keys":
+                return self._own_temporary(
+                    self.builder.emit("map_keys", (container,), ArrayType(container_type.key))
+                )
+            if name == "values":
+                return self._own_temporary(
+                    self.builder.emit("map_values", (container,), ArrayType(container_type.value))
+                )
+            raise LoweringError(f"'{name}' doesn't support a Map yet")
+
+        raise LoweringError(f"'{name}' doesn't support a {container_type} yet")
+
+    @staticmethod
+    def _class_eq_symbol(class_name: str) -> str:
+        return f"{class_name}.__eq__"
+
+    # -- types --------------------------------------------------------------------------
+
+    @staticmethod
+    def _is_int(type_: Type) -> bool:
+        return isinstance(type_, (IntType, SizedIntType))
+
+    @staticmethod
+    def _wider_int(left: Type, right: Type) -> Type:
+        # A sized operand keeps its width; two plain Ints stay Int. The
+        # type checker has already rejected mixing two *different* sized
+        # types, so whichever is sized is the answer.
+        return left if isinstance(left, SizedIntType) else right
+
+    def _to_float(self, value: Value) -> Value:
+        assert self.builder is not None
+        if isinstance(value.type, FloatType):
+            return value
+        if isinstance(value, Const):
+            return Const(FLOAT, float(value.value))
+        return self.builder.emit("sitofp", (value,), FLOAT)
+
+    def _as_bool(self, value: Value) -> Value:
+        if isinstance(value.type, (BoolType, AnyType)):
+            return value
+        raise LoweringError(f"a condition must be a Bool, got {value.type}")
+
+    def _coerce(self, value: Value, target: Type) -> Value:
+        """The one implicit widening the type checker allows for a scalar
+        mismatch: Int -> Float, matching `numeric_result()`. Anything else
+        reaching here is a real mismatch that a type-checked program
+        should not be able to produce."""
+        if value.type == target or isinstance(target, AnyType) or isinstance(value.type, AnyType):
+            return value
+        if isinstance(target, FloatType) and self._is_int(value.type):
+            return self._to_float(value)
+        if isinstance(target, SizedIntType) and isinstance(value.type, IntType):
+            if isinstance(value, Const):
+                return Const(target, value.value)
+            return self.builder.emit("trunc", (value,), target)
+        if isinstance(target, IntType) and isinstance(value.type, SizedIntType):
+            return self.builder.emit("sext", (value,), INT)
+        raise LoweringError(f"cannot use a {value.type} value where {target} is expected")
+
+
+def lower_program(typed: TypedProgram, module_name: str = "omni_module") -> Module:
+    """AST -> OmniIR for a whole program."""
+    return ASTToIR(typed, module_name).lower()

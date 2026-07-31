@@ -29,3 +29,4 @@ subsystem and is filled in as its implementing milestone (see
 | [09-standard-library.md](./09-standard-library.md) | Builtins | M11, M16 |
 | [10-self-hosting.md](./10-self-hosting.md) | The `omnic` self-hosted compiler | Phase B |
 | [11-ffi.md](./11-ffi.md) | `extern` declarations (parse + validate only) | M18 |
+| [12-performance-and-concurrency-model.md](./12-performance-and-concurrency-model.md) | Memory model, region capabilities, RC elision, measurement — **design, not yet built** | future |

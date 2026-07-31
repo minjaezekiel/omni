@@ -1,0 +1,33 @@
+// Compute- and index-bound: almost pure arithmetic plus array indexing,
+// so it isolates bounds-check cost (D9/ABCD) from allocation cost.
+def sieve(limit: Int) -> Int {
+    var isComposite: Array<Bool> = []
+    var i = 0
+    while i <= limit {
+        push(isComposite, false)
+        i = i + 1
+    }
+    var count = 0
+    var n = 2
+    while n <= limit {
+        if !isComposite[n] {
+            count = count + 1
+            var multiple = n * n
+            while multiple <= limit {
+                isComposite[multiple] = true
+                multiple = multiple + n
+            }
+        }
+        n = n + 1
+    }
+    return count
+}
+
+let SCALE = 20
+var total = 0
+var round = 0
+while round < SCALE {
+    total = total + sieve(100000)
+    round = round + 1
+}
+println(total)

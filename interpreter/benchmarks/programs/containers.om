@@ -1,0 +1,32 @@
+// Container-heavy: array growth, indexing, and hash-map insert/lookup.
+// Exercises the M25 runtime, per-element bounds checks (D9/ABCD), and
+// the allocator (D9).
+let SCALE = 150000
+var arr: Array<Int> = []
+var i = 0
+while i < SCALE * 2 {
+    push(arr, i % 97)
+    i = i + 1
+}
+
+var arrTotal = 0
+for x in arr {
+    arrTotal = arrTotal + x
+}
+println(arrTotal)
+
+var m: Map<Int, Int> = {}
+var j = 0
+while j < SCALE {
+    m[j] = j * 2
+    j = j + 1
+}
+
+var mapTotal = 0
+var k = 0
+while k < SCALE {
+    mapTotal = mapTotal + m[k]
+    k = k + 1
+}
+println(len(m))
+println(mapTotal)

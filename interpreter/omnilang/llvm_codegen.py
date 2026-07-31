@@ -253,6 +253,103 @@ same "fail clearly, not silently" standard `compiler/omnic/
     boxed dynamic value and belongs with generics; `map`/`filter`/
     `reduce` need function values and belong with closures.
 
+- **M26a**: classes, traits, methods, and constructors. A class is
+  `%Class.<Name>*` — a pointer to its heap-allocated field struct,
+  which is what gives instances the reference semantics spec/05
+  requires (`var b = a` names the same instance). Classes and traits
+  are hoisted into one flat namespace by `_collect_declarations`,
+  including classes nested inside a function body, matching
+  `interpreter.py`'s own hoisting. Identified struct types are created
+  opaque first and their bodies filled in afterwards, so a field may
+  name another class, or its own class (the field is a pointer, so
+  that is finite).
+
+  **Method dispatch is fully static** — own method first, then the
+  conformed trait's default, resolved at compile time by
+  `_resolve_method` (mirroring the interpreter's). Omni composes rather
+  than inherits, so there is no subtype whose method could override at
+  runtime: every call lowers to a *direct* call and this backend needs
+  no vtable at all. A trait default is compiled once per conforming
+  class, since `self` has a concrete type there — monomorphization, not
+  shared generic code.
+
+  `__init__`'s LLVM signature returns the instance it initialized, so
+  `Player(...)` is one call at the use site; a bare early `return`
+  inside a constructor therefore has to hand back `self` rather than
+  emit `ret void`. `==` on instances is **structural**, generated
+  field-by-field per class and recursing into instance-typed fields —
+  never a pointer comparison, which `examples/05` would catch
+  immediately. `private` needs no codegen work: the type checker
+  already enforces the boundary.
+
+  Checkpoints: `examples/05_classes_and_traits.om` and
+  `examples/17_encapsulation.om` both compile and match their
+  `.expected` files byte for byte. Native example coverage: 7 of 18 ->
+  **9 of 18**. Deliberately deferred: generic classes (need
+  monomorphization driven by real call sites), `weak`/`unowned` fields
+  (need `Option<T>` in this backend first), and ARC — see below.
+
+- **M26b**: real ARC — reference counting and deallocation. Every
+  managed heap object (class instance, Array, Map) is allocated by
+  `omni.alloc`, which places an `%omni.Header = { i64 refcount,
+  void (i8*)* destroy }` immediately *behind* the payload and returns a
+  pointer to the payload itself. Putting the header behind rather than
+  in front is what made this tractable: every pointer type, every
+  `getelementptr` field index, and every libc call keeps working
+  untouched, and `%Class.Point` stays exactly the user's own fields.
+
+  `omni.retain`/`omni.release` are type-erased (`i8*`), so the whole
+  program shares one pair; all per-type knowledge lives in the header's
+  `destroy` pointer — a minimal vtable-for-destruction, and the only
+  dynamic dispatch reference counting needs. A class of scalars shares
+  `omni.destroy.noop` rather than getting an empty destructor.
+
+  The ownership convention is the simple, provably-correct one, before
+  any optimisation: **producers hand back +1** (class/array/map
+  literals, constructor calls, function/method results, `pop`,
+  `keys`/`values`); **loads hand back +0** (identifier, field, index,
+  map get); **every store into a slot retains**, taking the new value
+  *before* releasing the old so `x = x` is safe; **every statement
+  releases the temporaries it produced** (which is what reclaims
+  `println(Point { x: 1, y: 1 })`); **scope exit releases every slot**,
+  and nulls it, so a loop body reusing the same slot can't release the
+  same value twice; and **`return` hands back at +1**, retaining first
+  if the value was borrowed. Arguments are caller-owned, so a callee
+  simply retains its parameters into its own slots — no special case.
+  `__init__` is the one exception: the caller *transfers* the freshly
+  allocated instance's +1 into it and the constructor returns that same
+  reference, so its `self` slot is neither retained nor released.
+
+  Refcount updates are **non-atomic** — safe and fastest here, since
+  this backend is single-threaded (`async def` and `spawn` are both
+  rejected outright). ADR #16 requires them to become atomic before
+  native threads exist; routing every change through exactly two
+  functions is what keeps that a two-line change. See ADR #29 and
+  docs/roadmap.md, where it is recorded as a blocking prerequisite.
+
+  **A pre-existing bug had to be fixed first**: `alloca` was emitted
+  into whatever block was being lowered, so one inside a loop body
+  allocated a fresh stack slot per iteration. A plain
+  `while i < 2000000 { let x = i * 2 ... }` — no classes, no containers
+  — segfaulted. Every function now gets an alloca-only `entry` block
+  branching into `body` (see `_begin_function_body`), which is standard
+  LLVM practice and also what lets mem2reg promote those slots.
+
+  Verified by the only checks that can actually prove this: macOS
+  `leaks` reporting **zero** leaked instances/arrays/maps across every
+  example and stress program; AddressSanitizer finding no double-free
+  or use-after-free; and peak RSS staying flat (614KB -> 676KB) when the
+  allocation count grows tenfold. Strings are the one remaining
+  unmanaged heap type — a concatenated or interpolated buffer is still
+  never freed. That is M26b-2, which joins them to this same header
+  model via an immortal refcount on literal globals.
+
+NOTE — reference *cycles* are not collected, exactly as spec/04
+describes: pure refcounting cannot reclaim them. `weak`/`unowned` are
+the answer and are Optional-typed, so they are blocked on `Option<T>`
+landing in this backend (M26c). Until then a cycle leaks — the same as
+the reference interpreter, which only ever detected them.
+
 NOTE — `Int`'s width, a real, documented divergence from the reference
 interpreter: `spec/03-types-and-inference.md` (M17) is explicit that
 Omni's `Int` is *not* `Int64` — it's the interpreter's unsized,
@@ -313,6 +410,8 @@ from .ast_nodes import (
     BoolLiteral,
     BreakStmt,
     CallExpr,
+    ClassDecl,
+    ClassLiteral,
     ContinueStmt,
     Expr,
     ExprStmt,
@@ -326,11 +425,13 @@ from .ast_nodes import (
     IntLiteral,
     LetStmt,
     MapLiteral,
+    MemberExpr,
     Program,
     RangeExpr,
     ReturnStmt,
     StringLiteral,
     Stmt,
+    TraitDecl,
     TypeExpr,
     UnaryExpr,
     VarStmt,
@@ -394,7 +495,13 @@ _LLVM_VALUE_TYPES = {"Int": _I64, "Bool": _I1, "Float": _F64, "String": _I8_PTR}
 
 
 class LLVMCodegen:
-    def __init__(self, module_name: str = "omni_module") -> None:
+    def __init__(self, module_name: str = "omni_module", instrument: bool = False) -> None:
+        # D1 — when set, the runtime bumps dynamic counters for
+        # allocations, retains, releases and bounds checks, and `main`
+        # reports them on *stderr* at exit (stderr so an instrumented
+        # binary's stdout still diffs byte-for-byte against `omni run`).
+        # Off by default: an ordinary build emits none of it.
+        self.instrument = instrument
         # Its own `ir.Context`, not llvmlite's process-global default:
         # identified struct types (`%Array.i64`, …) are interned *per
         # context*, so two LLVMCodegen instances in one process would
@@ -407,6 +514,7 @@ class LLVMCodegen:
         self._exit_fn: ir.Function | None = None
         # M25 (heap containers) externs — see llvm_runtime.py.
         self._realloc_fn: ir.Function | None = None
+        self._free_fn: ir.Function | None = None
         self._write_fn: ir.Function | None = None
         # M25 — the generated-IR container runtime (Array/Map helpers).
         self.runtime = RuntimeHelpers(self)
@@ -469,6 +577,31 @@ class LLVMCodegen:
         # The promoted globals whose initializer isn't a compile-time
         # constant, so `main` still has to emit the real store (M25).
         self._globals_needing_init: set[int] = set()
+        # M26 — classes and traits, hoisted the same way the reference
+        # interpreter hoists them (`self.classes`/`self.traits`), so
+        # declaration order at module scope doesn't matter and a class
+        # may reference a trait declared later. Methods resolve *fully
+        # statically* (own method, then trait default — see
+        # `_resolve_method`, mirroring interpreter.py's own), so every
+        # method call lowers to a direct call: Omni's composition model
+        # has no inheritance and therefore needs no vtable.
+        self._classes: dict[str, ClassDecl] = {}
+        self._traits: dict[str, TraitDecl] = {}
+        self._class_types: dict[str, ir.IdentifiedStructType] = {}
+        self._methods: dict[tuple[str, str], ir.Function] = {}
+        # Set only while a `__init__` body is being compiled: a bare
+        # `return` inside a constructor is an early exit that must still
+        # hand back the instance, not `ret void`.
+        self._init_self_slot: ir.AllocaInstr | None = None
+        # M26b (ARC) — the +1 values produced by the statement currently
+        # being lowered, released once it finishes. A stack rather than a
+        # single list because a runtime helper's body can be built in the
+        # middle of lowering a statement (see llvm_runtime's `_building`).
+        self._owned_temporaries: list[list[ir.Value]] = [[]]
+        # Positioned at the top of the function currently being built, so
+        # `_alloca` can put every stack slot in the entry block.
+        self._entry_builder: ir.IRBuilder | None = None
+        self._body_block: ir.Block | None = None
 
     def compile_program(self, program: Program) -> ir.Module:
         # M23 — two-pass: every top-level FunctionDecl's signature is
@@ -482,7 +615,17 @@ class LLVMCodegen:
         # matching how Phase A's own interpreter/type-checker already
         # treat top-level `def`.
         function_decls = [stmt for stmt in program.statements if isinstance(stmt, FunctionDecl)]
-        main_statements = tuple(stmt for stmt in program.statements if not isinstance(stmt, FunctionDecl))
+        main_statements = tuple(
+            stmt
+            for stmt in program.statements
+            if not isinstance(stmt, (FunctionDecl, ClassDecl, TraitDecl))
+        )
+
+        # M26 — classes and traits first: a function signature, a global,
+        # or another class's field may all name a class type, so those
+        # types have to exist before anything else is declared.
+        self._collect_declarations(program.statements)
+        self._declare_class_types()
 
         # Function signatures are declared before globals so that
         # `_static_type_of` can type a `let total = sum(xs)` from the
@@ -490,23 +633,50 @@ class LLVMCodegen:
         # no globals, so the two passes stay independent.
         for decl in function_decls:
             self._declare_function(decl)
+        self._declare_methods()
         self._declare_globals(main_statements)
         for decl in function_decls:
             self._define_function(decl)
+        self._define_methods()
 
         main_ty = ir.FunctionType(_I32, [])
         main_fn = ir.Function(self.module, main_ty, name="main")
-        block = main_fn.append_basic_block(name="entry")
-        self.builder = ir.IRBuilder(block)
-        self._scopes = [{}]
-        self._loop_stack = []
+        self._begin_function_body(main_fn)
         self._current_return_type = None
 
         self._lower_stmts(main_statements)
 
         if not self.builder.block.is_terminated:
+            # `main`'s own locals are released too — the OS would reclaim
+            # them anyway, but it keeps a `leaks`/ASan run clean enough
+            # that a *real* leak stands out.
+            self._release_scopes(0)
+            self._emit_stat_report()
             self.builder.ret(ir.Constant(_I32, 0))
+        self._finish_function_body()
         return self.module
+
+    def _emit_stat_report(self) -> None:
+        """Prints the instrumentation counters to stderr just before
+        `main` returns. Only emitted when instrumenting; a program that
+        calls `exit()` bypasses it, which is fine — the benchmark
+        programs don't."""
+        if not self.instrument:
+            return
+        assert self.builder is not None
+        parts: list[str | ir.Value] = ["[omni-stats]"]
+        for name in self.runtime.STAT_NAMES:
+            parts.append(f" {name}=")
+            parts.append(
+                self._stringify_int(self.builder.load(self.runtime.stat_global(name)))
+            )
+        message = self.build_message(*parts)
+        length = self.builder.call(self._strlen(), [message])
+        self.builder.call(self._write(), [ir.Constant(_I32, 2), message, length])
+        self.builder.call(
+            self._write(),
+            [ir.Constant(_I32, 2), self._string_constant("\n"), ir.Constant(_I64, 1)],
+        )
 
     _GLOBAL_LITERAL_CONSTANTS = {
         IntLiteral: lambda v: ir.Constant(_I64, v.value),
@@ -611,7 +781,34 @@ class LLVMCodegen:
             if left is None or right is None:
                 return None
             return _F64 if _F64 in (left, right) else left
+        if isinstance(expr, ClassLiteral):
+            class_type = self._class_types.get(expr.class_name)
+            return None if class_type is None else class_type.as_pointer()
+        if isinstance(expr, MemberExpr):
+            receiver = self._static_type_of(expr.object)
+            if receiver is None:
+                return None
+            class_name = self._class_of(receiver)
+            if class_name is None:
+                return None
+            try:
+                index = self._field_index(class_name, expr.name)
+            except LLVMCodegenError:
+                return None
+            return self._class_types[class_name].elements[index]
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, MemberExpr):
+            receiver = self._static_type_of(expr.callee.object)
+            if receiver is None:
+                return None
+            class_name = self._class_of(receiver)
+            method = (
+                None if class_name is None else self._methods.get((class_name, expr.callee.name))
+            )
+            return None if method is None else method.function_type.return_type
         if isinstance(expr, CallExpr) and isinstance(expr.callee, Identifier):
+            constructor = self._methods.get((expr.callee.name, "__init__"))
+            if constructor is not None:
+                return constructor.function_type.return_type
             fn = self._functions.get(expr.callee.name)
             if fn is not None:
                 return fn.function_type.return_type
@@ -639,6 +836,205 @@ class LLVMCodegen:
                 return ir.Constant(_F64, -expr.operand.value)
         return None
 
+    # -- classes and traits (M26) ---------------------------------------
+
+    def _collect_declarations(self, statements) -> None:
+        """Hoists every `class`/`trait` in the program — including ones
+        nested inside a function body — into one flat namespace, exactly
+        as the reference interpreter does (`self.classes`/`self.traits`,
+        and see spec/03's "Nested classes": they share the same flat
+        namespace top-level classes use)."""
+        for stmt in statements:
+            if isinstance(stmt, ClassDecl):
+                self._classes[stmt.name] = stmt
+                for method in stmt.methods:
+                    self._collect_declarations(method.body.statements)
+            elif isinstance(stmt, TraitDecl):
+                self._traits[stmt.name] = stmt
+            elif isinstance(stmt, FunctionDecl):
+                self._collect_declarations(stmt.body.statements)
+            elif isinstance(stmt, Block):
+                self._collect_declarations(stmt.statements)
+            elif isinstance(stmt, IfStmt):
+                self._collect_declarations(stmt.then_block.statements)
+                if isinstance(stmt.else_block, Block):
+                    self._collect_declarations(stmt.else_block.statements)
+                elif isinstance(stmt.else_block, IfStmt):
+                    self._collect_declarations((stmt.else_block,))
+            elif isinstance(stmt, (WhileStmt, ForStmt)):
+                self._collect_declarations(stmt.body.statements)
+
+    def _declare_class_types(self) -> None:
+        # Two sub-passes: every identified struct is created opaque
+        # first, then bodies are filled in. A class field can name
+        # another class (or its own class — the field is a pointer, so
+        # that's finite), and mutual references would be unresolvable
+        # in a single pass.
+        for name in self._classes:
+            self._class_types[name] = self.module.context.get_identified_type(f"Class.{name}")
+        for name, decl in self._classes.items():
+            if decl.type_params:
+                # Generic classes need monomorphization driven by real
+                # call sites; a named, deferred gap, not an oversight.
+                continue
+            self._class_types[name].set_body(
+                *(
+                    self._resolve_value_type(field.type_annotation, f"field '{name}.{field.name}'")
+                    for field in decl.fields
+                )
+            )
+
+    def _class_of(self, value_type: ir.Type) -> str | None:
+        """The class name if `value_type` is an instance handle, else
+        None — the class-side counterpart of `_container_of`."""
+        if not isinstance(value_type, ir.PointerType):
+            return None
+        pointee = value_type.pointee
+        if not isinstance(pointee, ir.IdentifiedStructType):
+            return None
+        if not pointee.name.startswith("Class."):
+            return None
+        name = pointee.name[len("Class.") :]
+        return name if name in self._classes else None
+
+    def _field_index(self, class_name: str, field_name: str) -> int:
+        for index, field in enumerate(self._classes[class_name].fields):
+            if field.name == field_name:
+                return index
+        raise LLVMCodegenError(f"'{class_name}' has no field '{field_name}'")
+
+    def _resolve_method(self, class_name: str, method_name: str) -> FunctionDecl | None:
+        """Own method first, then the conformed trait's default — the
+        same order `interpreter.py`'s `_resolve_method` uses. Resolvable
+        entirely at compile time because Omni composes rather than
+        inherits: there is no subtype whose method could override this
+        one at runtime, so no vtable is needed."""
+        decl = self._classes.get(class_name)
+        if decl is None:
+            return None
+        for method in decl.methods:
+            if method.name == method_name:
+                return method
+        if decl.trait_name is not None:
+            trait = self._traits.get(decl.trait_name)
+            if trait is not None:
+                for method in trait.methods:
+                    if method.name == method_name:
+                        return method
+        return None
+
+    def _method_names(self, class_name: str) -> list[str]:
+        decl = self._classes[class_name]
+        names = [method.name for method in decl.methods]
+        if decl.trait_name is not None:
+            trait = self._traits.get(decl.trait_name)
+            if trait is not None:
+                names += [m.name for m in trait.methods if m.name not in names]
+        return names
+
+    def _declare_methods(self) -> None:
+        for class_name, decl in self._classes.items():
+            if decl.type_params:
+                continue
+            self_type = self._class_types[class_name].as_pointer()
+            for method_name in self._method_names(class_name):
+                method = self._resolve_method(class_name, method_name)
+                assert method is not None
+                if method.is_async:
+                    raise LLVMCodegenError(
+                        f"the native backend doesn't support 'async def' yet "
+                        f"('{class_name}.{method_name}')"
+                    )
+                if method.type_params:
+                    raise LLVMCodegenError(
+                        f"the native backend doesn't support generic methods yet "
+                        f"('{class_name}.{method_name}')"
+                    )
+                param_types = [self_type] + [
+                    self._resolve_value_type(
+                        p.type_annotation, f"parameter '{p.name}' of '{class_name}.{method_name}'"
+                    )
+                    for p in method.params
+                ]
+                if method.name == "__init__":
+                    # A constructor's LLVM signature returns the instance
+                    # it initialized, so `Player(...)` is a single call
+                    # at the use site rather than an allocate-then-call
+                    # dance repeated everywhere.
+                    return_type: ir.Type = self_type
+                elif method.return_type is None:
+                    return_type = ir.VoidType()
+                else:
+                    return_type = self._resolve_value_type(
+                        method.return_type, f"the return type of '{class_name}.{method_name}'"
+                    )
+                fn_type = ir.FunctionType(return_type, param_types)
+                # A trait default method is compiled once *per conforming
+                # class*, since `self` has a concrete type there —
+                # monomorphization, not shared generic code, so the call
+                # stays direct.
+                self._methods[(class_name, method_name)] = ir.Function(
+                    self.module, fn_type, name=f"{class_name}.{method_name}"
+                )
+
+    def _define_methods(self) -> None:
+        for class_name, decl in self._classes.items():
+            if decl.type_params:
+                continue
+            for method_name in self._method_names(class_name):
+                method = self._resolve_method(class_name, method_name)
+                assert method is not None
+                self._define_method(class_name, method_name, method)
+
+    def _define_method(self, class_name: str, method_name: str, method: FunctionDecl) -> None:
+        fn = self._methods[(class_name, method_name)]
+        self._begin_function_body(fn)
+        is_init = method_name == "__init__"
+        # `__init__` returns `self`, but its *body* returns nothing —
+        # a bare `return` inside it is a plain early exit, so the body
+        # is compiled against a void return type and the real `ret self`
+        # is emitted here.
+        self._current_return_type = None if is_init else fn.function_type.return_type
+
+        for index, (param, arg_value) in enumerate(
+            zip((None,) + tuple(method.params), fn.args)
+        ):
+            name = "self" if param is None else param.name
+            alloca = self._alloca(arg_value.type, name=name)
+            if is_init and index == 0:
+                # `__init__` is the one exception to "a slot takes its
+                # own strong reference": the caller *transfers* the
+                # freshly allocated instance's +1 into it, and the
+                # constructor hands that same reference straight back
+                # out (see `_lower_construct`). So this slot is neither
+                # retained here nor released at exit —
+                # `_release_scopes` skips it via `_init_self_slot`.
+                self.builder.store(arg_value, alloca)
+            else:
+                self._store_into_slot(alloca, arg_value, initialize=False)
+            self._scopes[-1][name] = alloca
+
+        init_slot = self._scopes[0]["self"] if is_init else None
+        self._init_self_slot = init_slot
+        try:
+            self._lower_stmts(method.body.statements)
+
+            if not self.builder.block.is_terminated:
+                self._release_scopes(0)
+                if is_init:
+                    self.builder.ret(self.builder.load(init_slot))
+                elif isinstance(self._current_return_type, ir.VoidType):
+                    self.builder.ret_void()
+                else:
+                    raise LLVMCodegenError(
+                        f"method '{class_name}.{method_name}' must return a value on every "
+                        f"path (declared to return {self._current_return_type}, but at least "
+                        f"one path falls through without a 'return')"
+                    )
+        finally:
+            self._init_self_slot = None
+            self._finish_function_body()
+
     # -- functions (M23) ------------------------------------------------
 
     def _resolve_value_type(self, type_expr, context: str) -> ir.Type:
@@ -664,10 +1060,17 @@ class LLVMCodegen:
             key_type = self._resolve_value_type(type_expr.args[0], f"{context} (Map key)")
             value_type = self._resolve_value_type(type_expr.args[1], f"{context} (Map value)")
             return self.runtime.map_ptr_type(key_type, value_type)
+        if type_expr.name in self._class_types and not type_expr.args:
+            # M26 — a class instance is a pointer to its heap-allocated
+            # field struct, which is what gives classes the reference
+            # semantics spec/05 requires (`var b = a` names the same
+            # instance).
+            return self._class_types[type_expr.name].as_pointer()
         llvm_type = _LLVM_VALUE_TYPES.get(type_expr.name)
         if llvm_type is None or type_expr.args:
             raise LLVMCodegenError(
-                f"{context} must be Int, Bool, Float, String, or Array so far — got '{type_expr.name}'"
+                f"{context} must be Int, Bool, Float, String, Array, Map, or a class so far "
+                f"— got '{type_expr.name}'"
             )
         return llvm_type
 
@@ -693,14 +1096,11 @@ class LLVMCodegen:
 
     def _define_function(self, decl: FunctionDecl) -> None:
         fn = self._functions[decl.name]
-        block = fn.append_basic_block(name="entry")
-        self.builder = ir.IRBuilder(block)
         # A fresh top-level scope per function — supersedes the
         # originally-planned "reset a flat self._vars dict" (that plan
         # predates S3's real scope chain; pushing a fresh top-level
         # scope onto the same chain is the natural equivalent now).
-        self._scopes = [{}]
-        self._loop_stack = []
+        self._begin_function_body(fn)
         self._current_return_type = fn.function_type.return_type
 
         # Parameters are mutable in Omni (interpreter.py's `call_env
@@ -709,13 +1109,16 @@ class LLVMCodegen:
         # like `let`/`var` already do, not just a bare SSA value, so a
         # later reassignment inside the body works.
         for param, arg_value in zip(decl.params, fn.args):
-            alloca = self.builder.alloca(arg_value.type, name=param.name)
-            self.builder.store(arg_value, alloca)
+            alloca = self._alloca(arg_value.type, name=param.name)
+            # Arguments arrive borrowed (+0); the slot takes its own
+            # strong reference, released again at every exit.
+            self._store_into_slot(alloca, arg_value, initialize=False)
             self._scopes[-1][param.name] = alloca
 
         self._lower_stmts(decl.body.statements)
 
         if not self.builder.block.is_terminated:
+            self._release_scopes(0)
             if isinstance(self._current_return_type, ir.VoidType):
                 self.builder.ret_void()
             else:
@@ -724,6 +1127,7 @@ class LLVMCodegen:
                     f"return {self._current_return_type}, but at least one path falls through "
                     f"without a 'return')"
                 )
+        self._finish_function_body()
 
     def _coerce_to(self, value: ir.Value, target_type: ir.Type) -> ir.Value:
         # Shared by call-argument passing and `return` — the one
@@ -751,10 +1155,22 @@ class LLVMCodegen:
             self._coerce_to(self._lower_expr(arg_expr, param.type), param.type)
             for arg_expr, param in zip(expr.args, fn.args)
         ]
-        return self.builder.call(fn, args)
+        # Arguments are caller-owned (+0 to the callee, which retains
+        # them into its own slots); a managed *result* arrives at +1,
+        # per the "+1 returned, no release" convention spec/04 names.
+        return self._own_temporary(self.builder.call(fn, args))
 
     def _lower_return(self, stmt: ReturnStmt) -> None:
         assert self.builder is not None
+        if stmt.value is None and self._init_self_slot is not None:
+            # A bare early `return` inside `__init__` — the constructor's
+            # LLVM signature hands back the instance, so `ret void` here
+            # would be invalid IR.
+            instance = self.builder.load(self._init_self_slot)
+            self._release_temporaries()
+            self._release_scopes(0)
+            self.builder.ret(instance)
+            return
         is_void = isinstance(self._current_return_type, ir.VoidType) or self._current_return_type is None
         if stmt.value is None:
             if not is_void:
@@ -762,6 +1178,8 @@ class LLVMCodegen:
                     f"the native backend doesn't support a bare 'return' from a function "
                     f"declared to return {self._current_return_type} yet"
                 )
+            self._release_temporaries()
+            self._release_scopes(0)
             self.builder.ret_void()
             return
         if is_void:
@@ -769,8 +1187,22 @@ class LLVMCodegen:
                 "the native backend doesn't support returning a value from a function with "
                 "no declared return type yet"
             )
-        value = self._lower_expr(stmt.value, self._current_return_type)
-        self.builder.ret(self._coerce_to(value, self._current_return_type))
+        value = self._coerce_to(
+            self._lower_expr(stmt.value, self._current_return_type),
+            self._current_return_type,
+        )
+        # A function hands its result back at +1 — the "+1 returned, no
+        # release" convention spec/04 names for Phase C. A value that was
+        # already an owned temporary keeps that reference (it is simply
+        # not released below); a borrowed one, such as a local read back
+        # out of its slot, is retained here so it survives the scope
+        # releases that follow.
+        owned = any(value is temp for temp in self._owned_temporaries[-1])
+        if not owned:
+            self._emit_retain(value)
+        self._release_temporaries(keeping=value)
+        self._release_scopes(0)
+        self.builder.ret(value)
 
     # -- statements ---------------------------------------------------
 
@@ -783,6 +1215,12 @@ class LLVMCodegen:
                 # instructions after a terminator would be invalid IR.
                 break
             self._lower_stmt(stmt)
+            # M26b — every +1 value this statement produced and nothing
+            # took ownership of is released here. An early exit
+            # (`return`/`break`/`continue`) already drained the list
+            # before terminating, so this is a no-op in that case.
+            if not self.builder.block.is_terminated:
+                self._release_temporaries()
 
     def _lower_stmt(self, stmt: Stmt) -> None:
         if isinstance(stmt, ExprStmt):
@@ -812,6 +1250,12 @@ class LLVMCodegen:
         if isinstance(stmt, ReturnStmt):
             self._lower_return(stmt)
             return
+        if isinstance(stmt, (ClassDecl, TraitDecl)):
+            # A declaration, not an executable statement — already
+            # hoisted by `_collect_declarations`. A *nested* class (one
+            # declared inside a function body, see spec/03) reaches
+            # here, and lowering it is correctly a no-op.
+            return
         raise LLVMCodegenError(
             f"the native backend doesn't support '{type(stmt).__name__}' yet"
         )
@@ -824,6 +1268,12 @@ class LLVMCodegen:
         self._scopes.append({})
         try:
             self._lower_stmts(block.statements)
+            # Only on the fall-through path: an early exit already
+            # released this scope on its way out (see `_lower_return`,
+            # `_lower_break`, `_lower_continue`).
+            assert self.builder is not None
+            if not self.builder.block.is_terminated:
+                self._release_scopes(len(self._scopes) - 1)
         finally:
             self._scopes.pop()
 
@@ -895,7 +1345,7 @@ class LLVMCodegen:
         self.builder.cbranch(condition, body_block, after_block)
 
         self.builder.position_at_end(body_block)
-        self._loop_stack.append((cond_block, after_block))
+        self._loop_stack.append((cond_block, after_block, len(self._scopes)))
         try:
             self._lower_stmt(stmt.body)
         finally:
@@ -942,9 +1392,14 @@ class LLVMCodegen:
                 types = key_type
             element_type = types
 
-        index_slot = self.builder.alloca(_I64, name="for.index")
+        index_slot = self._alloca(_I64, name="for.index")
         self.builder.store(start, index_slot)
-        loop_var = self.builder.alloca(element_type, name=stmt.var_name)
+        # `_alloca` zero-initializes a managed slot, so the very first
+        # iteration's "release the previous value" is a no-op on null.
+        # The loop variable is released once at `for.after` rather than
+        # per iteration, so `continue` — which jumps straight to the step
+        # block — can't release it twice.
+        loop_var = self._alloca(element_type, name=stmt.var_name)
 
         cond_block = self.builder.append_basic_block(name="for.cond")
         body_block = self.builder.append_basic_block(name="for.body")
@@ -973,7 +1428,7 @@ class LLVMCodegen:
             # reallocates mid-loop is still seen correctly.
             data = self.runtime.array_data(self.builder, array)
             element = self.builder.load(self.builder.gep(data, [index], inbounds=True))
-        self.builder.store(element, loop_var)
+        self._store_into_slot(loop_var, element, initialize=False)
 
         # The loop variable lives in its own scope, so it's invisible
         # after the loop and can shadow an outer name — matching the
@@ -981,7 +1436,10 @@ class LLVMCodegen:
         # reused `alloca` is equivalent here because this backend has no
         # closures to capture a per-iteration binding.
         self._scopes.append({stmt.var_name: loop_var})
-        self._loop_stack.append((step_block, after_block))
+        # The recorded depth deliberately *excludes* the loop-variable
+        # scope just pushed: `break`/`continue` must not release it, since
+        # it is released exactly once at `for.after` below.
+        self._loop_stack.append((step_block, after_block, len(self._scopes)))
         try:
             self._lower_stmt(stmt.body)
         finally:
@@ -999,6 +1457,8 @@ class LLVMCodegen:
         self.builder.branch(cond_block)
 
         self.builder.position_at_end(after_block)
+        if self.is_managed(element_type):
+            self._emit_release(self.builder.load(loop_var))
 
     def _lower_break(self) -> None:
         if not self._loop_stack:
@@ -1007,14 +1467,18 @@ class LLVMCodegen:
             # is ever wrong.
             raise LLVMCodegenError("'break' outside a loop")
         assert self.builder is not None
-        _, break_target = self._loop_stack[-1]
+        _, break_target, scope_depth = self._loop_stack[-1]
+        self._release_temporaries()
+        self._release_scopes(scope_depth)
         self.builder.branch(break_target)
 
     def _lower_continue(self) -> None:
         if not self._loop_stack:
             raise LLVMCodegenError("'continue' outside a loop")
         assert self.builder is not None
-        continue_target, _ = self._loop_stack[-1]
+        continue_target, _, scope_depth = self._loop_stack[-1]
+        self._release_temporaries()
+        self._release_scopes(scope_depth)
         self.builder.branch(continue_target)
 
     def _lower_let_or_var(self, stmt: LetStmt | VarStmt) -> None:
@@ -1038,7 +1502,9 @@ class LLVMCodegen:
                 return
             slot_type = global_var.type.pointee
             value = self._coerce_to(self._lower_expr(stmt.value, slot_type), slot_type)
-            self.builder.store(value, global_var)
+            # A global is initialized exactly once, and then holds its
+            # +1 for the rest of the process — never released.
+            self._store_into_slot(global_var, value, initialize=False)
             return
         annotated = self._annotation_type(stmt)
         value = self._lower_expr(stmt.value, annotated)
@@ -1048,8 +1514,8 @@ class LLVMCodegen:
             )
         if annotated is not None:
             value = self._coerce_to(value, annotated)
-        alloca = self.builder.alloca(value.type, name=stmt.name)
-        self.builder.store(value, alloca)
+        alloca = self._alloca(value.type, name=stmt.name)
+        self._store_into_slot(alloca, value, initialize=False)
         self._scopes[-1][stmt.name] = alloca
 
     def _annotation_type(self, stmt: LetStmt | VarStmt) -> ir.Type | None:
@@ -1102,6 +1568,10 @@ class LLVMCodegen:
             return self._lower_array_literal(expr, expected)
         if isinstance(expr, MapLiteral):
             return self._lower_map_literal(expr, expected)
+        if isinstance(expr, ClassLiteral):
+            return self._lower_class_literal(expr)
+        if isinstance(expr, MemberExpr):
+            return self._lower_member(expr)
         if isinstance(expr, IndexExpr):
             return self._lower_index(expr)
         if isinstance(expr, Identifier):
@@ -1112,8 +1582,12 @@ class LLVMCodegen:
             return self._lower_binary(expr)
         if isinstance(expr, AssignExpr):
             return self._lower_assign(expr)
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, MemberExpr):
+            return self._lower_method_call(expr)
         if isinstance(expr, CallExpr) and isinstance(expr.callee, Identifier):
             name = expr.callee.name
+            if name in self._classes:
+                return self._lower_construct(expr)
             if name in _PRINT_BUILTINS:
                 return self._lower_print_call(expr)
             # A user-defined function wins over a same-named builtin —
@@ -1147,10 +1621,12 @@ class LLVMCodegen:
         assert self.builder is not None
         if isinstance(expr.target, IndexExpr):
             return self._lower_index_assign(expr.target, expr.value)
+        if isinstance(expr.target, MemberExpr):
+            return self._lower_member_assign(expr.target, expr.value)
         if not isinstance(expr.target, Identifier):
             raise LLVMCodegenError(
                 "the native backend only supports assigning to a plain "
-                "variable or an index target so far"
+                "variable, an index target, or a field so far"
             )
         alloca = self._lookup_var(expr.target.name)
         if alloca is None:
@@ -1159,7 +1635,7 @@ class LLVMCodegen:
             )
         slot_type = alloca.type.pointee
         value = self._coerce_to(self._lower_expr(expr.value, slot_type), slot_type)
-        self.builder.store(value, alloca)
+        self._store_into_slot(alloca, value, initialize=False)
         return value
 
     # -- Array<T> (M25) ---------------------------------------------------
@@ -1195,17 +1671,23 @@ class LLVMCodegen:
         data = self.runtime.array_data(self.builder, array)
         for index, value in enumerate(values):
             slot = self.builder.gep(data, [ir.Constant(_I64, index)], inbounds=True)
+            # Written directly rather than through `array_set`, so the
+            # array's own strong reference has to be taken here.
+            self._emit_retain(value)
             self.builder.store(value, slot)
-        return array
+        return self._own_temporary(array)
 
     def _container_of(self, value: ir.Value):
         """`("array", T)`, `("map", (K, V))`, or None — one place to ask
         what kind of container a lowered value is, so indexing, `in`,
         `for`, printing, and the stdlib builtins all agree."""
-        element_type = self.runtime.array_element_type(value.type)
+        return self._container_of_type(value.type)
+
+    def _container_of_type(self, value_type: ir.Type):
+        element_type = self.runtime.array_element_type(value_type)
         if element_type is not None:
             return "array", element_type
-        key_value = self.runtime.map_key_value_types(value.type)
+        key_value = self.runtime.map_key_value_types(value_type)
         if key_value is not None:
             return "map", key_value
         return None
@@ -1261,7 +1743,7 @@ class LLVMCodegen:
         setter = self.runtime.map_set(key_type, value_type)
         for key, value in pairs:
             self.builder.call(setter, [mapping, key, value])
-        return mapping
+        return self._own_temporary(mapping)
 
     def _lower_index(self, expr: IndexExpr) -> ir.Value:
         assert self.builder is not None
@@ -1302,6 +1784,357 @@ class LLVMCodegen:
         self.builder.call(self.runtime.map_set(key_type, value_type), [container, key, value])
         return value
 
+    # -- classes (M26) ------------------------------------------------
+
+    # -- ARC (M26b) -----------------------------------------------------
+
+    def is_managed(self, value_type: ir.Type) -> bool:
+        """Whether a value of this type is an ARC-managed heap object —
+        a class instance, an Array, or a Map. Scalars aren't, and neither
+        are Strings *yet*: joining them to the same header model is
+        M26b-2, and until then a String is exactly what it was before
+        (an `i8*` into a global constant, or a `malloc`'d buffer that is
+        never freed). One predicate, so every retain/release site agrees
+        about what is worth counting."""
+        return (
+            self._class_of(value_type) is not None
+            or self._container_of_type(value_type) is not None
+        )
+
+    def _begin_function_body(self, fn: ir.Function) -> None:
+        """Starts a function with two blocks: an `entry` block that holds
+        nothing but `alloca`s, branching into the `body` block where all
+        real lowering happens.
+
+        Two blocks rather than one because `_alloca` and the ordinary
+        lowering both append to their block as they go — sharing one
+        block would interleave them, and an alloca could even land after
+        a terminator. The entry block's own branch is emitted last, by
+        `_finish_function_body`."""
+        entry_block = fn.append_basic_block(name="entry")
+        body_block = fn.append_basic_block(name="body")
+        self._entry_builder = ir.IRBuilder(entry_block)
+        self._body_block = body_block
+        self.builder = ir.IRBuilder(body_block)
+        self._scopes = [{}]
+        self._loop_stack = []
+
+    def _finish_function_body(self) -> None:
+        assert self._entry_builder is not None and self._body_block is not None
+        self._entry_builder.branch(self._body_block)
+        self._entry_builder = None
+        self._body_block = None
+
+    def _alloca(self, value_type: ir.Type, name: str = "") -> ir.Value:
+        """Every stack slot is allocated in its function's **entry
+        block**, never in the block being lowered.
+
+        This is standard LLVM practice for a reason: an `alloca` executes
+        each time control reaches it, so one emitted inside a loop body
+        grows the stack by a slot per iteration until the process dies.
+        That was a real, latent bug from M20 until M26b — a plain
+        `while i < 2000000 { let x = i * 2 ... }`, with no classes or
+        containers anywhere, segfaulted. Entry-block allocas execute
+        exactly once and are also what lets LLVM's own mem2reg promote
+        them to registers.
+
+        A managed slot is zero-initialized here too, so the very first
+        "release whatever was here before" is a harmless no-op on null
+        rather than a read of uninitialized stack."""
+        assert self._entry_builder is not None
+        slot = self._entry_builder.alloca(value_type, name=name)
+        if self.is_managed(value_type):
+            self._entry_builder.store(ir.Constant(value_type, None), slot)
+        return slot
+
+    def _alloca_bytes(self, size: int, name: str = "") -> ir.Value:
+        """An entry-block byte buffer — used by the `_stringify_*`
+        formatters, which would otherwise grow the stack once per
+        iteration when called from inside a loop (see `_alloca`)."""
+        assert self._entry_builder is not None
+        return self._entry_builder.alloca(_I8, size=ir.Constant(_I64, size), name=name)
+
+    def _emit_retain(self, value: ir.Value) -> None:
+        if self.is_managed(value.type):
+            assert self.builder is not None
+            self.runtime.emit_retain(self.builder, value)
+
+    def _emit_release(self, value: ir.Value) -> None:
+        if self.is_managed(value.type):
+            assert self.builder is not None
+            self.runtime.emit_release(self.builder, value)
+
+    def _own_temporary(self, value: ir.Value) -> ir.Value:
+        """Records a freshly *produced* (+1) value as owned by the
+        statement currently being lowered. Producers hand back +1;
+        loads hand back +0. Whatever is still owned when the statement
+        ends is released — that is what reclaims
+        `println(Point { x: 1, y: 1 })`, whose result is bound to
+        nothing at all."""
+        if self.is_managed(value.type):
+            self._owned_temporaries[-1].append(value)
+        return value
+
+    def _release_temporaries(self, keeping: ir.Value | None = None) -> None:
+        assert self.builder is not None
+        for value in self._owned_temporaries[-1]:
+            if keeping is not None and value is keeping:
+                continue
+            self._emit_release(value)
+        self._owned_temporaries[-1].clear()
+
+    def _release_scopes(self, down_to: int) -> None:
+        """Releases every slot bound in the scopes above `down_to`,
+        innermost first. Used both by ordinary scope exit and by the
+        early exits (`return`/`break`/`continue`), which leave several
+        scopes at once."""
+        assert self.builder is not None
+        for scope in reversed(self._scopes[down_to:]):
+            for slot in scope.values():
+                if slot is self._init_self_slot:
+                    # Ownership was transferred in and is handed straight
+                    # back out — see `_define_method`.
+                    continue
+                if self.is_managed(slot.type.pointee):
+                    self._emit_release(self.builder.load(slot))
+                    # Cleared, so re-entering this scope — a loop body
+                    # reuses the very same entry-block slot every
+                    # iteration — releases null next time rather than a
+                    # value it already gave up.
+                    self.builder.store(ir.Constant(slot.type.pointee, None), slot)
+
+    def _store_into_slot(self, slot: ir.Value, value: ir.Value, *, initialize: bool) -> None:
+        """The one place a value is written into a named slot (a `let`/
+        `var`, a parameter, a loop variable, a global). The slot takes
+        its own strong reference; on reassignment the new value is
+        retained *before* the old one is released, so `x = x` can't free
+        the value between the two operations."""
+        assert self.builder is not None
+        if not self.is_managed(value.type):
+            self.builder.store(value, slot)
+            return
+        self._emit_retain(value)
+        if initialize:
+            self.builder.store(value, slot)
+            return
+        previous = self.builder.load(slot)
+        self.builder.store(value, slot)
+        self._emit_release(previous)
+
+    def _class_destroy(self, class_name: str) -> ir.Function:
+        """The `destroy` a class instance's header points at: releases
+        every field it owns. A class whose fields are all scalars shares
+        the no-op destructor rather than getting an empty one of its
+        own."""
+        struct_type = self._class_types[class_name]
+        managed = [
+            index
+            for index, element in enumerate(struct_type.elements)
+            if self.is_managed(element)
+        ]
+        if not managed:
+            return self.runtime.no_op_destroy()
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            instance = builder.bitcast(payload, struct_type.as_pointer())
+            for index in managed:
+                self.runtime.emit_release(
+                    builder, builder.load(self.runtime.struct_field(builder, instance, index))
+                )
+            builder.ret_void()
+
+        return self.runtime.define_helper(
+            f"omni.class.destroy.{class_name}",
+            ir.FunctionType(ir.VoidType(), [_I8_PTR]),
+            build,
+        )
+
+    def _class_operand(self, value: ir.Value, context: str) -> str:
+        class_name = self._class_of(value.type)
+        if class_name is None:
+            raise LLVMCodegenError(
+                f"the native backend only supports {context} on a class instance so far"
+            )
+        return class_name
+
+    def _allocate_instance(self, class_name: str) -> ir.Value:
+        assert self.builder is not None
+        return self.runtime.heap_alloc(
+            self.builder,
+            self._class_types[class_name].as_pointer(),
+            self._class_destroy(class_name),
+        )
+
+    def _lower_class_literal(self, expr: ClassLiteral) -> ir.Value:
+        assert self.builder is not None
+        if expr.class_name not in self._classes:
+            raise LLVMCodegenError(f"unknown class '{expr.class_name}'")
+        instance = self._allocate_instance(expr.class_name)
+        # Every declared field must be provided (the type checker and
+        # `_eval_ClassLiteral` both enforce it), so the struct is fully
+        # initialized here and there is no uninitialized-field case to
+        # represent.
+        provided = {name: value for name, value in expr.fields}
+        for index, field in enumerate(self._classes[expr.class_name].fields):
+            if field.name not in provided:
+                raise LLVMCodegenError(
+                    f"missing field '{field.name}' in class literal for '{expr.class_name}'"
+                )
+            slot = self.runtime.struct_field(self.builder, instance, index)
+            field_type = slot.type.pointee
+            value = self._coerce_to(
+                self._lower_expr(provided[field.name], field_type), field_type
+            )
+            # `initialize=True`: the field is being written for the first
+            # time, so there is no previous value to release.
+            self._store_into_slot(slot, value, initialize=True)
+        return self._own_temporary(instance)
+
+    def _lower_construct(self, call: CallExpr) -> ir.Value:
+        assert self.builder is not None
+        assert isinstance(call.callee, Identifier)
+        class_name = call.callee.name
+        constructor = self._methods.get((class_name, "__init__"))
+        if constructor is None:
+            raise LLVMCodegenError(
+                f"'{class_name}' has no constructor — use "
+                f"'{class_name} {{ field: value, ... }}' instead"
+            )
+        # One argument shorter than the LLVM signature: `self` is the
+        # freshly allocated instance, which the constructor initializes
+        # and hands back.
+        if len(call.args) != len(constructor.args) - 1:
+            raise LLVMCodegenError(
+                f"'{class_name}' constructor expects {len(constructor.args) - 1} argument(s), "
+                f"got {len(call.args)}"
+            )
+        instance = self._allocate_instance(class_name)
+        args = [instance] + [
+            self._coerce_to(self._lower_expr(arg_expr, param.type), param.type)
+            for arg_expr, param in zip(call.args, list(constructor.args)[1:])
+        ]
+        # `_allocate_instance` already produced +1, and `__init__`
+        # *consumes* that reference and returns it (its `self` slot is
+        # neither retained on entry nor released at exit — see
+        # `_define_method`). So only the call's result is registered as
+        # an owned temporary; registering the allocation too would
+        # double-count the same reference.
+        return self._own_temporary(self.builder.call(constructor, args))
+
+    def _lower_member(self, expr: MemberExpr) -> ir.Value:
+        assert self.builder is not None
+        receiver = self._lower_expr(expr.object)
+        class_name = self._class_operand(receiver, f"'.{expr.name}'")
+        index = self._field_index(class_name, expr.name)
+        return self.builder.load(self.runtime.struct_field(self.builder, receiver, index))
+
+    def _lower_member_assign(self, target: MemberExpr, value_expr: Expr) -> ir.Value:
+        assert self.builder is not None
+        receiver = self._lower_expr(target.object)
+        class_name = self._class_operand(receiver, f"'.{target.name}'")
+        index = self._field_index(class_name, target.name)
+        slot = self.runtime.struct_field(self.builder, receiver, index)
+        field_type = slot.type.pointee
+        value = self._coerce_to(self._lower_expr(value_expr, field_type), field_type)
+        self._store_into_slot(slot, value, initialize=False)
+        return value
+
+    def _lower_method_call(self, call: CallExpr) -> ir.Value:
+        assert self.builder is not None
+        assert isinstance(call.callee, MemberExpr)
+        receiver = self._lower_expr(call.callee.object)
+        class_name = self._class_operand(receiver, f"'.{call.callee.name}()'")
+        method = self._methods.get((class_name, call.callee.name))
+        if method is None:
+            raise LLVMCodegenError(
+                f"'{class_name}' has no method '{call.callee.name}'"
+            )
+        if len(call.args) != len(method.args) - 1:
+            raise LLVMCodegenError(
+                f"'{class_name}.{call.callee.name}' expects {len(method.args) - 1} "
+                f"argument(s), got {len(call.args)}"
+            )
+        args = [receiver] + [
+            self._coerce_to(self._lower_expr(arg_expr, param.type), param.type)
+            for arg_expr, param in zip(call.args, list(method.args)[1:])
+        ]
+        return self._own_temporary(self.builder.call(method, args))
+
+    def _class_str(self, class_name: str) -> ir.Function:
+        """`Player { name: "Aria", health: 100 }` — matching
+        `interpreter.py`'s `_stringify`, which renders field values with
+        `_repr` (so a nested String is quoted)."""
+        fields = self._classes[class_name].fields
+
+        def build(fn, builder):
+            instance = fn.args[0]
+            instance.name = "self"
+            parts: list[str | ir.Value] = [f"{class_name} {{ "]
+            for index, field in enumerate(fields):
+                if index:
+                    parts.append(", ")
+                parts.append(f"{field.name}: ")
+                parts.append(
+                    self.repr_value(
+                        builder.load(self.runtime.struct_field(builder, instance, index))
+                    )
+                )
+            parts.append(" }")
+            builder.ret(self.build_message(*parts))
+
+        return self.runtime.define_helper(
+            f"omni.class.str.{class_name}",
+            ir.FunctionType(_I8_PTR, [self._class_types[class_name].as_pointer()]),
+            build,
+        )
+
+    def _class_equals(self, class_name: str) -> ir.Function:
+        """Structural, field-by-field equality — matching `values.equals`,
+        which compares `class_name` and then the whole field mapping.
+        Never a pointer comparison: two separately built instances with
+        equal fields are equal, and `examples/05` checks exactly that."""
+        fields = self._classes[class_name].fields
+        for field in fields:
+            field_type = self._resolve_value_type(
+                field.type_annotation, f"field '{class_name}.{field.name}'"
+            )
+            if self._container_of_type(field_type) is not None:
+                raise LLVMCodegenError(
+                    f"the native backend can't compare '{class_name}' instances yet — "
+                    f"field '{field.name}' is a container, and container equality isn't "
+                    f"supported yet"
+                )
+
+        def build(fn, builder):
+            left, right = fn.args
+            left.name, right.name = "left", "right"
+            unequal_block = fn.append_basic_block(name="unequal")
+            for index in range(len(fields)):
+                left_value = builder.load(self.runtime.struct_field(builder, left, index))
+                right_value = builder.load(self.runtime.struct_field(builder, right, index))
+                nested = self._class_of(left_value.type)
+                if nested is not None:
+                    same = builder.call(self._class_equals(nested), [left_value, right_value])
+                else:
+                    same = self.emit_equals(left_value, right_value)
+                next_block = fn.append_basic_block(name=f"field{index}.ok")
+                builder.cbranch(same, next_block, unequal_block)
+                builder.position_at_end(next_block)
+            builder.ret(ir.Constant(_I1, 1))
+            builder.position_at_end(unequal_block)
+            builder.ret(ir.Constant(_I1, 0))
+
+        return self.runtime.define_helper(
+            f"omni.class.eq.{class_name}",
+            ir.FunctionType(
+                _I1,
+                [self._class_types[class_name].as_pointer()] * 2,
+            ),
+            build,
+        )
+
     def _lower_container_builtin(self, call: CallExpr) -> ir.Value:
         assert self.builder is not None
         assert isinstance(call.callee, Identifier)
@@ -1320,7 +2153,10 @@ class LLVMCodegen:
             if name == "len":
                 return self.runtime.array_len(self.builder, container)
             if name == "pop":
-                return self.builder.call(self.runtime.array_pop(types), [container])
+                # Ownership transfers out of the array to the caller.
+                return self._own_temporary(
+                    self.builder.call(self.runtime.array_pop(types), [container])
+                )
             if name == "push":
                 value = self._coerce_to(self._lower_expr(call.args[1], types), types)
                 return self.builder.call(self.runtime.array_push(types), [container, value])
@@ -1330,9 +2166,13 @@ class LLVMCodegen:
         if name == "len":
             return self.runtime.map_len(self.builder, container)
         if name == "keys":
-            return self.builder.call(self.runtime.map_keys(key_type, value_type), [container])
+            return self._own_temporary(
+                self.builder.call(self.runtime.map_keys(key_type, value_type), [container])
+            )
         if name == "values":
-            return self.builder.call(self.runtime.map_values(key_type, value_type), [container])
+            return self._own_temporary(
+                self.builder.call(self.runtime.map_values(key_type, value_type), [container])
+            )
         if name in ("has", "remove"):
             key = self._coerce_to(self._lower_expr(call.args[1], key_type), key_type)
             helper = (
@@ -1402,6 +2242,18 @@ class LLVMCodegen:
                 self.runtime.map_has(key_type, value_type),
                 [right, self._coerce_to(left, key_type)],
             )
+
+        class_name = self._class_of(left.type)
+        if class_name is not None and left.type == right.type:
+            # Structural, field-by-field equality — never a pointer
+            # compare. `examples/05` prints `hero == Player { ... }`
+            # expecting a *field* comparison, not identity.
+            if op not in _EQ_OPS:
+                raise LLVMCodegenError(
+                    f"the native backend doesn't support '{op}' on class instances"
+                )
+            same = self.builder.call(self._class_equals(class_name), [left, right])
+            return same if op == "==" else self.builder.not_(same)
 
         if self._container_of(left) is not None or self._container_of(right) is not None:
             # An Array handle is a pointer, so `icmp eq` on two of them
@@ -1533,7 +2385,11 @@ class LLVMCodegen:
     def _stringify_container(self, value: ir.Value) -> ir.Value | None:
         container = self._container_of(value)
         if container is None:
-            return None
+            class_name = self._class_of(value.type)
+            if class_name is None:
+                return None
+            assert self.builder is not None
+            return self.builder.call(self._class_str(class_name), [value])
         assert self.builder is not None
         kind, types = container
         if kind == "array":
@@ -1720,6 +2576,12 @@ class LLVMCodegen:
             self._malloc_fn = ir.Function(self.module, malloc_ty, name="malloc")
         return self._malloc_fn
 
+    def _free(self) -> ir.Function:
+        if self._free_fn is None:
+            free_ty = ir.FunctionType(ir.VoidType(), [_I8_PTR])
+            self._free_fn = ir.Function(self.module, free_ty, name="free")
+        return self._free_fn
+
     def _realloc(self) -> ir.Function:
         if self._realloc_fn is None:
             realloc_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I64])
@@ -1777,7 +2639,7 @@ class LLVMCodegen:
         # 24 bytes: an i64's longest possible decimal rendering is 20
         # digits (`-9223372036854775808`) + a null terminator = 21,
         # with headroom.
-        buf = self.builder.alloca(_I8, size=ir.Constant(_I64, 24), name="ibuf")
+        buf = self._alloca_bytes(24, name="ibuf")
         self.builder.call(self._snprintf(), [buf, ir.Constant(_I64, 24), fmt_ptr, value])
         return buf
 
@@ -1850,7 +2712,7 @@ class LLVMCodegen:
         use_scientific = self.builder.and_(not_zero, out_of_fixed_range)
         fmt_ptr = self.builder.select(use_scientific, e_fmt_ptr, f_fmt_ptr)
 
-        buf = self.builder.alloca(_I8, size=ir.Constant(_I64, _FLOAT_BUF_SIZE), name="fbuf")
+        buf = self._alloca_bytes(_FLOAT_BUF_SIZE, name="fbuf")
         buf_size = ir.Constant(_I64, _FLOAT_BUF_SIZE)
 
         loop_entry_block = self.builder.block
@@ -1930,11 +2792,13 @@ class LLVMCodegen:
         return global_var.gep([zero, zero])
 
 
-def compile_to_object(program: Program, module_name: str = "omni_module") -> bytes:
+def compile_to_object(
+    program: Program, module_name: str = "omni_module", instrument: bool = False
+) -> bytes:
     """AST -> verified LLVM module -> native object-file bytes, all via
     llvmlite's own bundled LLVM. No system LLVM/clang involved for this
     step — only the final link (see cli.py's `cmd_build`) needs one."""
-    codegen = LLVMCodegen(module_name)
+    codegen = LLVMCodegen(module_name, instrument=instrument)
     module = codegen.compile_program(program)
 
     llvm_binding.initialize_native_target()

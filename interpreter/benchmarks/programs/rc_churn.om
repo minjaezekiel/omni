@@ -1,0 +1,32 @@
+// RC-heavy: short-lived class instances created and dropped in a tight
+// loop. Almost every operation here is a retain or a release, so this is
+// the workload D3 (reference-count elision) has to move.
+class Node {
+    value: Int
+    tag: String
+}
+
+class Pair {
+    left: Node
+    right: Node
+}
+
+def makeNode(v: Int) -> Node {
+    return Node { value: v, tag: "n" }
+}
+
+def sumPair(p: Pair) -> Int {
+    return p.left.value + p.right.value
+}
+
+var total = 0
+let SCALE = 400000
+var i = 0
+while i < SCALE {
+    let a = makeNode(i)
+    let b = makeNode(i + 1)
+    let p = Pair { left: a, right: b }
+    total = total + sumPair(p)
+    i = i + 1
+}
+println(total)

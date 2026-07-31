@@ -1,0 +1,58 @@
+// Realistic mixed workload: string scanning, array growth, map counting,
+// and a hand-written sort. Carried over from the M25 stress pass.
+let text = "the quick brown fox jumps over the lazy dog the fox runs again and again"
+
+def split(source: String, sep: String) -> Array<String> {
+    var parts: Array<String> = []
+    var current = ""
+    var i = 0
+    while i < len(source) {
+        if source[i] == sep {
+            if len(current) > 0 {
+                push(parts, current)
+                current = ""
+            }
+        } else {
+            current = current + source[i]
+        }
+        i = i + 1
+    }
+    if len(current) > 0 {
+        push(parts, current)
+    }
+    return parts
+}
+
+let SCALE = 400
+var rounds = 0
+var checksum = 0
+while rounds < SCALE {
+    let words = split(text, " ")
+    var counts: Map<String, Int> = {}
+    for w in words {
+        if has(counts, w) {
+            counts[w] = counts[w] + 1
+        } else {
+            counts[w] = 1
+        }
+    }
+    var ordered = keys(counts)
+    var a = 0
+    while a < len(ordered) {
+        var best = a
+        var b = a + 1
+        while b < len(ordered) {
+            if counts[ordered[b]] > counts[ordered[best]] {
+                best = b
+            }
+            b = b + 1
+        }
+        let tmp = ordered[a]
+        ordered[a] = ordered[best]
+        ordered[best] = tmp
+        a = a + 1
+    }
+    checksum = checksum + counts[ordered[0]]
+    rounds = rounds + 1
+}
+println(checksum)

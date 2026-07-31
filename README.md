@@ -5,6 +5,28 @@ A general-purpose, compiled programming language: easier than Rust
 static typing), composition over inheritance, and plain-English compiler
 errors.
 
+## The principle
+
+Rust's bargain is *prove it, or be rejected*. Python's is *never prove
+anything*. Omni's is neither:
+
+> **The compiler does the proving. Where the proof succeeds, Omni
+> optimizes to Rust-class code. Where it fails, Omni falls back to a
+> safe dynamic mechanism and keeps compiling — it never hands the
+> obligation to the programmer.**
+
+Optimization, not obligation. Ownership, lifetimes, and — in the design
+for concurrency — region isolation are all *inferred*; annotations exist
+only as an opt-in way to turn a runtime check into a compile-time
+guarantee, exactly as type annotations already work here. The corollary
+is a rule that settles design arguments before they start: **no design
+may make a program's correctness depend on the programmer having written
+an annotation.**
+
+See [spec/12-performance-and-concurrency-model.md](./spec/12-performance-and-concurrency-model.md)
+for how this is being carried out, and
+[docs/decisions.md](./docs/decisions.md) ADR #30 for why.
+
 **Phase A (v0.1) is complete**, plus user-defined generics (M6b) and the
 full **Phase A2 language-completeness pass** (see
 [docs/roadmap.md](./docs/roadmap.md)) — enums/pattern matching (M13),

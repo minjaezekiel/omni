@@ -985,6 +985,369 @@ below.
 **Next in the confirmed priority order: M26 — Classes/ARC**, which also
 resolves the never-freed-container cut above.
 
+## M26a — classes, traits, and methods in native codegen (complete)
+
+See ADR #28 for the full write-up.
+
+- [x] A class is `%Class.<Name>*`, a pointer to its heap-allocated
+  field struct — the reference semantics spec/05 requires, which
+  `examples/05` checks directly. Identified struct types are created
+  opaque first, so a field may name another class or its own.
+- [x] Classes and traits hoisted into one flat namespace, including
+  classes nested inside a function body, matching the interpreter and
+  spec/03.
+- [x] **Method dispatch is fully static — no vtable.** Own method
+  first, then the conformed trait's default, resolved at compile time.
+  Omni composes rather than inherits, so what is a dynamic problem in
+  Java or C++ is a compile-time lookup here, and every call lowers to a
+  direct `call`. Trait defaults are monomorphized per conforming class.
+- [x] `__init__` returns the instance it initialized (one call at the
+  use site); a bare early `return` in a constructor hands back `self`.
+- [x] `==` on instances is **structural**, field-by-field and recursing
+  into instance fields — never a pointer compare. A class holding a
+  container field can't be compared yet and says so.
+- [x] `private` needs no codegen work — the type checker already
+  enforces the boundary.
+- [x] Checkpoints: `examples/05_classes_and_traits.om` and
+  `examples/17_encapsulation.om` compile and match their `.expected`
+  files byte for byte. A hand-written checkpoint (field reads/writes,
+  methods returning new instances and mutating in place, aliasing,
+  nested-instance equality, trait defaults with a trait-private helper,
+  constructors with early returns, instances in an Array and a Map) was
+  diffed byte-for-byte against `omni run` — identical on the first
+  native run. 12 new tests. **731 tests passing.**
+
+**Native example coverage: 7 of 18 -> 9 of 18.**
+
+Deferred and named: generic classes (need monomorphization driven by
+real call sites) and `weak`/`unowned` fields (Optional-typed, so they
+need `Option<T>` in this backend first).
+
+## M26b — ARC in native codegen (designed next, not started)
+
+The remaining half of M26, and the milestone that also resolves M25's
+never-freed-container cut. Currently class instances, arrays, maps, and
+concatenated strings are all `malloc`'d and never freed.
+
+This is deliberately **not** appended to M26a. Correct reference
+counting needs retain/release at every binding, reassignment, field
+store, container insert, and scope exit, plus statement-level temporary
+cleanup — and getting it subtly wrong produces use-after-free crashes
+rather than mere leaks, which would be a serious regression for a
+language whose whole point is being safe out of the box. It needs its
+own design pass, at minimum covering:
+
+- Where the refcount lives (a header word on every heap object) and how
+  `_field_index` shifts to accommodate it.
+- The ownership convention at function boundaries (caller-owned
+  arguments, callee retains/releases — matching what `arc.py`'s
+  simulator already models).
+- Statement-level temporary cleanup, the part most likely to be subtly
+  wrong: `println(Point { x: 1, y: 1 })` creates an instance bound to
+  nothing.
+- Recursive dealloc: an instance releases its instance/container
+  fields; an array releases its elements; a map releases keys and
+  values.
+- `weak` (auto-nil at target dealloc, so it needs a weak registry) and
+  `unowned` (error on read after dealloc) — both blocked on `Option<T>`
+  landing in this backend first.
+
+Note that the reference interpreter's ARC is an opt-in *simulation*
+(`--trace-arc`), so this milestone changes memory usage, never program
+output — the verification bar is "output still matches `omni run`
+exactly, and memory is actually reclaimed."
+
+## M26b — real ARC in native codegen (complete)
+
+See ADR #29 for the full write-up.
+
+- [x] Every managed heap object (class instance, Array, Map) is
+  allocated by `omni.alloc`, which places an `%omni.Header = { i64
+  refcount, void (i8*)* destroy }` immediately *behind* the payload.
+  Header-behind-payload is what kept the change contained: every
+  pointer type, field index and libc call keeps working untouched.
+- [x] `omni.retain`/`omni.release` are type-erased, so the whole
+  program shares one pair. Per-type knowledge lives in the header's
+  `destroy` pointer — a minimal vtable-for-destruction, and the only
+  dynamic dispatch reference counting needs.
+- [x] Ownership convention: producers +1, loads +0, every slot store
+  retains (new before old, so `x = x` is safe), every statement
+  releases its own temporaries, scope exit releases *and nulls* every
+  slot, `return` hands back at +1. Arguments are caller-owned;
+  `__init__` transfers its instance's +1 straight back out.
+- [x] **Fixed a serious pre-existing bug found along the way**:
+  `alloca` was emitted into the block being lowered, so one inside a
+  loop body grew the stack per iteration — a plain Int loop segfaulted
+  at two million iterations, and had since M20. Every function now gets
+  an alloca-only `entry` block branching into `body`.
+- [x] Verified by the checks that can actually prove it (a leaking
+  program produces identical output): `leaks --atExit` reports **zero**
+  leaked instances/arrays/maps across every example and stress program;
+  AddressSanitizer finds no double-free or use-after-free; peak RSS
+  stays flat (614KB -> 676KB) with **ten times** the allocations. 10 new
+  tests. **741 tests passing.**
+
+### Carried forward
+
+- **M26b-2 — strings**: a concatenated or interpolated buffer is still
+  never freed, and is the only thing `leaks` still reports anywhere.
+  Joins the same header model, with an immortal refcount sentinel on
+  string-literal globals so a literal is never freed.
+- **M26c — `weak`/`unowned`**: reference cycles are not collected, as
+  spec/04 describes — pure refcounting cannot. These are the answer and
+  are Optional-typed, so they are blocked on `Option<T>` reaching this
+  backend first.
+- **ARC optimisation**: no retain/release elision or uniqueness
+  analysis yet. Correct first; LLVM already removes some redundant
+  pairs at `opt=2`.
+
+## Atomic refcounts — a blocking prerequisite of native threads/async
+
+**Nothing that introduces a second thread may land before this.**
+
+M26b implemented reference counting with **non-atomic** load/add/store.
+That is correct today only because the native backend is
+single-threaded: `async def` and `spawn` are both rejected outright by
+`_declare_function`, so no second thread can exist to race a refcount.
+It is also the fastest possible form — Rust's `Rc`, not `Arc`.
+
+ADR #16 locks in that Omni's refcount operations **must** be atomic once
+Phase C has real threads, and ADR #29 confirmed the deferral on exactly
+that condition. Concretely, before a native threading or real async
+backend lands:
+
+- `omni.retain` and `omni.release` in
+  `interpreter/omnilang/llvm_runtime.py` must use `atomicrmw add`/`sub`
+  with release/acquire ordering (acquire fence before the destructor
+  runs, so the deallocating thread sees every prior write).
+- Nothing else in the codebase touches a refcount — that was the whole
+  reason for routing every change through those two functions — so the
+  edit itself is small. **The risk is forgetting it, not doing it**,
+  which is why it is recorded here and as an open item in
+  `docs/decisions.md` rather than as a comment.
+- Non-atomic refcounting could later be *reinstated* selectively where
+  an object provably never escapes its thread (Swift and Rust both make
+  this distinction). That is an optimisation, and must not be used as a
+  reason to delay making the default correct.
+
+**How to meet this affordably (added with ADR #30).** "Make everything
+atomic" is correct and slow — refcount traffic is on every binding,
+field store and scope exit. Two mechanisms make the cost acceptable, and
+both should be designed in *before* threads rather than bolted on after:
+
+- **Region-local objects need no atomics at all.** Under the concurrency
+  model in `spec/12-performance-and-concurrency-model.md`, a region is
+  owned by one thread, so counts on its interior objects are non-atomic
+  by construction. This is the largest win and it is free — it falls out
+  of the ownership model rather than costing anything extra.
+- **Biased reference counting** (Choi et al., PACT 2018) covers what
+  remains: split the count into a non-atomic half owned by the object's
+  owning thread and an atomic half shared by every other thread, both
+  checked against zero on release. Reported at ~7.3% average throughput
+  over full-atomic counting while preserving immediate reclamation.
+
+So the prerequisite is not "switch two instructions to `atomicrmw`" —
+it is "switch the *fallback* path to atomic, and make sure the common
+path never reaches it."
+
+## Phase D — efficiency, memory safety, and concurrency safety (designed, not started)
+
+Full design: **`spec/12-performance-and-concurrency-model.md`**.
+Decision and rationale: **ADR #30**.
+
+This phase exists because a survey of the current literature against
+this repository's own documents found the architecture needed to reach
+Omni's slogan was not deferred anywhere — it was **absent**. In
+particular Omni has *no data-race-freedom design at all* (ADR #7 and
+spec/06 cover task lifetimes, never shared state), and *no IR* (the type
+checker discards its results; codegen tree-walks the AST).
+
+The governing rule, now stated in the README and spec/12:
+
+> The compiler does the proving. Where the proof succeeds, Omni
+> optimizes to Rust-class code. Where it fails, Omni falls back to a
+> safe dynamic mechanism and keeps compiling — it never hands the
+> obligation to the programmer.
+
+### D1 — Benchmarks (complete)
+
+`interpreter/benchmarks/` — six programs plus a runner recording wall
+time, peak RSS, dynamic allocations, retains/releases, **RC operations
+per allocation**, bounds checks executed, and how many retain/release/
+alloc *call sites* the compiler emitted. See
+`interpreter/benchmarks/README.md`; baseline committed as
+`baseline.json`.
+
+- [x] Dynamic counters come from `compile_to_object(..., instrument=True)`,
+  which is **off for every ordinary build** and reports on **stderr**, so
+  an instrumented binary's stdout stays byte-identical to an
+  uninstrumented one's and to `omni run`'s. The runner asserts that on
+  every run — the measurement can never quietly change what it measures.
+- [x] `--check` cross-verifies every benchmark's native output against
+  `omni run`. Opt-in because it is slow by design (the interpreter needs
+  minutes for workloads the native binary finishes in milliseconds), and
+  to be run whenever a benchmark program is added or edited.
+- [x] `--compare` fails on a **counter** regression (allocations, RC
+  operations, bounds checks — these are exact) but only reports wall
+  time and RSS, which are noisy. Treating jitter as a regression trains
+  people to ignore the tool.
+- [x] 4 new tests pinning the instrumentation. **745 tests passing.**
+
+Deliberately first: correctness here is verified rigorously, but
+performance was **not measured at all**, which made "as fast as Rust"
+unfalsifiable. From D1 onward, no optimisation milestone lands without
+before-and-after numbers in its ADR.
+
+**What the baseline already shows** — the case for D3/D4/D9, in numbers
+rather than argument:
+
+| Benchmark | allocs | RC ops | rc/alloc | bounds checks |
+|---|---|---|---|---|
+| `rc_churn` | 1,200,000 | 7,600,000 | 6.33 | 0 |
+| `escape_locals` | 500,000 | 3,500,000 | 7.00 | 0 |
+| `matrix` | 122 | 688 | 5.64 | 10,368,012 |
+| `sieve` | 20 | 80 | 4.00 | 5,861,540 |
+
+Six to seven reference-count operations per allocation is the naive-ARC
+tax D3 exists to remove. `escape_locals` allocates half a million
+objects that provably never escape their iteration — under D4 that
+column should approach zero. And `matrix`/`sieve` execute millions of
+bounds checks that a range analysis can prove cannot fail (D9).
+
+### D2 — OmniIR (the enabling milestone)
+
+A typed, ownership-annotated SSA IR between the type checker and
+`llvm_codegen.py`, in `interpreter/omnilang/ir/`. Everything below it in
+Phase D is a dataflow analysis over SSA and is unreachable without it.
+
+Split into four steps, because the fourth replaces a large amount of
+working, verified code and deserves to be attempted against an IR that is
+already known-good rather than alongside one being written:
+
+**D2a — the type checker keeps its results (complete).**
+`check_program` returned `None`; it now returns a `TypedProgram` carrying
+every expression's inferred type, every `let`/`var` slot's type, and the
+resolved class-field, method, constructor and function signatures.
+Recording happens in `_synth`, the single dispatcher every typed
+expression already flows through, so the table is complete by
+construction rather than by a second walk that could drift. 95% of
+expression nodes carry a type; the remainder are callee positions
+(dispatched by name, so no type is wanted) and trait-default bodies,
+which the checker documents as unchecked. An expression synthesized at
+two different types — the same generic body checked against two
+instantiations — is recorded as *ambiguous* and reported as untyped,
+rather than silently keeping whichever binding was checked last.
+
+**D2b — the IR itself (complete).** `core.py`, `opcodes.py`,
+`printer.py`, `verify.py`, `build.py`; 33 tests.
+
+- **Block arguments, not phi nodes.** A phi splits one control edge's
+  data flow across two blocks and has nowhere natural to record whether
+  an incoming value was owned or borrowed. A block argument is an
+  ordinary value with an ownership kind. SIL, MLIR and Cranelift made the
+  same call.
+- **`dup` produces a value**, as OSSA's `copy_value` does, rather than
+  merely bumping a counter — otherwise "turn this borrowed value into an
+  owned one" is inexpressible and the verifier has nothing to follow.
+  `dup` has no side effects, so an unused one is plain dead code; `drop`
+  does, because it can run a destructor.
+- **Language types, not machine types.** `Array<Int>` and `Array<Any>`
+  are both a pointer once lowered, and an escape analysis needs the
+  difference.
+- **A verifier that enforces the invariants**: one terminator per block,
+  SSA dominance, branch-argument agreement, and — the one that pays for
+  itself — that every owned value is consumed exactly once per path.
+  Dropping in both arms of an `if` is fine; two drops in sequence is a
+  double free, and the difference is precisely whether one consuming use
+  dominates the other.
+- **SSA is constructed directly** (Braun et al., CC 2013), with no stack
+  slots and no `mem2reg`. Omni has no address-of operator, no reference
+  parameters, and no closures capturing by reference, so every local is
+  promotable and the memory round trip would be pure waste — waste that
+  would then have to be undone before any analysis could see anything.
+
+**D2c — AST -> OmniIR (complete).** `lower.py`; 33 tests. Types come from
+the checker, control flow becomes a real CFG (including `&&`/`||` as
+branches), and ARC becomes explicit `dup`/`drop` under M26b's unchanged
+rules. Every one of the nine natively-compiling examples, all six
+benchmark programs, and all 46 programs the LLVM backend compiles across
+the test suite lower and verify. Scope cuts are word-for-word the
+existing backend's, so a program that could not compile natively still
+cannot, and says so identically.
+
+**D2d — OmniIR -> LLVM (next, not started).** `llvm_codegen.py` becomes a
+straight lowering and loses the analysis it currently improvises;
+`_static_type_of` disappears. **Must change nothing observable**: all
+tests green, all natively-compiling examples byte-identical, every stress
+program still diffing clean against `omni run`, ASan clean, `leaks`
+zero. Until this lands, the IR is built and verified on every compile
+path in the test suite but does not yet generate code.
+
+### D3 — Reference-count elision
+
+Ownership-passing with `dup`/`drop`, then elision by lifetime analysis,
+then **reuse analysis** (in-place update of provably-unique objects).
+Perceus (PLDI 2021) is the reference design; Lobster reports ~95% of RC
+operations removed at compile time, and Nim's `--mm:arc` adopted that
+algorithm. Target metric: RC operations per allocation.
+
+### D4 — Escape analysis: the cheapest object is the one never allocated
+
+Connection-graph and *partial* escape analysis -> stack allocation and
+**scalar replacement** (the object never exists, only its fields, in
+registers). Region inference (Tofte–Talpin) for bulk lifetimes. A
+non-escaping object should cost zero.
+
+### D5 — Backup cycle collector
+
+Required by ADR #30's rule, not optional: today a leaked cycle is the
+programmer's fault for not writing `weak`. Bacon–Rajan localized
+concurrent cycle collection (ECOOP 2001) — candidate roots are exactly
+the objects whose count dropped without reaching zero, which reference
+counting already knows — plus SCC + union-find for frozen immutable
+graphs (ISMM 2024). **`weak`/`unowned` become optimisations that avoid
+the collector, not obligations without which a program leaks.**
+
+### D6 — The written memory model
+
+Normative: what is atomic and with what ordering; the happens-before
+edges Omni guarantees (behaviour scheduling, `spawn`, `await`, region
+transfer); publication safety; what `compute(unsafe)` suspends. **This
+blocks threads.** A mechanized soundness proof of the core calculus is a
+later goal and explicitly not "never" — RustBelt found a real data race
+in `Arc` that everyone believed correct.
+
+### D7 — Regions and inferred capabilities
+
+The hybrid model: regions for granularity, Pony-style deny-capabilities
+for the proof, four capabilities (`iso`/`imm`/`mut`/`cown`) rather than
+six because regions absorb the rest. Behaviours (`when (a, b) { ... }`)
+acquire multiple owners atomically, deadlock-free by construction.
+**Capabilities are inferred**; where isolation can't be proved, a
+checked dynamic failure with an explainable message — never a rejected
+program. `async`/`await`/`spawn` keep their current spelling.
+
+### D8 — Biased reference counting
+
+For what isn't region-local. See the atomic-refcount section above,
+which this satisfies.
+
+### D9 — Allocator, layout, and check elimination
+
+snmalloc (message-passing, built for the producer/consumer shape D7
+creates) or mimalloc (free-list sharding); per-region bump allocation
+with O(1) bulk free. Field reordering by alignment; **niche filling**, so
+`Node?` is a nullable pointer rather than a tagged pair. **ABCD**
+(PLDI 2000) bounds-check elimination — a check that cannot fail should
+not exist in the emitted code.
+
+### D10 — `compute(pure)` as a real effect system
+
+Purity is already statically enforced and then used for nothing. A pure
+function is parallelizable, memoizable, reorderable, and cannot race —
+the cheapest available source of both optimisation and safety
+information.
+
 ## Toolchain distribution (future, not started)
 
 Not a near-term milestone — written down now, while fresh, so it's

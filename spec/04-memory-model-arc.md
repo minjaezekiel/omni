@@ -188,8 +188,17 @@ single-threaded Python, and `asyncio`'s structured concurrency
 (`spawn`/`await`, see spec/06) is cooperative scheduling on one thread,
 not preemptive parallelism — there is no real race for `self.refcounts[key]
 += 1` to protect against yet, and adding synchronization primitives with
-nothing to synchronize against would be pure ceremony. Revisit when Phase
-C introduces real threads.
+nothing to synchronize against would be pure ceremony.
+
+**Phase C update (M26b):** the native backend's refcounts are likewise
+non-atomic, and for the same reason — it is single-threaded, since
+`async def` and `spawn` are both rejected outright by the codegen. This
+is no longer a "revisit someday" item: making `omni.retain`/
+`omni.release` (in `../interpreter/omnilang/llvm_runtime.py`) use
+`atomicrmw` with release/acquire ordering is now recorded in
+`../docs/roadmap.md` as a **blocking prerequisite** of native threads or
+a real async backend. Nothing else in the codebase touches a refcount,
+so the edit itself is small; the risk is forgetting it.
 
 ## `--trace-arc`
 

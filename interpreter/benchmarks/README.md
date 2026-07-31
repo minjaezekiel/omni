@@ -1,0 +1,73 @@
+# Omni benchmarks (Phase D — D1)
+
+Correctness in this project is verified rigorously: byte-identical
+output against `omni run`, AddressSanitizer, `leaks`. **Performance was
+not measured at all**, which made "as fast as Rust" an unfalsifiable
+claim rather than an engineering target.
+
+This directory exists so every optimisation milestone in Phase D (see
+[../../docs/roadmap.md](../../docs/roadmap.md)) has a number to move.
+Per ADR #30: *no optimisation milestone lands without before-and-after
+numbers in its ADR.*
+
+## Running
+
+```
+cd interpreter
+python3 benchmarks/run.py             # measure and print
+python3 benchmarks/run.py --compare   # diff against baseline.json
+python3 benchmarks/run.py --save      # rewrite baseline.json
+python3 benchmarks/run.py --check     # also diff each program vs `omni run` (slow)
+```
+
+`--check` is opt-in because it is slow *by design*: the reference
+interpreter needs minutes for workloads the native binary finishes in
+milliseconds. Run it whenever a benchmark program is added or edited —
+a benchmark that is not a correct program measures nothing.
+
+## What is measured, and why each metric exists
+
+| Metric | Why it is here |
+|---|---|
+| `seconds` | median wall time of the native binary |
+| `peak_rss_kb` | high-water resident set, from `/usr/bin/time` |
+| `allocations` | dynamic `omni.alloc` calls — the target of **D4** (escape analysis). A non-escaping object should cost zero |
+| `retains` / `releases` / `rc_ops` | dynamic reference-count traffic |
+| **`rc_per_alloc`** | the headline number for **D3** (reference-count elision). Lobster reports ~95% of RC operations removed at compile time; Perceus drives it further with reuse analysis |
+| `bounds_checks` | checks actually executed — the target of **D9** (ABCD). Bounds checks are never removed for safety's sake; they are removed where they provably cannot fail |
+| `static_*_sites` | how many retain/release/alloc sites the compiler *emitted*, as opposed to how many ran. Eliding a retain removes a site; hoisting one out of a loop only reduces how often it runs. Tracking both says which kind of win a change actually was |
+
+## How the dynamic counters work
+
+`compile_to_object(..., instrument=True)` makes the runtime bump a
+counter inside `omni.alloc`, `omni.retain`, `omni.release`, and at every
+bounds check, and makes `main` report them just before returning.
+
+Two properties this deliberately preserves:
+
+- **Off by default.** An ordinary `omni build` emits none of it, so
+  instrumentation can never cost a real program anything.
+- **Reported on stderr.** An instrumented binary's *stdout* is still
+  byte-identical to an uninstrumented one's, and to `omni run`'s. The
+  runner asserts exactly that on every run, so the measurement can never
+  quietly change the thing being measured.
+
+## The programs
+
+| Program | What it stresses |
+|---|---|
+| `rc_churn.om` | short-lived instances in a tight loop — almost every operation is a retain or release. The workload **D3** has to move |
+| `escape_locals.om` | instances that are provably local and never escape. Under **D4** these should stop being heap allocations at all |
+| `containers.om` | array growth, indexing, hash-map insert/lookup — the M25 runtime and the allocator (**D9**) |
+| `sieve.om` | near-pure arithmetic plus array indexing, isolating bounds-check cost from allocation cost |
+| `matrix.om` | nested containers and repeated indexing, where per-element checks and pointer chasing cost most |
+| `word_frequency.om` | realistic mixed workload: string scanning, array growth, map counting, hand-written sort |
+
+## Reading the baseline
+
+`baseline.json` is committed data, not a generated artifact — it is the
+record a future change is judged against. `--compare` flags a **counter**
+increase (allocations, RC operations, bounds checks) as a regression,
+because those are exact. Wall time and RSS are printed but not failed
+on: they are noisy, and treating jitter as a regression trains people to
+ignore the tool.

@@ -83,6 +83,85 @@ class TypeEnv:
         return False
 
 
+class TypedProgram:
+    """A checked program plus the types the checker inferred for it.
+
+    Phase D, D2. Until now `check_program` returned `None`: every type it
+    worked out was used once, to reject bad programs, and then discarded
+    — which is why `llvm_codegen._static_type_of` exists at all, a
+    partial re-derivation of work already done. Every optimisation in
+    Phase D (RC elision, escape analysis, region inference) is a dataflow
+    problem over *typed* code, so throwing the types away made all of
+    them unreachable. This is the record that stops that.
+
+    Keys are `id(expr)`, so this object deliberately holds a reference to
+    `program`: an id is only meaningful while the object it came from is
+    alive, and the table would silently rot against a freed AST.
+    """
+
+    __slots__ = (
+        "program",
+        "expr_types",
+        "ambiguous",
+        "class_fields",
+        "class_methods",
+        "class_init",
+        "function_types",
+        "stmt_types",
+        "trait_method_types",
+    )
+
+    def __init__(
+        self,
+        program: ast.Program,
+        expr_types: dict[int, Type],
+        ambiguous: frozenset[int],
+        class_fields: dict[str, dict[str, Type]] | None = None,
+        class_methods: dict[str, dict[str, "FunctionType"]] | None = None,
+        class_init: dict[str, "FunctionType"] | None = None,
+        function_types: dict[str, "FunctionType"] | None = None,
+        stmt_types: dict[int, Type] | None = None,
+        trait_method_types: dict[str, dict[str, "FunctionType"]] | None = None,
+    ) -> None:
+        self.program = program
+        self.expr_types = expr_types
+        # Resolved declaration signatures — field types, method
+        # signatures, constructor signatures, top-level function types.
+        # Carried for the same reason `expr_types` is: the checker
+        # already turned every `TypeExpr` into a `Type`, and a consumer
+        # that re-resolved them would be a second implementation of
+        # `_resolve_type` free to disagree with the first.
+        self.class_fields = class_fields or {}
+        self.class_methods = class_methods or {}
+        self.class_init = class_init or {}
+        self.function_types = function_types or {}
+        #: `id(LetStmt|VarStmt)` -> the type of the slot it declares.
+        self.stmt_types = stmt_types or {}
+        #: trait name -> its default methods' signatures, private ones
+        #: included (see the note where these are collected).
+        self.trait_method_types = trait_method_types or {}
+        # Expressions synthesized at more than one type. A generic
+        # function or trait default checked against several
+        # instantiations reaches the same AST node with different
+        # bindings, so a single node genuinely has no one type. Recorded
+        # rather than papered over: the IR monomorphizes, and code that
+        # consults this table must treat an ambiguous node as untyped
+        # instead of trusting whichever binding happened to be checked
+        # last.
+        self.ambiguous = ambiguous
+
+    def type_of(self, expr: ast.Expr) -> Type | None:
+        """The inferred type of `expr`, or None if it has none that can
+        be trusted — either it was never synthesized (a nested position
+        the checker reaches structurally rather than through `_synth`)
+        or it is ambiguous in the sense above. Callers get a conservative
+        None rather than a wrong answer."""
+        key = id(expr)
+        if key in self.ambiguous:
+            return None
+        return self.expr_types.get(key)
+
+
 class TypeChecker:
     """Bidirectional-ish type checker: synthesizes types bottom-up from
     literals/signatures, checks against annotations where present.
@@ -119,6 +198,13 @@ class TypeChecker:
         self.function_type_params: dict[str, tuple[ast.TypeParam, ...]] = {}
         self.positions: dict[int, tuple[int, int]] = {}
         self.source_lines: list[str] = []
+        # D2 — what every synthesized expression typed to, keyed by
+        # id(node). Populated by `_record`; handed out as a
+        # `TypedProgram` so the backend stops re-deriving it.
+        self.expr_types: dict[int, Type] = {}
+        self.stmt_types: dict[int, Type] = {}
+        self.trait_method_types: dict[str, dict[str, FunctionType]] = {}
+        self._ambiguous_exprs: set[int] = set()
         self._current_stmt: ast.Stmt | None = None
         self._current_expected_return: Type = AnyType()
         self._purity_boundary: TypeEnv | None = None
@@ -178,7 +264,9 @@ class TypeChecker:
 
     # -- entry point --------------------------------------------------------
 
-    def check_program(self, program: ast.Program, positions: dict[int, tuple[int, int]], source: str) -> None:
+    def check_program(
+        self, program: ast.Program, positions: dict[int, tuple[int, int]], source: str
+    ) -> TypedProgram:
         self.positions = positions
         self.source_lines = source.splitlines()
 
@@ -264,6 +352,37 @@ class TypeChecker:
         for stmt in program.statements:
             if isinstance(stmt, ast.ClassDecl):
                 self._check_class_methods(stmt, global_env)
+
+        # D2 — every trait default's signature, *including* the private
+        # ones. `class_methods` deliberately excludes a trait-private
+        # method because that table answers "what does this class
+        # expose"; the backend monomorphizes trait defaults into each
+        # conforming class and so needs the signature of a private one
+        # too. Recorded here rather than re-resolved downstream.
+        for stmt in program.statements:
+            if not isinstance(stmt, ast.TraitDecl):
+                continue
+            self._current_stmt = stmt
+            self.trait_method_types[stmt.name] = {
+                m.name: self._function_type(m) for m in stmt.methods if m.body is not None
+            }
+
+        function_types = {
+            name: entry[0]
+            for name, entry in global_env.vars.items()
+            if isinstance(entry[0], FunctionType)
+        }
+        return TypedProgram(
+            program,
+            self.expr_types,
+            frozenset(self._ambiguous_exprs),
+            class_fields=self.class_fields,
+            class_methods=self.class_methods,
+            class_init=self.class_init,
+            function_types=function_types,
+            stmt_types=self.stmt_types,
+            trait_method_types=self.trait_method_types,
+        )
 
     @contextmanager
     def _type_param_scope(self, type_params: tuple[ast.TypeParam, ...]):
@@ -660,9 +779,15 @@ class TypeChecker:
                 )
             self._check_literal_fits_sized_int(declared, stmt.value, f"'{stmt.name}'")
             env.define(stmt.name, declared, False)
+            self.stmt_types[id(stmt)] = declared
         else:
             value_type = self._synth(stmt.value, env)
             env.define(stmt.name, value_type, False)
+            # D2 — the *slot's* type, which is the declared annotation
+            # when there is one and the value's type otherwise. The IR
+            # lowering needs it to type the binding, and `let x: Float =
+            # 1` is exactly the case where the two differ.
+            self.stmt_types[id(stmt)] = value_type
 
     def _check_VarStmt(self, stmt: ast.VarStmt, env: TypeEnv, expected_return: Type) -> None:
         if stmt.type_annotation is not None:
@@ -674,9 +799,15 @@ class TypeChecker:
                 )
             self._check_literal_fits_sized_int(declared, stmt.value, f"'{stmt.name}'")
             env.define(stmt.name, declared, True)
+            self.stmt_types[id(stmt)] = declared
         else:
             value_type = self._synth(stmt.value, env)
             env.define(stmt.name, value_type, True)
+            # D2 — the *slot's* type, which is the declared annotation
+            # when there is one and the value's type otherwise. The IR
+            # lowering needs it to type the binding, and `let x: Float =
+            # 1` is exactly the case where the two differ.
+            self.stmt_types[id(stmt)] = value_type
 
     def _check_literal_fits_sized_int(self, declared: Type, value_expr: ast.Expr, what: str) -> None:
         """M17 — an out-of-range integer *literal* assigned directly to a
@@ -914,7 +1045,22 @@ class TypeChecker:
 
     def _synth(self, expr: ast.Expr, env: TypeEnv) -> Type:
         method = getattr(self, f"_synth_{type(expr).__name__}")
-        return method(expr, env)
+        return self._record(expr, method(expr, env))
+
+    def _record(self, expr: ast.Expr, type_: Type) -> Type:
+        """Remembers what `expr` synthesized to, for `TypedProgram`.
+
+        Every expression the checker types flows through here, so the
+        table is complete by construction rather than by a second walk
+        that could drift out of step with this one. Recording a *second*
+        different type for a node doesn't overwrite blindly — see
+        `TypedProgram.ambiguous`."""
+        key = id(expr)
+        previous = self.expr_types.get(key)
+        if previous is not None and previous != type_:
+            self._ambiguous_exprs.add(key)
+        self.expr_types[key] = type_
+        return type_
 
     def _synth_IntLiteral(self, expr: ast.IntLiteral, env: TypeEnv) -> Type:
         return IntType()
@@ -1065,6 +1211,13 @@ class TypeChecker:
                 raise self._error(
                     f"cannot assign a {value_type} value to '{expr.target.name}' (declared as {target_type})"
                 )
+            # D2 — an assignment target is looked up rather than
+            # synthesized, so it would otherwise be the one expression
+            # position the type table has no entry for. The IR lowering
+            # needs the *declared* type here, not the value's: `var x:
+            # Float = 0.0; x = 1` assigns an Int expression to a Float
+            # slot, and it is the slot's type that decides the store.
+            self._record(expr.target, target_type)
             return value_type
 
         if isinstance(expr.target, ast.IndexExpr):
@@ -1082,6 +1235,12 @@ class TypeChecker:
                     raise self._error(f"cannot assign a {value_type} value into {container_type}")
             elif not isinstance(container_type, AnyType):
                 raise self._error(f"{container_type} is not indexable")
+            # The element/value type the slot holds — again the target's
+            # own type, not the assigned value's.
+            if isinstance(container_type, ArrayType):
+                self._record(expr.target, container_type.element)
+            elif isinstance(container_type, MapType):
+                self._record(expr.target, container_type.value)
             return value_type
 
         if isinstance(expr.target, ast.MemberExpr):
@@ -1095,6 +1254,7 @@ class TypeChecker:
                         f"cannot assign a {value_type} value to field '{expr.target.name}' "
                         f"(declared as {field_type})"
                     )
+                self._record(expr.target, field_type)
             elif not isinstance(obj_type, AnyType):
                 raise self._error(f"cannot assign a field on a {obj_type} value")
             return value_type
@@ -1139,10 +1299,12 @@ class TypeChecker:
         bidirectional" gap (see ADR #19) as a small, additive entry
         point instead of a change to that shared, most-traveled path."""
         if expected is not None and not self._contains_type_var(expected):
+            # Recorded here too: these two are the only paths that
+            # produce a type without going through `_synth`.
             if isinstance(expr, ast.ArrayLiteral) and isinstance(expected, ArrayType):
-                return self._synth_ArrayLiteral_expected(expr, env, expected)
+                return self._record(expr, self._synth_ArrayLiteral_expected(expr, env, expected))
             if isinstance(expr, ast.MapLiteral) and isinstance(expected, MapType):
-                return self._synth_MapLiteral_expected(expr, env, expected)
+                return self._record(expr, self._synth_MapLiteral_expected(expr, env, expected))
         return self._synth(expr, env)
 
     def _contains_type_var(self, type_: Type) -> bool:

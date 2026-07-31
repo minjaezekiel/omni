@@ -1,0 +1,20 @@
+// Every instance here is provably local: built, read, and dropped
+// without ever escaping its iteration. Under D4 (escape analysis) these
+// should stop being heap allocations entirely, so this benchmark should
+// collapse toward the cost of plain arithmetic.
+class Point {
+    x: Int
+    y: Int
+
+    def magSq() -> Int { return self.x * self.x + self.y * self.y }
+}
+
+var total = 0
+let SCALE = 500000
+var i = 0
+while i < SCALE {
+    let p = Point { x: i, y: i + 1 }
+    total = total + p.magSq()
+    i = i + 1
+}
+println(total)

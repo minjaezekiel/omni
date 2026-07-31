@@ -1,0 +1,89 @@
+{
+  "runs": 5,
+  "benchmarks": [
+    {
+      "name": "containers",
+      "seconds": 0.03368,
+      "peak_rss_kb": 17104,
+      "allocations": 2,
+      "retains": 2,
+      "releases": 4,
+      "rc_ops": 6,
+      "rc_per_alloc": 3.0,
+      "bounds_checks": 0,
+      "static_retain_sites": 2,
+      "static_release_sites": 4,
+      "static_alloc_sites": 2
+    },
+    {
+      "name": "escape_locals",
+      "seconds": 0.046914,
+      "peak_rss_kb": 588,
+      "allocations": 500000,
+      "retains": 1000000,
+      "releases": 2500000,
+      "rc_ops": 3500000,
+      "rc_per_alloc": 7.0,
+      "bounds_checks": 0,
+      "static_retain_sites": 2,
+      "static_release_sites": 5,
+      "static_alloc_sites": 1
+    },
+    {
+      "name": "matrix",
+      "seconds": 0.03098,
+      "peak_rss_kb": 600,
+      "allocations": 122,
+      "retains": 270,
+      "releases": 418,
+      "rc_ops": 688,
+      "rc_per_alloc": 5.639,
+      "bounds_checks": 10368012,
+      "static_retain_sites": 8,
+      "static_release_sites": 15,
+      "static_alloc_sites": 2
+    },
+    {
+      "name": "rc_churn",
+      "seconds": 0.120602,
+      "peak_rss_kb": 640,
+      "allocations": 1200000,
+      "retains": 2400000,
+      "releases": 5200000,
+      "rc_ops": 7600000,
+      "rc_per_alloc": 6.333,
+      "bounds_checks": 0,
+      "static_retain_sites": 6,
+      "static_release_sites": 13,
+      "static_alloc_sites": 2
+    },
+    {
+      "name": "sieve",
+      "seconds": 0.039347,
+      "peak_rss_kb": 1132,
+      "allocations": 20,
+      "retains": 20,
+      "releases": 60,
+      "rc_ops": 80,
+      "rc_per_alloc": 4.0,
+      "bounds_checks": 5861540,
+      "static_retain_sites": 1,
+      "static_release_sites": 3,
+      "static_alloc_sites": 1
+    },
+    {
+      "name": "word_frequency",
+      "seconds": 0.01856,
+      "peak_rss_kb": 1764,
+      "allocations": 1200,
+      "retains": 2000,
+      "releases": 4800,
+      "rc_ops": 6800,
+      "rc_per_alloc": 5.667,
+      "bounds_checks": 62000,
+      "static_retain_sites": 5,
+      "static_release_sites": 12,
+      "static_alloc_sites": 2
+    }
+  ]
+}

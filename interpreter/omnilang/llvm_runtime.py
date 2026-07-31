@@ -78,6 +78,10 @@ class RuntimeHelpers:
         self._map_structs: dict[str, ir.IdentifiedStructType] = {}
         self._map_struct_names: set[str] = set()
         self._panic_fn: ir.Function | None = None
+        # M26b (ARC) — the shared object header; see `header_type`.
+        self._header_type: ir.IdentifiedStructType | None = None
+        # D1 (benchmarks) — dynamic counters, only when instrumenting.
+        self._stat_globals: dict[str, ir.GlobalVariable] = {}
 
     # -- infrastructure -------------------------------------------------
 
@@ -86,14 +90,36 @@ class RuntimeHelpers:
         """Builds `fn`'s body with the codegen's own builder (so codegen
         helpers like `_stringify_int`/`_concat_strings` can be reused
         verbatim), restoring whatever it was mid-lowering afterwards."""
-        saved = (self.cg.builder, self.cg._scopes, self.cg._loop_stack)
-        self.cg.builder = ir.IRBuilder(fn.append_basic_block(name="entry"))
-        self.cg._scopes = [{}]
-        self.cg._loop_stack = []
+        saved = (
+            self.cg.builder,
+            self.cg._scopes,
+            self.cg._loop_stack,
+            self.cg._entry_builder,
+            self.cg._body_block,
+        )
+        # The same alloca-only-entry-block structure ordinary functions
+        # get (see `LLVMCodegen._begin_function_body`): a helper that
+        # reuses a codegen formatter such as `_stringify_float` would
+        # otherwise have that formatter's buffer `alloca` land in the
+        # *enclosing* function's entry block, where it is out of scope.
+        # Pushed *before* the body is started: a helper is built in the
+        # middle of lowering some statement, and its own ARC temporaries
+        # must neither be drained into that statement's list nor
+        # displace it (M26b).
+        self.cg._owned_temporaries.append([])
+        self.cg._begin_function_body(fn)
         try:
             yield self.cg.builder
         finally:
-            self.cg.builder, self.cg._scopes, self.cg._loop_stack = saved
+            self.cg._owned_temporaries.pop()
+            self.cg._finish_function_body()
+            (
+                self.cg.builder,
+                self.cg._scopes,
+                self.cg._loop_stack,
+                self.cg._entry_builder,
+                self.cg._body_block,
+            ) = saved
 
     def _get_or_define(self, name: str, fn_type: ir.FunctionType, build) -> ir.Function:
         fn = self._fns.get(name)
@@ -108,6 +134,198 @@ class RuntimeHelpers:
         with self._building(fn) as builder:
             build(fn, builder)
         return fn
+
+    def define_helper(self, name: str, fn_type: ir.FunctionType, build) -> ir.Function:
+        """Public form of `_get_or_define`, for helpers whose bodies need
+        metadata this module deliberately doesn't own — M26's per-class
+        display and structural-equality functions, which are driven by
+        the codegen's class table. They still get the builder
+        save/restore and the define-once caching every helper here
+        relies on."""
+        return self._get_or_define(name, fn_type, build)
+
+    def struct_field(self, builder: ir.IRBuilder, struct_ptr: ir.Value, index: int) -> ir.Value:
+        return self._field(builder, struct_ptr, index)
+
+    # -- ARC: the object header (M26b) ------------------------------------
+    #
+    # Every ARC-managed heap object is allocated by `omni.alloc`, which
+    # puts a `%omni.Header` immediately *behind* the payload and hands
+    # back a pointer to the payload itself. Placing the header behind
+    # rather than in front is the choice that makes this milestone
+    # tractable: every existing pointer type, every `getelementptr`
+    # field index, and every libc call (`strlen`, `strcmp`, `puts`)
+    # keeps working untouched — `%Class.Point` stays exactly the user's
+    # own fields, with no index shifting anywhere.
+    #
+    # `retain`/`release` are deliberately *type-erased* (`i8*`), so the
+    # whole program shares one pair of them. All per-type knowledge sits
+    # in the header's `destroy` function pointer: a minimal
+    # vtable-for-destruction, and the only dynamic dispatch reference
+    # counting actually needs.
+    #
+    # The refcount is updated **non-atomically**. That is safe today and
+    # is the fastest possible form (Rust's `Rc`, not `Arc`): this backend
+    # is single-threaded — `async def` and `spawn` are both rejected by
+    # `_declare_function`, so no second thread can exist to race. ADR #16
+    # locks in that these must become atomic before native threads land;
+    # routing every refcount change through exactly these two functions
+    # is what keeps that a two-line change rather than an audit. See
+    # docs/roadmap.md, where it is recorded as a blocking prerequisite of
+    # native threads/async rather than a footnote.
+
+    def header_type(self) -> ir.IdentifiedStructType:
+        if self._header_type is None:
+            struct = self.module.context.get_identified_type("omni.Header")
+            struct.set_body(_I64, ir.FunctionType(ir.VoidType(), [_I8_PTR]).as_pointer())
+            self._header_type = struct
+        return self._header_type
+
+    def destroy_fn_type(self) -> ir.Type:
+        return ir.FunctionType(ir.VoidType(), [_I8_PTR]).as_pointer()
+
+    def _header_of(self, builder: ir.IRBuilder, payload: ir.Value) -> ir.Value:
+        """The header sitting immediately behind `payload` (an `i8*`)."""
+        header_ptr_ty = self.header_type().as_pointer()
+        as_headers = builder.bitcast(payload, header_ptr_ty)
+        return builder.gep(as_headers, [ir.Constant(_I64, -1)])
+
+    def alloc(self) -> ir.Function:
+        """`omni.alloc(payload_size, destroy) -> i8*` — allocates
+        `sizeof(header) + payload_size`, writes `{refcount = 1, destroy}`,
+        and returns a pointer to the payload."""
+
+        def build(fn, builder):
+            payload_size, destroy = fn.args
+            payload_size.name, destroy.name = "payload_size", "destroy"
+            self.bump_stat(builder, "alloc")
+            header_size = self._sizeof(builder, self.header_type())
+            base = builder.call(self.cg._malloc(), [builder.add(header_size, payload_size)])
+            header = builder.bitcast(base, self.header_type().as_pointer())
+            builder.store(ir.Constant(_I64, 1), self._field(builder, header, 0))
+            builder.store(destroy, self._field(builder, header, 1))
+            builder.ret(builder.gep(base, [header_size], inbounds=True))
+
+        return self._get_or_define(
+            "omni.alloc",
+            ir.FunctionType(_I8_PTR, [_I64, self.destroy_fn_type()]),
+            build,
+        )
+
+    def retain(self) -> ir.Function:
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            self.bump_stat(builder, "retain")
+            bump_block = fn.append_basic_block(name="bump")
+            done_block = fn.append_basic_block(name="done")
+            builder.cbranch(self._is_null(builder, payload), done_block, bump_block)
+
+            builder.position_at_end(bump_block)
+            count_slot = self._field(builder, self._header_of(builder, payload), 0)
+            builder.store(
+                builder.add(builder.load(count_slot), ir.Constant(_I64, 1)), count_slot
+            )
+            builder.branch(done_block)
+
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.retain", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def release(self) -> ir.Function:
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            self.bump_stat(builder, "release")
+            drop_block = fn.append_basic_block(name="drop")
+            dealloc_block = fn.append_basic_block(name="dealloc")
+            done_block = fn.append_basic_block(name="done")
+            builder.cbranch(self._is_null(builder, payload), done_block, drop_block)
+
+            builder.position_at_end(drop_block)
+            header = self._header_of(builder, payload)
+            count_slot = self._field(builder, header, 0)
+            remaining = builder.sub(builder.load(count_slot), ir.Constant(_I64, 1))
+            builder.store(remaining, count_slot)
+            builder.cbranch(
+                builder.icmp_signed("<=", remaining, ir.Constant(_I64, 0)),
+                dealloc_block,
+                done_block,
+            )
+
+            builder.position_at_end(dealloc_block)
+            # The per-type destructor releases whatever this object owns
+            # (fields, elements, keys/values) and frees any secondary
+            # buffers; then the object's own allocation goes back.
+            destroy = builder.load(self._field(builder, header, 1))
+            builder.call(destroy, [payload])
+            builder.call(self.cg._free(), [builder.bitcast(header, _I8_PTR)])
+            builder.branch(done_block)
+
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.release", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    # -- instrumentation (D1) ---------------------------------------------
+
+    STAT_NAMES = ("alloc", "retain", "release", "boundscheck")
+
+    def stat_global(self, name: str) -> ir.GlobalVariable:
+        counter = self._stat_globals.get(name)
+        if counter is None:
+            counter = ir.GlobalVariable(self.module, _I64, name=f"omni.stat.{name}")
+            counter.linkage = "internal"
+            counter.initializer = ir.Constant(_I64, 0)
+            self._stat_globals[name] = counter
+        return counter
+
+    def bump_stat(self, builder: ir.IRBuilder, name: str) -> None:
+        """Increments a dynamic counter, but only when the codegen was
+        asked to instrument. Off by default, so an ordinary build emits
+        nothing at all — the counters exist to make "RC operations per
+        allocation" a measured number rather than a claim (see
+        `interpreter/benchmarks/`)."""
+        if not self.cg.instrument:
+            return
+        counter = self.stat_global(name)
+        builder.store(builder.add(builder.load(counter), ir.Constant(_I64, 1)), counter)
+
+    @staticmethod
+    def _is_null(builder: ir.IRBuilder, pointer: ir.Value) -> ir.Value:
+        return builder.icmp_unsigned("==", pointer, ir.Constant(pointer.type, None))
+
+    def no_op_destroy(self) -> ir.Function:
+        """The destructor for an object that owns nothing — a class whose
+        fields are all scalars, or an array of scalars whose data buffer
+        is freed by its own destructor instead."""
+
+        def build(fn, builder):
+            fn.args[0].name = "payload"
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.destroy.noop", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def emit_retain(self, builder: ir.IRBuilder, value: ir.Value) -> None:
+        builder.call(self.retain(), [builder.bitcast(value, _I8_PTR)])
+
+    def emit_release(self, builder: ir.IRBuilder, value: ir.Value) -> None:
+        builder.call(self.release(), [builder.bitcast(value, _I8_PTR)])
+
+    def heap_alloc(self, builder: ir.IRBuilder, ptr_type: ir.Type, destroy: ir.Value) -> ir.Value:
+        """One ARC-managed heap cell sized for `ptr_type`'s pointee,
+        starting at refcount 1 and owned by whoever asked for it."""
+        payload = builder.call(
+            self.alloc(), [self._sizeof(builder, ptr_type.pointee), destroy]
+        )
+        return builder.bitcast(payload, ptr_type)
 
     @staticmethod
     def _field(builder: ir.IRBuilder, struct_ptr: ir.Value, index: int) -> ir.Value:
@@ -204,6 +422,47 @@ class RuntimeHelpers:
     def array_data(self, builder: ir.IRBuilder, array: ir.Value) -> ir.Value:
         return builder.load(self._field(builder, array, 2), name="data")
 
+    def array_destroy(self, elem_type: ir.Type) -> ir.Function:
+        """The `destroy` an array's header points at: releases every
+        element it owns (only if the element type is itself ARC-managed),
+        then frees the `data` buffer — which the array owns outright and
+        which therefore needs no refcount of its own."""
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            array = builder.bitcast(payload, self.array_ptr_type(elem_type))
+            data = self.array_data(builder, array)
+            if self.cg.is_managed(elem_type):
+                length = self.array_len(builder, array)
+                cursor = builder.alloca(_I64, name="i")
+                builder.store(ir.Constant(_I64, 0), cursor)
+                cond_block = fn.append_basic_block(name="drop.cond")
+                body_block = fn.append_basic_block(name="drop.body")
+                done_block = fn.append_basic_block(name="drop.done")
+                builder.branch(cond_block)
+
+                builder.position_at_end(cond_block)
+                index = builder.load(cursor)
+                builder.cbranch(builder.icmp_signed("<", index, length), body_block, done_block)
+
+                builder.position_at_end(body_block)
+                self.emit_release(
+                    builder, builder.load(builder.gep(data, [index], inbounds=True))
+                )
+                builder.store(builder.add(index, ir.Constant(_I64, 1)), cursor)
+                builder.branch(cond_block)
+
+                builder.position_at_end(done_block)
+            builder.call(self.cg._free(), [builder.bitcast(data, _I8_PTR)])
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.array.destroy.{mangle_type(elem_type)}",
+            ir.FunctionType(ir.VoidType(), [_I8_PTR]),
+            build,
+        )
+
     def array_new(self, elem_type: ir.Type) -> ir.Function:
         """`omni.array.new.<T>(n)` — allocates an array of length `n`
         with its elements left *uninitialized*, for the caller to fill
@@ -218,9 +477,7 @@ class RuntimeHelpers:
             capacity = builder.select(
                 builder.icmp_signed("<", count, minimum), minimum, count, name="cap"
             )
-            array = self._malloc_as(
-                builder, self._sizeof(builder, self.array_type(elem_type)), arr_ptr_ty
-            )
+            array = self.heap_alloc(builder, arr_ptr_ty, self.array_destroy(elem_type))
             data = self._malloc_as(
                 builder,
                 builder.mul(capacity, self._sizeof(builder, elem_type)),
@@ -287,6 +544,7 @@ class RuntimeHelpers:
         perfectly-predicted branch, and LLVM's own optimizer (already
         running at `opt=2` in `compile_to_object`) hoists them out of
         loops where it can prove the range."""
+        self.bump_stat(builder, "boundscheck")
         length = self.array_len(builder, array)
         too_low = builder.icmp_signed("<", index, ir.Constant(_I64, 0))
         too_high = builder.icmp_signed(">=", index, length)
@@ -327,7 +585,16 @@ class RuntimeHelpers:
             array.name, index.name, value.name = "array", "index", "value"
             self._emit_bounds_check(fn, builder, array, index)
             data = self.array_data(builder, array)
-            builder.store(value, builder.gep(data, [index], inbounds=True))
+            slot = builder.gep(data, [index], inbounds=True)
+            if self.cg.is_managed(elem_type):
+                # Retain before releasing, so `a[i] = a[i]` can't free the
+                # value between the two operations.
+                previous = builder.load(slot)
+                self.emit_retain(builder, value)
+                builder.store(value, slot)
+                self.emit_release(builder, previous)
+            else:
+                builder.store(value, slot)
             builder.ret_void()
 
         return self._get_or_define(
@@ -346,6 +613,9 @@ class RuntimeHelpers:
             next_length = builder.add(length, ir.Constant(_I64, 1))
             builder.call(self.array_reserve(elem_type), [array, next_length])
             data = self.array_data(builder, array)
+            if self.cg.is_managed(elem_type):
+                # The array takes its own strong reference to the element.
+                self.emit_retain(builder, value)
             builder.store(value, builder.gep(data, [length], inbounds=True))
             builder.store(next_length, self._field(builder, array, 0))
             builder.ret_void()
@@ -377,6 +647,9 @@ class RuntimeHelpers:
             last = builder.sub(length, ir.Constant(_I64, 1))
             builder.store(last, self._field(builder, array, 0))
             data = self.array_data(builder, array)
+            # Ownership *transfers* to the caller: the array gives up its
+            # strong reference and the caller receives one, so the
+            # refcount is unchanged and there is no retain/release pair.
             builder.ret(builder.load(builder.gep(data, [last], inbounds=True)))
 
         return self._get_or_define(
@@ -788,13 +1061,74 @@ class RuntimeHelpers:
 
         builder.position_at_end(done_block)
 
+    def map_destroy(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        """The `destroy` a map's header points at: releases the managed
+        keys and values of its *live* entries (dead ones already released
+        theirs at `remove`), then frees the two buffers it owns."""
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            mapping = builder.bitcast(payload, self.map_ptr_type(key_type, value_type))
+            entries = builder.load(self._field(builder, mapping, 3))
+            if self.cg.is_managed(key_type) or self.cg.is_managed(value_type):
+                entry_len = builder.load(self._field(builder, mapping, 1))
+                cursor = builder.alloca(_I64, name="i")
+                builder.store(ir.Constant(_I64, 0), cursor)
+                cond_block = fn.append_basic_block(name="drop.cond")
+                body_block = fn.append_basic_block(name="drop.body")
+                live_block = fn.append_basic_block(name="drop.live")
+                step_block = fn.append_basic_block(name="drop.step")
+                done_block = fn.append_basic_block(name="drop.done")
+                builder.branch(cond_block)
+
+                builder.position_at_end(cond_block)
+                index = builder.load(cursor)
+                builder.cbranch(builder.icmp_signed("<", index, entry_len), body_block, done_block)
+
+                builder.position_at_end(body_block)
+                builder.cbranch(
+                    builder.load(self._entry_field(builder, entries, index, 3)),
+                    live_block,
+                    step_block,
+                )
+
+                builder.position_at_end(live_block)
+                if self.cg.is_managed(key_type):
+                    self.emit_release(
+                        builder, builder.load(self._entry_field(builder, entries, index, 0))
+                    )
+                if self.cg.is_managed(value_type):
+                    self.emit_release(
+                        builder, builder.load(self._entry_field(builder, entries, index, 1))
+                    )
+                builder.branch(step_block)
+
+                builder.position_at_end(step_block)
+                builder.store(builder.add(builder.load(cursor), ir.Constant(_I64, 1)), cursor)
+                builder.branch(cond_block)
+
+                builder.position_at_end(done_block)
+            builder.call(self.cg._free(), [builder.bitcast(entries, _I8_PTR)])
+            builder.call(
+                self.cg._free(),
+                [builder.bitcast(builder.load(self._field(builder, mapping, 5)), _I8_PTR)],
+            )
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.map.destroy.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(ir.VoidType(), [_I8_PTR]),
+            build,
+        )
+
     def map_new(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
         map_ptr_ty = self.map_ptr_type(key_type, value_type)
         entry_ty = self.map_entry_type(key_type, value_type)
 
         def build(fn, builder):
-            mapping = self._malloc_as(
-                builder, self._sizeof(builder, self.map_type(key_type, value_type)), map_ptr_ty
+            mapping = self.heap_alloc(
+                builder, map_ptr_ty, self.map_destroy(key_type, value_type)
             )
             entry_cap = ir.Constant(_I64, self._MAP_INITIAL_ENTRY_CAPACITY)
             index_cap = ir.Constant(_I64, self._MAP_INITIAL_INDEX_CAPACITY)
@@ -1071,11 +1405,25 @@ class RuntimeHelpers:
             # An existing key keeps its position, so insertion order is
             # unchanged by reassignment — matching a Python dict.
             builder.position_at_end(update_block)
-            builder.store(value, self._entry_field(builder, entries, existing, 1))
+            value_slot = self._entry_field(builder, entries, existing, 1)
+            if self.cg.is_managed(value_type):
+                # Retain before releasing, so `m[k] = m[k]` is safe. The
+                # key isn't touched: the map already owns the equal key
+                # it stored the first time.
+                previous = builder.load(value_slot)
+                self.emit_retain(builder, value)
+                builder.store(value, value_slot)
+                self.emit_release(builder, previous)
+            else:
+                builder.store(value, value_slot)
             builder.ret_void()
 
             builder.position_at_end(insert_block)
             entry_len = builder.load(self._field(builder, mapping, 1))
+            if self.cg.is_managed(key_type):
+                self.emit_retain(builder, key)
+            if self.cg.is_managed(value_type):
+                self.emit_retain(builder, value)
             builder.store(key, self._entry_field(builder, entries, entry_len, 0))
             builder.store(value, self._entry_field(builder, entries, entry_len, 1))
             builder.store(key_hash, self._entry_field(builder, entries, entry_len, 2))
@@ -1169,6 +1517,18 @@ class RuntimeHelpers:
 
             builder.position_at_end(erase_block)
             entries = builder.load(self._field(builder, mapping, 3))
+            # The map drops the strong references it held on this entry
+            # now, rather than leaving them for `map_destroy` — a dead
+            # entry is skipped there, and holding on would keep the key
+            # and value alive for the map's whole remaining lifetime.
+            if self.cg.is_managed(key_type):
+                self.emit_release(
+                    builder, builder.load(self._entry_field(builder, entries, entry_index, 0))
+                )
+            if self.cg.is_managed(value_type):
+                self.emit_release(
+                    builder, builder.load(self._entry_field(builder, entries, entry_index, 1))
+                )
             builder.store(
                 ir.Constant(_I1, 0), self._entry_field(builder, entries, entry_index, 3)
             )

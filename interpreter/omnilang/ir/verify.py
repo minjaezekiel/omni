@@ -1,0 +1,389 @@
+"""The OmniIR verifier.
+
+An IR is only worth having if it is trustworthy, and the way to make it
+trustworthy is to check it rather than to be careful. Every pass in
+Phase D rewrites this IR; a pass that produces something malformed should
+fail here, loudly, next to the pass that did it — not three stages later
+as a miscompiled binary or a use-after-free that only shows up under
+`leaks` on someone else's machine.
+
+What is checked:
+
+- **Structure** — one terminator per block, at the end; every block
+  reachable; arity and required attributes matching the opcode table.
+- **SSA dominance** — every use is dominated by its definition. This is
+  the invariant that makes "the value is available here" a property you
+  can rely on rather than hope for.
+- **Control-flow edges** — a branch passes exactly as many arguments as
+  its target block declares, of the right types, and every block's
+  predecessor list agrees with the branches that actually target it.
+- **Ownership** — the part that would otherwise cost a use-after-free.
+  Every owned value must be consumed, and no owned value may be consumed
+  twice on the same path.
+
+The ownership rules are checked with the dominator tree rather than by
+counting: `if c { drop x } else { drop x }` consumes `x` twice
+syntactically and is perfectly correct, while two sequential drops are a
+double free. The difference is exactly whether one consuming use
+dominates the other.
+"""
+
+from __future__ import annotations
+
+from .core import (
+    Block,
+    BlockArg,
+    Const,
+    FuncRef,
+    Function,
+    GlobalRef,
+    Inst,
+    IRError,
+    Module,
+    Ownership,
+    Param,
+    Undef,
+    Value,
+    VoidType,
+)
+from .opcodes import OPCODES, consumes_operand
+
+
+class VerificationError(IRError):
+    """Malformed IR. Always a compiler bug, never a user error."""
+
+
+def _fail(function: Function, message: str) -> "VerificationError":
+    return VerificationError(f"in @{function.name}: {message}")
+
+
+# -- dominance ----------------------------------------------------------
+
+
+def reachable_blocks(function: Function) -> list[Block]:
+    """The blocks reachable from the entry, in reverse postorder.
+
+    Reverse postorder matters: it is the order the dominator computation
+    converges fastest in, and the order every forward dataflow analysis
+    in Phase D will want.
+    """
+    visited: set[int] = set()
+    postorder: list[Block] = []
+
+    # Iterative rather than recursive — a deeply nested Omni function
+    # would otherwise blow the Python stack while compiling, which is a
+    # compiler crash on a valid program.
+    stack: list[tuple[Block, int]] = [(function.entry, 0)]
+    visited.add(id(function.entry))
+    while stack:
+        block, index = stack.pop()
+        successors = block.successors()
+        if index < len(successors):
+            stack.append((block, index + 1))
+            successor = successors[index]
+            if id(successor) not in visited:
+                visited.add(id(successor))
+                stack.append((successor, 0))
+        else:
+            postorder.append(block)
+    postorder.reverse()
+    return postorder
+
+
+def compute_dominators(function: Function) -> dict[int, Block]:
+    """Immediate dominators, by the Cooper-Harvey-Kennedy iterative
+    algorithm. Returns `id(block) -> immediate dominator`; the entry
+    block maps to itself."""
+    order = reachable_blocks(function)
+    position = {id(block): index for index, block in enumerate(order)}
+    idom: dict[int, Block] = {id(function.entry): function.entry}
+
+    def intersect(a: Block, b: Block) -> Block:
+        while a is not b:
+            while position[id(a)] > position[id(b)]:
+                a = idom[id(a)]
+            while position[id(b)] > position[id(a)]:
+                b = idom[id(b)]
+        return a
+
+    changed = True
+    while changed:
+        changed = False
+        for block in order[1:]:
+            candidate: Block | None = None
+            for pred in block.preds:
+                if id(pred) not in position or id(pred) not in idom:
+                    continue
+                candidate = pred if candidate is None else intersect(candidate, pred)
+            if candidate is not None and idom.get(id(block)) is not candidate:
+                idom[id(block)] = candidate
+                changed = True
+    return idom
+
+
+def dominates(idom: dict[int, Block], a: Block, b: Block) -> bool:
+    """Whether every path from the entry to `b` passes through `a`."""
+    current: Block | None = b
+    while current is not None:
+        if current is a:
+            return True
+        parent = idom.get(id(current))
+        current = None if parent is current else parent
+    return False
+
+
+def _defining_block(value: Value) -> Block | None:
+    if isinstance(value, Inst):
+        return value.block
+    if isinstance(value, BlockArg):
+        return value.block
+    return None
+
+
+def _available_at(idom: dict[int, Block], value: Value, user: Inst) -> bool:
+    """Whether `value` is definitely defined wherever `user` runs."""
+    definition = _defining_block(value)
+    if definition is None:
+        # A parameter, constant, global or function reference — available
+        # everywhere in the function by construction.
+        return True
+    assert user.block is not None
+    if definition is not user.block:
+        return dominates(idom, definition, user.block)
+    # Same block: the definition has to come first. A block argument
+    # always precedes every instruction in its own block.
+    if isinstance(value, BlockArg):
+        return True
+    instructions = user.block.instructions
+    return instructions.index(value) < instructions.index(user)
+
+
+# -- the checks ----------------------------------------------------------
+
+
+def verify_function(function: Function) -> None:
+    if not function.blocks:
+        raise _fail(function, "has no blocks")
+    if function.entry.args:
+        raise _fail(
+            function,
+            f"entry block ^{function.entry.label} takes arguments — "
+            f"a function's incoming values are its parameters",
+        )
+    if function.entry.preds:
+        raise _fail(function, f"entry block ^{function.entry.label} has predecessors")
+
+    _check_structure(function)
+    _check_edges(function)
+
+    idom = compute_dominators(function)
+    reachable = {id(block) for block in reachable_blocks(function)}
+
+    _check_dominance(function, idom, reachable)
+    _check_ownership(function, idom, reachable)
+
+
+def _check_structure(function: Function) -> None:
+    for block in function.blocks:
+        if not block.instructions:
+            raise _fail(function, f"block ^{block.label} is empty")
+        terminator = block.instructions[-1]
+        if not terminator.is_terminator:
+            raise _fail(
+                function,
+                f"block ^{block.label} ends in '{terminator.op}', which is not a terminator",
+            )
+        for inst in block.instructions[:-1]:
+            if inst.is_terminator:
+                raise _fail(
+                    function,
+                    f"block ^{block.label} has terminator '{inst.op}' before its end",
+                )
+
+        for inst in block.instructions:
+            info = OPCODES.get(inst.op)
+            if info is None:
+                raise _fail(function, f"unknown opcode '{inst.op}'")
+            if info.arity is not None and len(inst.operands) != info.arity:
+                raise _fail(
+                    function,
+                    f"'{inst.op}' takes {info.arity} operand(s), got {len(inst.operands)}",
+                )
+            for key in info.attrs:
+                if key not in inst.attrs:
+                    raise _fail(function, f"'{inst.op}' is missing required attribute '{key}'")
+            for index in info.symbolic:
+                if index < len(inst.operands) and not isinstance(
+                    inst.operands[index], (GlobalRef, FuncRef)
+                ):
+                    raise _fail(
+                        function,
+                        f"'{inst.op}' operand {index} must name a global or function",
+                    )
+            if inst.block is not block:
+                raise _fail(function, f"'{inst.op}' claims to be in the wrong block")
+
+
+def _check_edges(function: Function) -> None:
+    actual_preds: dict[int, list[Block]] = {id(block): [] for block in function.blocks}
+    for block in function.blocks:
+        terminator = block.terminator
+        if terminator is None:
+            continue
+        for successor in terminator.successors():
+            if successor.function is not function:
+                raise _fail(
+                    function, f"^{block.label} branches to a block in another function"
+                )
+            actual_preds[id(successor)].append(block)
+
+        if terminator.op == "br":
+            _check_arg_types(function, block, terminator.successors()[0], terminator.operands)
+        elif terminator.op == "cond_br":
+            then_argc = terminator.attrs["then_argc"]
+            then_block, else_block = terminator.successors()
+            _check_arg_types(
+                function, block, then_block, terminator.operands[1 : 1 + then_argc]
+            )
+            _check_arg_types(
+                function, block, else_block, terminator.operands[1 + then_argc :]
+            )
+
+    for block in function.blocks:
+        recorded = sorted(id(p) for p in block.preds)
+        computed = sorted(id(p) for p in actual_preds[id(block)])
+        if recorded != computed:
+            raise _fail(
+                function,
+                f"^{block.label}'s predecessor list disagrees with the branches "
+                f"that actually target it ({len(block.preds)} recorded, "
+                f"{len(actual_preds[id(block)])} found)",
+            )
+
+
+def _check_arg_types(
+    function: Function, source: Block, target: Block, args: tuple[Value, ...]
+) -> None:
+    if len(args) != len(target.args):
+        raise _fail(
+            function,
+            f"^{source.label} passes {len(args)} argument(s) to ^{target.label}, "
+            f"which declares {len(target.args)}",
+        )
+    for index, (arg, declared) in enumerate(zip(args, target.args)):
+        if not _types_agree(arg.type, declared.type):
+            raise _fail(
+                function,
+                f"^{source.label} passes {arg.type} as ^{target.label} "
+                f"argument {index}, which is declared {declared.type}",
+            )
+
+
+def _types_agree(actual, declared) -> bool:
+    """Whether an operand's type is acceptable where `declared` is
+    expected.
+
+    `Any` matches anything on purpose: it is Omni's gradual-typing escape
+    hatch (see `types.AnyType`), and a verifier that rejected it would be
+    rejecting programs the language deliberately allows.
+    """
+    from ..types import AnyType
+
+    return isinstance(actual, AnyType) or isinstance(declared, AnyType) or actual == declared
+
+
+def _check_dominance(function: Function, idom: dict[int, Block], reachable: set[int]) -> None:
+    for block in function.blocks:
+        if id(block) not in reachable:
+            continue
+        for inst in block.instructions:
+            for operand in inst.operands:
+                if not _available_at(idom, operand, inst):
+                    definition = _defining_block(operand)
+                    where = f"^{definition.label}" if definition else "?"
+                    raise _fail(
+                        function,
+                        f"'{inst.op}' in ^{block.label} uses a value defined in "
+                        f"{where}, which does not dominate it — not SSA",
+                    )
+
+
+def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[int]) -> None:
+    """Every owned value is consumed, and never twice on one path.
+
+    This is the check that pays for the whole verifier. M26b's own worst
+    bug — every allocation leaking, invisible in program output and found
+    only because someone ran `leaks` — was an ownership-bookkeeping
+    mistake of exactly this shape.
+    """
+    owned: list[Value] = []
+    for block in function.blocks:
+        if id(block) not in reachable:
+            continue
+        for arg in block.args:
+            if arg.ownership is Ownership.OWNED:
+                owned.append(arg)
+        for inst in block.instructions:
+            if inst.ownership is Ownership.OWNED:
+                owned.append(inst)
+
+    for value in owned:
+        consumers = [
+            use
+            for use in value.uses
+            if use.block is not None
+            and id(use.block) in reachable
+            and any(
+                operand is value and consumes_operand(use, index)
+                for index, operand in enumerate(use.operands)
+            )
+        ]
+        if not consumers:
+            raise _fail(
+                function,
+                f"{_describe(value)} is owned but never consumed — "
+                f"it needs a 'drop', or an instruction that takes ownership of it",
+            )
+        for i, first in enumerate(consumers):
+            for second in consumers[i + 1 :]:
+                if _definitely_before(idom, first, second):
+                    raise _fail(
+                        function,
+                        f"{_describe(value)} is consumed by '{first.op}' in "
+                        f"^{first.block.label} and again by '{second.op}' in "
+                        f"^{second.block.label}, on the same path — a double free",
+                    )
+
+
+def _definitely_before(idom: dict[int, Block], first: Inst, second: Inst) -> bool:
+    """Whether `first` always executes before `second` when `second`
+    executes at all.
+
+    Two consuming uses in *different* arms of an `if` are correct — the
+    program takes one path or the other. Two in sequence, or one in a
+    block that dominates the other, are a double free.
+    """
+    assert first.block is not None and second.block is not None
+    if first.block is second.block:
+        return True
+    # Either direction is a double free — the caller enumerates each pair
+    # once, so this has to catch `second` dominating `first` too rather
+    # than assuming the pair arrives in execution order.
+    return dominates(idom, first.block, second.block) or dominates(
+        idom, second.block, first.block
+    )
+
+
+def _describe(value: Value) -> str:
+    if isinstance(value, Inst):
+        label = f"'{value.op}'"
+    elif isinstance(value, BlockArg):
+        label = f"argument {value.index} of ^{value.block.label}"
+    else:  # pragma: no cover - other kinds are never owned
+        label = repr(value)
+    return f"{label} : {value.type}"
+
+
+def verify_module(module: Module) -> None:
+    for function in module.functions.values():
+        verify_function(function)

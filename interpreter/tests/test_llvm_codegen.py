@@ -32,6 +32,8 @@ docs/decisions.md for every milestone's ADR.
 
 from __future__ import annotations
 
+import re
+
 import llvmlite.binding as llvm_binding
 import pytest
 
@@ -458,11 +460,12 @@ def test_undefined_variable_raises_a_clear_codegen_error():
         LLVMCodegen().compile_program(program)
 
 
-def test_assigning_to_a_member_target_is_explicitly_unsupported():
-    # Indexed assignment became real in M25; a *member* target still
-    # needs classes, which this backend doesn't have yet.
-    program = parse("class Box { n: Int }\nlet b = Box { n: 1 }\nb.n = 5")
-    with pytest.raises(LLVMCodegenError):
+def test_assigning_to_a_field_of_a_non_instance_is_explicitly_rejected():
+    # Index targets landed in M25 and field targets in M26 -- but only
+    # on a real class instance. A field assignment on anything else must
+    # say so rather than miscompile.
+    program = parse('var s = "text"\ns.length = 5')
+    with pytest.raises(LLVMCodegenError, match="on a class instance"):
         LLVMCodegen().compile_program(program)
 
 
@@ -1726,3 +1729,529 @@ def test_an_unlowerable_call_names_the_callee():
     program = parse("let xs = [1, 2]\nlet ys = map(xs, double)")
     with pytest.raises(LLVMCodegenError, match="calling 'map'"):
         LLVMCodegen().compile_program(program)
+
+
+# -- M26a: classes, traits, methods, and constructors --------------------
+
+
+def test_a_class_becomes_a_real_struct_with_a_pointer_handle():
+    program = parse("class Point {\n    x: Int\n    y: Int\n}\nlet p = Point { x: 1, y: 2 }\nprintln(p.x)\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert '%"Class.Point" = type {i64, i64}' in ir_text
+
+
+def test_methods_lower_to_direct_calls_with_no_vtable():
+    # Omni composes rather than inherits, so `_resolve_method` settles
+    # every call at compile time -- there is no subtype whose method
+    # could override at runtime, and therefore no dispatch table.
+    source = (
+        "class Point {\n    x: Int\n"
+        "    def doubled() -> Int { return self.x * 2 }\n}\n"
+        "let p = Point { x: 4 }\nprintln(p.doubled())\n"
+    )
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    assert 'call i64 @"Point.doubled"' in ir_text
+    assert "vtable" not in ir_text
+
+
+def test_a_trait_default_is_compiled_once_per_conforming_class():
+    # `self` has a concrete type inside a trait default, so each
+    # conforming class gets its own monomorphized copy -- the call stays
+    # direct rather than going through shared generic code.
+    source = (
+        "trait Named {\n    def label() -> String { return \"anon\" }\n}\n"
+        "class A: Named {\n    n: Int\n}\n"
+        "class B: Named {\n    n: Int\n    def label() -> String { return \"bee\" }\n}\n"
+        "println(A { n: 1 }.label())\nprintln(B { n: 1 }.label())\n"
+    )
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    assert '@"A.label"' in ir_text
+    assert '@"B.label"' in ir_text
+    assert _compiled_source_output(source) == "anon\nbee\n"
+
+
+def test_class_equality_is_structural_not_a_pointer_comparison():
+    # Two separately built instances with equal fields must compare
+    # equal -- `examples/05` depends on exactly this.
+    source = (
+        "class Point {\n    x: Int\n    y: Int\n}\n"
+        "println(Point { x: 1, y: 1 } == Point { x: 1, y: 1 })\n"
+        "println(Point { x: 1, y: 1 } == Point { x: 1, y: 2 })\n"
+    )
+    assert _compiled_source_output(source) == "true\nfalse\n"
+
+
+def test_class_equality_recurses_into_instance_fields():
+    source = (
+        "class Inner {\n    v: Int\n}\n"
+        "class Outer {\n    i: Inner\n    tag: String\n}\n"
+        'println(Outer { i: Inner { v: 1 }, tag: "a" } == Outer { i: Inner { v: 1 }, tag: "a" })\n'
+        'println(Outer { i: Inner { v: 1 }, tag: "a" } == Outer { i: Inner { v: 2 }, tag: "a" })\n'
+    )
+    assert _compiled_source_output(source) == "true\nfalse\n"
+
+
+def test_comparing_instances_with_a_container_field_fails_cleanly():
+    # Container equality isn't supported yet, so a class holding one
+    # can't be compared either -- it must say so rather than silently
+    # compare something else.
+    program = parse(
+        "class Bag {\n    items: Array<Int>\n}\n"
+        "println(Bag { items: [1] } == Bag { items: [1] })\n"
+    )
+    with pytest.raises(LLVMCodegenError, match="field 'items' is a container"):
+        LLVMCodegen().compile_program(program)
+
+
+def test_a_constructor_returns_the_instance_it_initialized():
+    source = (
+        "class Counter {\n    count: Int\n"
+        "    def __init__(start: Int) { self.count = start }\n"
+        "    def value() -> Int { return self.count }\n}\n"
+        "println(Counter(7).value())\n"
+    )
+    assert _compiled_source_output(source) == "7\n"
+
+
+def test_a_bare_return_inside_a_constructor_still_hands_back_the_instance():
+    # `__init__`'s LLVM signature returns the instance, so a bare early
+    # `return` in its body must not emit `ret void`.
+    source = (
+        "class C {\n    n: Int\n"
+        "    def __init__(v: Int) {\n"
+        "        self.n = v\n"
+        "        if v > 0 { return }\n"
+        "        self.n = 0\n"
+        "    }\n}\n"
+        "println(C(5).n)\nprintln(C(0 - 3).n)\n"
+    )
+    assert _compiled_source_output(source) == "5\n0\n"
+
+
+def test_a_class_with_no_constructor_says_to_use_a_literal():
+    program = parse("class Point {\n    x: Int\n}\nlet p = Point(1)\n")
+    with pytest.raises(LLVMCodegenError, match="has no constructor"):
+        LLVMCodegen().compile_program(program)
+
+
+def test_a_nested_class_declared_inside_a_function_is_hoisted():
+    source = (
+        "def make() -> String {\n"
+        "    class Local {\n        note: String\n    }\n"
+        '    return Local { note: "inner" }.note\n'
+        "}\n"
+        "println(make())\n"
+    )
+    assert _compiled_source_output(source) == "inner\n"
+
+
+def test_compiled_classes_match_omni_run():
+    # The real bar: field reads and writes, methods returning new
+    # instances and mutating in place, reference-semantics aliasing,
+    # structural equality, trait defaults and a trait-private helper,
+    # instances nested as fields, constructors, and instances stored in
+    # both an Array and a Map -- compiled via a real system linker, run
+    # natively, diffed byte-for-byte against `omni run`.
+    source = (
+        "trait Greeter {\n"
+        '    private def punctuation() -> String { return "!" }\n'
+        '    def greet() -> String { return "hi " + self.label() + self.punctuation() }\n'
+        '    def label() -> String { return "anon" }\n'
+        "}\n"
+        "class Point {\n    x: Int\n    y: Int\n"
+        "    def magSq() -> Int { return self.x * self.x + self.y * self.y }\n"
+        "    def moved(dx: Int) -> Point { return Point { x: self.x + dx, y: self.y } }\n"
+        "    def scale(f: Int) { self.x = self.x * f\n self.y = self.y * f }\n"
+        "}\n"
+        "class Person: Greeter {\n    name: String\n    age: Int\n"
+        "    def label() -> String { return self.name }\n"
+        "}\n"
+        "class Wrapper {\n    inner: Point\n    tag: String\n}\n"
+        "let p = Point { x: 3, y: 4 }\n"
+        "println(p)\n"
+        "println(p.magSq())\n"
+        "println(p.moved(1))\n"
+        "println(p)\n"
+        "var m = Point { x: 1, y: 2 }\n"
+        "m.scale(3)\n"
+        "var alias = m\n"
+        "alias.y = 7\n"
+        "println(m)\n"
+        "println(Point { x: 1, y: 1 } == Point { x: 1, y: 1 })\n"
+        'let person = Person { name: "Aria", age: 30 }\n'
+        "println(person.greet())\n"
+        "println(person)\n"
+        'println(Wrapper { inner: p, tag: "w" })\n'
+        "let pts = [Point { x: 1, y: 1 }, Point { x: 5, y: 5 }]\n"
+        "println(pts)\n"
+        "var byName: Map<String, Point> = {}\n"
+        'byName["a"] = Point { x: 1, y: 0 }\n'
+        "println(byName)\n"
+        'println(byName["a"].x)\n'
+    )
+    expected = (
+        "Point { x: 3, y: 4 }\n"
+        "25\n"
+        "Point { x: 4, y: 4 }\n"
+        "Point { x: 3, y: 4 }\n"
+        "Point { x: 3, y: 7 }\n"
+        "true\n"
+        "hi Aria!\n"
+        'Person { name: "Aria", age: 30 }\n'
+        'Wrapper { inner: Point { x: 3, y: 4 }, tag: "w" }\n'
+        "[Point { x: 1, y: 1 }, Point { x: 5, y: 5 }]\n"
+        '{"a": Point { x: 1, y: 0 }}\n'
+        "1\n"
+    )
+    assert _compiled_source_output(source) == expected
+
+
+def test_examples_05_and_17_compile_and_match_their_expected_output():
+    # The M26a checkpoint: two real, pre-existing example programs --
+    # traits with defaults and reference semantics (05), and private
+    # fields, trait-private helpers, `__init__`, and a nested class
+    # (17) -- compiled natively and diffed against the same `.expected`
+    # files `omni run` is held to.
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    for name in ("05_classes_and_traits", "17_encapsulation"):
+        source = (root / "examples" / f"{name}.om").read_text()
+        expected = (root / "examples" / "expected" / f"{name}.expected").read_text()
+        assert _compiled_source_output(source) == expected, name
+
+
+# -- M26b: ARC (reference counting and deallocation) ---------------------
+
+
+def _leaked_bytes(source: str) -> int:
+    """Compiles `source`, links a real binary, and runs macOS's own
+    `leaks` against it, returning the number of leaked bytes.
+
+    This is the only check that can actually prove ARC works: matching
+    `omni run`'s output proves nothing about memory, since a program that
+    leaks everything produces identical output."""
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    if shutil.which("leaks") is None:
+        pytest.skip("`leaks` is only available on macOS")
+
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(_compile_to_object_bytes(parse(source)))
+        object_path = f.name
+    binary_path = object_path.replace(".o", "_bin")
+    try:
+        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        assert link.returncode == 0, link.stderr
+        run = subprocess.run(
+            ["leaks", "--atExit", "--", binary_path], capture_output=True, text=True
+        )
+        match = re.search(r"(\d+) leaks for (\d+) total leaked bytes", run.stdout)
+        assert match is not None, run.stdout[-2000:]
+        return int(match.group(2))
+    finally:
+        Path(object_path).unlink(missing_ok=True)
+        Path(binary_path).unlink(missing_ok=True)
+
+
+def test_managed_objects_are_allocated_through_the_arc_allocator():
+    source = (
+        "class N {\n    v: Int\n}\n"
+        "let n = N { v: 1 }\nlet xs = [1]\nvar m: Map<Int, Int> = {}\n"
+        "println(n.v + len(xs) + len(m))\n"
+    )
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    assert '%"omni.Header" = type {i64, void (i8*)*}' in ir_text
+    assert '@"omni.alloc"' in ir_text
+    assert '@"omni.retain"' in ir_text
+    assert '@"omni.release"' in ir_text
+    # The refcount is bumped with a plain add, not an `atomicrmw`: this
+    # backend is single-threaded, so non-atomic is both correct and
+    # fastest. See ADR #29 -- this becomes atomic before native threads.
+    assert "atomicrmw" not in ir_text
+
+
+def test_scalars_are_never_retained_or_released():
+    # ARC traffic on an Int would be pure overhead. `is_managed` gates
+    # every retain/release site on one predicate, so a program with no
+    # heap objects should contain none of it at all.
+    source = "let a = 1\nvar b = 2.5\nlet c = true\nb = 3.5\nprintln(a)\n"
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    assert "omni.retain" not in ir_text
+    assert "omni.release" not in ir_text
+
+
+def test_a_class_of_scalars_shares_the_no_op_destructor():
+    source = "class N {\n    v: Int\n}\nprintln(N { v: 1 }.v)\n"
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    assert '@"omni.destroy.noop"' in ir_text
+    assert '@"omni.class.destroy.N"' not in ir_text
+
+
+def test_a_class_with_managed_fields_gets_a_real_destructor():
+    source = (
+        "class Inner {\n    v: Int\n}\n"
+        "class Outer {\n    i: Inner\n    xs: Array<Int>\n}\n"
+        "println(Outer { i: Inner { v: 1 }, xs: [2] }.i.v)\n"
+    )
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    assert '@"omni.class.destroy.Outer"' in ir_text
+    # Inner holds only scalars, so it needs no destructor of its own.
+    assert '@"omni.class.destroy.Inner"' not in ir_text
+
+
+def test_every_alloca_lives_in_the_entry_block():
+    # A pre-existing bug this milestone had to fix first: an `alloca`
+    # emitted inside a loop body executes once per iteration, so the
+    # stack grows until the process dies. A plain Int loop with a `let`
+    # in its body segfaulted at two million iterations, with no classes
+    # or containers involved at all.
+    source = "var i = 0\nwhile i < 3 {\n    let x = i * 2\n    i = i + 1\n}\nprintln(i)\n"
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    body = ir_text[ir_text.index('define i32 @"main"') :]
+    entry = body[body.index("entry:") : body.index("body:")]
+    assert "alloca" in entry
+    assert "alloca" not in body[body.index("while.body:") :]
+
+
+def test_a_let_inside_a_long_loop_no_longer_overflows_the_stack():
+    # The behavioural half of the test above -- this used to be a
+    # SIGSEGV, not a wrong answer.
+    source = (
+        "var total = 0\nvar i = 0\n"
+        "while i < 2000000 {\n    let x = i * 2\n    total = total + x\n    i = i + 1\n}\n"
+        "println(total)\n"
+    )
+    assert _compiled_source_output(source) == "3999998000000\n"
+
+
+def test_compiled_object_lifetimes_match_omni_run():
+    # The real bar: every lifetime shape that could plausibly be got
+    # wrong -- an instance returned out of the function that built it,
+    # one handed to a function and used afterwards, aliasing where one
+    # binding outlives the other, self-assignment (which must not free
+    # anything), a container outliving its elements' original bindings,
+    # reassignment in a loop, a popped element surviving its array, a
+    # replaced then removed map value, and early `return`/`break` out of
+    # loops holding instances.
+    source = (
+        "class N {\n    v: Int\n}\n"
+        "class Box {\n    n: N\n}\n"
+        "def make(v: Int) -> N { return N { v: v } }\n"
+        "def read(n: N) -> Int { return n.v }\n"
+        "let escaped = make(7)\n"
+        "println(read(escaped))\n"
+        "println(escaped.v)\n"
+        "var outer = N { v: 1 }\n"
+        "if true {\n    var inner = outer\n    inner.v = 42\n}\n"
+        "println(outer.v)\n"
+        "var same = N { v: 5 }\n"
+        "same = same\n"
+        "println(same.v)\n"
+        "var b = Box { n: same }\n"
+        "b.n = b.n\n"
+        "println(b.n.v)\n"
+        "def collect() -> Array<N> {\n"
+        "    var out: Array<N> = []\n"
+        "    var i = 0\n"
+        "    while i < 3 {\n"
+        "        let tmp = N { v: i * 10 }\n"
+        "        push(out, tmp)\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return out\n"
+        "}\n"
+        "let kept = collect()\n"
+        "println(kept[2].v)\n"
+        "var current = N { v: 0 }\n"
+        "var i = 0\n"
+        "while i < 5 {\n    current = N { v: i }\n    i = i + 1\n}\n"
+        "println(current.v)\n"
+        "var stack: Array<N> = []\n"
+        "push(stack, N { v: 99 })\n"
+        "let popped = pop(stack)\n"
+        "println(len(stack))\n"
+        "println(popped.v)\n"
+        'var m: Map<String, N> = {}\n'
+        'm["a"] = N { v: 1 }\n'
+        'm["a"] = N { v: 2 }\n'
+        'println(m["a"].v)\n'
+        'remove(m, "a")\n'
+        "println(len(m))\n"
+        "var j = 0\n"
+        "while j < 10 {\n    let t = N { v: j }\n    if t.v == 3 { break }\n    j = j + 1\n}\n"
+        "println(j)\n"
+    )
+    expected = "7\n7\n42\n5\n5\n20\n4\n0\n99\n2\n0\n3\n"
+    assert _compiled_source_output(source) == expected
+
+
+def test_class_instances_are_actually_reclaimed():
+    source = (
+        "class N {\n    v: Int\n}\n"
+        "class P {\n    l: N\n    r: N\n}\n"
+        "def make(v: Int) -> N { return N { v: v } }\n"
+        "var total = 0\nvar i = 0\n"
+        "while i < 20000 {\n"
+        "    let p = P { l: make(i), r: make(i + 1) }\n"
+        "    total = total + p.l.v\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(total)\n"
+    )
+    assert _leaked_bytes(source) == 0
+
+
+def test_arrays_and_maps_are_actually_reclaimed():
+    # Includes their secondary buffers -- an Array's `data` and a Map's
+    # `entries`/`index` are owned outright by the header object and
+    # freed by its destructor, so a leak here would show up as several
+    # allocations per iteration, not one.
+    source = (
+        "class N {\n    v: Int\n}\n"
+        "var total = 0\nvar i = 0\n"
+        "while i < 20000 {\n"
+        "    var xs: Array<N> = []\n"
+        "    push(xs, N { v: i })\n"
+        "    push(xs, N { v: i + 1 })\n"
+        "    var m: Map<Int, N> = {}\n"
+        "    m[i] = N { v: i }\n"
+        "    total = total + xs[0].v + m[i].v\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(total)\n"
+    )
+    assert _leaked_bytes(source) == 0
+
+
+def test_memory_stays_flat_as_allocation_count_grows():
+    # Reclamation, stated as the property that actually matters: ten
+    # times the allocations must not mean ten times the memory.
+    import re as _re
+    import resource
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    def peak_rss(iterations: int) -> int:
+        source = (
+            "class N {\n    v: Int\n}\n"
+            "var total = 0\nvar i = 0\n"
+            f"while i < {iterations} {{\n"
+            "    let a = N { v: i }\n"
+            "    total = total + a.v\n"
+            "    i = i + 1\n"
+            "}\n"
+            "println(total)\n"
+        )
+        with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+            f.write(_compile_to_object_bytes(parse(source)))
+            object_path = f.name
+        binary_path = object_path.replace(".o", "_bin")
+        try:
+            link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True)
+            assert link.returncode == 0, link.stderr
+            before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            subprocess.run([binary_path], capture_output=True, check=True)
+            return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss - before
+        finally:
+            Path(object_path).unlink(missing_ok=True)
+            Path(binary_path).unlink(missing_ok=True)
+
+    peak_rss(20_000)  # warm the shared high-water mark
+    small = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    peak_rss(2_000_000)
+    large = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    # 100x the allocations. Leaking even the 32-byte header per instance
+    # would add ~64MB; reclaiming means the high-water mark barely moves.
+    assert large - small < 8 * 1024 * 1024
+
+
+# -- D1: benchmark instrumentation ---------------------------------------
+
+
+def test_instrumentation_is_off_by_default():
+    # An ordinary build must carry none of it, so measurement can never
+    # cost a real program anything.
+    source = "class N {\n    v: Int\n}\nprintln(N { v: 1 }.v)\n"
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+
+    assert "omni.stat" not in ir_text
+    assert "omni-stats" not in ir_text
+
+
+def test_instrumentation_counts_allocations_retains_releases_and_bounds_checks():
+    source = "class N {\n    v: Int\n}\nlet xs = [N { v: 1 }]\nprintln(xs[0].v)\n"
+    ir_text = str(LLVMCodegen(instrument=True).compile_program(parse(source)))
+
+    for name in ("alloc", "retain", "release", "boundscheck"):
+        assert f'@"omni.stat.{name}"' in ir_text, name
+    assert "[omni-stats]" in ir_text
+
+
+def test_instrumentation_reports_on_stderr_and_leaves_stdout_identical():
+    # The measurement must not change the thing being measured: an
+    # instrumented binary's stdout has to stay byte-identical, which is
+    # why the report goes to fd 2.
+    source = (
+        "class N {\n    v: Int\n}\n"
+        "var total = 0\n"
+        "var i = 0\n"
+        "while i < 3 {\n    let n = N { v: i }\n    total = total + n.v\n    i = i + 1\n}\n"
+        "println(total)\n"
+    )
+    plain_stdout, plain_stderr, _ = _compiled_source_streams(source)
+    assert plain_stdout == "3\n"
+    assert plain_stderr == ""
+
+    instrumented = _run_object_bytes(
+        compile_to_object(parse(source), instrument=True)
+    )
+    assert instrumented == plain_stdout
+
+
+def test_instrumented_counters_are_actually_incremented():
+    import re as _re
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    source = (
+        "class N {\n    v: Int\n}\n"
+        "var i = 0\n"
+        "while i < 10 {\n    let n = N { v: i }\n    i = i + 1\n}\n"
+        "println(i)\n"
+    )
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(compile_to_object(parse(source), instrument=True))
+        object_path = f.name
+    binary_path = object_path.replace(".o", "_bin")
+    try:
+        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True)
+        assert link.returncode == 0, link.stderr
+        run = subprocess.run([binary_path], capture_output=True, text=True)
+        assert run.stdout == "10\n"
+        match = _re.search(r"\[omni-stats\](.*)", run.stderr)
+        assert match is not None, run.stderr
+        stats = dict(
+            (field.split("=")[0], int(field.split("=")[1])) for field in match.group(1).split()
+        )
+        # Ten instances built, each retained into its slot and released
+        # twice (statement temporary, then scope exit).
+        assert stats["alloc"] == 10
+        assert stats["retain"] == 10
+        assert stats["release"] >= 20
+    finally:
+        Path(object_path).unlink(missing_ok=True)
+        Path(binary_path).unlink(missing_ok=True)
