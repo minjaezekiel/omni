@@ -188,6 +188,70 @@ same "fail clearly, not silently" standard `compiler/omnic/
   `else` and both branches terminated — recurses correctly through
   arbitrarily deep `else if` chains, since a nested `_lower_if` call
   already leaves its own merge block terminated the same way.
+- **M24c**: unary operators — `-x` (`neg`/`fneg`) and `!x` (`not_`).
+  Absent until now, which is why every negative number across this
+  repo's own tests and examples was written `0 - x`, and why
+  `examples/14` couldn't compile at all (`!validate(n)`). A `-`
+  applied directly to a numeric literal is constant-folded in
+  `_constant_initializer`, so `let x = -5` — which parses as a
+  `UnaryExpr` wrapping a *positive* literal, the lexer having no
+  negative-number token — doesn't silently lose its global promotion.
+  `exit(code)` landed alongside it, mapping onto libc's own `exit`
+  (declared `noreturn`); the checkpoint was `examples/14` compiling and
+  matching `omni run` on stdout *and* exit code.
+- **M25**: `Array<T>`, `Map<K, V>`, and `for`. The generated-IR
+  helpers all live in the new `llvm_runtime.py` (see its docstring for
+  the layering and for the builder save/restore rule every helper has
+  to obey); this module keeps only the AST-to-IR lowering.
+  * `Array<T>` is `%Array.<T>* = { i64 len, i64 cap, T* data }`, one
+    monomorphized struct per element type — elements stored unboxed
+    and contiguous, Rust's own `Vec<T>` layout, not Python's
+    list-of-pointers. A pointer handle gives the reference semantics
+    the interpreter already has (`var b = a` aliases). Recursive, so
+    `Array<Array<Int>>` falls out of `_resolve_value_type` for free.
+  * `Map<K, V>` is a real insertion-ordered hash table (compact
+    ordered `entries` array + open-addressed linear-probed index
+    table, CPython-dict/Swift-Dictionary shape), not a linear-scan
+    association list: O(1) average lookup *and* the exact iteration
+    order the reference interpreter's dicts have. Chosen deliberately
+    per this project's standing "pick the faster, safer design"
+    directive, even though it is the larger build.
+  * Indexing is **bounds-checked** on both reads and writes, and a
+    missing Map key panics — being safe out of the box is the point,
+    and the checks cost a predicted branch LLVM's own optimizer hoists
+    out of loops where it can. Every runtime failure routes through
+    `omni.panic`, whose message is built with `build_message` so it
+    matches `interpreter.py`'s wording exactly: native *stderr* and
+    exit code are diffable against `omni run`, not just stdout.
+  * `for` covers `0..n` ranges (end-exclusive, matching
+    `_eval_RangeExpr`'s `range(start, end)`), Arrays, and Maps (which
+    iterate their keys). An array's length is re-read each iteration,
+    matching how CPython's list iterator behaves when the body pushes.
+  * `_declare_globals` now promotes *every* directly-top-level
+    `let`/`var`, not just constant-initialized ones: a non-constant
+    initializer gets a zero-initialized global plus its real store
+    emitted in `main`, closing the gap the post-M24 stress-testing
+    pass named and left open above. `_static_type_of` works out the
+    global's type without lowering it, and is deliberately partial —
+    anything it can't type simply isn't promoted, so being
+    conservative costs coverage, never correctness.
+  * String gained the container operations it was still missing:
+    `len(s)`, `s[i]` (a length-1 String — Omni has no Char type), and
+    `sub in s` (substring matching via `strstr`, the one case where
+    `in` isn't element-wise equality).
+  * Checkpoint: `examples/04_collections.om` compiles and matches its
+    `.expected` file byte for byte. Native example coverage went from
+    3 of 18 to 7 of 18; the remaining 11 all need classes, enums,
+    generics, async, FFI, or `Any` — later milestones, each already
+    sequenced.
+  * Deliberate, named scope cuts: containers are `malloc`'d and never
+    freed (the same cut M24a took for concatenated strings, resolved
+    at M26 when Classes/ARC gives this backend an ownership story);
+    `==` on two containers is *rejected* rather than lowered to a
+    pointer compare, which would silently answer a different question
+    than the interpreter's structural `equals`; `Array<Any>` needs a
+    boxed dynamic value and belongs with generics; `map`/`filter`/
+    `reduce` need function values and belong with closures.
 
 NOTE — `Int`'s width, a real, documented divergence from the reference
 interpreter: `spec/03-types-and-inference.md` (M17) is explicit that
@@ -242,6 +306,7 @@ import llvmlite.binding as llvm_binding
 from llvmlite import ir
 
 from .ast_nodes import (
+    ArrayLiteral,
     AssignExpr,
     BinaryExpr,
     Block,
@@ -252,28 +317,50 @@ from .ast_nodes import (
     Expr,
     ExprStmt,
     FloatLiteral,
+    ForStmt,
     FunctionDecl,
     Identifier,
     IfStmt,
+    IndexExpr,
     InterpolatedStringExpr,
     IntLiteral,
     LetStmt,
+    MapLiteral,
     Program,
+    RangeExpr,
     ReturnStmt,
     StringLiteral,
     Stmt,
+    TypeExpr,
+    UnaryExpr,
     VarStmt,
     WhileStmt,
 )
-
-_I1 = ir.IntType(1)
-_I8 = ir.IntType(8)
-_I8_PTR = _I8.as_pointer()
-_I32 = ir.IntType(32)
-_I64 = ir.IntType(64)
-_F64 = ir.DoubleType()
+from .llvm_runtime import (  # noqa: F401  (LLVMCodegenError is re-exported)
+    _F64,
+    _I1,
+    _I8,
+    _I8_PTR,
+    _I32,
+    _I64,
+    LLVMCodegenError,
+    RuntimeHelpers,
+)
 
 _PRINT_BUILTINS = ("print", "println")
+
+# M25 — stdlib container free functions, mapped to their arity (Omni
+# has no `arr.push(x)` method syntax; dot dispatch exists only for
+# user-defined classes).
+_CONTAINER_BUILTINS = {
+    "len": 1,
+    "push": 2,
+    "pop": 1,
+    "has": 2,
+    "keys": 1,
+    "values": 1,
+    "remove": 2,
+}
 
 _ARITH_OPS = {"+": "add", "-": "sub", "*": "mul", "/": "sdiv", "%": "srem"}
 _FLOAT_ARITH_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv"}
@@ -306,19 +393,23 @@ _FLOAT_FORMAT_MAX_PRECISION = 25
 _LLVM_VALUE_TYPES = {"Int": _I64, "Bool": _I1, "Float": _F64, "String": _I8_PTR}
 
 
-class LLVMCodegenError(Exception):
-    """A construct outside the native backend's currently-supported
-    subset was encountered. Distinct from `OmniError`: the source
-    program already parsed and type-checked successfully — this is
-    strictly a codegen-coverage limitation, not a program error."""
-
-
 class LLVMCodegen:
     def __init__(self, module_name: str = "omni_module") -> None:
-        self.module = ir.Module(name=module_name)
+        # Its own `ir.Context`, not llvmlite's process-global default:
+        # identified struct types (`%Array.i64`, …) are interned *per
+        # context*, so two LLVMCodegen instances in one process would
+        # otherwise collide on the second one's `set_body`.
+        self.module = ir.Module(name=module_name, context=ir.Context())
         self.module.triple = llvm_binding.get_process_triple()
         self._puts_fn: ir.Function | None = None
         self._printf_fn: ir.Function | None = None
+        # M24c — `exit(code)`; see _lower_exit_call.
+        self._exit_fn: ir.Function | None = None
+        # M25 (heap containers) externs — see llvm_runtime.py.
+        self._realloc_fn: ir.Function | None = None
+        self._write_fn: ir.Function | None = None
+        # M25 — the generated-IR container runtime (Array/Map helpers).
+        self.runtime = RuntimeHelpers(self)
         # S6b (Float print formatting) externs — see _print_float.
         self._snprintf_fn: ir.Function | None = None
         self._strtod_fn: ir.Function | None = None
@@ -331,6 +422,7 @@ class LLVMCodegen:
         self._strcpy_fn: ir.Function | None = None
         self._strcat_fn: ir.Function | None = None
         self._strcmp_fn: ir.Function | None = None
+        self._strstr_fn: ir.Function | None = None
         self._string_constants: dict[str, ir.GlobalVariable] = {}
         self._string_counter = 0
         # A real scope chain (M20/M21 used a single flat dict here,
@@ -374,6 +466,9 @@ class LLVMCodegen:
         # legitimate shadowing declaration, which must still get its
         # own real local alloca, not be silently skipped).
         self._promoted_global_stmts: set[int] = set()
+        # The promoted globals whose initializer isn't a compile-time
+        # constant, so `main` still has to emit the real store (M25).
+        self._globals_needing_init: set[int] = set()
 
     def compile_program(self, program: Program) -> ir.Module:
         # M23 — two-pass: every top-level FunctionDecl's signature is
@@ -389,9 +484,13 @@ class LLVMCodegen:
         function_decls = [stmt for stmt in program.statements if isinstance(stmt, FunctionDecl)]
         main_statements = tuple(stmt for stmt in program.statements if not isinstance(stmt, FunctionDecl))
 
-        self._declare_globals(main_statements)
+        # Function signatures are declared before globals so that
+        # `_static_type_of` can type a `let total = sum(xs)` from the
+        # callee's declared return type; declaring a signature touches
+        # no globals, so the two passes stay independent.
         for decl in function_decls:
             self._declare_function(decl)
+        self._declare_globals(main_statements)
         for decl in function_decls:
             self._define_function(decl)
 
@@ -420,43 +519,155 @@ class LLVMCodegen:
         # `if`/`while`/block — matching interpreter.py's own `self
         # .globals`, which likewise only ever holds bindings made
         # directly at the top level, since a nested block gets its own
-        # child Environment) `let`/`var` with a literal initializer
-        # (Int/Float/Bool/String) into a real LLVM global, unconditionally
-        # — simpler than first checking which ones any function actually
-        # references, and an unreferenced global is harmless (a few
-        # unused bytes, not a correctness concern). Declared *before*
-        # any function body is defined, so a function can already
-        # resolve a reference to one while being compiled (see
-        # `_lookup_var`'s fallback). A non-literal top-level initializer
-        # (e.g. `var x = someCall()`) is a real, narrower, still-open
-        # gap — not promoted, so a function referencing it still raises
-        # today's "doesn't support this use of X yet," now honestly
-        # scoped to exactly that remaining case.
+        # child Environment) `let`/`var` into a real LLVM global,
+        # unconditionally — simpler than first checking which ones any
+        # function actually references, and an unreferenced global is
+        # harmless (a few unused bytes, not a correctness concern).
+        # Declared *before* any function body is defined, so a function
+        # can already resolve a reference to one while being compiled
+        # (see `_lookup_var`'s fallback).
+        #
+        # A compile-time-constant initializer becomes the global's own
+        # `.initializer` and is done. Anything else (`var xs = [1, 2, 3]`,
+        # `let n = compute()`) gets a zero-initialized global plus its
+        # real initializing store emitted in `main`, in original program
+        # order — closing the "non-literal top-level initializer" gap
+        # M24's own stress-testing pass named and left open. Such a
+        # global holds zero until `main` reaches its declaration, so a
+        # function that reads it *before* then sees zero rather than the
+        # reference interpreter's "undefined variable" error — a
+        # divergence that only shows up in an already-broken program.
         for stmt in main_statements:
             if not isinstance(stmt, (LetStmt, VarStmt)):
                 continue
-            const_fn = self._GLOBAL_LITERAL_CONSTANTS.get(type(stmt.value))
-            if const_fn is not None:
-                initializer = const_fn(stmt.value)
-            elif isinstance(stmt.value, StringLiteral):
-                initializer = self._string_constant_static(stmt.value.value)
+            initializer = self._constant_initializer(stmt.value)
+            if initializer is not None:
+                global_type: ir.Type = initializer.type
             else:
-                continue
-            global_var = ir.GlobalVariable(self.module, initializer.type, name=f".global.{stmt.name}")
+                global_type = self._annotation_type(stmt) or self._static_type_of(stmt.value)
+                if global_type is None or isinstance(global_type, ir.VoidType):
+                    # Not typeable ahead of `main` — left as a local
+                    # alloca, so a function referencing it still fails
+                    # clearly rather than reading an untyped slot.
+                    continue
+                initializer = ir.Constant(global_type, None)
+                self._globals_needing_init.add(id(stmt))
+            global_var = ir.GlobalVariable(self.module, global_type, name=f".global.{stmt.name}")
             global_var.linkage = "private"
             global_var.initializer = initializer
             self._globals[stmt.name] = global_var
             self._promoted_global_stmts.add(id(stmt))
+
+    def _static_type_of(self, expr: Expr) -> ir.Type | None:
+        """The LLVM type an expression will lower to, worked out *without*
+        lowering it — needed only by `_declare_globals`, which has to
+        declare a global's type before `main` exists to evaluate its
+        initializer in. Deliberately partial: anything it can't type
+        returns None and simply isn't promoted, so being conservative
+        here costs coverage, never correctness."""
+        if isinstance(expr, (IntLiteral, FloatLiteral, BoolLiteral, StringLiteral)):
+            constant = self._constant_initializer(expr)
+            return constant.type if constant is not None else None
+        if isinstance(expr, InterpolatedStringExpr):
+            return _I8_PTR
+        if isinstance(expr, UnaryExpr):
+            return _I1 if expr.op == "!" else self._static_type_of(expr.operand)
+        if isinstance(expr, ArrayLiteral):
+            if not expr.elements:
+                return None
+            element_types = [self._static_type_of(element) for element in expr.elements]
+            if any(t is None for t in element_types):
+                return None
+            element_type = _F64 if _F64 in element_types else element_types[0]
+            return self.runtime.array_ptr_type(element_type)
+        if isinstance(expr, MapLiteral):
+            if not expr.pairs:
+                return None
+            key_types = [self._static_type_of(key) for key, _ in expr.pairs]
+            value_types = [self._static_type_of(value) for _, value in expr.pairs]
+            if any(t is None for t in key_types + value_types):
+                return None
+            return self.runtime.map_ptr_type(
+                _F64 if _F64 in key_types else key_types[0],
+                _F64 if _F64 in value_types else value_types[0],
+            )
+        if isinstance(expr, IndexExpr):
+            container = self._static_type_of(expr.object)
+            if container is None:
+                return None
+            element_type = self.runtime.array_element_type(container)
+            if element_type is not None:
+                return element_type
+            key_value = self.runtime.map_key_value_types(container)
+            return None if key_value is None else key_value[1]
+        if isinstance(expr, Identifier):
+            existing = self._globals.get(expr.name)
+            return None if existing is None else existing.type.pointee
+        if isinstance(expr, BinaryExpr):
+            if expr.op in _EQ_OPS or expr.op in _ORDER_OPS or expr.op in ("&&", "||", "in"):
+                return _I1
+            left = self._static_type_of(expr.left)
+            right = self._static_type_of(expr.right)
+            if left is None or right is None:
+                return None
+            return _F64 if _F64 in (left, right) else left
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, Identifier):
+            fn = self._functions.get(expr.callee.name)
+            if fn is not None:
+                return fn.function_type.return_type
+            if expr.callee.name == "len":
+                return _I64
+        return None
+
+    def _constant_initializer(self, expr: Expr) -> ir.Constant | None:
+        """The LLVM constant a top-level initializer folds to, or None
+        if it isn't a compile-time constant (and so can't be promoted
+        to a global by `_declare_globals`)."""
+        const_fn = self._GLOBAL_LITERAL_CONSTANTS.get(type(expr))
+        if const_fn is not None:
+            return const_fn(expr)
+        if isinstance(expr, StringLiteral):
+            return self._string_constant_static(expr.value)
+        if isinstance(expr, UnaryExpr) and expr.op == "-":
+            # M24c — the lexer has no negative-number token, so `let x =
+            # -5` parses as a UnaryExpr wrapping a *positive* literal.
+            # Folded here so writing a negative constant doesn't
+            # silently cost the variable its global promotion.
+            if isinstance(expr.operand, IntLiteral):
+                return ir.Constant(_I64, -expr.operand.value)
+            if isinstance(expr.operand, FloatLiteral):
+                return ir.Constant(_F64, -expr.operand.value)
+        return None
 
     # -- functions (M23) ------------------------------------------------
 
     def _resolve_value_type(self, type_expr, context: str) -> ir.Type:
         if type_expr is None:
             raise LLVMCodegenError(f"{context} needs an explicit type — the native backend can't infer it")
+        if not isinstance(type_expr, TypeExpr):
+            # A function-typed annotation (`(Int) -> Int`) is a
+            # FunctionTypeExpr, a different AST shape with no `.name` —
+            # function values need closure support this backend has no
+            # story for yet.
+            raise LLVMCodegenError(f"{context} can't be a function type yet")
+        if type_expr.name == "Array":
+            # M25 — `Array<T>` is a real value: a pointer to a
+            # heap-allocated `{ len, cap, T* }` header. Recursive, so a
+            # nested `Array<Array<Int>>` falls out with no extra work.
+            if len(type_expr.args) != 1:
+                raise LLVMCodegenError(f"{context} — 'Array' takes exactly one type argument")
+            element_type = self._resolve_value_type(type_expr.args[0], f"{context} (Array element)")
+            return self.runtime.array_ptr_type(element_type)
+        if type_expr.name == "Map":
+            if len(type_expr.args) != 2:
+                raise LLVMCodegenError(f"{context} — 'Map' takes exactly two type arguments")
+            key_type = self._resolve_value_type(type_expr.args[0], f"{context} (Map key)")
+            value_type = self._resolve_value_type(type_expr.args[1], f"{context} (Map value)")
+            return self.runtime.map_ptr_type(key_type, value_type)
         llvm_type = _LLVM_VALUE_TYPES.get(type_expr.name)
         if llvm_type is None or type_expr.args:
             raise LLVMCodegenError(
-                f"{context} must be Int, Bool, Float, or String so far — got '{type_expr.name}'"
+                f"{context} must be Int, Bool, Float, String, or Array so far — got '{type_expr.name}'"
             )
         return llvm_type
 
@@ -536,7 +747,10 @@ class LLVMCodegen:
             raise LLVMCodegenError(
                 f"'{expr.callee.name}' expects {len(fn.args)} argument(s), got {len(expr.args)}"
             )
-        args = [self._coerce_to(self._lower_expr(arg_expr), param.type) for arg_expr, param in zip(expr.args, fn.args)]
+        args = [
+            self._coerce_to(self._lower_expr(arg_expr, param.type), param.type)
+            for arg_expr, param in zip(expr.args, fn.args)
+        ]
         return self.builder.call(fn, args)
 
     def _lower_return(self, stmt: ReturnStmt) -> None:
@@ -555,7 +769,7 @@ class LLVMCodegen:
                 "the native backend doesn't support returning a value from a function with "
                 "no declared return type yet"
             )
-        value = self._lower_expr(stmt.value)
+        value = self._lower_expr(stmt.value, self._current_return_type)
         self.builder.ret(self._coerce_to(value, self._current_return_type))
 
     # -- statements ---------------------------------------------------
@@ -585,6 +799,9 @@ class LLVMCodegen:
             return
         if isinstance(stmt, WhileStmt):
             self._lower_while(stmt)
+            return
+        if isinstance(stmt, ForStmt):
+            self._lower_for(stmt)
             return
         if isinstance(stmt, BreakStmt):
             self._lower_break()
@@ -693,6 +910,96 @@ class LLVMCodegen:
 
         self.builder.position_at_end(after_block)
 
+    def _lower_for(self, stmt: ForStmt) -> None:
+        # M25 — `for x in 0..n` and `for x in someArray`. Both are the
+        # same counted loop over an `i64` induction variable; only what
+        # the bound is and what the loop variable gets bound to differ.
+        assert self.builder is not None
+        if isinstance(stmt.iterable, RangeExpr):
+            # `0..5` is end-*exclusive* — `_eval_RangeExpr` builds a
+            # Python `range(start, end)`. Both bounds are evaluated once,
+            # up front, exactly as `range()` snapshots them.
+            start = self._lower_expr(stmt.iterable.start)
+            end = self._lower_expr(stmt.iterable.end)
+            if start.type != _I64 or end.type != _I64:
+                raise LLVMCodegenError("a range's bounds must be Int")
+            array = None
+            element_type = _I64
+        else:
+            start = ir.Constant(_I64, 0)
+            end = None
+            array = self._lower_expr(stmt.iterable)
+            kind, types = self._container_operand(array, "'for'")
+            if kind == "map":
+                # Iterating a Map yields its keys, matching `_iterate`'s
+                # `list(value.keys())`. Snapshotting them into an Array
+                # up front also matches: `list(...)` is a copy, so a body
+                # that mutates the map doesn't disturb the iteration.
+                key_type, value_type = types
+                array = self.builder.call(
+                    self.runtime.map_keys(key_type, value_type), [array]
+                )
+                types = key_type
+            element_type = types
+
+        index_slot = self.builder.alloca(_I64, name="for.index")
+        self.builder.store(start, index_slot)
+        loop_var = self.builder.alloca(element_type, name=stmt.var_name)
+
+        cond_block = self.builder.append_basic_block(name="for.cond")
+        body_block = self.builder.append_basic_block(name="for.body")
+        step_block = self.builder.append_basic_block(name="for.step")
+        after_block = self.builder.append_basic_block(name="for.after")
+
+        self.builder.branch(cond_block)
+
+        self.builder.position_at_end(cond_block)
+        index = self.builder.load(index_slot)
+        # An array's length is re-read every iteration rather than
+        # snapshotted, matching how the reference interpreter iterates a
+        # live Python list (CPython's own list iterator re-checks the
+        # length each step), so a body that pushes or pops sees the same
+        # behavior natively as it does under `omni run`.
+        limit = end if end is not None else self.runtime.array_len(self.builder, array)
+        self.builder.cbranch(self.builder.icmp_signed("<", index, limit), body_block, after_block)
+
+        self.builder.position_at_end(body_block)
+        if array is None:
+            element: ir.Value = index
+        else:
+            # No bounds check here: `index < len` is exactly what this
+            # loop's own condition just established, and the data
+            # pointer is re-loaded per iteration so a `push` that
+            # reallocates mid-loop is still seen correctly.
+            data = self.runtime.array_data(self.builder, array)
+            element = self.builder.load(self.builder.gep(data, [index], inbounds=True))
+        self.builder.store(element, loop_var)
+
+        # The loop variable lives in its own scope, so it's invisible
+        # after the loop and can shadow an outer name — matching the
+        # fresh `Environment` interpreter.py builds per iteration. One
+        # reused `alloca` is equivalent here because this backend has no
+        # closures to capture a per-iteration binding.
+        self._scopes.append({stmt.var_name: loop_var})
+        self._loop_stack.append((step_block, after_block))
+        try:
+            self._lower_stmt(stmt.body)
+        finally:
+            self._loop_stack.pop()
+            self._scopes.pop()
+        if not self.builder.block.is_terminated:
+            self.builder.branch(step_block)
+
+        # `continue` targets the step block, not the condition — skipping
+        # the increment would spin forever.
+        self.builder.position_at_end(step_block)
+        self.builder.store(
+            self.builder.add(self.builder.load(index_slot), ir.Constant(_I64, 1)), index_slot
+        )
+        self.builder.branch(cond_block)
+
+        self.builder.position_at_end(after_block)
+
     def _lower_break(self) -> None:
         if not self._loop_stack:
             # The parser/type-checker should already rule this out —
@@ -716,25 +1023,47 @@ class LLVMCodegen:
         # already enforces `let`'s immutability statically, so codegen
         # doesn't need to re-derive it.
         #
-        # A directly-top-level `let`/`var` with a literal initializer
-        # was already promoted to a real LLVM global by
-        # `_declare_globals`, with its value already set via the
-        # global's own `.initializer` — nothing left to do here. Checked
-        # by the exact statement object (not just its name), so a
-        # *nested* `let`/`var` that merely reuses a global's name (a
-        # legitimate shadowing declaration) still gets its own real
-        # local alloca rather than being silently skipped.
-        if id(stmt) in self._promoted_global_stmts:
-            return
+        # A directly-top-level `let`/`var` was already promoted to a real
+        # LLVM global by `_declare_globals`. Checked by the exact
+        # statement object (not just its name), so a *nested* `let`/`var`
+        # that merely reuses a global's name (a legitimate shadowing
+        # declaration) still gets its own real local alloca rather than
+        # being silently skipped.
         assert self.builder is not None
-        value = self._lower_expr(stmt.value)
+        if id(stmt) in self._promoted_global_stmts:
+            global_var = self._globals[stmt.name]
+            if id(stmt) not in self._globals_needing_init:
+                # A compile-time constant — already set via the global's
+                # own `.initializer`, so there is nothing to emit.
+                return
+            slot_type = global_var.type.pointee
+            value = self._coerce_to(self._lower_expr(stmt.value, slot_type), slot_type)
+            self.builder.store(value, global_var)
+            return
+        annotated = self._annotation_type(stmt)
+        value = self._lower_expr(stmt.value, annotated)
         if isinstance(value.type, ir.VoidType):
             raise LLVMCodegenError(
                 f"cannot use the result of a void function to initialize '{stmt.name}' — it has no value"
             )
+        if annotated is not None:
+            value = self._coerce_to(value, annotated)
         alloca = self.builder.alloca(value.type, name=stmt.name)
         self.builder.store(value, alloca)
         self._scopes[-1][stmt.name] = alloca
+
+    def _annotation_type(self, stmt: LetStmt | VarStmt) -> ir.Type | None:
+        """The declared type of a `let`/`var`, when it has one and this
+        backend can represent it. An annotation this backend can't
+        represent isn't an error by itself — the initializer may still
+        lower fine — so this returns None rather than raising, and the
+        real diagnostic comes from whatever actually needs the type."""
+        if stmt.type_annotation is None:
+            return None
+        try:
+            return self._resolve_value_type(stmt.type_annotation, f"'{stmt.name}'")
+        except LLVMCodegenError:
+            return None
 
     def _lookup_var(self, name: str) -> ir.AllocaInstr | ir.GlobalVariable | None:
         for scope in reversed(self._scopes):
@@ -744,7 +1073,16 @@ class LLVMCodegen:
 
     # -- expressions ----------------------------------------------------
 
-    def _lower_expr(self, expr: Expr) -> ir.Value:
+    def _lower_expr(self, expr: Expr, expected: ir.Type | None = None) -> ir.Value:
+        # `expected` is the type this expression is being lowered *into*
+        # (a declared annotation, a parameter type, the enclosing
+        # function's return type, or an assignment target's type), when
+        # the call site knows one. Only container literals consult it,
+        # and for the same reason `infer.py`'s S5 bidirectional
+        # container-literal synthesis exists: `[]` carries no element
+        # type of its own, and `let xs: Array<Float> = [1, 2]` has to
+        # widen its Int elements. Every other expression ignores it —
+        # `_coerce_to` at the call site still handles scalar widening.
         if isinstance(expr, IntLiteral):
             return ir.Constant(_I64, expr.value)
         if isinstance(expr, FloatLiteral):
@@ -760,17 +1098,38 @@ class LLVMCodegen:
             return self._string_constant(expr.value)
         if isinstance(expr, InterpolatedStringExpr):
             return self._lower_interpolated_string(expr)
+        if isinstance(expr, ArrayLiteral):
+            return self._lower_array_literal(expr, expected)
+        if isinstance(expr, MapLiteral):
+            return self._lower_map_literal(expr, expected)
+        if isinstance(expr, IndexExpr):
+            return self._lower_index(expr)
         if isinstance(expr, Identifier):
             return self._lower_identifier(expr)
+        if isinstance(expr, UnaryExpr):
+            return self._lower_unary(expr)
         if isinstance(expr, BinaryExpr):
             return self._lower_binary(expr)
         if isinstance(expr, AssignExpr):
             return self._lower_assign(expr)
         if isinstance(expr, CallExpr) and isinstance(expr.callee, Identifier):
-            if expr.callee.name in _PRINT_BUILTINS:
+            name = expr.callee.name
+            if name in _PRINT_BUILTINS:
                 return self._lower_print_call(expr)
-            if expr.callee.name in self._functions:
+            # A user-defined function wins over a same-named builtin —
+            # a top-level `def len(...)` shadows the builtin in the
+            # reference interpreter's globals environment too.
+            if name in self._functions:
                 return self._lower_call(expr)
+            if name == "exit":
+                return self._lower_exit_call(expr)
+            if name in _CONTAINER_BUILTINS:
+                return self._lower_container_builtin(expr)
+            # Naming the callee beats "doesn't support 'CallExpr' yet",
+            # which says nothing about *which* call couldn't be lowered.
+            raise LLVMCodegenError(
+                f"the native backend doesn't support calling '{name}' yet"
+            )
         raise LLVMCodegenError(
             f"the native backend doesn't support '{type(expr).__name__}' yet"
         )
@@ -785,20 +1144,224 @@ class LLVMCodegen:
         return self.builder.load(alloca)
 
     def _lower_assign(self, expr: AssignExpr) -> ir.Value:
+        assert self.builder is not None
+        if isinstance(expr.target, IndexExpr):
+            return self._lower_index_assign(expr.target, expr.value)
         if not isinstance(expr.target, Identifier):
             raise LLVMCodegenError(
                 "the native backend only supports assigning to a plain "
-                "variable (not an index/member target) so far"
+                "variable or an index target so far"
             )
         alloca = self._lookup_var(expr.target.name)
         if alloca is None:
             raise LLVMCodegenError(
                 f"the native backend doesn't support this use of '{expr.target.name}' yet"
             )
-        assert self.builder is not None
-        value = self._lower_expr(expr.value)
+        slot_type = alloca.type.pointee
+        value = self._coerce_to(self._lower_expr(expr.value, slot_type), slot_type)
         self.builder.store(value, alloca)
         return value
+
+    # -- Array<T> (M25) ---------------------------------------------------
+
+    def _lower_array_literal(self, expr: ArrayLiteral, expected: ir.Type | None) -> ir.Value:
+        assert self.builder is not None
+        element_type = (
+            self.runtime.array_element_type(expected) if expected is not None else None
+        )
+        if element_type is None:
+            if not expr.elements:
+                raise LLVMCodegenError(
+                    "the native backend needs a type annotation to compile an empty array "
+                    "literal (e.g. `let xs: Array<Int> = []`)"
+                )
+            values = [self._lower_expr(element) for element in expr.elements]
+            # A mixed Int/Float literal unifies to Float, matching
+            # `numeric_result()`'s Int-widens-to-Float rule.
+            element_type = _F64 if any(v.type == _F64 for v in values) else values[0].type
+            values = [self._coerce_to(value, element_type) for value in values]
+        else:
+            values = [
+                self._coerce_to(self._lower_expr(element, element_type), element_type)
+                for element in expr.elements
+            ]
+
+        array = self.builder.call(
+            self.runtime.array_new(element_type), [ir.Constant(_I64, len(values))]
+        )
+        # `array_new` leaves the elements uninitialized on purpose, so a
+        # literal costs one allocation plus N stores — no per-element
+        # push, growth check, or bounds check.
+        data = self.runtime.array_data(self.builder, array)
+        for index, value in enumerate(values):
+            slot = self.builder.gep(data, [ir.Constant(_I64, index)], inbounds=True)
+            self.builder.store(value, slot)
+        return array
+
+    def _container_of(self, value: ir.Value):
+        """`("array", T)`, `("map", (K, V))`, or None — one place to ask
+        what kind of container a lowered value is, so indexing, `in`,
+        `for`, printing, and the stdlib builtins all agree."""
+        element_type = self.runtime.array_element_type(value.type)
+        if element_type is not None:
+            return "array", element_type
+        key_value = self.runtime.map_key_value_types(value.type)
+        if key_value is not None:
+            return "map", key_value
+        return None
+
+    def _array_operand(self, value: ir.Value, context: str) -> ir.Type:
+        element_type = self.runtime.array_element_type(value.type)
+        if element_type is None:
+            raise LLVMCodegenError(f"the native backend only supports {context} on an Array so far")
+        return element_type
+
+    def _container_operand(self, value: ir.Value, context: str):
+        container = self._container_of(value)
+        if container is None:
+            raise LLVMCodegenError(
+                f"the native backend only supports {context} on an Array or Map so far"
+            )
+        return container
+
+    def _lower_map_literal(self, expr: MapLiteral, expected: ir.Type | None) -> ir.Value:
+        assert self.builder is not None
+        key_value = (
+            self.runtime.map_key_value_types(expected) if expected is not None else None
+        )
+        if key_value is None:
+            if not expr.pairs:
+                raise LLVMCodegenError(
+                    "the native backend needs a type annotation to compile an empty map "
+                    "literal (e.g. `let m: Map<String, Int> = {}`)"
+                )
+            # Lowered pair-by-pair, in source order, so side-effecting
+            # key/value expressions run in the same order they do under
+            # `omni run`.
+            pairs = [
+                (self._lower_expr(key), self._lower_expr(value)) for key, value in expr.pairs
+            ]
+            key_type = _F64 if any(k.type == _F64 for k, _ in pairs) else pairs[0][0].type
+            value_type = _F64 if any(v.type == _F64 for _, v in pairs) else pairs[0][1].type
+            pairs = [
+                (self._coerce_to(key, key_type), self._coerce_to(value, value_type))
+                for key, value in pairs
+            ]
+        else:
+            key_type, value_type = key_value
+            pairs = [
+                (
+                    self._coerce_to(self._lower_expr(key, key_type), key_type),
+                    self._coerce_to(self._lower_expr(value, value_type), value_type),
+                )
+                for key, value in expr.pairs
+            ]
+
+        mapping = self.builder.call(self.runtime.map_new(key_type, value_type), [])
+        setter = self.runtime.map_set(key_type, value_type)
+        for key, value in pairs:
+            self.builder.call(setter, [mapping, key, value])
+        return mapping
+
+    def _lower_index(self, expr: IndexExpr) -> ir.Value:
+        assert self.builder is not None
+        container = self._lower_expr(expr.object)
+        if container.type == _I8_PTR:
+            # Read-only character access, matching `_read_index`: a
+            # length-1 String, since Omni has no separate Char type.
+            index = self._lower_expr(expr.index)
+            if index.type != _I64:
+                raise LLVMCodegenError("a String index must be an Int")
+            return self.builder.call(self.runtime.string_char_at(), [container, index])
+        kind, types = self._container_operand(container, "indexing")
+        if kind == "array":
+            index = self._lower_expr(expr.index)
+            if index.type != _I64:
+                raise LLVMCodegenError("an Array index must be an Int")
+            return self.builder.call(self.runtime.array_get(types), [container, index])
+        key_type, value_type = types
+        key = self._coerce_to(self._lower_expr(expr.index, key_type), key_type)
+        return self.builder.call(self.runtime.map_get(key_type, value_type), [container, key])
+
+    def _lower_index_assign(self, target: IndexExpr, value_expr: Expr) -> ir.Value:
+        assert self.builder is not None
+        container = self._lower_expr(target.object)
+        kind, types = self._container_operand(container, "indexed assignment")
+        if kind == "array":
+            index = self._lower_expr(target.index)
+            if index.type != _I64:
+                raise LLVMCodegenError("an Array index must be an Int")
+            value = self._coerce_to(self._lower_expr(value_expr, types), types)
+            self.builder.call(self.runtime.array_set(types), [container, index, value])
+            return value
+        # `m[k] = v` on a Map inserts a new key rather than failing,
+        # matching `_assign_index` in the reference interpreter.
+        key_type, value_type = types
+        key = self._coerce_to(self._lower_expr(target.index, key_type), key_type)
+        value = self._coerce_to(self._lower_expr(value_expr, value_type), value_type)
+        self.builder.call(self.runtime.map_set(key_type, value_type), [container, key, value])
+        return value
+
+    def _lower_container_builtin(self, call: CallExpr) -> ir.Value:
+        assert self.builder is not None
+        assert isinstance(call.callee, Identifier)
+        name = call.callee.name
+        arity = _CONTAINER_BUILTINS[name]
+        if len(call.args) != arity:
+            raise LLVMCodegenError(f"'{name}' takes exactly {arity} argument(s)")
+        container = self._lower_expr(call.args[0])
+        if name == "len" and container.type == _I8_PTR:
+            # `len` works on Arrays, Maps, and Strings alike (builtins.py's
+            # own `_len`).
+            return self.builder.call(self._strlen(), [container])
+        kind, types = self._container_operand(container, f"'{name}'")
+
+        if kind == "array":
+            if name == "len":
+                return self.runtime.array_len(self.builder, container)
+            if name == "pop":
+                return self.builder.call(self.runtime.array_pop(types), [container])
+            if name == "push":
+                value = self._coerce_to(self._lower_expr(call.args[1], types), types)
+                return self.builder.call(self.runtime.array_push(types), [container, value])
+            raise LLVMCodegenError(f"'{name}' expects a Map, got an Array")
+
+        key_type, value_type = types
+        if name == "len":
+            return self.runtime.map_len(self.builder, container)
+        if name == "keys":
+            return self.builder.call(self.runtime.map_keys(key_type, value_type), [container])
+        if name == "values":
+            return self.builder.call(self.runtime.map_values(key_type, value_type), [container])
+        if name in ("has", "remove"):
+            key = self._coerce_to(self._lower_expr(call.args[1], key_type), key_type)
+            helper = (
+                self.runtime.map_has if name == "has" else self.runtime.map_remove
+            )(key_type, value_type)
+            return self.builder.call(helper, [container, key])
+        raise LLVMCodegenError(f"'{name}' expects an Array, got a Map")
+
+    def _lower_unary(self, expr: UnaryExpr) -> ir.Value:
+        # M24c — `-x` and `!x`. Absent until now, which is why every
+        # negative number across this repo's own tests and examples was
+        # written as `0 - x`; `examples/14` couldn't compile at all
+        # because of `!validate(n)`.
+        assert self.builder is not None
+        operand = self._lower_expr(expr.operand)
+        if expr.op == "-":
+            if operand.type == _I64:
+                return self.builder.neg(operand)
+            if operand.type == _F64:
+                return self.builder.fneg(operand)
+            raise LLVMCodegenError("unary '-' only supports Int and Float operands")
+        if expr.op == "!":
+            # Omni's `!` is defined on Bool (interpreter.py's `_truthy`
+            # accepts only Bool); anything else is already a type error
+            # the checker rejects before codegen ever runs.
+            if operand.type == _I1:
+                return self.builder.not_(operand)
+            raise LLVMCodegenError("unary '!' only supports Bool operands")
+        raise LLVMCodegenError(f"the native backend doesn't support unary '{expr.op}' yet")
 
     def _lower_binary(self, expr: BinaryExpr) -> ir.Value:
         op = expr.op
@@ -809,6 +1372,47 @@ class LLVMCodegen:
         assert self.builder is not None
         left = self._lower_expr(expr.left)
         right = self._lower_expr(expr.right)
+
+        if op == "in":
+            # `x in container` — checked before the type-based dispatch
+            # below, since it's the container (the *right* operand) that
+            # decides how this lowers, not the element. On a Map this is
+            # key membership, exactly as `_contains` delegates to
+            # `_map_has` in the reference interpreter.
+            if right.type == _I8_PTR:
+                # Substring matching, not element-wise equality — the
+                # one case where `in` means something different, exactly
+                # as `_contains` documents.
+                if left.type != _I8_PTR:
+                    raise LLVMCodegenError(
+                        "'in' expects a String on the left when testing membership in a String"
+                    )
+                found = self.builder.call(self._strstr(), [right, left])
+                return self.builder.icmp_unsigned(
+                    "!=", found, ir.Constant(_I8_PTR, None)
+                )
+            kind, types = self._container_operand(right, "'in'")
+            if kind == "array":
+                return self.builder.call(
+                    self.runtime.array_contains(types),
+                    [right, self._coerce_to(left, types)],
+                )
+            key_type, value_type = types
+            return self.builder.call(
+                self.runtime.map_has(key_type, value_type),
+                [right, self._coerce_to(left, key_type)],
+            )
+
+        if self._container_of(left) is not None or self._container_of(right) is not None:
+            # An Array handle is a pointer, so `icmp eq` on two of them
+            # would compare *addresses* — silently answering a different
+            # question than the reference interpreter's structural
+            # `equals`. Rejected outright rather than lowered wrong; a
+            # narrow, named gap, same shape as M24a's own `==`-on-String
+            # fix (which is why String comparison goes through `strcmp`).
+            raise LLVMCodegenError(
+                f"the native backend doesn't support '{op}' on Array or Map operands yet"
+            )
 
         if left.type == _F64 or right.type == _F64:
             return self._lower_float_binary(op, left, right)
@@ -918,9 +1522,62 @@ class LLVMCodegen:
             return self._stringify_float(value)
         if value.type == _I8_PTR:
             return value
+        rendered = self._stringify_container(value)
+        if rendered is not None:
+            return rendered
         raise LLVMCodegenError(
-            "string interpolation only supports String, Int, Bool, and Float values so far"
+            "string interpolation only supports String, Int, Bool, Float, Array, "
+            "and Map values so far"
         )
+
+    def _stringify_container(self, value: ir.Value) -> ir.Value | None:
+        container = self._container_of(value)
+        if container is None:
+            return None
+        assert self.builder is not None
+        kind, types = container
+        if kind == "array":
+            return self.builder.call(self.runtime.array_str(types), [value])
+        key_type, value_type = types
+        return self.builder.call(self.runtime.map_str(key_type, value_type), [value])
+
+    def repr_value(self, value: ir.Value) -> ir.Value:
+        """`_stringify_value`, but with Strings quoted — the display form
+        used *inside* a container, mirroring `interpreter.py`'s `_repr`
+        (`[1, "two", 3]`, not `[1, two, 3]`)."""
+        if value.type == _I8_PTR:
+            quote = self._string_constant('"')
+            return self._concat_strings(self._concat_strings(quote, value), quote)
+        return self._stringify_value(value)
+
+    def build_message(self, *parts: str | ir.Value) -> ir.Value:
+        """Folds literal text and already-stringified `i8*` values into
+        one runtime message. Used for panic wording, so a native
+        program's stderr matches `omni run`'s byte for byte."""
+        result: ir.Value | None = None
+        for part in parts:
+            piece = self._string_constant(part) if isinstance(part, str) else part
+            result = piece if result is None else self._concat_strings(result, piece)
+        assert result is not None
+        return result
+
+    def emit_equals(self, left: ir.Value, right: ir.Value) -> ir.Value:
+        """Structural equality for one value type, as an `i1` — Strings
+        compare by content (`strcmp`), never by address, matching
+        `values.equals` in the reference interpreter."""
+        assert self.builder is not None
+        if left.type != right.type:
+            raise LLVMCodegenError(
+                f"cannot compare a {left.type} value with a {right.type} value"
+            )
+        if left.type == _I8_PTR:
+            result = self.builder.call(self._strcmp(), [left, right])
+            return self.builder.icmp_signed("==", result, ir.Constant(_I32, 0))
+        if left.type == _F64:
+            return self.builder.fcmp_ordered("oeq", left, right)
+        if isinstance(left.type, ir.IntType):
+            return self.builder.icmp_signed("==", left, right)
+        raise LLVMCodegenError(f"the native backend can't compare {left.type} values yet")
 
     def _lower_short_circuit(self, left_expr: Expr, right_expr: Expr, is_and: bool) -> ir.Value:
         # Real short-circuit evaluation (basic blocks + a final `phi`),
@@ -956,6 +1613,21 @@ class LLVMCodegen:
         phi.add_incoming(right, rhs_end_block)
         return phi
 
+    def _lower_exit_call(self, call: CallExpr) -> ir.Value:
+        # M24c — `exit(code)` is a clean, deliberate stop with a real
+        # process exit code (spec/07; distinct from `panic`), and maps
+        # exactly onto libc's own `exit`. Omni's Int is i64 and libc's
+        # exit takes an int, so the code is truncated to i32 — the same
+        # width a process exit status actually has on every supported
+        # platform anyway.
+        if len(call.args) != 1:
+            raise LLVMCodegenError("'exit' takes exactly one argument (the exit code)")
+        assert self.builder is not None
+        code = self._lower_expr(call.args[0])
+        if code.type != _I64:
+            raise LLVMCodegenError("'exit' expects an Int exit code")
+        return self.builder.call(self._exit(), [self.builder.trunc(code, _I32)])
+
     def _lower_print_call(self, call: CallExpr) -> ir.Value:
         if len(call.args) != 1:
             raise LLVMCodegenError(
@@ -977,9 +1649,12 @@ class LLVMCodegen:
             return self._print_float(value)
         if value.type == _I8_PTR:
             return self.builder.call(self._puts(), [value])
+        rendered = self._stringify_container(value)
+        if rendered is not None:
+            return self.builder.call(self._puts(), [rendered])
         raise LLVMCodegenError(
             "the native backend's print/println only supports String, Int, "
-            "Bool, and Float values so far"
+            "Bool, Float, Array, and Map values so far"
         )
 
     # -- helpers ----------------------------------------------------------
@@ -993,6 +1668,15 @@ class LLVMCodegen:
             puts_ty = ir.FunctionType(_I32, [_I8_PTR])
             self._puts_fn = ir.Function(self.module, puts_ty, name="puts")
         return self._puts_fn
+
+    def _exit(self) -> ir.Function:
+        if self._exit_fn is None:
+            exit_ty = ir.FunctionType(ir.VoidType(), [_I32])
+            self._exit_fn = ir.Function(self.module, exit_ty, name="exit")
+            # `exit` never returns; telling LLVM so lets it drop the
+            # unreachable code that follows a call to it.
+            self._exit_fn.attributes.add("noreturn")
+        return self._exit_fn
 
     def _printf(self) -> ir.Function:
         if self._printf_fn is None:
@@ -1036,6 +1720,22 @@ class LLVMCodegen:
             self._malloc_fn = ir.Function(self.module, malloc_ty, name="malloc")
         return self._malloc_fn
 
+    def _realloc(self) -> ir.Function:
+        if self._realloc_fn is None:
+            realloc_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I64])
+            self._realloc_fn = ir.Function(self.module, realloc_ty, name="realloc")
+        return self._realloc_fn
+
+    def _write(self) -> ir.Function:
+        # POSIX `write(fd, buf, count)` — used only by the runtime's
+        # panic path, to reach fd 2 without needing the platform's
+        # `stderr` FILE* global (spelled `__stderrp` on macOS, `stderr`
+        # on glibc). See llvm_runtime.RuntimeHelpers.panic.
+        if self._write_fn is None:
+            write_ty = ir.FunctionType(_I64, [_I32, _I8_PTR, _I64])
+            self._write_fn = ir.Function(self.module, write_ty, name="write")
+        return self._write_fn
+
     def _strcpy(self) -> ir.Function:
         if self._strcpy_fn is None:
             strcpy_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
@@ -1047,6 +1747,14 @@ class LLVMCodegen:
             strcat_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
             self._strcat_fn = ir.Function(self.module, strcat_ty, name="strcat")
         return self._strcat_fn
+
+    def _strstr(self) -> ir.Function:
+        # Backs `sub in s` — substring matching, which is what `in`
+        # means for a String (see interpreter.py's `_contains`).
+        if self._strstr_fn is None:
+            strstr_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
+            self._strstr_fn = ir.Function(self.module, strstr_ty, name="strstr")
+        return self._strstr_fn
 
     def _strcmp(self) -> ir.Function:
         if self._strcmp_fn is None:

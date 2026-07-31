@@ -879,6 +879,112 @@ errors found. See ADR #24 for the full write-up.
 Next in the confirmed priority order: **M25 — Array/Map as real
 values** (see the priority-order section above).
 
+## M24c — unary operators and `exit` in native codegen (complete)
+
+See ADR #26 for the full write-up.
+
+- [x] `-x` (`neg`/`fneg`) and `!x` (`not_`) — absent until now, which
+  is why every negative number across this repo's own native-codegen
+  tests and checkpoints was written `0 - x`, and why `examples/14`
+  couldn't compile at all (`!validate(n)`). Roughly fifteen lines, so
+  it went first, before M25's much larger build.
+- [x] A `-` applied directly to a numeric literal is constant-folded,
+  so `let x = -5` (a `UnaryExpr` wrapping a *positive* literal — the
+  lexer has no negative-number token) doesn't silently lose the global
+  promotion ADR #24 gave it.
+- [x] `exit(code)` maps onto libc's `exit`, declared `noreturn`.
+- [x] Checkpoint: `examples/14_exit_and_panic_model.om` compiles and
+  matches `omni run` on stdout, stderr, *and* exit code. 8 new tests.
+  686 tests passing.
+
+## M25 — Array, Map, and `for` in native codegen (complete)
+
+See ADR #27 for the full write-up. `for` was deliberately folded into
+this milestone rather than left for later: arrays without iteration are
+a half-feature, and the natural checkpoint (`examples/04_collections
+.om`) needs both `for n in numbers` and `for n in 0..5` to compile at
+all.
+
+- [x] **New lower layer, `interpreter/omnilang/llvm_runtime.py`** —
+  the shared LLVM type constants, `LLVMCodegenError`, and a
+  `RuntimeHelpers` class that builds and caches the generated-IR
+  container helpers. Deliberately *not* a separate C runtime library:
+  `omni build` stays "one object file plus a `cc` link" with no new
+  build inputs to cross-compile and ship per target, which is what the
+  toolchain-distribution section below actually needs. The one real
+  trap — building a helper mid-expression repositions the codegen's
+  builder — is handled by a `_building` context manager that saves and
+  restores builder, scopes, and loop stack.
+- [x] **`Array<T>` = `%Array.<T>* = { i64 len, i64 cap, T* data }`**,
+  one monomorphized struct per element type: elements unboxed and
+  contiguous (Rust's `Vec<T>` layout, not Python's list-of-pointers),
+  with a pointer handle giving the reference semantics the interpreter
+  already has. Nested `Array<Array<Int>>` falls out of recursive type
+  resolution for free. Literals are one allocation plus N stores;
+  `push` doubles capacity for O(N) amortised growth.
+- [x] **`Map<K, V>` = a real insertion-ordered hash table** (compact
+  ordered `entries` array + open-addressed linear-probed `index`
+  table — CPython-dict / Swift-Dictionary shape), not a linear-scan
+  association list. Chosen per the standing directive to always take
+  the faster *and* safer design over the smaller build. O(1) average
+  operations and insertion order preserved, so printing, `keys`,
+  `values`, and `for k in m` match the interpreter exactly. `remove`
+  writes a tombstone (clearing the slot would cut probe chains and hide
+  later keys); rehashing compacts dead entries out while preserving
+  order, which is what reclaims them.
+- [x] **Bounds checks are not optional**: every indexed read/write is
+  range-checked, a missing Map key panics, `pop` on empty panics. All
+  failures route through a shared `omni.panic` whose wording matches
+  `interpreter.py` exactly — so native **stderr and exit code** are
+  diffable against `omni run`, not just stdout.
+- [x] **`for`** over ranges (`0..n`, end-exclusive), Arrays, and Maps
+  (iterating keys). An array's length is re-read each iteration,
+  matching CPython's own list iterator when the body pushes.
+- [x] **`_declare_globals` now promotes every directly-top-level
+  `let`/`var`** — a non-constant initializer gets a zero-initialized
+  global plus its real store in `main`. This closes the "non-literal
+  top-level initializer" gap the post-M24 stress-testing pass named and
+  left open above.
+- [x] **String gained its missing container operations**: `len(s)`,
+  `s[i]` (a length-1 String — Omni has no Char type), and `sub in s`
+  (substring matching).
+- [x] Verified the real bar: `examples/04_collections.om` compiles and
+  matches its `.expected` file byte for byte. Four realistic
+  hand-written programs (word-frequency counting, a sieve plus matrix
+  multiply, nested containers mutated through aliases, containers
+  across function boundaries with recursion) compiled and diffed
+  byte-for-byte against `omni run` — all identical, **no bugs found**.
+  The hash table was stressed specifically where a small map proves
+  nothing: 200 inserts forcing several rehashes, 100 removals filling
+  the index with tombstones, then 200 more inserts reusing them, with
+  every surviving key findable and insertion order intact. 31 new
+  tests. **719 tests passing.**
+- [x] Performance sanity check: 200k map inserts + 200k lookups + 500k
+  array pushes + 500k iterations run natively in ~0.04 s of user time;
+  the reference interpreter needs ~2.8 s for one *hundredth* of the
+  same work.
+
+**Native example coverage: 3 of 18 -> 7 of 18.** The remaining 11 need
+classes, enums, generics, async, FFI, or `Any` — each already sequenced
+below.
+
+### Named scope cuts carried forward from M25
+
+- Containers are `malloc`'d and never freed — the same cut M24a took
+  for concatenated strings, resolved at **M26 (Classes/ARC)**, which is
+  the milestone that gives this backend a real ownership story.
+- `==` on two containers is *rejected* rather than lowered to a pointer
+  compare, which would silently answer a different question than the
+  interpreter's structural `equals`.
+- `Array<Any>` needs a boxed dynamic value representation — belongs
+  with generics. `map`/`filter`/`reduce` need function values — belong
+  with closures.
+- The panic path uses POSIX `write`, so Windows will need `_write`;
+  tracked with the rest of the per-platform work below.
+
+**Next in the confirmed priority order: M26 — Classes/ARC**, which also
+resolves the never-freed-container cut above.
+
 ## Toolchain distribution (future, not started)
 
 Not a near-term milestone — written down now, while fresh, so it's

@@ -1,0 +1,1389 @@
+"""Phase C, M25 — the generated-IR runtime layer beneath `llvm_codegen`.
+
+Holds three things, in dependency order:
+
+1. The shared LLVM type constants (`_I64`, `_I8_PTR`, …) and
+   `LLVMCodegenError`. They live here, not in `llvm_codegen.py`, purely
+   so this module can stay the *lower* layer: it never imports
+   `llvm_codegen` (it only ever receives a codegen instance), so there
+   is no import cycle. `llvm_codegen` re-exports both, so every
+   existing `from .llvm_codegen import LLVMCodegenError` still works.
+2. `mangle_type` — the type-name mangling that makes one *monomorphized*
+   helper per concrete element type (`omni.array.push.i64`,
+   `omni.array.push.p.i8`, …), the same strategy Rust uses for `Vec<T>`:
+   elements are stored unboxed and contiguous, with no per-element
+   indirection and no dynamic dispatch.
+3. `RuntimeHelpers` — builds and caches the LLVM *functions this backend
+   defines itself* (bounds-checked access, growth, container display),
+   as opposed to the libc externs it merely declares. Deliberately
+   generated IR rather than a separate C runtime library: `omni build`
+   stays "one object file + a `cc` link" with no new build inputs, which
+   is what docs/roadmap.md's toolchain-distribution section needs.
+
+**The trap this module has to get right:** a helper can be requested in
+the middle of lowering an expression, and building its body repositions
+the codegen's `self.builder`. Every helper body is therefore built
+inside `_building`, which saves and restores the codegen's builder,
+scope chain, and loop stack. Without that, defining a helper silently
+corrupts whatever function was mid-lowering.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+
+from llvmlite import ir
+
+_I1 = ir.IntType(1)
+_I8 = ir.IntType(8)
+_I8_PTR = _I8.as_pointer()
+_I32 = ir.IntType(32)
+_I64 = ir.IntType(64)
+_F64 = ir.DoubleType()
+
+
+class LLVMCodegenError(Exception):
+    """A construct outside the native backend's currently-supported
+    subset was encountered. Distinct from `OmniError`: the source
+    program already parsed and type-checked successfully — this is
+    strictly a codegen-coverage limitation, not a program error."""
+
+
+def mangle_type(ty: ir.Type) -> str:
+    """A short, stable, valid-symbol-name spelling of an LLVM type, used
+    to name one monomorphized helper per element type."""
+    if isinstance(ty, ir.IntType):
+        return f"i{ty.width}"
+    if isinstance(ty, ir.DoubleType):
+        return "f64"
+    if isinstance(ty, ir.PointerType):
+        return f"p.{mangle_type(ty.pointee)}"
+    if isinstance(ty, ir.IdentifiedStructType):
+        return ty.name.replace(".", "_")
+    raise LLVMCodegenError(f"the native backend has no runtime representation for {ty}")
+
+
+# Every Array starts with room for at least this many elements, so a
+# freshly built array survives a few `push`es without a realloc.
+_MIN_ARRAY_CAPACITY = 4
+
+
+class RuntimeHelpers:
+    def __init__(self, codegen) -> None:
+        self.cg = codegen
+        self.module = codegen.module
+        self._fns: dict[str, ir.Function] = {}
+        self._array_structs: dict[str, ir.IdentifiedStructType] = {}
+        self._array_struct_names: set[str] = set()
+        self._map_structs: dict[str, ir.IdentifiedStructType] = {}
+        self._map_struct_names: set[str] = set()
+        self._panic_fn: ir.Function | None = None
+
+    # -- infrastructure -------------------------------------------------
+
+    @contextmanager
+    def _building(self, fn: ir.Function):
+        """Builds `fn`'s body with the codegen's own builder (so codegen
+        helpers like `_stringify_int`/`_concat_strings` can be reused
+        verbatim), restoring whatever it was mid-lowering afterwards."""
+        saved = (self.cg.builder, self.cg._scopes, self.cg._loop_stack)
+        self.cg.builder = ir.IRBuilder(fn.append_basic_block(name="entry"))
+        self.cg._scopes = [{}]
+        self.cg._loop_stack = []
+        try:
+            yield self.cg.builder
+        finally:
+            self.cg.builder, self.cg._scopes, self.cg._loop_stack = saved
+
+    def _get_or_define(self, name: str, fn_type: ir.FunctionType, build) -> ir.Function:
+        fn = self._fns.get(name)
+        if fn is not None:
+            return fn
+        fn = ir.Function(self.module, fn_type, name=name)
+        fn.linkage = "internal"
+        # Registered *before* its body is built, so a helper that ends up
+        # needing itself resolves to the same function instead of
+        # recursing forever while being defined.
+        self._fns[name] = fn
+        with self._building(fn) as builder:
+            build(fn, builder)
+        return fn
+
+    @staticmethod
+    def _field(builder: ir.IRBuilder, struct_ptr: ir.Value, index: int) -> ir.Value:
+        return builder.gep(
+            struct_ptr, [ir.Constant(_I32, 0), ir.Constant(_I32, index)], inbounds=True
+        )
+
+    @staticmethod
+    def _sizeof(builder: ir.IRBuilder, ty: ir.Type) -> ir.Value:
+        """`sizeof(ty)` as an i64 — the standard "GEP one past a null
+        pointer, then ptrtoint" trick. LLVM constant-folds it away
+        entirely; no target-data object is needed, so this stays correct
+        on every target triple without the codegen having to know one."""
+        one_past = builder.gep(ir.Constant(ty.as_pointer(), None), [ir.Constant(_I32, 1)])
+        return builder.ptrtoint(one_past, _I64)
+
+    def _malloc_as(self, builder: ir.IRBuilder, byte_count: ir.Value, ptr_type: ir.Type) -> ir.Value:
+        raw = builder.call(self.cg._malloc(), [byte_count])
+        return builder.bitcast(raw, ptr_type)
+
+    # -- runtime failures ------------------------------------------------
+
+    def panic(self) -> ir.Function:
+        """`omni.panic(msg)` — writes `msg` and a newline to fd 2, then
+        exits 1, matching how `omni run` reports an `OmniRuntimeError`
+        (cli.py prints `str(exc)` to stderr and returns 1). Uses POSIX
+        `write` rather than `fprintf(stderr, …)` because the `stderr`
+        FILE* global is spelled differently per platform (`__stderrp` on
+        macOS), and this needs no per-target special-casing."""
+        if self._panic_fn is None:
+            fn_type = ir.FunctionType(ir.VoidType(), [_I8_PTR])
+            fn = ir.Function(self.module, fn_type, name="omni.panic")
+            fn.linkage = "internal"
+            fn.attributes.add("noreturn")
+            self._panic_fn = fn
+            with self._building(fn) as builder:
+                message = fn.args[0]
+                message.name = "message"
+                length = builder.call(self.cg._strlen(), [message])
+                stderr_fd = ir.Constant(_I32, 2)
+                builder.call(self.cg._write(), [stderr_fd, message, length])
+                newline = self.cg._string_constant("\n")
+                builder.call(self.cg._write(), [stderr_fd, newline, ir.Constant(_I64, 1)])
+                builder.call(self.cg._exit(), [ir.Constant(_I32, 1)])
+                builder.unreachable()
+        return self._panic_fn
+
+    def emit_panic(self, builder: ir.IRBuilder, message: ir.Value) -> None:
+        """Calls `omni.panic` and terminates the current block. `message`
+        is an `i8*` — usually built with the codegen's own
+        `_concat_strings`/`_stringify_int`, so the wording matches
+        `interpreter.py`'s exactly and native stderr stays diffable
+        against `omni run`."""
+        builder.call(self.panic(), [message])
+        builder.unreachable()
+
+    # -- Array<T> ---------------------------------------------------------
+
+    def array_type(self, elem_type: ir.Type) -> ir.IdentifiedStructType:
+        """`%Array.<T> = { i64 len, i64 cap, <T>* data }` — one named
+        struct per element type. The handle callers pass around is a
+        pointer to this header, which is what gives Omni arrays their
+        reference semantics (`var b = a` aliases `a`, exactly as a shared
+        Python list does in the reference interpreter)."""
+        key = mangle_type(elem_type)
+        struct = self._array_structs.get(key)
+        if struct is None:
+            struct = self.module.context.get_identified_type(f"Array.{key}")
+            struct.set_body(_I64, _I64, elem_type.as_pointer())
+            self._array_structs[key] = struct
+            self._array_struct_names.add(struct.name)
+        return struct
+
+    def array_ptr_type(self, elem_type: ir.Type) -> ir.Type:
+        return self.array_type(elem_type).as_pointer()
+
+    def array_element_type(self, ty: ir.Type) -> ir.Type | None:
+        """The element type if `ty` is an Omni array handle, else None —
+        how the codegen decides whether a value is an array without
+        threading Omni-level types through every lowering path."""
+        if not isinstance(ty, ir.PointerType):
+            return None
+        pointee = ty.pointee
+        if not isinstance(pointee, ir.IdentifiedStructType):
+            return None
+        if pointee.name not in self._array_struct_names:
+            return None
+        return pointee.elements[2].pointee
+
+    def array_len(self, builder: ir.IRBuilder, array: ir.Value) -> ir.Value:
+        """Inlined rather than a helper call — `len(a)` is a single load."""
+        return builder.load(self._field(builder, array, 0), name="len")
+
+    def array_data(self, builder: ir.IRBuilder, array: ir.Value) -> ir.Value:
+        return builder.load(self._field(builder, array, 2), name="data")
+
+    def array_new(self, elem_type: ir.Type) -> ir.Function:
+        """`omni.array.new.<T>(n)` — allocates an array of length `n`
+        with its elements left *uninitialized*, for the caller to fill
+        in directly. That makes an array literal a single allocation
+        plus N stores, with no per-element push/bounds-check overhead."""
+        arr_ptr_ty = self.array_ptr_type(elem_type)
+
+        def build(fn, builder):
+            count = fn.args[0]
+            count.name = "count"
+            minimum = ir.Constant(_I64, _MIN_ARRAY_CAPACITY)
+            capacity = builder.select(
+                builder.icmp_signed("<", count, minimum), minimum, count, name="cap"
+            )
+            array = self._malloc_as(
+                builder, self._sizeof(builder, self.array_type(elem_type)), arr_ptr_ty
+            )
+            data = self._malloc_as(
+                builder,
+                builder.mul(capacity, self._sizeof(builder, elem_type)),
+                elem_type.as_pointer(),
+            )
+            builder.store(count, self._field(builder, array, 0))
+            builder.store(capacity, self._field(builder, array, 1))
+            builder.store(data, self._field(builder, array, 2))
+            builder.ret(array)
+
+        return self._get_or_define(
+            f"omni.array.new.{mangle_type(elem_type)}",
+            ir.FunctionType(arr_ptr_ty, [_I64]),
+            build,
+        )
+
+    def array_reserve(self, elem_type: ir.Type) -> ir.Function:
+        """Amortised O(1) growth — capacity doubles, so N pushes cost
+        O(N) total reallocation work, same as Rust's `Vec`."""
+
+        def build(fn, builder):
+            array, needed = fn.args
+            array.name, needed.name = "array", "needed"
+            capacity = builder.load(self._field(builder, array, 1), name="cap")
+
+            grow_block = fn.append_basic_block(name="grow")
+            done_block = fn.append_basic_block(name="done")
+            builder.cbranch(
+                builder.icmp_signed("<=", needed, capacity), done_block, grow_block
+            )
+
+            builder.position_at_end(grow_block)
+            doubled = builder.mul(capacity, ir.Constant(_I64, 2))
+            new_capacity = builder.select(
+                builder.icmp_signed("<", doubled, needed), needed, doubled, name="newcap"
+            )
+            old_data = self.array_data(builder, array)
+            raw = builder.call(
+                self.cg._realloc(),
+                [
+                    builder.bitcast(old_data, _I8_PTR),
+                    builder.mul(new_capacity, self._sizeof(builder, elem_type)),
+                ],
+            )
+            builder.store(
+                builder.bitcast(raw, elem_type.as_pointer()), self._field(builder, array, 2)
+            )
+            builder.store(new_capacity, self._field(builder, array, 1))
+            builder.branch(done_block)
+
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.array.reserve.{mangle_type(elem_type)}",
+            ir.FunctionType(ir.VoidType(), [self.array_ptr_type(elem_type), _I64]),
+            build,
+        )
+
+    def _emit_bounds_check(self, fn, builder, array, index) -> None:
+        """Panics unless `0 <= index < len`, with `interpreter.py`'s own
+        `_read_index` wording. Bounds checks are not optional in Omni:
+        being safe out of the box is the point. They cost a
+        perfectly-predicted branch, and LLVM's own optimizer (already
+        running at `opt=2` in `compile_to_object`) hoists them out of
+        loops where it can prove the range."""
+        length = self.array_len(builder, array)
+        too_low = builder.icmp_signed("<", index, ir.Constant(_I64, 0))
+        too_high = builder.icmp_signed(">=", index, length)
+        out_of_range = builder.or_(too_low, too_high)
+
+        fail_block = fn.append_basic_block(name="oob")
+        ok_block = fn.append_basic_block(name="in_range")
+        builder.cbranch(out_of_range, fail_block, ok_block)
+
+        builder.position_at_end(fail_block)
+        message = self.cg.build_message(
+            "error: index ",
+            self.cg._stringify_int(index),
+            " out of range for Array of length ",
+            self.cg._stringify_int(length),
+        )
+        self.emit_panic(builder, message)
+
+        builder.position_at_end(ok_block)
+
+    def array_get(self, elem_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            array, index = fn.args
+            array.name, index.name = "array", "index"
+            self._emit_bounds_check(fn, builder, array, index)
+            data = self.array_data(builder, array)
+            builder.ret(builder.load(builder.gep(data, [index], inbounds=True)))
+
+        return self._get_or_define(
+            f"omni.array.get.{mangle_type(elem_type)}",
+            ir.FunctionType(elem_type, [self.array_ptr_type(elem_type), _I64]),
+            build,
+        )
+
+    def array_set(self, elem_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            array, index, value = fn.args
+            array.name, index.name, value.name = "array", "index", "value"
+            self._emit_bounds_check(fn, builder, array, index)
+            data = self.array_data(builder, array)
+            builder.store(value, builder.gep(data, [index], inbounds=True))
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.array.set.{mangle_type(elem_type)}",
+            ir.FunctionType(
+                ir.VoidType(), [self.array_ptr_type(elem_type), _I64, elem_type]
+            ),
+            build,
+        )
+
+    def array_push(self, elem_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            array, value = fn.args
+            array.name, value.name = "array", "value"
+            length = self.array_len(builder, array)
+            next_length = builder.add(length, ir.Constant(_I64, 1))
+            builder.call(self.array_reserve(elem_type), [array, next_length])
+            data = self.array_data(builder, array)
+            builder.store(value, builder.gep(data, [length], inbounds=True))
+            builder.store(next_length, self._field(builder, array, 0))
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.array.push.{mangle_type(elem_type)}",
+            ir.FunctionType(ir.VoidType(), [self.array_ptr_type(elem_type), elem_type]),
+            build,
+        )
+
+    def array_pop(self, elem_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            array = fn.args[0]
+            array.name = "array"
+            length = self.array_len(builder, array)
+
+            empty_block = fn.append_basic_block(name="empty")
+            ok_block = fn.append_basic_block(name="nonempty")
+            builder.cbranch(
+                builder.icmp_signed("==", length, ir.Constant(_I64, 0)), empty_block, ok_block
+            )
+
+            builder.position_at_end(empty_block)
+            self.emit_panic(
+                builder, self.cg._string_constant("error: 'pop' called on an empty Array")
+            )
+
+            builder.position_at_end(ok_block)
+            last = builder.sub(length, ir.Constant(_I64, 1))
+            builder.store(last, self._field(builder, array, 0))
+            data = self.array_data(builder, array)
+            builder.ret(builder.load(builder.gep(data, [last], inbounds=True)))
+
+        return self._get_or_define(
+            f"omni.array.pop.{mangle_type(elem_type)}",
+            ir.FunctionType(elem_type, [self.array_ptr_type(elem_type)]),
+            build,
+        )
+
+    def array_contains(self, elem_type: ir.Type) -> ir.Function:
+        """Backs `x in a` — a linear scan, which is what `in` on an
+        unsorted sequence is in every language."""
+
+        def build(fn, builder):
+            array, needle = fn.args
+            array.name, needle.name = "array", "needle"
+            length = self.array_len(builder, array)
+            data = self.array_data(builder, array)
+            index_slot = builder.alloca(_I64, name="i")
+            builder.store(ir.Constant(_I64, 0), index_slot)
+
+            cond_block = fn.append_basic_block(name="scan.cond")
+            body_block = fn.append_basic_block(name="scan.body")
+            found_block = fn.append_basic_block(name="scan.found")
+            next_block = fn.append_basic_block(name="scan.next")
+            missing_block = fn.append_basic_block(name="scan.missing")
+            builder.branch(cond_block)
+
+            builder.position_at_end(cond_block)
+            index = builder.load(index_slot)
+            builder.cbranch(
+                builder.icmp_signed("<", index, length), body_block, missing_block
+            )
+
+            builder.position_at_end(body_block)
+            element = builder.load(builder.gep(data, [index], inbounds=True))
+            builder.cbranch(
+                self.cg.emit_equals(element, needle), found_block, next_block
+            )
+
+            builder.position_at_end(next_block)
+            builder.store(builder.add(index, ir.Constant(_I64, 1)), index_slot)
+            builder.branch(cond_block)
+
+            builder.position_at_end(found_block)
+            builder.ret(ir.Constant(_I1, 1))
+
+            builder.position_at_end(missing_block)
+            builder.ret(ir.Constant(_I1, 0))
+
+        return self._get_or_define(
+            f"omni.array.contains.{mangle_type(elem_type)}",
+            ir.FunctionType(_I1, [self.array_ptr_type(elem_type), elem_type]),
+            build,
+        )
+
+    def array_str(self, elem_type: ir.Type) -> ir.Function:
+        """`[1, 2, 3]` — matching `interpreter.py`'s `_stringify`, which
+        renders elements with `_repr` (so nested Strings are quoted)."""
+
+        def build(fn, builder):
+            array = fn.args[0]
+            array.name = "array"
+            length = self.array_len(builder, array)
+            data = self.array_data(builder, array)
+            result_slot = builder.alloca(_I8_PTR, name="result")
+            builder.store(self.cg._string_constant("["), result_slot)
+            index_slot = builder.alloca(_I64, name="i")
+            builder.store(ir.Constant(_I64, 0), index_slot)
+
+            cond_block = fn.append_basic_block(name="str.cond")
+            body_block = fn.append_basic_block(name="str.body")
+            sep_block = fn.append_basic_block(name="str.sep")
+            elem_block = fn.append_basic_block(name="str.elem")
+            done_block = fn.append_basic_block(name="str.done")
+            builder.branch(cond_block)
+
+            builder.position_at_end(cond_block)
+            index = builder.load(index_slot)
+            builder.cbranch(builder.icmp_signed("<", index, length), body_block, done_block)
+
+            builder.position_at_end(body_block)
+            builder.cbranch(
+                builder.icmp_signed(">", index, ir.Constant(_I64, 0)), sep_block, elem_block
+            )
+
+            builder.position_at_end(sep_block)
+            builder.store(
+                self.cg._concat_strings(
+                    builder.load(result_slot), self.cg._string_constant(", ")
+                ),
+                result_slot,
+            )
+            builder.branch(elem_block)
+
+            builder.position_at_end(elem_block)
+            element = builder.load(builder.gep(data, [builder.load(index_slot)], inbounds=True))
+            builder.store(
+                self.cg._concat_strings(
+                    builder.load(result_slot), self.cg.repr_value(element)
+                ),
+                result_slot,
+            )
+            builder.store(builder.add(builder.load(index_slot), ir.Constant(_I64, 1)), index_slot)
+            builder.branch(cond_block)
+
+            builder.position_at_end(done_block)
+            builder.ret(
+                self.cg._concat_strings(builder.load(result_slot), self.cg._string_constant("]"))
+            )
+
+        return self._get_or_define(
+            f"omni.array.str.{mangle_type(elem_type)}",
+            ir.FunctionType(_I8_PTR, [self.array_ptr_type(elem_type)]),
+            build,
+        )
+
+    # -- Map<K, V> --------------------------------------------------------
+    #
+    # A real insertion-ordered hash table, in the shape CPython's dict
+    # and Swift's Dictionary both use: a compact, append-ordered
+    # `entries` array holding the actual key/value pairs, plus a
+    # separate open-addressed `index` table of i64 slots pointing into
+    # it. That buys three things at once, which is why it was chosen
+    # over the far smaller linear-scan association list:
+    #
+    #   * O(1) average lookup/insert/delete, not O(n).
+    #   * Insertion order preserved for free, so printing, `keys`,
+    #     `values`, and `for k in m` all match the reference
+    #     interpreter's Python-dict ordering exactly.
+    #   * Linear probing over a compact array is cache-friendly — one
+    #     probe sequence touches consecutive i64s, not a linked chain.
+    #
+    # Index slots hold an entry index, or one of two negative markers:
+    # EMPTY (never used — ends a probe) and TOMBSTONE (freed by
+    # `remove` — must *not* end a probe, or it would cut a chain and
+    # hide later keys). Tombstones are reclaimed on the next rehash,
+    # which also compacts dead entries out of `entries` while preserving
+    # the order of the survivors.
+
+    _MAP_INITIAL_ENTRY_CAPACITY = 8
+    _MAP_INITIAL_INDEX_CAPACITY = 16
+    _INDEX_EMPTY = -1
+    _INDEX_TOMBSTONE = -2
+    # Knuth's golden-ratio multiplier, then an xor-shift fold, so that
+    # low-entropy keys (0, 1, 2, … — overwhelmingly the common case)
+    # don't all collide into neighbouring slots.
+    _GOLDEN_RATIO_64 = 0x9E3779B97F4A7C15 - (1 << 64)
+    _FNV_OFFSET_BASIS = 0xCBF29CE484222325 - (1 << 64)
+    _FNV_PRIME = 0x100000001B3
+
+    def map_entry_type(self, key_type: ir.Type, value_type: ir.Type) -> ir.IdentifiedStructType:
+        name = f"MapEntry.{mangle_type(key_type)}.{mangle_type(value_type)}"
+        struct = self._map_structs.get(name)
+        if struct is None:
+            struct = self.module.context.get_identified_type(name)
+            struct.set_body(key_type, value_type, _I64, _I1)
+            self._map_structs[name] = struct
+        return struct
+
+    def map_type(self, key_type: ir.Type, value_type: ir.Type) -> ir.IdentifiedStructType:
+        """`%Map.<K>.<V> = { count, entry_len, entry_cap, entries*,
+        index_cap, index* }`. As with Array, the handle callers pass
+        around is a pointer to this header, giving Maps the same
+        reference semantics the reference interpreter's dicts have."""
+        name = f"Map.{mangle_type(key_type)}.{mangle_type(value_type)}"
+        struct = self._map_structs.get(name)
+        if struct is None:
+            struct = self.module.context.get_identified_type(name)
+            struct.set_body(
+                _I64,
+                _I64,
+                _I64,
+                self.map_entry_type(key_type, value_type).as_pointer(),
+                _I64,
+                _I64.as_pointer(),
+            )
+            self._map_structs[name] = struct
+            self._map_struct_names.add(struct.name)
+        return struct
+
+    def map_ptr_type(self, key_type: ir.Type, value_type: ir.Type) -> ir.Type:
+        return self.map_type(key_type, value_type).as_pointer()
+
+    def map_key_value_types(self, ty: ir.Type):
+        """`(K, V)` if `ty` is an Omni map handle, else None."""
+        if not isinstance(ty, ir.PointerType):
+            return None
+        pointee = ty.pointee
+        if not isinstance(pointee, ir.IdentifiedStructType):
+            return None
+        if pointee.name not in self._map_struct_names:
+            return None
+        entry = pointee.elements[3].pointee
+        return entry.elements[0], entry.elements[1]
+
+    def map_len(self, builder: ir.IRBuilder, mapping: ir.Value) -> ir.Value:
+        return builder.load(self._field(builder, mapping, 0), name="count")
+
+    def _map_suffix(self, key_type: ir.Type, value_type: ir.Type) -> str:
+        return f"{mangle_type(key_type)}.{mangle_type(value_type)}"
+
+    def _entry_field(self, builder, entries, entry_index, field):
+        entry = builder.gep(entries, [entry_index], inbounds=True)
+        return self._field(builder, entry, field)
+
+    # -- hashing ----------------------------------------------------------
+
+    def _mix64(self, builder: ir.IRBuilder, value: ir.Value) -> ir.Value:
+        mixed = builder.mul(value, ir.Constant(_I64, self._GOLDEN_RATIO_64))
+        return builder.xor(mixed, builder.lshr(mixed, ir.Constant(_I64, 32)))
+
+    def map_hash(self, key_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            key = fn.args[0]
+            key.name = "key"
+            if key_type == _I8_PTR:
+                # FNV-1a over the bytes — cheap, well-distributed, and
+                # needs no table.
+                hash_slot = builder.alloca(_I64, name="hash")
+                builder.store(ir.Constant(_I64, self._FNV_OFFSET_BASIS), hash_slot)
+                cursor_slot = builder.alloca(_I8_PTR, name="cursor")
+                builder.store(key, cursor_slot)
+
+                cond_block = fn.append_basic_block(name="fnv.cond")
+                body_block = fn.append_basic_block(name="fnv.body")
+                done_block = fn.append_basic_block(name="fnv.done")
+                builder.branch(cond_block)
+
+                builder.position_at_end(cond_block)
+                byte = builder.load(builder.load(cursor_slot))
+                builder.cbranch(
+                    builder.icmp_signed("==", byte, ir.Constant(_I8, 0)), done_block, body_block
+                )
+
+                builder.position_at_end(body_block)
+                folded = builder.xor(builder.load(hash_slot), builder.zext(byte, _I64))
+                builder.store(builder.mul(folded, ir.Constant(_I64, self._FNV_PRIME)), hash_slot)
+                builder.store(
+                    builder.gep(builder.load(cursor_slot), [ir.Constant(_I64, 1)], inbounds=True),
+                    cursor_slot,
+                )
+                builder.branch(cond_block)
+
+                builder.position_at_end(done_block)
+                builder.ret(builder.load(hash_slot))
+                return
+
+            if key_type == _F64:
+                # Bit pattern, so equal doubles hash equally.
+                raw = builder.bitcast(key, _I64)
+            elif isinstance(key_type, ir.IntType):
+                raw = builder.zext(key, _I64) if key_type.width < 64 else key
+            else:
+                raise LLVMCodegenError(
+                    f"the native backend can't use {key_type} as a Map key yet"
+                )
+            builder.ret(self._mix64(builder, raw))
+
+        return self._get_or_define(
+            f"omni.map.hash.{mangle_type(key_type)}",
+            ir.FunctionType(_I64, [key_type]),
+            build,
+        )
+
+    # -- probing ----------------------------------------------------------
+
+    def map_find_slot(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        """Returns the index-table slot this key occupies, or the slot it
+        should be inserted into. The caller distinguishes the two by
+        reading `index[slot]`: >= 0 means found. A tombstone encountered
+        mid-probe is remembered as the best insertion point but does not
+        stop the scan, so a key inserted after an earlier removal is
+        still reachable."""
+
+        def build(fn, builder):
+            mapping, key, key_hash = fn.args
+            mapping.name, key.name, key_hash.name = "map", "key", "hash"
+            index = builder.load(self._field(builder, mapping, 5), name="index")
+            entries = builder.load(self._field(builder, mapping, 3), name="entries")
+            mask = builder.sub(
+                builder.load(self._field(builder, mapping, 4)), ir.Constant(_I64, 1)
+            )
+            slot_slot = builder.alloca(_I64, name="slot")
+            builder.store(builder.and_(key_hash, mask), slot_slot)
+            free_slot = builder.alloca(_I64, name="first_free")
+            builder.store(ir.Constant(_I64, self._INDEX_EMPTY), free_slot)
+
+            probe_block = fn.append_basic_block(name="probe")
+            empty_block = fn.append_basic_block(name="probe.empty")
+            used_block = fn.append_basic_block(name="probe.used")
+            tomb_block = fn.append_basic_block(name="probe.tomb")
+            live_block = fn.append_basic_block(name="probe.live")
+            hit_block = fn.append_basic_block(name="probe.hit")
+            next_block = fn.append_basic_block(name="probe.next")
+            builder.branch(probe_block)
+
+            builder.position_at_end(probe_block)
+            slot = builder.load(slot_slot)
+            entry_index = builder.load(builder.gep(index, [slot], inbounds=True))
+            builder.cbranch(
+                builder.icmp_signed("==", entry_index, ir.Constant(_I64, self._INDEX_EMPTY)),
+                empty_block,
+                used_block,
+            )
+
+            # An empty slot ends the probe: the key isn't present. Prefer
+            # a tombstone seen earlier, so removals don't leave the table
+            # permanently sparser than it needs to be.
+            builder.position_at_end(empty_block)
+            first_free = builder.load(free_slot)
+            builder.ret(
+                builder.select(
+                    builder.icmp_signed("==", first_free, ir.Constant(_I64, self._INDEX_EMPTY)),
+                    slot,
+                    first_free,
+                )
+            )
+
+            builder.position_at_end(used_block)
+            builder.cbranch(
+                builder.icmp_signed("<", entry_index, ir.Constant(_I64, 0)),
+                tomb_block,
+                live_block,
+            )
+
+            builder.position_at_end(tomb_block)
+            already = builder.icmp_signed(
+                "==", builder.load(free_slot), ir.Constant(_I64, self._INDEX_EMPTY)
+            )
+            builder.store(builder.select(already, slot, builder.load(free_slot)), free_slot)
+            builder.branch(next_block)
+
+            builder.position_at_end(live_block)
+            stored_hash = builder.load(self._entry_field(builder, entries, entry_index, 2))
+            stored_key = builder.load(self._entry_field(builder, entries, entry_index, 0))
+            # The cached hash is checked first: it rejects almost every
+            # non-matching key with one integer compare, so the real
+            # (possibly `strcmp`-based) comparison runs only on a true
+            # hash match.
+            same = builder.and_(
+                builder.icmp_signed("==", stored_hash, key_hash),
+                self.cg.emit_equals(stored_key, key),
+            )
+            builder.cbranch(same, hit_block, next_block)
+
+            builder.position_at_end(hit_block)
+            builder.ret(slot)
+
+            builder.position_at_end(next_block)
+            builder.store(
+                builder.and_(builder.add(builder.load(slot_slot), ir.Constant(_I64, 1)), mask),
+                slot_slot,
+            )
+            builder.branch(probe_block)
+
+        return self._get_or_define(
+            f"omni.map.find_slot.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(_I64, [self.map_ptr_type(key_type, value_type), key_type, _I64]),
+            build,
+        )
+
+    def map_lookup(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        """The entry index for a key, or -1 if it isn't present."""
+
+        def build(fn, builder):
+            mapping, key = fn.args
+            mapping.name, key.name = "map", "key"
+            key_hash = builder.call(self.map_hash(key_type), [key])
+            slot = builder.call(
+                self.map_find_slot(key_type, value_type), [mapping, key, key_hash]
+            )
+            index = builder.load(self._field(builder, mapping, 5))
+            entry_index = builder.load(builder.gep(index, [slot], inbounds=True))
+            builder.ret(
+                builder.select(
+                    builder.icmp_signed("<", entry_index, ir.Constant(_I64, 0)),
+                    ir.Constant(_I64, -1),
+                    entry_index,
+                )
+            )
+
+        return self._get_or_define(
+            f"omni.map.lookup.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(_I64, [self.map_ptr_type(key_type, value_type), key_type]),
+            build,
+        )
+
+    # -- construction and growth ------------------------------------------
+
+    def _fill_index(self, fn, builder, index, count, label: str) -> None:
+        """Sets `count` index slots to EMPTY."""
+        cursor = builder.alloca(_I64, name=f"{label}.i")
+        builder.store(ir.Constant(_I64, 0), cursor)
+        cond_block = fn.append_basic_block(name=f"{label}.cond")
+        body_block = fn.append_basic_block(name=f"{label}.body")
+        done_block = fn.append_basic_block(name=f"{label}.done")
+        builder.branch(cond_block)
+
+        builder.position_at_end(cond_block)
+        position = builder.load(cursor)
+        builder.cbranch(builder.icmp_signed("<", position, count), body_block, done_block)
+
+        builder.position_at_end(body_block)
+        builder.store(
+            ir.Constant(_I64, self._INDEX_EMPTY), builder.gep(index, [position], inbounds=True)
+        )
+        builder.store(builder.add(position, ir.Constant(_I64, 1)), cursor)
+        builder.branch(cond_block)
+
+        builder.position_at_end(done_block)
+
+    def map_new(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        map_ptr_ty = self.map_ptr_type(key_type, value_type)
+        entry_ty = self.map_entry_type(key_type, value_type)
+
+        def build(fn, builder):
+            mapping = self._malloc_as(
+                builder, self._sizeof(builder, self.map_type(key_type, value_type)), map_ptr_ty
+            )
+            entry_cap = ir.Constant(_I64, self._MAP_INITIAL_ENTRY_CAPACITY)
+            index_cap = ir.Constant(_I64, self._MAP_INITIAL_INDEX_CAPACITY)
+            entries = self._malloc_as(
+                builder,
+                builder.mul(entry_cap, self._sizeof(builder, entry_ty)),
+                entry_ty.as_pointer(),
+            )
+            index = self._malloc_as(
+                builder,
+                builder.mul(index_cap, self._sizeof(builder, _I64)),
+                _I64.as_pointer(),
+            )
+            builder.store(ir.Constant(_I64, 0), self._field(builder, mapping, 0))
+            builder.store(ir.Constant(_I64, 0), self._field(builder, mapping, 1))
+            builder.store(entry_cap, self._field(builder, mapping, 2))
+            builder.store(entries, self._field(builder, mapping, 3))
+            builder.store(index_cap, self._field(builder, mapping, 4))
+            builder.store(index, self._field(builder, mapping, 5))
+            self._fill_index(fn, builder, index, index_cap, "init")
+            builder.ret(mapping)
+
+        return self._get_or_define(
+            f"omni.map.new.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(map_ptr_ty, []),
+            build,
+        )
+
+    def map_rehash(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        """Compacts dead entries out of `entries` (preserving the order
+        of the survivors), then rebuilds the index table at a capacity
+        that keeps occupancy under 2/3. This is what reclaims tombstones;
+        without it a long-running insert/remove cycle would fill the
+        index with them and degrade every probe."""
+        entry_ty = self.map_entry_type(key_type, value_type)
+
+        def build(fn, builder):
+            mapping = fn.args[0]
+            mapping.name = "map"
+            entries = builder.load(self._field(builder, mapping, 3))
+            entry_len = builder.load(self._field(builder, mapping, 1))
+
+            # -- compact: slide live entries down over the dead ones.
+            read = builder.alloca(_I64, name="read")
+            write = builder.alloca(_I64, name="write")
+            builder.store(ir.Constant(_I64, 0), read)
+            builder.store(ir.Constant(_I64, 0), write)
+
+            scan_cond = fn.append_basic_block(name="compact.cond")
+            scan_body = fn.append_basic_block(name="compact.body")
+            scan_keep = fn.append_basic_block(name="compact.keep")
+            scan_next = fn.append_basic_block(name="compact.next")
+            scan_done = fn.append_basic_block(name="compact.done")
+            builder.branch(scan_cond)
+
+            builder.position_at_end(scan_cond)
+            read_at = builder.load(read)
+            builder.cbranch(builder.icmp_signed("<", read_at, entry_len), scan_body, scan_done)
+
+            builder.position_at_end(scan_body)
+            live = builder.load(self._entry_field(builder, entries, read_at, 3))
+            builder.cbranch(live, scan_keep, scan_next)
+
+            builder.position_at_end(scan_keep)
+            write_at = builder.load(write)
+            builder.store(
+                builder.load(builder.gep(entries, [read_at], inbounds=True)),
+                builder.gep(entries, [write_at], inbounds=True),
+            )
+            builder.store(builder.add(write_at, ir.Constant(_I64, 1)), write)
+            builder.branch(scan_next)
+
+            builder.position_at_end(scan_next)
+            builder.store(builder.add(read_at, ir.Constant(_I64, 1)), read)
+            builder.branch(scan_cond)
+
+            builder.position_at_end(scan_done)
+            live_count = builder.load(write)
+            builder.store(live_count, self._field(builder, mapping, 1))
+
+            # -- resize the index table: smallest power of two that keeps
+            # (live + 1) under a 2/3 load factor, never below the initial
+            # capacity.
+            needed = builder.mul(
+                builder.add(live_count, ir.Constant(_I64, 1)), ir.Constant(_I64, 3)
+            )
+            capacity = builder.alloca(_I64, name="newcap")
+            builder.store(ir.Constant(_I64, self._MAP_INITIAL_INDEX_CAPACITY), capacity)
+
+            grow_cond = fn.append_basic_block(name="cap.cond")
+            grow_body = fn.append_basic_block(name="cap.body")
+            grow_done = fn.append_basic_block(name="cap.done")
+            builder.branch(grow_cond)
+
+            builder.position_at_end(grow_cond)
+            builder.cbranch(
+                builder.icmp_signed(
+                    "<", builder.mul(builder.load(capacity), ir.Constant(_I64, 2)), needed
+                ),
+                grow_body,
+                grow_done,
+            )
+
+            builder.position_at_end(grow_body)
+            builder.store(builder.mul(builder.load(capacity), ir.Constant(_I64, 2)), capacity)
+            builder.branch(grow_cond)
+
+            builder.position_at_end(grow_done)
+            new_capacity = builder.load(capacity)
+            index = builder.bitcast(
+                builder.call(
+                    self.cg._realloc(),
+                    [
+                        builder.bitcast(builder.load(self._field(builder, mapping, 5)), _I8_PTR),
+                        builder.mul(new_capacity, self._sizeof(builder, _I64)),
+                    ],
+                ),
+                _I64.as_pointer(),
+            )
+            builder.store(index, self._field(builder, mapping, 5))
+            builder.store(new_capacity, self._field(builder, mapping, 4))
+            self._fill_index(fn, builder, index, new_capacity, "clear")
+
+            # -- reinsert every surviving entry. Every slot in the probe
+            # chain is EMPTY or live here (tombstones were just cleared),
+            # so this is a plain "first free slot" scan.
+            mask = builder.sub(new_capacity, ir.Constant(_I64, 1))
+            cursor = builder.alloca(_I64, name="reinsert.i")
+            builder.store(ir.Constant(_I64, 0), cursor)
+
+            re_cond = fn.append_basic_block(name="reinsert.cond")
+            re_body = fn.append_basic_block(name="reinsert.body")
+            re_probe = fn.append_basic_block(name="reinsert.probe")
+            re_place = fn.append_basic_block(name="reinsert.place")
+            re_step = fn.append_basic_block(name="reinsert.step")
+            re_done = fn.append_basic_block(name="reinsert.done")
+            builder.branch(re_cond)
+
+            builder.position_at_end(re_cond)
+            entry_index = builder.load(cursor)
+            builder.cbranch(builder.icmp_signed("<", entry_index, live_count), re_body, re_done)
+
+            builder.position_at_end(re_body)
+            slot_slot = builder.alloca(_I64, name="reinsert.slot")
+            builder.store(
+                builder.and_(
+                    builder.load(self._entry_field(builder, entries, entry_index, 2)), mask
+                ),
+                slot_slot,
+            )
+            builder.branch(re_probe)
+
+            builder.position_at_end(re_probe)
+            slot = builder.load(slot_slot)
+            occupant = builder.load(builder.gep(index, [slot], inbounds=True))
+            builder.cbranch(
+                builder.icmp_signed("==", occupant, ir.Constant(_I64, self._INDEX_EMPTY)),
+                re_place,
+                re_step,
+            )
+
+            builder.position_at_end(re_step)
+            builder.store(builder.and_(builder.add(slot, ir.Constant(_I64, 1)), mask), slot_slot)
+            builder.branch(re_probe)
+
+            builder.position_at_end(re_place)
+            builder.store(entry_index, builder.gep(index, [builder.load(slot_slot)], inbounds=True))
+            builder.store(builder.add(entry_index, ir.Constant(_I64, 1)), cursor)
+            builder.branch(re_cond)
+
+            builder.position_at_end(re_done)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.map.rehash.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(ir.VoidType(), [self.map_ptr_type(key_type, value_type)]),
+            build,
+        )
+
+    def map_reserve(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        """Makes room for one more insertion. The index-occupancy test
+        counts `entry_len` (live entries *plus* tombstoned ones), not
+        `count` — a probe stops only at an EMPTY slot, so it is the
+        non-empty slot total that has to stay under the load factor."""
+        entry_ty = self.map_entry_type(key_type, value_type)
+
+        def build(fn, builder):
+            mapping = fn.args[0]
+            mapping.name = "map"
+            entry_len = builder.load(self._field(builder, mapping, 1))
+            index_cap = builder.load(self._field(builder, mapping, 4))
+
+            rehash_block = fn.append_basic_block(name="reserve.rehash")
+            entries_block = fn.append_basic_block(name="reserve.entries")
+            builder.cbranch(
+                builder.icmp_signed(
+                    ">=",
+                    builder.mul(builder.add(entry_len, ir.Constant(_I64, 1)), ir.Constant(_I64, 3)),
+                    builder.mul(index_cap, ir.Constant(_I64, 2)),
+                ),
+                rehash_block,
+                entries_block,
+            )
+
+            builder.position_at_end(rehash_block)
+            builder.call(self.map_rehash(key_type, value_type), [mapping])
+            builder.branch(entries_block)
+
+            builder.position_at_end(entries_block)
+            # Re-read: a rehash compacts `entry_len` downwards.
+            current_len = builder.load(self._field(builder, mapping, 1))
+            entry_cap = builder.load(self._field(builder, mapping, 2))
+            grow_block = fn.append_basic_block(name="reserve.grow")
+            done_block = fn.append_basic_block(name="reserve.done")
+            builder.cbranch(
+                builder.icmp_signed("<", current_len, entry_cap), done_block, grow_block
+            )
+
+            builder.position_at_end(grow_block)
+            new_cap = builder.mul(entry_cap, ir.Constant(_I64, 2))
+            builder.store(
+                builder.bitcast(
+                    builder.call(
+                        self.cg._realloc(),
+                        [
+                            builder.bitcast(
+                                builder.load(self._field(builder, mapping, 3)), _I8_PTR
+                            ),
+                            builder.mul(new_cap, self._sizeof(builder, entry_ty)),
+                        ],
+                    ),
+                    entry_ty.as_pointer(),
+                ),
+                self._field(builder, mapping, 3),
+            )
+            builder.store(new_cap, self._field(builder, mapping, 2))
+            builder.branch(done_block)
+
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.map.reserve.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(ir.VoidType(), [self.map_ptr_type(key_type, value_type)]),
+            build,
+        )
+
+    # -- operations --------------------------------------------------------
+
+    def map_set(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            mapping, key, value = fn.args
+            mapping.name, key.name, value.name = "map", "key", "value"
+            # Reserved first: a rehash moves entries and invalidates
+            # slots, so the probe below has to run against the final
+            # table.
+            builder.call(self.map_reserve(key_type, value_type), [mapping])
+            key_hash = builder.call(self.map_hash(key_type), [key])
+            slot = builder.call(
+                self.map_find_slot(key_type, value_type), [mapping, key, key_hash]
+            )
+            index = builder.load(self._field(builder, mapping, 5))
+            entries = builder.load(self._field(builder, mapping, 3))
+            existing = builder.load(builder.gep(index, [slot], inbounds=True))
+
+            update_block = fn.append_basic_block(name="set.update")
+            insert_block = fn.append_basic_block(name="set.insert")
+            builder.cbranch(
+                builder.icmp_signed(">=", existing, ir.Constant(_I64, 0)),
+                update_block,
+                insert_block,
+            )
+
+            # An existing key keeps its position, so insertion order is
+            # unchanged by reassignment — matching a Python dict.
+            builder.position_at_end(update_block)
+            builder.store(value, self._entry_field(builder, entries, existing, 1))
+            builder.ret_void()
+
+            builder.position_at_end(insert_block)
+            entry_len = builder.load(self._field(builder, mapping, 1))
+            builder.store(key, self._entry_field(builder, entries, entry_len, 0))
+            builder.store(value, self._entry_field(builder, entries, entry_len, 1))
+            builder.store(key_hash, self._entry_field(builder, entries, entry_len, 2))
+            builder.store(ir.Constant(_I1, 1), self._entry_field(builder, entries, entry_len, 3))
+            builder.store(entry_len, builder.gep(index, [slot], inbounds=True))
+            builder.store(
+                builder.add(entry_len, ir.Constant(_I64, 1)), self._field(builder, mapping, 1)
+            )
+            builder.store(
+                builder.add(
+                    builder.load(self._field(builder, mapping, 0)), ir.Constant(_I64, 1)
+                ),
+                self._field(builder, mapping, 0),
+            )
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.map.set.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(
+                ir.VoidType(), [self.map_ptr_type(key_type, value_type), key_type, value_type]
+            ),
+            build,
+        )
+
+    def map_get(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            mapping, key = fn.args
+            mapping.name, key.name = "map", "key"
+            entry_index = builder.call(self.map_lookup(key_type, value_type), [mapping, key])
+
+            missing_block = fn.append_basic_block(name="get.missing")
+            found_block = fn.append_basic_block(name="get.found")
+            builder.cbranch(
+                builder.icmp_signed("<", entry_index, ir.Constant(_I64, 0)),
+                missing_block,
+                found_block,
+            )
+
+            builder.position_at_end(missing_block)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    "error: key ", self.cg.repr_value(key), " not found in Map"
+                ),
+            )
+
+            builder.position_at_end(found_block)
+            entries = builder.load(self._field(builder, mapping, 3))
+            builder.ret(builder.load(self._entry_field(builder, entries, entry_index, 1)))
+
+        return self._get_or_define(
+            f"omni.map.get.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(value_type, [self.map_ptr_type(key_type, value_type), key_type]),
+            build,
+        )
+
+    def map_has(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        def build(fn, builder):
+            mapping, key = fn.args
+            mapping.name, key.name = "map", "key"
+            entry_index = builder.call(self.map_lookup(key_type, value_type), [mapping, key])
+            builder.ret(builder.icmp_signed(">=", entry_index, ir.Constant(_I64, 0)))
+
+        return self._get_or_define(
+            f"omni.map.has.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(_I1, [self.map_ptr_type(key_type, value_type), key_type]),
+            build,
+        )
+
+    def map_remove(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        """Removing a key that isn't present is a no-op, matching
+        `builtins.py`'s `_map_remove`."""
+
+        def build(fn, builder):
+            mapping, key = fn.args
+            mapping.name, key.name = "map", "key"
+            key_hash = builder.call(self.map_hash(key_type), [key])
+            slot = builder.call(
+                self.map_find_slot(key_type, value_type), [mapping, key, key_hash]
+            )
+            index = builder.load(self._field(builder, mapping, 5))
+            entry_index = builder.load(builder.gep(index, [slot], inbounds=True))
+
+            done_block = fn.append_basic_block(name="remove.absent")
+            erase_block = fn.append_basic_block(name="remove.erase")
+            builder.cbranch(
+                builder.icmp_signed("<", entry_index, ir.Constant(_I64, 0)),
+                done_block,
+                erase_block,
+            )
+
+            builder.position_at_end(erase_block)
+            entries = builder.load(self._field(builder, mapping, 3))
+            builder.store(
+                ir.Constant(_I1, 0), self._entry_field(builder, entries, entry_index, 3)
+            )
+            # A tombstone, not EMPTY: clearing the slot outright would
+            # break any probe chain that runs through it, hiding keys
+            # inserted after this one.
+            builder.store(
+                ir.Constant(_I64, self._INDEX_TOMBSTONE),
+                builder.gep(index, [slot], inbounds=True),
+            )
+            builder.store(
+                builder.sub(
+                    builder.load(self._field(builder, mapping, 0)), ir.Constant(_I64, 1)
+                ),
+                self._field(builder, mapping, 0),
+            )
+            builder.ret_void()
+
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.map.remove.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(ir.VoidType(), [self.map_ptr_type(key_type, value_type), key_type]),
+            build,
+        )
+
+    def _map_projection(
+        self, key_type: ir.Type, value_type: ir.Type, field: int, name: str
+    ) -> ir.Function:
+        """Shared by `keys` and `values` — walks live entries in
+        insertion order into a fresh Array."""
+        projected_type = key_type if field == 0 else value_type
+
+        def build(fn, builder):
+            mapping = fn.args[0]
+            mapping.name = "map"
+            result = builder.call(self.array_new(projected_type), [ir.Constant(_I64, 0)])
+            entries = builder.load(self._field(builder, mapping, 3))
+            entry_len = builder.load(self._field(builder, mapping, 1))
+            cursor = builder.alloca(_I64, name="i")
+            builder.store(ir.Constant(_I64, 0), cursor)
+
+            cond_block = fn.append_basic_block(name=f"{name}.cond")
+            body_block = fn.append_basic_block(name=f"{name}.body")
+            take_block = fn.append_basic_block(name=f"{name}.take")
+            step_block = fn.append_basic_block(name=f"{name}.step")
+            done_block = fn.append_basic_block(name=f"{name}.done")
+            builder.branch(cond_block)
+
+            builder.position_at_end(cond_block)
+            entry_index = builder.load(cursor)
+            builder.cbranch(builder.icmp_signed("<", entry_index, entry_len), body_block, done_block)
+
+            builder.position_at_end(body_block)
+            builder.cbranch(
+                builder.load(self._entry_field(builder, entries, entry_index, 3)),
+                take_block,
+                step_block,
+            )
+
+            builder.position_at_end(take_block)
+            builder.call(
+                self.array_push(projected_type),
+                [result, builder.load(self._entry_field(builder, entries, entry_index, field))],
+            )
+            builder.branch(step_block)
+
+            builder.position_at_end(step_block)
+            builder.store(builder.add(builder.load(cursor), ir.Constant(_I64, 1)), cursor)
+            builder.branch(cond_block)
+
+            builder.position_at_end(done_block)
+            builder.ret(result)
+
+        return self._get_or_define(
+            f"omni.map.{name}.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(
+                self.array_ptr_type(projected_type), [self.map_ptr_type(key_type, value_type)]
+            ),
+            build,
+        )
+
+    def map_keys(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        return self._map_projection(key_type, value_type, 0, "keys")
+
+    def map_values(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        return self._map_projection(key_type, value_type, 1, "values")
+
+    def map_str(self, key_type: ir.Type, value_type: ir.Type) -> ir.Function:
+        """`{"a": 1, "b": 2}` — matching `interpreter.py`'s `_stringify`,
+        which renders both keys and values with `_repr`."""
+
+        def build(fn, builder):
+            mapping = fn.args[0]
+            mapping.name = "map"
+            entries = builder.load(self._field(builder, mapping, 3))
+            entry_len = builder.load(self._field(builder, mapping, 1))
+            result_slot = builder.alloca(_I8_PTR, name="result")
+            builder.store(self.cg._string_constant("{"), result_slot)
+            cursor = builder.alloca(_I64, name="i")
+            builder.store(ir.Constant(_I64, 0), cursor)
+            emitted = builder.alloca(_I1, name="emitted")
+            builder.store(ir.Constant(_I1, 0), emitted)
+
+            cond_block = fn.append_basic_block(name="mstr.cond")
+            body_block = fn.append_basic_block(name="mstr.body")
+            live_block = fn.append_basic_block(name="mstr.live")
+            sep_block = fn.append_basic_block(name="mstr.sep")
+            pair_block = fn.append_basic_block(name="mstr.pair")
+            step_block = fn.append_basic_block(name="mstr.step")
+            done_block = fn.append_basic_block(name="mstr.done")
+            builder.branch(cond_block)
+
+            builder.position_at_end(cond_block)
+            entry_index = builder.load(cursor)
+            builder.cbranch(builder.icmp_signed("<", entry_index, entry_len), body_block, done_block)
+
+            builder.position_at_end(body_block)
+            builder.cbranch(
+                builder.load(self._entry_field(builder, entries, entry_index, 3)),
+                live_block,
+                step_block,
+            )
+
+            builder.position_at_end(live_block)
+            builder.cbranch(builder.load(emitted), sep_block, pair_block)
+
+            builder.position_at_end(sep_block)
+            builder.store(
+                self.cg._concat_strings(
+                    builder.load(result_slot), self.cg._string_constant(", ")
+                ),
+                result_slot,
+            )
+            builder.branch(pair_block)
+
+            builder.position_at_end(pair_block)
+            at = builder.load(cursor)
+            rendered_key = self.cg.repr_value(
+                builder.load(self._entry_field(builder, entries, at, 0))
+            )
+            rendered_value = self.cg.repr_value(
+                builder.load(self._entry_field(builder, entries, at, 1))
+            )
+            pair = self.cg._concat_strings(
+                self.cg._concat_strings(rendered_key, self.cg._string_constant(": ")),
+                rendered_value,
+            )
+            builder.store(
+                self.cg._concat_strings(builder.load(result_slot), pair), result_slot
+            )
+            builder.store(ir.Constant(_I1, 1), emitted)
+            builder.branch(step_block)
+
+            builder.position_at_end(step_block)
+            builder.store(builder.add(builder.load(cursor), ir.Constant(_I64, 1)), cursor)
+            builder.branch(cond_block)
+
+            builder.position_at_end(done_block)
+            builder.ret(
+                self.cg._concat_strings(builder.load(result_slot), self.cg._string_constant("}"))
+            )
+
+        return self._get_or_define(
+            f"omni.map.str.{self._map_suffix(key_type, value_type)}",
+            ir.FunctionType(_I8_PTR, [self.map_ptr_type(key_type, value_type)]),
+            build,
+        )
+
+    # -- String as a container ---------------------------------------------
+    #
+    # `len(s)`, `s[i]`, and `sub in s` -- the read-only String operations
+    # `interpreter.py` already supports (character access only: no
+    # `s[i] = "x"`, no slicing, since Omni has no separate Char type).
+
+    def string_char_at(self) -> ir.Function:
+        """`s[i]` — a freshly allocated length-1 String, bounds-checked
+        with `interpreter.py`'s own `_read_index` wording."""
+
+        def build(fn, builder):
+            text, index = fn.args
+            text.name, index.name = "text", "index"
+            length = builder.call(self.cg._strlen(), [text])
+            out_of_range = builder.or_(
+                builder.icmp_signed("<", index, ir.Constant(_I64, 0)),
+                builder.icmp_signed(">=", index, length),
+            )
+
+            fail_block = fn.append_basic_block(name="oob")
+            ok_block = fn.append_basic_block(name="in_range")
+            builder.cbranch(out_of_range, fail_block, ok_block)
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    "error: index ",
+                    self.cg._stringify_int(index),
+                    " out of range for String of length ",
+                    self.cg._stringify_int(length),
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            buffer = builder.call(self.cg._malloc(), [ir.Constant(_I64, 2)])
+            builder.store(
+                builder.load(builder.gep(text, [index], inbounds=True)),
+                builder.gep(buffer, [ir.Constant(_I64, 0)], inbounds=True),
+            )
+            builder.store(
+                ir.Constant(_I8, 0), builder.gep(buffer, [ir.Constant(_I64, 1)], inbounds=True)
+            )
+            builder.ret(buffer)
+
+        return self._get_or_define(
+            "omni.string.char_at", ir.FunctionType(_I8_PTR, [_I8_PTR, _I64]), build
+        )

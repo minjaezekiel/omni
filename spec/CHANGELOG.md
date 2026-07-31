@@ -889,3 +889,86 @@
   returning closures, independent counter closures, nested closures in
   a loop each correctly capturing their own per-iteration state) now
   runs correctly. 1 new test. Full pytest suite: 678 passing.
+
+- **M24c: unary operators (`-x`, `!x`) and `exit(code)` in native
+  codegen** (see ADR #26). `UnaryExpr` had zero support in the LLVM
+  backend — which is why every negative number in this repository's own
+  native-codegen tests was written `0 - x`, and why
+  `examples/14_exit_and_panic_model.om` couldn't compile at all
+  (`!validate(n)`). `-` lowers to `neg`/`fneg`, `!` to `not_`. A `-`
+  applied directly to a numeric literal is constant-folded, so
+  `let x = -5` — which parses as a `UnaryExpr` wrapping a *positive*
+  literal, the lexer having no negative-number token — doesn't silently
+  lose the global promotion ADR #24 gave it. `exit` maps onto libc's
+  own `exit`, declared `noreturn`. Checkpoint: `examples/14` compiles
+  and matches `omni run` on stdout, stderr, and exit code. 8 new tests.
+  Full pytest suite: 686 passing.
+
+- **M25: `Array<T>`, `Map<K, V>`, and `for` in native codegen** (see
+  ADR #27). Collections were the single largest remaining blocker to
+  compiling real programs — only 3 of 18 examples compiled natively
+  before this.
+
+  The generated-IR container helpers live in a new lower layer,
+  `interpreter/omnilang/llvm_runtime.py`, holding the shared LLVM type
+  constants, `LLVMCodegenError`, and a `RuntimeHelpers` class that
+  builds and caches each helper on first request. Deliberately
+  generated IR rather than a separate C runtime library, so `omni
+  build` stays "one object file plus a `cc` link" with no new build
+  inputs to cross-compile per target.
+
+  `Array<T>` is `%Array.<T>* = { i64 len, i64 cap, T* data }`, one
+  monomorphized struct per element type — elements stored unboxed and
+  contiguous (Rust's own `Vec<T>` layout, not Python's
+  list-of-pointers), with a pointer handle giving the reference
+  semantics the interpreter already has. Nested `Array<Array<Int>>`
+  falls out of recursive type resolution for free. `push` doubles
+  capacity, so N pushes cost O(N) total reallocation.
+
+  `Map<K, V>` is a **real insertion-ordered hash table** — a compact
+  append-ordered `entries` array plus a separate open-addressed,
+  linear-probed `index` table (CPython-dict / Swift-Dictionary shape) —
+  not a linear-scan association list. O(1) average operations *and*
+  insertion order preserved, so printing, `keys`, `values`, and
+  `for k in m` match the interpreter exactly. `remove` writes a
+  tombstone rather than clearing the slot (clearing would cut probe
+  chains and hide later keys); rehashing compacts dead entries out
+  while preserving order, which is what reclaims them.
+
+  Indexing is **bounds-checked** on reads and writes, a missing Map key
+  panics, and `pop` on an empty Array panics — safety out of the box is
+  the point, and the checks cost a predicted branch LLVM hoists out of
+  loops where it can. Every failure routes through a shared
+  `omni.panic` whose message matches `interpreter.py`'s wording exactly,
+  so native **stderr and exit code** are diffable against `omni run`,
+  not just stdout.
+
+  `for` covers `0..n` ranges (end-exclusive), Arrays, and Maps (which
+  iterate their keys). `_declare_globals` now promotes *every*
+  directly-top-level `let`/`var`, with non-constant initializers
+  getting a zero-initialized global plus a real store in `main` —
+  closing the gap the post-M24 stress-testing pass named and left open.
+  String also gained the container operations it was missing: `len(s)`,
+  `s[i]` (a length-1 String), and `sub in s` (substring matching).
+
+  Named scope cuts: containers are `malloc`'d and never freed (the same
+  cut M24a took, resolved at M26 with Classes/ARC); `==` on two
+  containers is rejected rather than lowered to a pointer compare that
+  would silently answer a different question than the interpreter's
+  structural `equals`; `Array<Any>` belongs with generics and
+  `map`/`filter`/`reduce` with closures.
+
+  Checkpoint: `examples/04_collections.om` compiles to a native binary
+  matching its `.expected` file byte for byte. Native example coverage
+  went from 3 of 18 to **7 of 18**. Four realistic hand-written
+  programs (word-frequency counting, a sieve plus matrix multiply,
+  nested containers mutated through aliases, containers across function
+  boundaries with recursion) were compiled and diffed byte-for-byte
+  against `omni run` — all identical, no bugs found. The hash table was
+  stressed with 200 inserts, 100 removals and 200 more inserts,
+  confirming tombstone reclamation and order preservation. On
+  performance: 200k map inserts + 200k lookups + 500k array pushes +
+  500k iterations run natively in ~0.04 s of user time, where the
+  reference interpreter needs ~2.8 s for one *hundredth* of the same
+  work. 31 new tests in `test_llvm_codegen.py`. Full pytest suite:
+  **719 passing**.

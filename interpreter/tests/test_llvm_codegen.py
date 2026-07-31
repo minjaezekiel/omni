@@ -1,11 +1,20 @@
-"""Phase C, M19-M21: the LLVM native-codegen backend.
+"""Phase C: the LLVM native-codegen backend.
 
 Unit-level tests against `LLVMCodegen`/`compile_to_object` directly,
-following test_lexer.py/test_parser.py's per-file unit-test style. The
-*real* bar for each milestone -- a genuine native binary whose output
-matches `omni run` byte-for-byte -- isn't practical as a pytest case
-(it needs a system linker and produces a real executable file), but was
-verified manually each time:
+following test_lexer.py/test_parser.py's per-file unit-test style.
+
+The *real* bar for each milestone is a genuine native binary whose
+output matches `omni run` byte-for-byte. From S6b onward that bar is
+enforced *in this file*: `_compiled_source_output` links a real binary
+with the system `cc`, runs it, and returns its stdout, and
+`_compiled_source_streams` additionally returns stderr and the exit
+code (needed for M25's panic paths, whose whole point is matching
+`omni run`'s stderr and exit status, not just its stdout). Tests that
+need those skip nothing and mock nothing -- they build and run real
+executables.
+
+For the earlier milestones, that check was performed manually rather
+than as a pytest case:
 - M19: `omni build examples/01_hello.om -o /tmp/hello_native`, run it,
   diff stdout against `omni run examples/01_hello.om` -- identical.
 - M20: a hand-written checkpoint program (let/var, Int/Bool arithmetic,
@@ -17,7 +26,8 @@ verified manually each time:
   with break/continue nested inside if-statements, and M20's
   arithmetic/variables/print -- compiled, run, and diffed against
   `omni run` on the same source -- identical.
-See spec/CHANGELOG.md's M19/M20/M21 entries for the full writeups.
+See spec/CHANGELOG.md's M19/M20/M21 entries for the full writeups, and
+docs/decisions.md for every milestone's ADR.
 """
 
 from __future__ import annotations
@@ -80,15 +90,23 @@ def test_print_and_println_are_both_supported():
 
 
 def test_unsupported_expression_raises_a_clear_codegen_error():
-    program = parse("[1, 2, 3]")
+    # Array and Map literals became real values in M25; a member
+    # access is the live example of a still-unsupported expression now
+    # (it needs classes, which this backend doesn't have yet).
+    program = parse('let s = "x"\nlet n = s.length')
     with pytest.raises(LLVMCodegenError):
         LLVMCodegen().compile_program(program)
 
 
 def test_unsupported_statement_raises_a_clear_codegen_error():
-    # `if` itself is supported as of M21 -- `for` still isn't (see the
-    # dedicated M21 test below), so it's the live example here now.
-    program = parse("for x in [1, 2, 3] { print(x) }")
+    # `if`/`while`/`for` are all supported now (M21/M25) -- `match` is
+    # the live example of a still-unsupported statement.
+    program = parse(
+        "enum Color {\n    Red,\n    Green,\n}\n"
+        "def show(c: Color) {\n"
+        "    match c {\n        case Red => print(1)\n        case Green => print(2)\n    }\n"
+        "}\n"
+    )
     with pytest.raises(LLVMCodegenError):
         LLVMCodegen().compile_program(program)
 
@@ -111,7 +129,10 @@ def test_compile_to_object_produces_real_object_bytes():
 
 
 def test_let_and_var_produce_alloca_store_load():
-    program = parse("let a = 5\nvar total = a + 10\nprint(total)")
+    # Inside a function body, so this keeps testing local `alloca`s --
+    # a *directly top-level* `let`/`var` is promoted to a real LLVM
+    # global instead (see the global-variable section below).
+    program = parse("def go() -> Int { let a = 5\nvar total = a + 10\nreturn total }\nprint(go())")
     module = LLVMCodegen().compile_program(program)
     ir_text = str(module)
 
@@ -437,8 +458,10 @@ def test_undefined_variable_raises_a_clear_codegen_error():
         LLVMCodegen().compile_program(program)
 
 
-def test_assigning_to_an_index_target_is_explicitly_unsupported():
-    program = parse("var arr = [1, 2, 3]\narr[0] = 5")
+def test_assigning_to_a_member_target_is_explicitly_unsupported():
+    # Indexed assignment became real in M25; a *member* target still
+    # needs classes, which this backend doesn't have yet.
+    program = parse("class Box { n: Int }\nlet b = Box { n: 1 }\nb.n = 5")
     with pytest.raises(LLVMCodegenError):
         LLVMCodegen().compile_program(program)
 
@@ -556,8 +579,11 @@ def test_nested_loops_break_and_continue_target_the_innermost_loop():
     llvm_binding.parse_assembly(str(module)).verify()
 
 
-def test_for_loop_is_still_explicitly_unsupported():
-    program = parse("for x in [1, 2, 3] { print(x) }")
+def test_for_loop_over_an_unsupported_iterable_fails_cleanly():
+    # `for` landed in M25 over ranges, Arrays, and Maps; a String isn't
+    # iterable in Omni at all (`_iterate` rejects it), and codegen must
+    # say so rather than miscompile.
+    program = parse('for c in "abc" { print(c) }')
     with pytest.raises(LLVMCodegenError):
         LLVMCodegen().compile_program(program)
 
@@ -963,12 +989,12 @@ def test_interpolation_of_each_supported_type_reuses_stringify_helpers():
 
 
 def test_interpolating_an_unsupported_expression_still_fails_cleanly():
-    # Array literals aren't lowerable in this backend at all yet, so
-    # this already fails at the embedded expression itself (the same
-    # "unsupported expression" error every other context raises) --
-    # confirms the interpolation-lowering loop propagates that error
-    # correctly rather than masking it or crashing differently.
-    program = parse('print("${[1, 2, 3]}")')
+    # A member access isn't lowerable in this backend yet, so this
+    # fails at the embedded expression itself (the same "unsupported
+    # expression" error every other context raises) -- confirms the
+    # interpolation-lowering loop propagates that error correctly
+    # rather than masking it or crashing differently.
+    program = parse('let s = "x"\nprint("${s.length}")')
     with pytest.raises(LLVMCodegenError):
         LLVMCodegen().compile_program(program)
 
@@ -1055,15 +1081,16 @@ def test_nested_declaration_shadowing_a_global_name_still_gets_its_own_local():
     assert '@".global.x"' in ir_text
 
 
-def test_non_literal_top_level_initializer_referenced_by_a_function_still_fails_cleanly():
-    # The remaining, narrower, honestly-scoped gap: only a *literal*
-    # top-level initializer gets promoted to a real global. A function
-    # referencing a non-literal one still raises the same "doesn't
-    # support this use of X yet" as before, now scoped to exactly this
-    # remaining case.
+def test_non_literal_top_level_initializer_is_now_promoted_too():
+    # M25 closed the narrower gap this test used to pin down: a
+    # top-level initializer that isn't a compile-time constant now gets
+    # a zero-initialized global plus its real store emitted in `main`,
+    # so a function can reference it like any other global.
     program = parse("def calc() -> Int { return 42 }\nvar x = calc()\ndef readIt() -> Int { return x }")
-    with pytest.raises(LLVMCodegenError, match="doesn't support this use of 'x'"):
-        LLVMCodegen().compile_program(program)
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert '@".global.x" = private global i64 0' in ir_text
+    assert "alloca i64" not in ir_text
 
 
 def test_compiled_global_variable_mutation_matches_omni_run():
@@ -1107,3 +1134,595 @@ def test_compiled_global_variable_mutation_matches_omni_run():
         assert native_output == buf.getvalue() == expected
     finally:
         Path(om_path).unlink(missing_ok=True)
+
+
+# -- M24c: unary operators (`-x`, `!x`) and `exit(code)` -----------------
+
+
+def test_unary_minus_on_an_int_lowers_to_a_real_negation():
+    program = parse("let x = 7\nprintln(-x)\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert "sub i64 0," in ir_text
+
+
+def test_unary_minus_on_a_float_lowers_to_fneg():
+    program = parse("let x = 2.5\nprintln(-x)\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert "fneg double" in ir_text
+
+
+def test_unary_not_on_a_bool_lowers_to_a_real_negation():
+    program = parse("let b = true\nprintln(!b)\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert "xor i1" in ir_text
+
+
+def test_a_negative_literal_still_becomes_a_constant_initialized_global():
+    # `-5` parses as UnaryExpr(-, IntLiteral(5)) -- the lexer has no
+    # negative-number token -- so without constant folding in
+    # `_constant_initializer` a negative constant would silently lose
+    # its global promotion (and with it, visibility from functions).
+    program = parse("let x = -5\ndef readIt() -> Int { return x }\nprintln(readIt())\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert '@".global.x" = private global i64 -5' in ir_text
+
+
+def test_a_negative_float_literal_also_folds_into_its_global():
+    program = parse("let x = -1.5\ndef readIt() -> Float { return x }\nprintln(readIt())\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert '@".global.x" = private global double ' in ir_text
+    assert "alloca double" not in ir_text
+
+
+def test_unary_minus_on_a_string_fails_cleanly():
+    program = parse('let s = "hi"\nprintln(-s)\n')
+    with pytest.raises(LLVMCodegenError, match="unary '-' only supports Int and Float"):
+        LLVMCodegen().compile_program(program)
+
+
+def test_exit_lowers_to_libc_exit_marked_noreturn():
+    program = parse("exit(3)\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert 'declare void @"exit"(i32 %".1") noreturn' in ir_text
+    assert 'call void @"exit"' in ir_text
+
+
+def test_compiled_unary_operators_match_omni_run():
+    # The real bar: negation of Int/Float variables, `!` on a Bool
+    # function result, double negation, and a negative constant read
+    # from a global -- compiled via a real system linker, run natively,
+    # diffed byte-for-byte against `omni run` on the same source.
+    source = (
+        "let negInt = -42\n"
+        "let negFloat = -3.5\n"
+        "def negate(x: Int) -> Int { return -x }\n"
+        "def flip(b: Bool) -> Bool { return !b }\n"
+        "println(negInt)\n"
+        "println(negFloat)\n"
+        "println(negate(7))\n"
+        "println(-negInt)\n"
+        "println(flip(true))\n"
+        "println(!flip(true))\n"
+        "println(- -5)\n"
+        "println(negInt + -8)\n"
+    )
+    native_output = _compiled_source_output(source)
+
+    assert native_output == "-42\n-3.5\n-7\n42\nfalse\ntrue\n5\n-50\n"
+
+
+# -- M25a/M25b: Array<T> as a real value, and `for` ----------------------
+
+
+def _compiled_source_streams(source: str):
+    """Like `_compiled_source_output`, but returns (stdout, stderr,
+    returncode) -- needed for the panic paths, whose whole point is
+    matching `omni run`'s stderr and exit code, not just its stdout."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(_compile_to_object_bytes(parse(source)))
+        object_path = f.name
+    binary_path = object_path.replace(".o", "_bin")
+    try:
+        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        assert link.returncode == 0, link.stderr
+        run = subprocess.run([binary_path], capture_output=True, text=True)
+        return run.stdout, run.stderr, run.returncode
+    finally:
+        Path(object_path).unlink(missing_ok=True)
+        Path(binary_path).unlink(missing_ok=True)
+
+
+def test_array_literal_allocates_a_real_header_and_data_buffer():
+    program = parse("let xs = [1, 2, 3]\nprintln(len(xs))\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert "%\"Array.i64\" = type {i64, i64, i64*}" in ir_text
+    assert '@"omni.array.new.i64"' in ir_text
+
+
+def test_array_element_types_are_monomorphized_not_boxed():
+    # One helper per concrete element type -- elements are stored
+    # unboxed and contiguous (Rust's `Vec<T>` layout), not as pointers
+    # to individually-allocated values.
+    program = parse('let a = [1, 2]\nlet b = [1.5]\nlet c = ["x"]\nprintln(len(a) + len(b) + len(c))\n')
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert "%\"Array.i64\" = type {i64, i64, i64*}" in ir_text
+    assert "%\"Array.f64\" = type {i64, i64, double*}" in ir_text
+    assert "%\"Array.p.i8\" = type {i64, i64, i8**}" in ir_text
+
+
+def test_nested_array_types_fall_out_of_recursive_resolution():
+    program = parse("let grid = [[1, 2], [3]]\nprintln(grid[0][1])\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert '%"Array.p.Array_i64"' in ir_text
+
+
+def test_indexing_is_bounds_checked():
+    program = parse("let xs = [1, 2, 3]\nprintln(xs[1])\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert '@"omni.panic"' in ir_text
+    assert "out of range for Array of length" in ir_text
+
+
+def test_an_empty_array_literal_needs_an_annotation():
+    program = parse("let xs = []\nprintln(len(xs))\n")
+    with pytest.raises(LLVMCodegenError, match="empty array literal"):
+        LLVMCodegen().compile_program(program)
+
+
+def test_an_annotated_empty_array_literal_compiles():
+    program = parse("let xs: Array<Int> = []\nprintln(len(xs))\n")
+    llvm_binding.parse_assembly(str(LLVMCodegen().compile_program(program))).verify()
+
+
+def test_int_elements_widen_into_a_declared_float_array():
+    # The codegen counterpart of interpreter.py's own
+    # `_coerce_int_to_declared_float` -- `Array<Float>` really holds
+    # doubles, not silently-untouched i64s.
+    program = parse("let xs: Array<Float> = [1, 2]\nprintln(xs[0])\n")
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    assert '%"Array.f64"' in ir_text
+    assert '%"Array.i64"' not in ir_text
+
+
+def test_equality_on_two_arrays_is_rejected_rather_than_comparing_addresses():
+    # An Array handle is a pointer; `icmp eq` on two of them would
+    # answer a different question than the interpreter's structural
+    # `equals`. Must fail loudly, not silently.
+    program = parse("let a = [1]\nlet b = [1]\nprintln(a == b)\n")
+    with pytest.raises(LLVMCodegenError, match="on Array or Map operands"):
+        LLVMCodegen().compile_program(program)
+
+
+def test_for_over_a_range_is_end_exclusive():
+    assert _compiled_source_output("for n in 0..3 { println(n) }\n") == "0\n1\n2\n"
+
+
+def test_for_continue_targets_the_step_block_not_the_condition():
+    # Targeting the condition instead would skip the increment and spin
+    # forever -- this test simply completing proves it doesn't.
+    output = _compiled_source_output("for n in 0..4 {\n  if n == 1 { continue }\n  println(n)\n}\n")
+    assert output == "0\n2\n3\n"
+
+
+def test_compiled_arrays_match_omni_run():
+    # The real bar: literals of every supported element type, nested
+    # arrays, bounds-checked indexing and indexed assignment, len/push/
+    # pop with real reallocation, `in`, interpolation, aliasing, and
+    # arrays crossing function boundaries in both directions --
+    # compiled via a real system linker, run natively, diffed
+    # byte-for-byte against `omni run` on the same source.
+    source = (
+        "let nums = [1, 2, 3, 4, 5]\n"
+        "println(nums)\n"
+        "println(len(nums))\n"
+        "println(nums[0])\n"
+        "var mutable = [10, 20, 30]\n"
+        "mutable[1] = 99\n"
+        "println(mutable)\n"
+        'let words = ["alpha", "beta"]\n'
+        "println(words)\n"
+        "let widened: Array<Float> = [1, 2]\n"
+        "println(widened)\n"
+        "println([true, false])\n"
+        "let nested = [[1, 2], [3, 4, 5]]\n"
+        "println(nested)\n"
+        "println(nested[1][2])\n"
+        "def makeSquares(n: Int) -> Array<Int> {\n"
+        "    var out: Array<Int> = []\n"
+        "    var i = 0\n"
+        "    while i < n {\n"
+        "        push(out, i * i)\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return out\n"
+        "}\n"
+        "let squares = makeSquares(6)\n"
+        "println(squares)\n"
+        "println(pop(squares))\n"
+        "println(squares)\n"
+        "var alias = mutable\n"
+        "alias[0] = 7\n"
+        "println(mutable)\n"
+        "println(3 in nums)\n"
+        'println("beta" in words)\n'
+        'println("nums = ${nums}, count = ${len(nums)}")\n'
+    )
+    expected = (
+        "[1, 2, 3, 4, 5]\n"
+        "5\n"
+        "1\n"
+        "[10, 99, 30]\n"
+        '["alpha", "beta"]\n'
+        "[1.0, 2.0]\n"
+        "[true, false]\n"
+        "[[1, 2], [3, 4, 5]]\n"
+        "5\n"
+        "[0, 1, 4, 9, 16, 25]\n"
+        "25\n"
+        "[0, 1, 4, 9, 16]\n"
+        "[7, 99, 30]\n"
+        "true\n"
+        "true\n"
+        "nums = [1, 2, 3, 4, 5], count = 5\n"
+    )
+    assert _compiled_source_output(source) == expected
+
+
+def test_compiled_for_loops_match_omni_run():
+    # The real bar for `for`: accumulation over an array, an
+    # end-exclusive range with break/continue, nested loops each
+    # targeting the correct one, a loop variable shadowing an outer
+    # name and not leaking past the loop, iterating an array that grows
+    # during the loop (the interpreter re-checks the length each step,
+    # so this must too), and an early `return` out of a loop.
+    source = (
+        "let numbers = [1, 2, 3, 4, 5]\n"
+        "var total = 0\n"
+        "for n in numbers { total += n }\n"
+        "println(total)\n"
+        "for n in 0..5 {\n"
+        "    if n == 3 { break }\n"
+        "    if n == 1 { continue }\n"
+        "    println(n)\n"
+        "}\n"
+        "for i in 0..3 {\n"
+        "    for j in 0..3 {\n"
+        "        if j == 2 { break }\n"
+        "        if i == j { continue }\n"
+        '        println("${i},${j}")\n'
+        "    }\n"
+        "}\n"
+        "let n = 100\n"
+        "for n in 0..2 { println(n) }\n"
+        "println(n)\n"
+        "var growing = [1]\n"
+        "for x in growing {\n"
+        "    if len(growing) < 4 { push(growing, x + 10) }\n"
+        "    println(x)\n"
+        "}\n"
+        "println(growing)\n"
+        'for x in 5..2 { println("never") }\n'
+        "def firstOver(xs: Array<Int>, limit: Int) -> Int {\n"
+        "    for x in xs {\n"
+        "        if x > limit { return x }\n"
+        "    }\n"
+        "    return 0 - 1\n"
+        "}\n"
+        "println(firstOver(numbers, 3))\n"
+        "println(firstOver(numbers, 99))\n"
+    )
+    expected = (
+        "15\n0\n2\n"
+        "0,1\n1,0\n2,0\n2,1\n"
+        "0\n1\n100\n"
+        "1\n11\n21\n31\n"
+        "[1, 11, 21, 31]\n"
+        "4\n-1\n"
+    )
+    assert _compiled_source_output(source) == expected
+
+
+def test_out_of_bounds_read_panics_exactly_like_omni_run():
+    stdout, stderr, code = _compiled_source_streams(
+        'let xs = [1, 2, 3]\nprintln("before")\nprintln(xs[5])\nprintln("after")\n'
+    )
+    assert stdout == "before\n"
+    assert stderr == "error: index 5 out of range for Array of length 3\n"
+    assert code == 1
+
+
+def test_negative_index_panics_too():
+    _, stderr, code = _compiled_source_streams("let xs = [1, 2, 3]\nprintln(xs[-1])\n")
+    assert stderr == "error: index -1 out of range for Array of length 3\n"
+    assert code == 1
+
+
+def test_pop_on_an_empty_array_panics_exactly_like_omni_run():
+    _, stderr, code = _compiled_source_streams("var xs: Array<Int> = []\nprintln(pop(xs))\n")
+    assert stderr == "error: 'pop' called on an empty Array\n"
+    assert code == 1
+
+
+def test_indexed_assignment_is_bounds_checked_too():
+    _, stderr, code = _compiled_source_streams("var xs = [1, 2]\nxs[9] = 0\n")
+    assert stderr == "error: index 9 out of range for Array of length 2\n"
+    assert code == 1
+
+
+def test_a_top_level_array_is_promoted_to_a_global_a_function_can_reach():
+    source = (
+        "let xs = [1, 2, 3]\n"
+        "def total() -> Int {\n"
+        "    var sum = 0\n"
+        "    for x in xs { sum = sum + x }\n"
+        "    return sum\n"
+        "}\n"
+        "println(total())\n"
+    )
+    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    assert '@".global.xs"' in ir_text
+    assert _compiled_source_output(source) == "6\n"
+
+
+def test_a_user_defined_function_shadows_a_container_builtin():
+    # `len` is a free function in Omni's stdlib, and a top-level `def
+    # len(...)` shadows it in the interpreter's globals environment --
+    # so codegen must prefer the user's, not the builtin.
+    source = "def len(x: Int) -> Int { return x * 2 }\nprintln(len(21))\n"
+    assert _compiled_source_output(source) == "42\n"
+
+
+# -- M25c: Map<K, V> as a real insertion-ordered hash table --------------
+
+
+def test_map_literal_builds_a_real_hash_table_not_an_association_list():
+    program = parse('let m = {"a": 1}\nprintln(len(m))\n')
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    # entries + a separate open-addressed index table, i.e. the compact
+    # ordered-dict layout, not a flat list of pairs scanned linearly.
+    assert '%"Map.p.i8.i64" = type {i64, i64, i64, %"MapEntry.p.i8.i64"*, i64, i64*}' in ir_text
+    assert '%"MapEntry.p.i8.i64" = type {i8*, i64, i64, i1}' in ir_text
+    assert '@"omni.map.find_slot.p.i8.i64"' in ir_text
+    assert '@"omni.map.rehash.p.i8.i64"' in ir_text
+
+
+def test_string_keys_hash_by_content_not_by_pointer():
+    program = parse('let m = {"a": 1}\nprintln(has(m, "a"))\n')
+    ir_text = str(LLVMCodegen().compile_program(program))
+
+    # FNV-1a's prime -- proof the String hash walks the bytes rather
+    # than hashing the pointer (which would make two equal strings from
+    # different globals miss each other).
+    assert "1099511628211" in ir_text
+    assert '@"strcmp"' in ir_text
+
+
+def test_an_empty_map_literal_needs_an_annotation():
+    program = parse("let m = {}\nprintln(len(m))\n")
+    with pytest.raises(LLVMCodegenError, match="empty map literal"):
+        LLVMCodegen().compile_program(program)
+
+
+def test_an_annotated_empty_map_literal_compiles():
+    program = parse("let m: Map<String, Int> = {}\nprintln(len(m))\n")
+    llvm_binding.parse_assembly(str(LLVMCodegen().compile_program(program))).verify()
+
+
+def test_compiled_maps_match_omni_run():
+    # The real bar: literal construction, lookup, insertion via `m[k] =
+    # v`, overwrite (which must keep the key's original position),
+    # len/has/keys/values/remove, `in`, iteration, nesting an Array
+    # inside a Map, interpolation, and reference-semantics aliasing --
+    # compiled via a real system linker, run natively, diffed
+    # byte-for-byte against `omni run` on the same source.
+    source = (
+        'let scores = {"alice": 90, "bob": 82}\n'
+        "println(scores)\n"
+        'println(scores["alice"])\n'
+        "println(len(scores))\n"
+        'println(has(scores, "bob"))\n'
+        'println(has(scores, "carol"))\n'
+        'println("bob" in scores)\n'
+        "println(keys(scores))\n"
+        "println(values(scores))\n"
+        'var m = {"a": 1}\n'
+        'm["b"] = 2\n'
+        'm["a"] = 100\n'
+        "println(m)\n"
+        'remove(m, "b")\n'
+        "println(m)\n"
+        'remove(m, "nope")\n'
+        "println(m)\n"
+        'let groups = {"odds": [1, 3], "evens": [2]}\n'
+        "println(groups)\n"
+        'println(groups["odds"][1])\n'
+        'println("groups = ${groups}, n = ${len(groups)}")\n'
+        "let empty: Map<String, Int> = {}\n"
+        "println(empty)\n"
+        'var original = {"x": 1}\n'
+        "var alias = original\n"
+        'alias["y"] = 2\n'
+        "println(original)\n"
+    )
+    expected = (
+        '{"alice": 90, "bob": 82}\n'
+        "90\n"
+        "2\n"
+        "true\n"
+        "false\n"
+        "true\n"
+        '["alice", "bob"]\n'
+        "[90, 82]\n"
+        '{"a": 100, "b": 2}\n'
+        '{"a": 100}\n'
+        '{"a": 100}\n'
+        '{"odds": [1, 3], "evens": [2]}\n'
+        "3\n"
+        'groups = {"odds": [1, 3], "evens": [2]}, n = 2\n'
+        "{}\n"
+        '{"x": 1, "y": 2}\n'
+    )
+    assert _compiled_source_output(source) == expected
+
+
+def test_compiled_map_survives_rehashing_and_tombstone_churn():
+    # The load factor and tombstone handling are the two things most
+    # likely to be quietly wrong, and neither shows up on a small map:
+    # 200 inserts force several rehashes, 100 removals fill the index
+    # with tombstones, and 200 more inserts then have to reuse them.
+    # Every surviving key must still be findable, and insertion order
+    # must have survived all of it.
+    source = (
+        "var big: Map<Int, Int> = {}\n"
+        "var i = 0\n"
+        "while i < 200 {\n"
+        "    big[i] = i * i\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(len(big))\n"
+        "println(big[0])\n"
+        "println(big[199])\n"
+        "var sum = 0\n"
+        "for k in big { sum = sum + big[k] }\n"
+        "println(sum)\n"
+        "let ks = keys(big)\n"
+        'println("${ks[0]} ${ks[1]} ${ks[199]}")\n'
+        "var j = 0\n"
+        "while j < 200 {\n"
+        "    if j % 2 == 0 { remove(big, j) }\n"
+        "    j = j + 1\n"
+        "}\n"
+        "println(len(big))\n"
+        "println(has(big, 0))\n"
+        "println(big[199])\n"
+        "var n = 200\n"
+        "while n < 400 {\n"
+        "    big[n] = n\n"
+        "    n = n + 1\n"
+        "}\n"
+        "println(len(big))\n"
+        "println(big[399])\n"
+        "println(big[1])\n"
+        "println(has(big, 0))\n"
+    )
+    expected = (
+        "200\n0\n39601\n2646700\n"
+        "0 1 199\n"
+        "100\nfalse\n39601\n"
+        "300\n399\n1\nfalse\n"
+    )
+    assert _compiled_source_output(source) == expected
+
+
+def test_map_keys_of_every_supported_type_compile_and_run():
+    source = (
+        "let byFloat = {1.5: 10, 2.5: 20}\n"
+        "println(byFloat[2.5])\n"
+        "let byBool = {true: 1, false: 0}\n"
+        "println(byBool[false])\n"
+        "let byInt = {7: 70}\n"
+        "println(byInt[7])\n"
+    )
+    assert _compiled_source_output(source) == "20\n0\n70\n"
+
+
+def test_missing_map_key_panics_exactly_like_omni_run():
+    stdout, stderr, code = _compiled_source_streams(
+        'let m = {"a": 1}\nprintln("before")\nprintln(m["zzz"])\n'
+    )
+    assert stdout == "before\n"
+    # Quoted, because container display uses `_repr` -- an Int key
+    # renders bare (see the next test).
+    assert stderr == 'error: key "zzz" not found in Map\n'
+    assert code == 1
+
+
+def test_missing_int_map_key_renders_unquoted_in_the_panic():
+    _, stderr, code = _compiled_source_streams("let m = {1: 10}\nprintln(m[9])\n")
+    assert stderr == "error: key 9 not found in Map\n"
+    assert code == 1
+
+
+def test_for_over_a_map_iterates_its_keys_in_insertion_order():
+    assert (
+        _compiled_source_output('let m = {"b": 2, "a": 1}\nfor k in m { println(k) }\n')
+        == "b\na\n"
+    )
+
+
+def test_examples_04_collections_compiles_and_matches_its_expected_output():
+    # The M25 checkpoint: a real, pre-existing example program -- not a
+    # synthetic test -- compiled natively and diffed against the same
+    # `.expected` file `omni run` is held to.
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    source = (root / "examples" / "04_collections.om").read_text()
+    expected = (root / "examples" / "expected" / "04_collections.expected").read_text()
+
+    assert _compiled_source_output(source) == expected
+
+
+# -- M25: String as a container (len / s[i] / substring `in`) ------------
+
+
+def test_len_index_and_substring_on_strings_match_omni_run():
+    # The read-only String operations interpreter.py already supports:
+    # `len(s)`, character access (a length-1 String -- Omni has no Char
+    # type), and `in` as substring matching rather than element-wise
+    # equality.
+    source = (
+        'let s = "hello world"\n'
+        "println(len(s))\n"
+        "println(s[0])\n"
+        "println(s[10])\n"
+        'println("world" in s)\n'
+        'println("xyz" in s)\n'
+        "def reverse(text: String) -> String {\n"
+        '    var result = ""\n'
+        "    var j = len(text) - 1\n"
+        "    while j >= 0 {\n"
+        "        result = result + text[j]\n"
+        "        j = j - 1\n"
+        "    }\n"
+        "    return result\n"
+        "}\n"
+        'println(reverse("omni"))\n'
+    )
+    assert _compiled_source_output(source) == "11\nh\nd\ntrue\nfalse\ninmo\n"
+
+
+def test_string_index_out_of_range_panics_with_the_string_wording():
+    _, stderr, code = _compiled_source_streams('let s = "ab"\nprintln(s[9])\n')
+    assert stderr == "error: index 9 out of range for String of length 2\n"
+    assert code == 1
+
+
+def test_substring_in_requires_a_string_on_the_left():
+    program = parse('println(1 in "abc")')
+    with pytest.raises(LLVMCodegenError, match="expects a String on the left"):
+        LLVMCodegen().compile_program(program)
+
+
+def test_an_unlowerable_call_names_the_callee():
+    # "doesn't support 'CallExpr' yet" said nothing about *which* call
+    # failed, which made a build error on a real program hard to act on.
+    program = parse("let xs = [1, 2]\nlet ys = map(xs, double)")
+    with pytest.raises(LLVMCodegenError, match="calling 'map'"):
+        LLVMCodegen().compile_program(program)

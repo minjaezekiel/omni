@@ -914,6 +914,221 @@ runs correctly end to end. 1 new regression test in
 
 ---
 
+## 26. M24c — unary operators and `exit` in native codegen
+
+**Context**: `UnaryExpr` had *zero* support in the LLVM backend. The
+symptom had been visible for milestones without being named as a gap:
+every negative number in this repository's own native-codegen tests and
+checkpoint programs is written `0 - x`, and `examples/14_exit_and_panic
+_model.om` could not compile at all because of `!validate(n)`. It is
+roughly fifteen lines of lowering, so it went first, before M25's much
+larger build.
+
+**Decision**: `-` lowers to `neg` on `i64` and `fneg` on `double`; `!`
+lowers to `not_` on `i1`. Omni's `!` is defined only on `Bool`
+(`interpreter.py`'s `_truthy` accepts nothing else), so a non-`Bool`
+operand is already a type error the checker rejects before codegen
+runs — codegen fails clearly rather than inventing a truthiness rule
+the language doesn't have.
+
+One non-obvious consequence had to be handled: the lexer has no
+negative-number token, so `let x = -5` parses as a `UnaryExpr` wrapping
+a *positive* `IntLiteral`. Without folding, ADR #24's
+`_declare_globals` would no longer recognise it as a compile-time
+constant and the variable would silently lose its global promotion —
+turning a working program (a function reading a negative top-level
+constant) back into "doesn't support this use of x yet." So
+`_constant_initializer` folds `-` applied directly to a numeric
+literal.
+
+`exit(code)` landed in the same step — a one-line mapping onto libc's
+own `exit`, declared `noreturn` so LLVM can drop the unreachable code
+after it. Omni's `Int` is `i64` and libc's `exit` takes an `int`, so
+the code is truncated to `i32`, which is the real width of a process
+exit status on every supported platform anyway.
+
+**Verification**: `examples/14_exit_and_panic_model.om` compiles and
+its native stdout, stderr, and exit code all match `omni run` exactly.
+A separate checkpoint covered negation of Int/Float variables, `!` on a
+function result, double negation, and a negative constant read back
+from a global. 8 new tests. 686 tests passing.
+
+---
+
+## 27. M25 — Array, Map, and `for` in native codegen
+
+**Context**: with String done (ADR #22/#23), collections were the
+single largest remaining blocker to compiling real Omni programs: only
+3 of 18 example programs compiled natively, and nearly every realistic
+program uses an Array or a Map. This is the milestone the confirmed
+priority order (see `docs/roadmap.md`) put next.
+
+`for` was deliberately folded in, against the original sequencing.
+Arrays without iteration are a half-feature — `examples/04
+_collections.om`, the natural checkpoint, needs `for n in numbers` and
+`for n in 0..5` to compile at all — and range-`for` is a lowered
+`while` over an `i64` induction variable, so it cost little next to the
+container work it makes usable.
+
+**Decision — a separate `llvm_runtime.py`**: `llvm_codegen.py` was
+already 1244 lines, and M25 adds a large body of *generated IR helper
+functions* (bounds-checked access, growth, hashing, probing, container
+display). Those moved to a new lower layer holding the shared LLVM type
+constants, `LLVMCodegenError`, and a `RuntimeHelpers` class that builds
+and caches each helper on first request — the existing lazy-extern
+pattern (`_puts()`, `_strcmp()`), applied to functions this backend
+*defines* rather than imports. It never imports `llvm_codegen` (it only
+receives a codegen instance), so there is no cycle; `llvm_codegen`
+re-exports `LLVMCodegenError`, so every existing import still works.
+
+Deliberately **not** a separate C runtime library. Keeping everything
+as generated IR preserves `omni build`'s "one object file plus a `cc`
+link" model with no new build inputs — which is exactly what the
+toolchain-distribution section of `docs/roadmap.md` says this project
+needs, and a C runtime would be one more thing to cross-compile and
+ship per target.
+
+The one real trap, handled up front: a helper can be requested in the
+middle of lowering an expression, and building its body repositions the
+codegen's `self.builder`. Every helper body is built inside a
+`_building` context manager that saves and restores the builder, scope
+chain, and loop stack. Getting this wrong would not fail loudly — it
+would silently corrupt whatever function was mid-lowering.
+
+**Decision — `Array<T>` as `%Array.<T>* = { i64 len, i64 cap, T* data }`**,
+one monomorphized struct per element type. Elements are stored unboxed
+and contiguous: this is Rust's `Vec<T>` layout, not Python's
+list-of-pointers, so there is no per-element allocation, no pointer
+chasing, and no dynamic dispatch. The handle callers pass around is a
+pointer to the header, which is what gives Omni arrays the reference
+semantics the reference interpreter already has (a shared Python list
+aliases on assignment; `examples/04`'s own `mutable_scores` case
+depends on it). Because `_resolve_value_type` recurses, nested
+`Array<Array<Int>>` falls out with no extra work.
+
+An array literal calls `omni.array.new.<T>(n)`, which allocates with
+the elements left *uninitialized*, and then stores each element
+directly — one allocation plus N stores, with no per-element push,
+growth check, or bounds check. Growth on `push` doubles capacity, so N
+pushes cost O(N) total reallocation, the same amortisation `Vec` uses.
+
+**Decision — `Map<K, V>` as a real insertion-ordered hash table**, not
+a linear-scan association list. This was an explicit fork put to the
+user, who answered with a standing directive: always choose the design
+that makes Omni as fast as or faster than Rust/C++ *and* safe, never
+the one that is merely smaller to build. The shape is CPython's dict /
+Swift's Dictionary: a compact, append-ordered `entries` array holding
+the real key/value pairs, plus a separate open-addressed,
+linear-probed `index` table of `i64` slots pointing into it. That buys
+three things at once — O(1) average operations; insertion order
+preserved for free, so printing, `keys`, `values`, and `for k in m` all
+match the interpreter's ordering exactly; and a cache-friendly probe
+that walks consecutive `i64`s rather than a linked chain.
+
+Two details are easy to get subtly wrong and are worth recording.
+First, `remove` writes a **tombstone**, not an empty marker: clearing
+the slot outright would cut any probe chain running through it and
+silently hide keys inserted after the removed one. Second, the
+load-factor test counts `entry_len` — live entries *plus* tombstoned
+ones — rather than the live count, because a probe stops only at a
+genuinely empty slot, so it is the non-empty slot total that must stay
+under two thirds. Rehashing compacts dead entries out of `entries`
+while preserving the survivors' order, which is what reclaims
+tombstones; without that, a long insert/remove cycle would degrade
+every probe. Keys hash per monomorphized type: Fibonacci mixing plus an
+xor-shift fold for Int/Bool (so that 0, 1, 2, … don't all land in
+neighbouring slots), the bit pattern for Float, FNV-1a over the bytes
+for String — content, never pointer identity, matching `values.equals`.
+
+**Decision — bounds checks are not optional.** Every indexed read and
+write on an Array is range-checked, a missing Map key panics, and `pop`
+on an empty Array panics. Being safe out of the box is the point of the
+language; the cost is a perfectly-predicted branch that LLVM's own
+optimizer (already running at `opt=2`) hoists out of loops where it can
+prove the range. Every failure routes through a shared `omni.panic`
+helper, which uses POSIX `write(2, …)` rather than `fprintf(stderr, …)`
+because the `stderr` FILE* global is spelled differently per platform
+(`__stderrp` on macOS). Messages are assembled with the codegen's own
+`build_message`/`_stringify_int`, so they match `interpreter.py`'s
+wording character for character — which means native **stderr and exit
+code** are diffable against `omni run`, not just stdout.
+
+**Decision — `_declare_globals` now promotes every directly-top-level
+`let`/`var`**, not only constant-initialized ones. A non-constant
+initializer gets a zero-initialized global plus its real store emitted
+in `main`, in original program order. This was forced by `let xs = [1,
+2, 3]` at top level (an array literal is not an LLVM constant), and it
+closes the "non-literal top-level initializer" gap that ADR #24 named
+and left open. `_static_type_of` works out such a global's type without
+lowering it, and is deliberately partial: anything it cannot type
+simply is not promoted, so being conservative costs coverage, never
+correctness. One divergence follows and is documented rather than
+hidden — such a global reads zero until `main` reaches its declaration,
+where the interpreter would instead report an undefined variable; that
+only differs in an already-broken program.
+
+**Also closed, while the runtime layer was fresh**: the container
+operations String was still missing — `len(s)`, `s[i]` (a length-1
+String, since Omni has no Char type; read-only, no slicing, exactly as
+`_read_index` documents), and `sub in s` (substring matching via
+`strstr`, the one case where `in` is not element-wise equality). And
+the unlowerable-call error now names the callee: "doesn't support
+'CallExpr' yet" said nothing about *which* call failed on a real
+program.
+
+**Named scope cuts** (recorded, not silently swept away):
+- Containers are `malloc`'d and never freed — the same cut M24a took
+  for concatenated strings, resolved at M26 when Classes/ARC gives this
+  backend a real ownership story. Freeing them now would mean building
+  ARC early and, given reference semantics, double-freeing real
+  programs.
+- `==` on two containers is **rejected**, not lowered. Both handles are
+  pointers, so `icmp eq` would compare addresses and silently answer a
+  different question than the interpreter's structural `equals` — the
+  same trap M24a already had to avoid for Strings, which is why those
+  compare through `strcmp`.
+- `Array<Any>` needs a boxed dynamic value representation and belongs
+  with generics; `map`/`filter`/`reduce` need function values and
+  belong with closures.
+- The panic path uses POSIX `write`, so Windows will need `_write` —
+  tracked with the rest of the per-platform work in the
+  toolchain-distribution section of `docs/roadmap.md`.
+
+**Verification**: the checkpoint is `examples/04_collections.om`
+compiling to a native binary whose output matches its `.expected` file
+byte for byte. Native example coverage went from 3 of 18 to 7 of 18;
+the remaining 11 all need classes, enums, generics, async, FFI, or
+`Any`, each already sequenced as a later milestone.
+
+Beyond that, four realistic hand-written programs were compiled and
+diffed byte-for-byte against `omni run`: word-frequency counting with a
+hand-written string splitter and selection sort; a sieve of
+Eratosthenes plus a matrix multiply over `Array<Array<Int>>`; nested
+containers mutated through aliases, Float widening into `Array<Float>`
+and `Map<_, Float>`, arrays grown past capacity and popped back down;
+and containers crossing function boundaries in both directions with
+recursion and top-level globals. All identical, and **no bugs were
+found** — the design held.
+
+The hash table was specifically stressed where a small map would prove
+nothing: 200 inserts (forcing several rehashes), 100 removals (filling
+the index with tombstones), then 200 more inserts that must reuse them,
+with every surviving key still findable and insertion order intact
+throughout. Panic paths were diffed on stderr and exit code as well as
+stdout.
+
+On performance, the point of choosing the hash table: a workload of
+200,000 map inserts, 200,000 map lookups, 500,000 array pushes and
+500,000 iterations runs natively in about 0.04 s of user time. The
+reference interpreter needs roughly 2.8 s to do one *hundredth* of the
+same work — the compiled program is several thousand times faster on
+identical output.
+
+31 new tests across `test_llvm_codegen.py`. Full pytest suite: 719
+passing.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Null safety**: `Option<T>` (`Some`/`none`) landed in **M11** as a
