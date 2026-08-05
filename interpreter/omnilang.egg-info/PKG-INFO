@@ -1,5 +1,0 @@
-Metadata-Version: 2.4
-Name: omnilang
-Version: 0.1.0
-Summary: Reference tree-walking interpreter for the Omni language
-Requires-Python: >=3.11
