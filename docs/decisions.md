@@ -2052,6 +2052,102 @@ would read it. Not made optional; made cheaper.
 
 ---
 
+## 35. Rejected — rewriting the toolchain in C
+
+**Question asked**: would Omni be better if built in C from the ground up
+rather than Python, and if so should that happen once the compiler is
+complete, to improve Omni's safety and performance?
+
+**Answer: no.** Recorded here rather than left open, because it is a
+reasonable question that will be asked again, and because the reasoning
+points at something that *is* worth doing.
+
+### The premise doesn't hold
+
+**A compiler's host language does not affect the safety or speed of the
+programs it compiles.** Omni's output is native code from LLVM; a
+compiler written in C emits byte-identical machine code to one written in
+Python, given the same algorithms. What the host language actually
+affects is compile *time*, distribution, and who can contribute.
+
+### Compile time: measured, and Amdahl's law settles it
+
+Per-phase timing of `stress/dsa.om` (414 lines) through the native
+pipeline:
+
+| Phase | Time | Share |
+|---|---|---|
+| AST -> OmniIR (Python) | 8.7 ms | 6.0% |
+| verifier (Python) | 9.2 ms | 6.4% |
+| OmniIR -> LLVM (Python) | 39.1 ms | 27.1% |
+| LLVM module -> text (Python) | 17.8 ms | 12.3% |
+| LLVM parse + verify (**C++**) | 4.5 ms | 3.1% |
+| LLVM codegen (**C++**) | 65.0 ms | 45.1% |
+| **Python total** | **74.8 ms** | **51.8%** |
+| **already C++** | **69.5 ms** | **48.2%** |
+
+Half the work is already in C++. A *perfect* rewrite of every Python line
+into C therefore caps out near **2x** on total compile time — not the
+order of magnitude the question implies.
+
+And 15.4% of that total is a **self-inflicted text round-trip**: the
+module is serialized to LLVM assembly and immediately re-parsed
+(`str(module)` then `parse_assembly`). Building through llvmlite's
+binding layer directly removes both phases with no change of host
+language, for a larger win than rewriting the parser and type checker
+combined.
+
+### C specifically is the wrong choice for *this* language
+
+Omni exists because C and C++ are memory-unsafe. A compiler is a large,
+pointer-heavy, graph-manipulating program — precisely the shape where C
+fails. Writing the toolchain of a memory-safety language in the least
+memory-safe mainstream language is not merely ironic; it puts the
+project's own thesis behind a codebase that cannot demonstrate it.
+
+The precedents run the other way, decisively:
+
+- **Go moved *from* C *to* Go in 1.5**, translating compiler and linker
+  wholesale. Their stated reasons: a mixed-language toolchain costs
+  "harder refactoring, more fragile boundaries... a steeper contributor
+  path"; they had to maintain a custom C compiler just for the runtime;
+  and Go is "easier to write (correctly) than C, easier to debug than C".
+- **Rust** bootstrapped from OCaml and dropped it as soon as the
+  Rust-in-Rust compiler could compile itself (2011).
+- **Zig**, **Crystal**, **Nim**, **TypeScript** all followed the same
+  arc, away from their bootstrap host toward themselves.
+
+No modern language has moved *to* C.
+
+### What the question is actually reaching for — and it is already the plan
+
+The instinct is right: **Python should not be in the shipping toolchain
+forever.** ADR #1 settled that years of milestones ago, and the answer
+was self-hosting, not C. It is already partly built:
+
+- `compiler/omnic/` — **3,844 lines of Omni, written in Omni.** Phase B
+  is complete. It transpiles Omni to Python today.
+- `interpreter/omnilang/` — 15,650 lines of Python, the Phase C native
+  (LLVM) toolchain.
+
+The two have not met yet, and that was deliberate: the Phase B section
+records "don't let Phase B grow into 'also emit LLVM IR'", to keep
+self-hosting correctness and codegen correctness as separable risks.
+Joining them is the natural endpoint and is recorded as **Phase E**
+below and in the roadmap.
+
+Self-hosting beats a C rewrite on every axis the question cares about:
+native speed (compiled by Omni's own backend), memory safety (Omni's ARC
+and the M27 invariants, rather than manual `malloc`/`free`), one language
+for contributors, and the strongest possible dogfooding — a compiler is
+the most demanding Omni program that will ever exist.
+
+**The Phase A Python interpreter stays regardless**, as ADR #1 requires:
+not as a bootstrap stage to retire, but as the permanent differential
+oracle that has caught nearly every real bug in this project.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

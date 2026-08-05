@@ -1641,6 +1641,64 @@ bundled ASan runtime refuses `detect_leaks=1` on x86_64 macOS
 oracle and LSan has to run somewhere else to be part of the ordinary
 sanitizer pass. See `docs/references.md` §6.4.
 
+## Phase E — Omni compiles itself to native code (after Phase D)
+
+**Not a rewrite in C.** That was asked, researched and rejected — see ADR
+#35 for the measurements and the precedents. The short version: a
+compiler's host language does not affect the safety or speed of what it
+compiles; half of Omni's compile time is already inside LLVM's C++, so a
+perfect C rewrite caps near 2x; and writing a memory-safety language's
+toolchain in C undercuts its own thesis. Go moved *from* C to Go for
+exactly these reasons.
+
+The goal behind the question is right, though, and it is already the plan
+of record (ADR #1): **Python should not be in the shipping toolchain
+forever.** Two halves exist and have not met.
+
+- `compiler/omnic/` — 3,844 lines of Omni, written in Omni. Phase B
+  complete. Transpiles Omni to Python.
+- `interpreter/omnilang/` — 15,650 lines of Python. The Phase C native
+  (LLVM) toolchain, and everything Phase D has built on top of it.
+
+Phase B deliberately kept them apart ("don't let Phase B grow into 'also
+emit LLVM IR'") so that self-hosting correctness and codegen correctness
+stayed separable risks. Both are now established independently, which is
+what makes joining them safe.
+
+- **E1 — `omnic` gains OmniIR and the LLVM backend.** Port `ir/` and the
+  lowering to Omni, against the same verifier rules. The stage
+  fixed-point proof extends: Stage 1 and Stage 2 must produce
+  byte-identical *native objects*, not just identical transpiler output.
+- **E2 — retire Python from the shipping toolchain.** `omni build` runs
+  a native `omnic`. The Phase A interpreter **stays permanently**, per
+  ADR #1 — not as a bootstrap stage but as the differential oracle that
+  has caught nearly every real bug here, including all eight leaks.
+- **E3 — self-hosted distribution.** A single native binary with no
+  Python runtime, which is what the toolchain-distribution section below
+  actually needs.
+
+Sequenced after Phase D because D3–D9 are where the *compiled output*
+gets fast, and E is where the *compiler* does. Doing E first would mean
+porting an optimizer that is still being designed.
+
+### Compile-time performance is not measured (do this first, it is small)
+
+D1 made runtime performance falsifiable and found real regressions.
+**The same gap exists for compile time and nobody has looked**: there is
+no compile-time benchmark, no baseline, and no regression gate.
+
+Two facts already in hand from ADR #35's measurements, both actionable
+before any of E1–E3:
+
+- **15.4% of compile time is a self-inflicted text round-trip** — the
+  LLVM module is serialized to assembly and immediately re-parsed
+  (`str(module)` then `parse_assembly`). Constructing through llvmlite's
+  binding layer removes both phases with no change of host language, and
+  is a bigger win than rewriting the front end would be.
+- Current throughput is ~1,000–2,800 lines/sec end to end. Fine at
+  today's scale; a 100k-line program would take roughly 40 seconds, and
+  `omnic` itself is 3,844 lines and growing.
+
 ## Toolchain distribution (future, not started)
 
 Not a near-term milestone — written down now, while fresh, so it's
