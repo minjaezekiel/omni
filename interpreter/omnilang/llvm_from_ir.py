@@ -1,0 +1,683 @@
+"""OmniIR -> LLVM.
+
+Phase D, D2d. The last step of the IR milestone: code generation stops
+walking the AST and starts lowering OmniIR.
+
+What this deletes is the point. The AST-driven backend had to re-derive,
+at emission time, everything the front end already knew — an expression's
+type (`_static_type_of`), which variable a name referred to
+(`_lookup_var`, `_scopes`), whether a value was a container and of what
+(`_container_of`), where a scope ended and what it owned
+(`_release_scopes`), and where a retain or release belonged. All of that
+is decided in `ir/lower.py` now and written down in the IR. This module
+reads it.
+
+What it keeps is deliberate too. `LLVMCodegen` is subclassed rather than
+replaced, because roughly half of it is not analysis at all — libc
+declarations, string constants, the `_stringify_*` formatters that make a
+native program's output match `omni run` byte for byte, the container
+runtime in `llvm_runtime.py`, entry-block allocas, the ARC header. None
+of that has anything to do with walking an AST, and reimplementing it
+would risk exactly the byte-level divergences the project's verification
+bar exists to catch. So the front half is overridden and the back half
+inherited.
+
+**Block arguments become phi nodes here.** That is the one structural
+translation: OmniIR puts the values crossing a control edge in the
+branch, LLVM puts them in the target. Since a back edge carries a value
+defined later in the function, phis are created empty in a first pass and
+filled in once every block has been lowered.
+"""
+
+from __future__ import annotations
+
+from llvmlite import ir
+
+from . import ir as omniir
+from .infer import TypedProgram
+from .ir.lower import LoweringError, lower_program
+from .llvm_codegen import LLVMCodegen
+from .llvm_runtime import _F64, _I1, _I8_PTR, _I32, _I64, LLVMCodegenError
+from .types import (
+    AnyType,
+    ArrayType,
+    BoolType,
+    ClassTypeRef,
+    FloatType,
+    IntType,
+    MapType,
+    SizedIntType,
+    StringType,
+    Type,
+)
+
+_ORDER_PREDICATES = {"<": "<", ">": ">", "<=": "<=", ">=": ">="}
+_FLOAT_PREDICATES = {
+    "<": "olt",
+    ">": "ogt",
+    "<=": "ole",
+    ">=": "oge",
+    "==": "oeq",
+    "!=": "one",
+}
+_INT_ARITH = {"iadd": "add", "isub": "sub", "imul": "mul", "idiv": "sdiv", "imod": "srem"}
+_FLOAT_ARITH = {"fadd": "fadd", "fsub": "fsub", "fmul": "fmul", "fdiv": "fdiv"}
+
+
+class IRToLLVM(LLVMCodegen):
+    """Lowers an OmniIR module to LLVM."""
+
+    def __init__(self, module_name: str = "omni_module", instrument: bool = False) -> None:
+        super().__init__(module_name=module_name, instrument=instrument)
+        # `_classes` holds `ir.ClassLayout`s here rather than `ClassDecl`s.
+        # Only membership and `_class_field_names` are asked of it by the
+        # inherited helpers, and both work the same either way.
+        self._classes = {}
+        self._layouts: dict[str, omniir.ClassLayout] = {}
+        self._ir_module: omniir.Module | None = None
+        self._functions_by_name: dict[str, ir.Function] = {}
+        self._function_returns: dict[str, Type] = {}
+        self._values: dict[int, ir.Value] = {}
+        self._blocks: dict[int, ir.Block] = {}
+        self._phis: dict[int, ir.PhiInstr] = {}
+
+    # -- entry point --------------------------------------------------------
+
+    def compile_program(self, program):  # pragma: no cover - wrong entry point
+        raise LLVMCodegenError(
+            "IRToLLVM lowers OmniIR — call compile_ir_module, or "
+            "llvm_from_ir.compile_typed_program to start from a checked program"
+        )
+
+    def compile_ir_module(self, module: omniir.Module) -> ir.Module:
+        self._ir_module = module
+        self._layouts = dict(module.classes)
+        self._classes = dict(module.classes)
+
+        self._declare_class_types_from_layouts()
+        self._declare_globals_from_ir(module)
+        for function in module.functions.values():
+            self._declare_ir_function(function)
+        for function in module.functions.values():
+            self._define_ir_function(function)
+        return self.module
+
+    # -- types ---------------------------------------------------------------
+
+    def _llvm_type(self, type_: Type) -> ir.Type:
+        if isinstance(type_, omniir.VoidType):
+            return ir.VoidType()
+        if isinstance(type_, IntType):
+            return _I64
+        if isinstance(type_, FloatType):
+            return _F64
+        if isinstance(type_, BoolType):
+            return _I1
+        if isinstance(type_, StringType):
+            return _I8_PTR
+        if isinstance(type_, SizedIntType):
+            return ir.IntType(type_.bits)
+        if isinstance(type_, ArrayType):
+            return self.runtime.array_ptr_type(self._llvm_type(type_.element))
+        if isinstance(type_, MapType):
+            return self.runtime.map_ptr_type(
+                self._llvm_type(type_.key), self._llvm_type(type_.value)
+            )
+        if isinstance(type_, ClassTypeRef):
+            struct = self._class_types.get(type_.name)
+            if struct is None:
+                raise LLVMCodegenError(
+                    f"the native backend doesn't know the class '{type_.name}' yet"
+                )
+            return struct.as_pointer()
+        if isinstance(type_, AnyType):
+            # Gradual typing's escape hatch has no machine representation
+            # — a value has to be *some* concrete type by the time it is
+            # emitted. Named clearly rather than guessed at.
+            raise LLVMCodegenError(
+                "the native backend needs a concrete type here — 'Any' can't be lowered yet"
+            )
+        raise LLVMCodegenError(f"the native backend doesn't support the type {type_} yet")
+
+    def _class_field_names(self, class_name: str) -> list[str]:
+        return [name for name, _ in self._layouts[class_name].fields]
+
+    def _declare_class_types_from_layouts(self) -> None:
+        # Two sub-passes, for the same reason the AST-driven version had
+        # them: a class field can name another class, or its own class,
+        # and mutual references are unresolvable in one pass.
+        for name in self._layouts:
+            self._class_types[name] = self.module.context.get_identified_type(f"Class.{name}")
+        for name, layout in self._layouts.items():
+            self._class_types[name].set_body(
+                *(self._llvm_type(field_type) for _, field_type in layout.fields)
+            )
+
+    # -- globals ---------------------------------------------------------------
+
+    def _declare_globals_from_ir(self, module: omniir.Module) -> None:
+        for global_ in module.globals.values():
+            llvm_type = self._llvm_type(global_.type)
+            variable = ir.GlobalVariable(self.module, llvm_type, name=f".global.{global_.name}")
+            variable.linkage = "private"
+            # A compile-time-constant initializer becomes the global's
+            # own `.initializer` and costs no instructions at all; the
+            # lowering knows this and emits no store for it. Anything
+            # else starts zeroed and is stored by `main` in program
+            # order.
+            variable.initializer = (
+                ir.Constant(llvm_type, None)
+                if global_.initializer is None
+                else ir.Constant(llvm_type, global_.initializer)
+            )
+            self._globals[global_.name] = variable
+
+    # -- functions ---------------------------------------------------------------
+
+    def _declare_ir_function(self, function: omniir.Function) -> None:
+        return_type = self._llvm_type(function.return_type)
+        param_types = [self._llvm_type(param.type) for param in function.params]
+        fn_type = ir.FunctionType(return_type, param_types)
+        llvm_fn = ir.Function(self.module, fn_type, name=self._symbol(function.name))
+        # Parameters are left with llvmlite's default numbering rather
+        # than named after the source. Names belong in OmniIR's own
+        # printed form, which is where anyone debugging this pipeline
+        # actually reads them; keeping the emitted LLVM textually
+        # identical to what the AST backend produced is worth more here.
+        self._functions_by_name[function.name] = llvm_fn
+        self._function_returns[function.name] = function.return_type
+
+    @staticmethod
+    def _symbol(name: str) -> str:
+        # `main` keeps its name because the linker needs it to; a method
+        # symbol like `Point.__init__` is passed through unchanged, which
+        # LLVM accepts and which keeps a disassembly readable.
+        return name
+
+    def _define_ir_function(self, function: omniir.Function) -> None:
+        llvm_fn = self._functions_by_name[function.name]
+        self._values = {}
+        self._blocks = {}
+        self._phis = {}
+
+        # The inherited two-block layout: an `entry` block holding
+        # nothing but allocas, branching into the body. The runtime
+        # helpers' scratch buffers land there, which is what stops a
+        # `_stringify_float` inside a loop from growing the stack once
+        # per iteration.
+        self._begin_function_body(llvm_fn)
+        self._current_return_type = (
+            None if isinstance(function.return_type, omniir.VoidType) else llvm_fn.return_value.type
+        )
+
+        for param, llvm_param in zip(function.params, llvm_fn.args):
+            self._values[id(param)] = llvm_param
+
+        first = True
+        for block in function.blocks:
+            # The IR's own entry block reuses the LLVM `body` block that
+            # `_begin_function_body` already made, so the entry branch
+            # lands somewhere real.
+            llvm_block = self._body_block if first else llvm_fn.append_basic_block(block.label)
+            first = False
+            self._blocks[id(block)] = llvm_block
+
+        for block in function.blocks:
+            llvm_block = self._blocks[id(block)]
+            builder = ir.IRBuilder(llvm_block)
+            for arg in block.args:
+                phi = builder.phi(self._llvm_type(arg.type), name=arg.name)
+                self._phis[id(arg)] = phi
+                self._values[id(arg)] = phi
+
+        # Reverse postorder, not the order blocks were created in.
+        # Dominance guarantees that a definition precedes its uses in
+        # RPO; creation order guarantees nothing of the sort, and a
+        # nested loop is enough to produce a block that is built early
+        # and reached late. Getting this wrong fails as "value used
+        # before it was defined" a long way from the cause.
+        reachable = omniir.reachable_blocks(function)
+        for block in reachable:
+            llvm_block = self._blocks[id(block)]
+            self.builder = ir.IRBuilder(llvm_block)
+            self.builder.position_at_end(llvm_block)
+            for inst in block.instructions:
+                self._emit(inst)
+
+        visited = {id(block) for block in reachable}
+        for block in function.blocks:
+            if id(block) in visited:
+                continue
+            # Unreachable: `if.join` where both arms returned, and the
+            # like. Its instructions may name values from blocks that
+            # never run, so it gets a terminator and nothing else — LLVM
+            # requires every block to end in one.
+            builder = ir.IRBuilder(self._blocks[id(block)])
+            builder.unreachable()
+
+        # Phis last: a back edge carries a value defined further down the
+        # function, so no single traversal order could fill them in as it
+        # went.
+        self._patch_phis(function)
+        self._finish_function_body()
+
+    def _patch_phis(self, function: omniir.Function) -> None:
+        reachable = {id(block) for block in omniir.reachable_blocks(function)}
+        for block in function.blocks:
+            terminator = block.terminator
+            if terminator is None or id(block) not in reachable:
+                # An unreachable predecessor was replaced by a bare
+                # `unreachable`, so it carries no values to wire up.
+                continue
+            for target in terminator.successors():
+                args = self._edge_arguments(terminator, target)
+                for arg, value in zip(target.args, args):
+                    # Every one of these was materialized while its own
+                    # predecessor was being lowered (see
+                    # `_materialize_edge_arguments`), so nothing is
+                    # emitted here — this pass only wires up values that
+                    # already exist, in blocks that are already finished.
+                    self._phis[id(arg)].add_incoming(
+                        self._values[id(value)], self._blocks[id(block)]
+                    )
+
+    def _materialize_edge_arguments(self, inst: omniir.Inst) -> None:
+        """Resolve the values a branch carries, *before* the branch is
+        emitted.
+
+        A block argument that is a String constant needs a real
+        `getelementptr`, and an instruction has to go somewhere. The
+        right somewhere is this predecessor, ahead of its terminator: it
+        dominates the phi, which is what LLVM requires. Doing it later,
+        while patching phis, would append to a block that already ends in
+        a branch — invalid IR, and the failure surfaces as a parse error
+        a long way from the cause.
+        """
+        for operand in inst.operands:
+            if id(operand) not in self._values:
+                self._values[id(operand)] = self._value(operand)
+
+    @staticmethod
+    def _edge_arguments(terminator: omniir.Inst, target: omniir.Block) -> tuple:
+        if terminator.op == "br":
+            return terminator.operands
+        then_block, _ = terminator.successors()
+        then_argc = terminator.attrs["then_argc"]
+        if target is then_block:
+            return terminator.operands[1 : 1 + then_argc]
+        return terminator.operands[1 + then_argc :]
+
+    # -- values -------------------------------------------------------------------
+
+    def _value(self, value: omniir.Value) -> ir.Value:
+        cached = self._values.get(id(value))
+        if cached is not None:
+            return cached
+        if isinstance(value, omniir.Const):
+            return self._constant(value)
+        if isinstance(value, omniir.Undef):
+            llvm_type = self._llvm_type(value.type)
+            # Reached only on a path the type checker already proved
+            # impossible (it rejects use-before-assignment), so a
+            # well-defined zero is preferable to LLVM's `undef`, whose
+            # value may differ between two reads of the same register.
+            return ir.Constant(llvm_type, None)
+        if isinstance(value, omniir.GlobalRef):
+            return self._globals[value.global_name]
+        if isinstance(value, omniir.FuncRef):
+            target = self._functions_by_name.get(value.func_name)
+            return target if target is not None else self._class_helper(value.func_name)
+        existing = self._values.get(id(value))
+        if existing is None:  # pragma: no cover - the verifier rules this out
+            raise LLVMCodegenError(f"OmniIR value {value} was used before it was defined")
+        return existing
+
+    def _constant(self, const: omniir.Const) -> ir.Value:
+        if isinstance(const.type, StringType):
+            return self._string_constant(const.value)
+        if isinstance(const.type, BoolType):
+            return ir.Constant(_I1, int(const.value))
+        if isinstance(const.type, FloatType):
+            return ir.Constant(_F64, float(const.value))
+        if isinstance(const.type, omniir.VoidType):
+            # The placeholder result of a statement-position `print` or
+            # `exit`; never actually read.
+            return ir.Constant(_I32, 0)
+        return ir.Constant(self._llvm_type(const.type), const.value)
+
+    def _operands(self, inst: omniir.Inst) -> list[ir.Value]:
+        return [self._value(operand) for operand in inst.operands]
+
+    # -- instructions ----------------------------------------------------------------
+
+    def _emit(self, inst: omniir.Inst) -> None:
+        handler = getattr(self, f"_emit_{inst.op}", None)
+        if handler is None:
+            raise LLVMCodegenError(
+                f"the native backend has no lowering for the OmniIR instruction '{inst.op}'"
+            )
+        result = handler(inst)
+        if result is not None:
+            self._values[id(inst)] = result
+
+    # arithmetic ---------------------------------------------------------------------
+
+    def _emit_arith(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return getattr(self.builder, _INT_ARITH[inst.op])(left, right)
+
+    _emit_iadd = _emit_isub = _emit_imul = _emit_idiv = _emit_imod = _emit_arith
+
+    def _emit_float_arith(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return getattr(self.builder, _FLOAT_ARITH[inst.op])(left, right)
+
+    _emit_fadd = _emit_fsub = _emit_fmul = _emit_fdiv = _emit_float_arith
+
+    def _emit_ineg(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.neg(self._operands(inst)[0])
+
+    def _emit_fneg(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.fneg(self._operands(inst)[0])
+
+    def _emit_not(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.not_(self._operands(inst)[0])
+
+    def _emit_icmp(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.icmp_signed(inst.attrs["pred"], left, right)
+
+    def _emit_fcmp(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.fcmp_ordered(_FLOAT_PREDICATES[inst.attrs["pred"]], left, right)
+
+    def _emit_sitofp(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.sitofp(self._operands(inst)[0], _F64)
+
+    def _emit_trunc(self, inst: omniir.Inst) -> ir.Value:
+        value = self._operands(inst)[0]
+        target = self._llvm_type(inst.type)
+        if value.type.width == target.width:
+            return value
+        if value.type.width < target.width:
+            return self.builder.sext(value, target)
+        return self.builder.trunc(value, target)
+
+    def _emit_sext(self, inst: omniir.Inst) -> ir.Value:
+        value = self._operands(inst)[0]
+        target = self._llvm_type(inst.type)
+        signed = getattr(inst.operands[0].type, "signed", True)
+        if value.type.width >= target.width:
+            return self.builder.trunc(value, target)
+        return self.builder.sext(value, target) if signed else self.builder.zext(value, target)
+
+    _emit_zext = _emit_sext
+
+    # reference counting -------------------------------------------------------------
+
+    def _emit_dup(self, inst: omniir.Inst) -> ir.Value:
+        value = self._operands(inst)[0]
+        self._emit_retain(value)
+        # The +1 and the +0 are the same machine pointer; they differ
+        # only in what the holder owes, which OmniIR tracked and LLVM has
+        # no notion of.
+        return value
+
+    def _emit_drop(self, inst: omniir.Inst) -> None:
+        self._emit_release(self._operands(inst)[0])
+
+    # objects ---------------------------------------------------------------------------
+
+    def _emit_class_new(self, inst: omniir.Inst) -> ir.Value:
+        class_name = inst.attrs["class"]
+        instance = self._allocate_instance(class_name)
+        for index, value in enumerate(self._operands(inst)):
+            self.builder.store(
+                value, self.runtime.struct_field(self.builder, instance, index)
+            )
+        return instance
+
+    def _emit_field_load(self, inst: omniir.Inst) -> ir.Value:
+        obj = self._operands(inst)[0]
+        class_name = self._class_operand(obj, "field access")
+        index = self._field_index(class_name, inst.attrs["field"])
+        return self.builder.load(self.runtime.struct_field(self.builder, obj, index))
+
+    def _emit_field_store(self, inst: omniir.Inst) -> None:
+        obj, value = self._operands(inst)
+        class_name = self._class_operand(obj, "field assignment")
+        index = self._field_index(class_name, inst.attrs["field"])
+        # The inherited slot-store convention: retain the new value
+        # *before* releasing the old one, so `p.x = p.x` cannot free the
+        # value between the two.
+        self._store_into_slot(
+            self.runtime.struct_field(self.builder, obj, index), value, initialize=False
+        )
+
+    # globals -----------------------------------------------------------------------------
+
+    def _emit_global_load(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.load(self._operands(inst)[0])
+
+    def _emit_global_store(self, inst: omniir.Inst) -> None:
+        slot, value = self._operands(inst)
+        self._store_into_slot(slot, value, initialize=False)
+
+    # arrays ---------------------------------------------------------------------------------
+
+    def _emit_array_new(self, inst: omniir.Inst) -> ir.Value:
+        element_type = self._llvm_type(inst.attrs["element"])
+        operands = self._operands(inst)
+        length = operands[0] if operands else ir.Constant(_I64, 0)
+        return self.builder.call(self.runtime.array_new(element_type), [length])
+
+    def _emit_array_init(self, inst: omniir.Inst) -> None:
+        array, index, value = self._operands(inst)
+        # Straight into the data buffer: `array_new` already reserved
+        # this index, so there is nothing to check and nothing to grow.
+        data = self.runtime.array_data(self.builder, array)
+        self.builder.store(value, self.builder.gep(data, [index], inbounds=True))
+
+    def _emit_array_push(self, inst: omniir.Inst) -> None:
+        array, value = self._operands(inst)
+        self.builder.call(self.runtime.array_push(value.type), [array, value])
+
+    def _emit_array_get(self, inst: omniir.Inst) -> ir.Value:
+        array, index = self._operands(inst)
+        return self.builder.call(
+            self.runtime.array_get(self._llvm_type(inst.type)), [array, index]
+        )
+
+    def _emit_array_at(self, inst: omniir.Inst) -> ir.Value:
+        array, index = self._operands(inst)
+        data = self.runtime.array_data(self.builder, array)
+        return self.builder.load(self.builder.gep(data, [index], inbounds=True))
+
+    def _emit_array_set(self, inst: omniir.Inst) -> None:
+        array, index, value = self._operands(inst)
+        self.builder.call(self.runtime.array_set(value.type), [array, index, value])
+
+    def _emit_array_len(self, inst: omniir.Inst) -> ir.Value:
+        return self.runtime.array_len(self.builder, self._operands(inst)[0])
+
+    def _emit_array_pop(self, inst: omniir.Inst) -> ir.Value:
+        array = self._operands(inst)[0]
+        return self.builder.call(self.runtime.array_pop(self._llvm_type(inst.type)), [array])
+
+    def _emit_array_contains(self, inst: omniir.Inst) -> ir.Value:
+        array, value = self._operands(inst)
+        return self.builder.call(self.runtime.array_contains(value.type), [array, value])
+
+    # maps ------------------------------------------------------------------------------------
+
+    def _map_types(self, type_: Type) -> tuple[ir.Type, ir.Type]:
+        assert isinstance(type_, MapType)
+        return self._llvm_type(type_.key), self._llvm_type(type_.value)
+
+    def _emit_map_new(self, inst: omniir.Inst) -> ir.Value:
+        key_type = self._llvm_type(inst.attrs["key"])
+        value_type = self._llvm_type(inst.attrs["value"])
+        return self.builder.call(self.runtime.map_new(key_type, value_type), [])
+
+    def _emit_map_set(self, inst: omniir.Inst) -> None:
+        map_value, key, value = self._operands(inst)
+        self.builder.call(
+            self.runtime.map_set(key.type, value.type), [map_value, key, value]
+        )
+
+    def _emit_map_get(self, inst: omniir.Inst) -> ir.Value:
+        map_value, key = self._operands(inst)
+        key_type, value_type = self._map_types(inst.operands[0].type)
+        return self.builder.call(self.runtime.map_get(key_type, value_type), [map_value, key])
+
+    def _emit_map_has(self, inst: omniir.Inst) -> ir.Value:
+        map_value, key = self._operands(inst)
+        key_type, value_type = self._map_types(inst.operands[0].type)
+        return self.builder.call(self.runtime.map_has(key_type, value_type), [map_value, key])
+
+    def _emit_map_remove(self, inst: omniir.Inst) -> None:
+        map_value, key = self._operands(inst)
+        key_type, value_type = self._map_types(inst.operands[0].type)
+        self.builder.call(self.runtime.map_remove(key_type, value_type), [map_value, key])
+
+    def _emit_map_keys(self, inst: omniir.Inst) -> ir.Value:
+        map_value = self._operands(inst)[0]
+        key_type, value_type = self._map_types(inst.operands[0].type)
+        return self.builder.call(self.runtime.map_keys(key_type, value_type), [map_value])
+
+    def _emit_map_values(self, inst: omniir.Inst) -> ir.Value:
+        map_value = self._operands(inst)[0]
+        key_type, value_type = self._map_types(inst.operands[0].type)
+        return self.builder.call(self.runtime.map_values(key_type, value_type), [map_value])
+
+    def _emit_map_len(self, inst: omniir.Inst) -> ir.Value:
+        return self.runtime.map_len(self.builder, self._operands(inst)[0])
+
+    # strings --------------------------------------------------------------------------------------
+
+    def _emit_str_concat(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self._concat_strings(left, right)
+
+    def _emit_str_cmp(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        # `strcmp` returns negative / zero / positive, so every one of
+        # the six relational operators is that result compared against 0.
+        comparison = self.builder.call(self._strcmp(), [left, right])
+        return self.builder.icmp_signed(inst.attrs["pred"], comparison, ir.Constant(_I32, 0))
+
+    def _emit_str_len(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self._strlen(), [self._operands(inst)[0]])
+
+    def _emit_str_contains(self, inst: omniir.Inst) -> ir.Value:
+        haystack, needle = self._operands(inst)
+        found = self.builder.call(self._strstr(), [haystack, needle])
+        return self.builder.icmp_unsigned("!=", found, ir.Constant(_I8_PTR, None))
+
+    def _emit_str_index(self, inst: omniir.Inst) -> ir.Value:
+        text, index = self._operands(inst)
+        return self.builder.call(self.runtime.string_char_at(), [text, index])
+
+    def _emit_to_str(self, inst: omniir.Inst) -> ir.Value:
+        return self._stringify_value(self._operands(inst)[0])
+
+    # calls -------------------------------------------------------------------------------------------
+
+    def _emit_call(self, inst: omniir.Inst) -> ir.Value | None:
+        callee = inst.operands[0]
+        assert isinstance(callee, omniir.FuncRef)
+        target = self._functions_by_name.get(callee.func_name)
+        if target is None:
+            target = self._class_helper(callee.func_name)
+        result = self.builder.call(target, self._operands(inst)[1:])
+        return None if isinstance(result.type, ir.VoidType) else result
+
+    def _class_helper(self, symbol: str) -> ir.Function:
+        """`Point.__eq__` — the structural comparison the lowering emits
+        for `==` on class instances. Not a user-written method, so it is
+        synthesized here rather than looked up."""
+        class_name, _, kind = symbol.rpartition(".")
+        if kind == "__eq__" and class_name in self._layouts:
+            return self._class_equals(class_name)
+        raise LLVMCodegenError(f"the native backend doesn't support calling '{symbol}' yet")
+
+    def _emit_print(self, inst: omniir.Inst) -> None:
+        operands = self._operands(inst)
+        if len(operands) != 1:
+            raise LLVMCodegenError(
+                "the native backend's print/println only supports a single argument so far"
+            )
+        value = operands[0]
+        if value.type == _I64:
+            self._print_int(value)
+        elif value.type == _I1:
+            self._print_bool(value)
+        elif value.type == _F64:
+            self._print_float(value)
+        elif value.type == _I8_PTR:
+            self.builder.call(self._puts(), [value])
+        else:
+            rendered = self._stringify_container(value)
+            if rendered is None:
+                raise LLVMCodegenError(
+                    "the native backend's print/println only supports String, Int, "
+                    "Bool, Float, Array, and Map values so far"
+                )
+            self.builder.call(self._puts(), [rendered])
+            # The rendering is a +1 String the IR never named, so it is
+            # released here rather than by a `drop`: printing a
+            # container must not leak the text it printed.
+            self._emit_release(rendered)
+
+    # terminators ---------------------------------------------------------------------------------------
+
+    def _emit_br(self, inst: omniir.Inst) -> None:
+        self._materialize_edge_arguments(inst)
+        self.builder.branch(self._blocks[id(inst.successors()[0])])
+
+    def _emit_cond_br(self, inst: omniir.Inst) -> None:
+        self._materialize_edge_arguments(inst)
+        condition = self._values[id(inst.operands[0])]
+        then_block, else_block = inst.successors()
+        self.builder.cbranch(
+            condition, self._blocks[id(then_block)], self._blocks[id(else_block)]
+        )
+
+    def _emit_ret(self, inst: omniir.Inst) -> None:
+        if not inst.operands:
+            if self.builder.function.name == "main":
+                # `main`'s reported counters go out just before it
+                # returns, and only when instrumenting.
+                self._emit_stat_report()
+            self.builder.ret_void()
+            return
+        value = self._value(inst.operands[0])
+        if self.builder.function.name == "main":
+            self._emit_stat_report()
+        self.builder.ret(value)
+
+    def _emit_exit(self, inst: omniir.Inst) -> None:
+        code = self._value(inst.operands[0])
+        self.builder.call(self._exit(), [self.builder.trunc(code, _I32)])
+        self.builder.unreachable()
+
+    def _emit_panic(self, inst: omniir.Inst) -> None:  # pragma: no cover - not yet emitted
+        raise LLVMCodegenError("the native backend doesn't support 'panic' yet")
+
+    def _emit_unreachable(self, inst: omniir.Inst) -> None:
+        self.builder.unreachable()
+
+
+def compile_typed_program(
+    typed: TypedProgram, module_name: str = "omni_module", instrument: bool = False
+) -> ir.Module:
+    """Type-checked program -> OmniIR -> LLVM module."""
+    try:
+        omni_module = lower_program(typed, module_name)
+    except LoweringError as exc:
+        # The lowering's messages are worded to match what the backend
+        # has always said for the same gap, so they are re-raised
+        # unchanged rather than wrapped.
+        raise LLVMCodegenError(str(exc)) from None
+    omniir.verify_module(omni_module)
+    return IRToLLVM(module_name=module_name, instrument=instrument).compile_ir_module(omni_module)

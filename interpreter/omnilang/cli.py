@@ -54,7 +54,12 @@ _RECURSION_ERROR_MESSAGE = (
 # bake into a reusable library class.
 
 
-def cmd_run(path: str, trace_arc: bool = False, program_args: list[str] | None = None) -> int:
+def cmd_run(
+    path: str,
+    trace_arc: bool = False,
+    check_leaks: bool = False,
+    program_args: list[str] | None = None,
+) -> int:
     source = _read_source(path)
     old_limit = sys.getrecursionlimit()
     # 50000, not a smaller round number: measured empirically (not
@@ -70,7 +75,10 @@ def cmd_run(path: str, trace_arc: bool = False, program_args: list[str] | None =
     try:
         program, positions = _parse(source, Path(path))
         TypeChecker().check_program(program, positions, source)
-        Interpreter(track_arc=trace_arc, trace_arc=trace_arc, program_args=program_args).run_sync(program)
+        interpreter = Interpreter(
+            track_arc=trace_arc, trace_arc=trace_arc, program_args=program_args
+        )
+        interpreter.run_sync(program)
     except ExitSignal as exit_signal:
         return exit_signal.code
     except (OmniError, OmniRuntimeError) as exc:
@@ -92,7 +100,36 @@ def cmd_run(path: str, trace_arc: bool = False, program_args: list[str] | None =
         raise
     finally:
         sys.setrecursionlimit(old_limit)
+    if check_leaks:
+        return _report_leaks(interpreter)
     return 0
+
+
+def _report_leaks(interpreter: Interpreter) -> int:
+    """Print what survived the program, and fail if anything did.
+
+    The interpreter's half of the leak story, and the portable half:
+    macOS `leaks` is macOS-only and Apple's ASan refuses `detect_leaks=1`
+    (see docs/references.md §6.4), so before this the project had no way
+    to check memory on Linux or Windows at all. The native backend's
+    `alloc - free` counter answers the same question for a compiled
+    binary; this answers it for `omni run`, everywhere, with no tooling.
+
+    A leaked *cycle* is reported separately and does not fail: pure
+    reference counting cannot reclaim one, spec/04 says so, and
+    `weak`/`unowned` are the answer until M26c lands a collector.
+    Lumping the two together would hide a real accounting bug behind a
+    known limitation.
+    """
+    leaked, cycles = interpreter.arc.leak_report()
+    for labels in cycles:
+        print(f"cycle (not collected until M26c): {' -> '.join(labels)}", file=sys.stderr)
+    if not leaked:
+        return 0
+    print(f"error: {len(leaked)} object(s) still alive when the program ended", file=sys.stderr)
+    for label, count in leaked:
+        print(f"  {label} (refcount {count})", file=sys.stderr)
+    return 1
 
 
 def cmd_check(path: str) -> int:
@@ -182,7 +219,12 @@ def main(argv: list[str] | None = None) -> int:
     run_p = sub.add_parser("run", help="type-check, then run an Omni program")
     run_p.add_argument("file")
     run_p.add_argument(
-        "--trace-arc", action="store_true", help="print simulated ARC retain/release/dealloc events (class instances only)"
+        "--trace-arc", action="store_true", help="print simulated ARC retain/release/dealloc events"
+    )
+    run_p.add_argument(
+        "--check-leaks",
+        action="store_true",
+        help="report any object still alive when the program ends (exit code 1 if any)",
     )
     run_p.add_argument(
         "program_args", nargs=argparse.REMAINDER, help="arguments passed to the Omni program, available via `args`"
@@ -208,7 +250,12 @@ def main(argv: list[str] | None = None) -> int:
         program_args = args.program_args
         if program_args and program_args[0] == "--":
             program_args = program_args[1:]
-        return cmd_run(args.file, trace_arc=args.trace_arc, program_args=program_args)
+        return cmd_run(
+            args.file,
+            trace_arc=args.trace_arc,
+            check_leaks=args.check_leaks,
+            program_args=program_args,
+        )
     if args.command == "check":
         return cmd_check(args.file)
     if args.command == "build":

@@ -1078,10 +1078,10 @@
   runtime helper was built mid-statement. Nothing but `leaks` would have
   caught it. 10 new tests. Full pytest suite: **741 passing**.
 
-  Carried forward and named: strings are the one remaining unmanaged
-  heap type (M26b-2 joins them to the same header model via an immortal
-  refcount on literal globals — they are the only leaks `leaks` still
-  reports anywhere), and reference *cycles* are not collected, exactly
+  Carried forward and named: strings were the one remaining unmanaged
+  heap type and the only leaks `leaks` reported anywhere — closed later
+  by M26b-2, which joined them to this same header model via an immortal
+  refcount on literal globals. And reference *cycles* are not collected, exactly
   as spec/04 describes. `weak`/`unowned` are the answer and are
   Optional-typed, so they are blocked on `Option<T>` reaching this
   backend (M26c).
@@ -1175,7 +1175,194 @@
   across the test suite lower to IR that passes the verifier. Scope cuts
   are word-for-word the existing backend's.
 
-  **D2d — replacing `llvm_codegen.py`'s tree walk — is not done**, so
-  OmniIR is built and verified but does not yet generate code. See
-  `docs/decisions.md` ADR #31 for why the split. 66 new tests. Full
-  pytest suite: **811 passing**.
+  **D2d — OmniIR -> LLVM.** `llvm_from_ir.py`. Every binary Omni
+  produces is now lowered from OmniIR. `LLVMCodegen` is subclassed
+  rather than replaced: about half of it was never analysis (libc
+  declarations, string constants, the `_stringify_*` formatters that
+  make native output match `omni run` byte for byte, the container
+  runtime, the ARC header), and reimplementing that would have risked
+  exactly the byte-level divergences the verification bar exists to
+  catch. Block arguments become phi nodes, filled in after every block
+  is lowered.
+
+  A **store into a slot borrows** — the slot retains what it is given
+  and releases what it displaces — because that is what the runtime
+  already did; only `class_new` and `array_init` consume, since they
+  initialize. Getting this backwards leaked every object pushed into a
+  container, and was caught by `leaks`.
+
+  Verified by compiling every example and benchmark **both ways**,
+  linking, running and diffing: 15 of 15 byte-identical in stdout and
+  exit status. `leaks --atExit` zero, ASan clean, no benchmark counter
+  regressions. Three bugs surfaced that reasoning had missed: string
+  constants materialized after a terminator, blocks lowered in creation
+  rather than dominance order, and `main` returning `i64` instead of
+  C's `i32`.
+
+  **Reference-count traffic fell 63–86% with no optimisation pass**,
+  because SSA makes visible what stack slots hid: binding a freshly
+  built object to a local is a *move*, not a store plus a retain.
+  `rc_per_alloc` went 6.33 -> 2.33 on `rc_churn` and 7.00 -> 1.00 on
+  `escape_locals`. Allocation and bounds-check counts are unchanged to
+  the digit.
+
+  The AST tree walk survives as the other half of the differential
+  harness, and because ~100 tests assert on the LLVM text it returns;
+  migrating those is recorded as remaining D2d work. Full pytest suite:
+  **812 passing**.
+
+- **DSA stress pass — six real bugs in shipped code.** Two whole programs
+  (`interpreter/stress/dsa.om`, `dsa_graphs.om`) covering stacks, queues,
+  linked lists, bubble/merge/radix/quick/heap sort, binary search,
+  graph BFS/DFS, a min-heap, and the degenerate inputs that break sorts.
+  Both compile natively, run byte-identically to `omni run`, and are ASan
+  clean. See `interpreter/stress/README.md`.
+
+  What they found, none of it reachable from the existing examples or
+  benchmarks:
+
+  1. `for x in [literal]` **freed the array after one iteration** — the
+     iterable was a `+1` temporary the first body statement drained. A
+     silent use-after-free: the loop just stopped early. Every existing
+     `for` iterates a variable or a range, so nothing had exercised it.
+  2. An early `return` out of a `for` loop **leaked its iterable**;
+     statement temporaries are released at a point `return` never
+     reaches. The iterable is now scope-owned.
+  3. **String ordering (`<`, `>`, `<=`, `>=`) was rejected by the type
+     checker**, though the interpreter compares with Python's `<` and the
+     native backend's `strcmp` is already three-way. Now supported in
+     all three stages.
+  4. **Passing an owned value across a control edge is a move.** OmniIR's
+     verifier did not know that, so a loop reassigning an array from a
+     call read as an unconsumed value.
+  5. **SSA construction cached a stale value** — a recursive read could
+     return a block argument that a deeper removal had already deleted.
+  6. The first fix for (5) used an **`id()`-keyed table**, which aliased
+     freed objects and produced nonsense type errors. Keyed by object
+     identity now.
+
+  Ten regression tests added; suite **820 passing**. Every remaining leak
+  in both programs is a **String** — the documented M26b-2 gap — and no
+  class, array or map allocation leaks in either.
+- **M26b-2 — Strings join the ARC header model.** See ADR #32. The last
+  unmanaged heap type, and until now the only thing `leaks` reported
+  anywhere: a concatenated or interpolated buffer was `malloc`'d and
+  never freed, so a `while` loop that appends to a string leaked one
+  buffer per iteration, unboundedly.
+
+  A String is still one `i8*` at NUL-terminated bytes; those bytes now
+  always sit immediately behind an `%omni.Header`, whether they came
+  from `omni.alloc` or from a literal global emitted as
+  `{ %omni.Header, [N x i8] }`. Every `strlen`/`strcmp`/`strstr`/`puts`
+  in the backend works on both unchanged — the same header-behind-payload
+  choice that made M26b tractable.
+
+  **Literals are immortal by saturation** (count starts at 2^62) rather
+  than by a checked flag, so `retain`/`release` stay branch-free for
+  every managed type; the branch would have been paid by classes,
+  arrays and maps to benefit strings alone. A string literal is also
+  `TRIVIAL` in OmniIR, so `let s = "hi"` costs exactly zero reference
+  counting.
+
+  `is_managed` gaining one clause did most of it: the container runtime
+  already asked that question about element and key/value types, so
+  `Array<String>` and `Map<String, V>` picked up retain/release with no
+  string-specific path. What needed writing was the string *builders* —
+  `fold_strings` now releases each intermediate in `_concat_strings`,
+  `array_str`, `map_str`, `repr_value` and `build_message`.
+
+  **Two further leaks surfaced while verifying it**, neither
+  string-related and both pre-existing: iterating a `Map` snapshots its
+  keys into a fresh Array that nothing released, and the AST tree walk
+  still had the early-`return`-out-of-a-`for` leak the IR path was fixed
+  for. Both are now the loop owning its iterable in a scope of its own.
+
+  Verified on **both** lowering paths: `leaks --atExit` reports zero
+  bytes on both stress programs, all nine natively-compiling examples,
+  and a purpose-built string-torture program; ASan clean; output
+  byte-identical to `omni run` throughout. Peak RSS on the string-heavy
+  benchmark fell **68%** (1,816KB -> 576KB). Benchmark counters were
+  re-baselined deliberately — string allocations are now *counted*
+  rather than being invisible `malloc`s that leaked. 9 new tests, suite
+  **830 passing**.
+- **D2e — one cleanup stack.** See ADR #33. Four leaks across three
+  milestones had the same shape, because scope exits, `return`, `break`
+  and `continue` each carried their own idea of what to release and each
+  had to enumerate two different lists in the right order. Replaced by
+  one stack, one depth type, and one `_emit_cleanups(depth)` primitive
+  that every exit path uses — no construct emits a `drop` of its own.
+  Modelled on Swift SILGen's `CleanupManager`, including the two
+  load-bearing details: unwinding does not *pop* (the other path still
+  needs those cleanups), and claiming a value marks its cleanup dead
+  rather than removing it (so a depth handed out earlier stays valid).
+
+  Plus a verifier rule, `_check_cleanup_coverage`. The ownership check
+  only asked "does a consumer exist?", which a value dropped after a
+  loop satisfies even though a `return` inside the loop never reaches
+  the drop. The new check walks forward from each definition and rejects
+  any path that reaches a `ret` still holding the value, or that arrives
+  back at the definition with the previous one unconsumed. `exit` and
+  `panic` end the process rather than the function and are exempt.
+
+  **It found three more real bugs on its first run against existing
+  code**: a `return` inside a statement leaked that statement's
+  temporaries (4,000 arrays, 1.15 MB, output byte-identical to `omni
+  run`); a `while` condition leaked one allocation per iteration,
+  because the header re-executes while the statement ends once; and
+  `a && (2 in evens(n))` did not compile at all, since a short-circuit's
+  conditionally-evaluated right operand put its `drop` in a block the
+  definition does not dominate. The last is a capability gained, not
+  only a leak closed.
+
+  Verified on both lowering paths: `leaks --atExit` zero, ASan clean,
+  byte-identical output, no benchmark counter changes. 9 new tests, suite
+  **839 passing**.
+- **M27 — the leak bug class fixed at its root.** See ADR #34. D2e fixed
+  the proximate cause of eight leaks; this fixes the root, which sat one
+  layer down in two places.
+
+  **spec/04's rules table was binding-centric** — no row for a value
+  produced and bound to nothing, and no statement of coverage. Every one
+  of the eight bugs was a temporary or a path that skipped a release, so
+  the spec described the space where no bug occurred and was silent on
+  the space where all of them did. It now carries the ownership
+  convention as four rules, the missing temporary row, and the
+  **coverage invariant**: *every +1 reference is released exactly once on
+  every path from its creation to its function's exit*, with three
+  corollaries each traceable to a shipped bug, and a table naming how
+  each layer enforces it.
+
+  **The reference interpreter was blind to the failure mode.**
+  `ArcSimulator` tracked only class instances bound to a name, so it
+  could neither leak that way (Python's `finally` covers it) nor detect
+  it. It now models temporaries, arrays and maps, adopts
+  `+1 returned, no release`, and gained the destructor it never had —
+  class fields had been retained since M8 and never released, leaking one
+  object per instance in the model, invisible for nineteen milestones
+  because nothing had asked what was alive at the end. Strings stay
+  excluded on purpose: CPython interns `str`, so identity-based
+  accounting would be unsound.
+
+  **Both layers now have a leak oracle that runs everywhere.** A `free`
+  counter beside D1's `alloc` makes `alloc - free` the exact live count
+  at exit for a native binary — no sanitizer, no macOS `leaks`, and more
+  precise than either since it counts only Omni's own objects. `omni run
+  --check-leaks` does the same for the interpreter and covers the nine
+  examples the native backend cannot compile at all. Making the counter
+  exact required tearing down module-level globals in reverse
+  declaration order. **Before this, a Linux or Windows CI run proved
+  nothing about memory**: every leak test was skipped without macOS
+  `leaks`, and Apple's ASan refuses `detect_leaks=1`.
+
+  The oracle was **proven to fire before being trusted** — with a
+  M26b-2 fix reverted in a scratch tree the same program reported 799
+  live objects against 0, a leak *below* OmniIR that the D2e verifier
+  cannot see. It then found a real one: `word_frequency` leaves 23,200
+  objects alive on the deprecated AST tree-walk path, which is the D2e
+  bug class still live there. Recorded rather than patched — patching a
+  path scheduled for deletion is the temporary fix — and it gives D2d a
+  correctness justification it previously lacked.
+
+  Interpreter cost measured, not assumed: +18% on arithmetic-heavy code,
+  +34% on allocation-heavy, down from +54% after three optimisations.
+  Made cheaper, not optional. 41 new tests, suite **880 passing**.

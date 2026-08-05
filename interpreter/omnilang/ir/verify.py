@@ -20,12 +20,25 @@ What is checked:
 - **Ownership** — the part that would otherwise cost a use-after-free.
   Every owned value must be consumed, and no owned value may be consumed
   twice on the same path.
+- **Cleanup coverage (D2e)** — every owned value is consumed on *every*
+  path out of its definition, not merely on some path.
 
 The ownership rules are checked with the dominator tree rather than by
 counting: `if c { drop x } else { drop x }` consumes `x` twice
 syntactically and is perfectly correct, while two sequential drops are a
 double free. The difference is exactly whether one consuming use
 dominates the other.
+
+Coverage is a separate, path-sensitive question, and it is the one that
+kept costing real leaks. "Has at least one consumer" was all the
+ownership check asked, so a value dropped at the *end* of a loop passed
+even though a `return` inside the loop left without dropping it. Five
+leaks across three milestones were that shape, every one of them found
+by `leaks --atExit` on a program big enough to notice rather than by the
+compiler. `_check_cleanup_coverage` walks the CFG forward from each
+definition and reports any path that reaches a `ret` still holding it,
+which turns the whole class into a compile-time error on any program at
+all.
 """
 
 from __future__ import annotations
@@ -181,6 +194,7 @@ def verify_function(function: Function) -> None:
 
     _check_dominance(function, idom, reachable)
     _check_ownership(function, idom, reachable)
+    _check_cleanup_coverage(function, reachable)
 
 
 def _check_structure(function: Function) -> None:
@@ -328,16 +342,29 @@ def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[
                 owned.append(inst)
 
     for value in owned:
-        consumers = [
-            use
-            for use in value.uses
-            if use.block is not None
-            and id(use.block) in reachable
-            and any(
-                operand is value and consumes_operand(use, index)
+        consumers: list[Inst] = []
+        # Deduplicated by identity: an instruction that names the same
+        # value in two operand positions appears twice in `uses`, and
+        # counting it twice would report a double free that isn't one.
+        # What *does* matter is whether it *consumes* it twice.
+        for use in dict.fromkeys(value.uses):
+            if use.block is None or id(use.block) not in reachable:
+                continue
+            taken = sum(
+                1
                 for index, operand in enumerate(use.operands)
+                if operand is value and consumes_operand(use, index)
             )
-        ]
+            if taken == 0:
+                continue
+            if taken > 1:
+                raise _fail(
+                    function,
+                    f"{_describe(value)} is consumed twice by the same "
+                    f"'{use.op}' in ^{use.block.label} — a double free",
+                )
+            consumers.append(use)
+
         if not consumers:
             raise _fail(
                 function,
@@ -353,6 +380,92 @@ def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[
                         f"^{first.block.label} and again by '{second.op}' in "
                         f"^{second.block.label}, on the same path — a double free",
                     )
+
+
+def _check_cleanup_coverage(function: Function, reachable: set[int]) -> None:
+    """Every owned value is consumed on **every** path out of its
+    definition — not merely on one of them.
+
+    The ownership check asks "does a consumer exist?". That is not the
+    same question, and the gap between them is where every leak this
+    project has shipped lived: a value dropped after a loop is consumed,
+    but a `return` from inside the loop never reaches that drop.
+
+    Walks forward from each definition. A path that reaches a `ret` while
+    the value is still outstanding is a leak. So is a path that arrives
+    back at the definition, because the definition executing again means
+    the previous value has no owner left — that is the loop-carried
+    temporary, the same bug wearing a different shape.
+
+    `exit` and `panic` end the process rather than the function, so a
+    value outstanding at one of those is not reported: unwinding on the
+    way out of a process would be work with no observer.
+    """
+    for block in function.blocks:
+        if id(block) not in reachable:
+            continue
+        definitions: list[tuple[Value, int]] = [
+            (arg, 0) for arg in block.args if arg.ownership is Ownership.OWNED
+        ]
+        definitions += [
+            (inst, index + 1)
+            for index, inst in enumerate(block.instructions)
+            if inst.ownership is Ownership.OWNED
+        ]
+        for value, start in definitions:
+            _walk_until_consumed(function, reachable, value, block, start)
+
+
+def _walk_until_consumed(
+    function: Function,
+    reachable: set[int],
+    value: Value,
+    origin: Block,
+    start: int,
+) -> None:
+    #: (block, index to start scanning from, is this the initial visit).
+    #: The origin is entered once from just after the definition; coming
+    #: back to it any other way means the definition is about to run
+    #: again while the last value it produced is still unowned.
+    pending: list[tuple[Block, int, bool]] = [(origin, start, True)]
+    seen: set[int] = set()
+    while pending:
+        block, index, initial = pending.pop()
+        if block is origin and not initial:
+            raise _fail(
+                function,
+                f"{_describe(value)} is still owned when control reaches "
+                f"^{origin.label} again — a loop that produces it every "
+                f"iteration but consumes it only on the way out leaks one "
+                f"per iteration",
+            )
+        if id(block) in seen:
+            continue
+        seen.add(id(block))
+        consumed = False
+        for inst in block.instructions[index:]:
+            if any(
+                operand is value and consumes_operand(inst, position)
+                for position, operand in enumerate(inst.operands)
+            ):
+                consumed = True
+                break
+        if consumed:
+            continue
+        terminator = block.terminator
+        if terminator is None:  # pragma: no cover - _check_structure catches this
+            continue
+        if terminator.op == "ret":
+            raise _fail(
+                function,
+                f"{_describe(value)} is still owned when ^{block.label} returns — "
+                f"it is consumed on some paths but leaks on this one",
+            )
+        if terminator.op in ("exit", "panic", "unreachable"):
+            continue
+        for successor in terminator.successors():
+            if id(successor) in reachable:
+                pending.append((successor, 0, False))
 
 
 def _definitely_before(idom: dict[int, Block], first: Inst, second: Inst) -> bool:

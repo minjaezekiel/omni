@@ -1200,11 +1200,13 @@ def test_weak_field_does_not_keep_its_target_alive(capsys):
             """
         )
     )
-    # Both still alive (bound at top level) — but the weak field never
-    # incremented root's refcount, so it should be exactly 1 (from its
-    # own `let` binding), not 2.
-    assert len(interp.arc.refcounts) == 2
-    assert set(interp.arc.refcounts.values()) == {1}
+    # Both still alive at the program's last statement (bound at top
+    # level) — but the weak field never incremented root's refcount, so
+    # it should be exactly 1 (from its own `let` binding), not 2.
+    assert len(interp.arc.counts_at_exit) == 2
+    assert set(interp.arc.counts_at_exit.values()) == {1}
+    # And the weak edge is not a cycle, so the program ends clean.
+    assert interp.arc.leak_report() == ([], [])
 
 
 def test_unowned_field_reads_back_normally_while_target_is_alive(capsys):

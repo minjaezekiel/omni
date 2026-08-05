@@ -102,15 +102,20 @@ def is_managed(type_: Type) -> bool:
     """Whether values of this type participate in reference counting.
 
     Deliberately narrow, and deliberately matching what the backend
-    actually heap-allocates today: classes, arrays and maps have an ARC
-    header, scalars do not. `String` is listed as unmanaged because it
-    still is — see the M26b-2 note in docs/roadmap.md, the one thing
-    `leaks` still reports. When strings join the header model this
-    function is the single place that changes.
-    """
-    from ..types import ArrayType, ClassTypeRef, MapType
+    actually heap-allocates: classes, arrays, maps and — since M26b-2 —
+    strings all carry an ARC header; scalars do not.
 
-    return isinstance(type_, (ClassTypeRef, ArrayType, MapType))
+    `String` joining this list is what makes a concatenated buffer
+    reclaimable, and it needed no new machinery anywhere in this
+    package: `_own_temporary`, `_as_owned` and the scope-exit drops all
+    ask this one question, so strings picked up the same ownership
+    discipline classes already had. A string *literal* is the one thing
+    that stays free of it, and does so through `Const` being trivial
+    rather than through a special case here — see `Const.ownership`.
+    """
+    from ..types import ArrayType, ClassTypeRef, MapType, StringType
+
+    return isinstance(type_, (ClassTypeRef, ArrayType, MapType, StringType))
 
 
 def natural_ownership(type_: Type) -> Ownership:
@@ -153,9 +158,17 @@ class Value:
 
 
 class Const(Value):
-    """A compile-time constant. Always trivial — Omni has no constant of
-    a managed type (a string literal is not yet reference-counted, and an
-    array literal is built by instructions)."""
+    """A compile-time constant. Always trivial, including a string
+    literal, whose type *is* managed.
+
+    That is not an oversight but the point of the immortal refcount
+    M26b-2 gives literal globals: a literal is never freed, so it owes
+    nothing and is owed nothing, and calling it trivial removes every
+    retain and release around it. `let s = "hi"` costs exactly what it
+    cost before strings were counted at all — zero. An array literal is
+    a different thing entirely, being built by instructions rather than
+    named by a constant.
+    """
 
     __slots__ = ("value",)
 

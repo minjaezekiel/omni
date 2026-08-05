@@ -32,12 +32,19 @@ docs/decisions.md for every milestone's ADR.
 
 from __future__ import annotations
 
+import pathlib
 import re
 
 import llvmlite.binding as llvm_binding
 import pytest
 
-from omnilang.llvm_codegen import LLVMCodegen, LLVMCodegenError, compile_to_object
+from omnilang.errors import OmniTypeError
+from omnilang.llvm_codegen import (
+    IMMORTAL_REFCOUNT,
+    LLVMCodegen,
+    LLVMCodegenError,
+    compile_to_object,
+)
 from omnilang.parser import parse
 
 
@@ -1482,12 +1489,27 @@ def test_a_top_level_array_is_promoted_to_a_global_a_function_can_reach():
     assert _compiled_source_output(source) == "6\n"
 
 
-def test_a_user_defined_function_shadows_a_container_builtin():
-    # `len` is a free function in Omni's stdlib, and a top-level `def
-    # len(...)` shadows it in the interpreter's globals environment --
-    # so codegen must prefer the user's, not the builtin.
+def test_shadowing_a_container_builtin_is_rejected_by_the_type_checker():
+    """`def len(x: Int)` does not compile, and never did — but until D2
+    this test claimed otherwise.
+
+    The backend prefers a user-defined function over a same-named
+    builtin, and still does. What this test actually exercised was
+    `compile_to_object(parse(source))`, which used to skip the type
+    checker; the checker rejects the *call* `len(21)` because its
+    builtin signature wins during inference. So `omni run` and `omni
+    build` both refuse this program today, exactly as they did before —
+    the only thing that changed is that the backend now goes through the
+    checker too and therefore agrees with them.
+
+    The real gap (a user-defined function not shadowing a builtin
+    *during inference*) is a front-end one and is unchanged; it is
+    recorded here rather than hidden behind a test that passed only by
+    taking a path no user can take.
+    """
     source = "def len(x: Int) -> Int { return x * 2 }\nprintln(len(21))\n"
-    assert _compiled_source_output(source) == "42\n"
+    with pytest.raises(OmniTypeError, match="'len' expects an Array, Map, or String"):
+        _compiled_source_output(source)
 
 
 # -- M25c: Map<K, V> as a real insertion-ordered hash table --------------
@@ -1927,13 +1949,73 @@ def test_examples_05_and_17_compile_and_match_their_expected_output():
 # -- M26b: ARC (reference counting and deallocation) ---------------------
 
 
-def _leaked_bytes(source: str) -> int:
+def _live_objects(
+    source: str, via_ir: bool | None = None, path: "pathlib.Path | None" = None
+) -> int:
+    """Omni-managed objects still alive when the program exits.
+
+    `omni.alloc` is the only place one is created and the dealloc arm of
+    `omni.release` the only place one goes back, so `alloc - free` from
+    the instrumented build is exactly the live count. **Nonzero is a
+    leak.**
+
+    This is the leak oracle that works *everywhere*. Every other one in
+    this file is `pytest.skip`ped without macOS `leaks`, and Apple's ASan
+    refuses `detect_leaks=1` (docs/references.md §6.4) — so before this
+    existed, a Linux or Windows run proved nothing at all about memory.
+    It is also more precise than `leaks`: it counts Omni's own objects
+    and is blind to libc's, so there is no noise to interpret, and it
+    sees leaks *below* OmniIR that the verifier structurally cannot —
+    a runtime helper abandoning a buffer is invisible to a check that
+    only reads the IR.
+
+    Requires the program to reach the end of `main`: `exit()` bypasses
+    both the global teardown and the report, by design.
+
+    `path` is needed only by a program using `from "./x.om" import ...`,
+    which resolves its imports relative to a real file.
+    """
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from omnilang.cli import _parse
+
+    program = _parse(source, path)[0] if path is not None else parse(source)
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(compile_to_object(program, instrument=True, via_ir=via_ir))
+        object_path = f.name
+    binary_path = object_path.replace(".o", "_bin")
+    try:
+        link = subprocess.run(
+            ["cc", object_path, "-o", binary_path], capture_output=True, text=True
+        )
+        assert link.returncode == 0, link.stderr
+        run = subprocess.run([binary_path], capture_output=True, text=True)
+        reports = [l for l in run.stderr.splitlines() if l.startswith("[omni-stats]")]
+        assert reports, f"no instrumentation report; stderr was {run.stderr!r}"
+        counters = dict(
+            entry.split("=") for entry in reports[-1].removeprefix("[omni-stats] ").split()
+        )
+        return int(counters["alloc"]) - int(counters["free"])
+    finally:
+        Path(object_path).unlink(missing_ok=True)
+        Path(binary_path).unlink(missing_ok=True)
+
+
+def _leaked_bytes(source: str, via_ir: bool | None = None) -> int:
     """Compiles `source`, links a real binary, and runs macOS's own
     `leaks` against it, returning the number of leaked bytes.
 
-    This is the only check that can actually prove ARC works: matching
-    `omni run`'s output proves nothing about memory, since a program that
-    leaks everything produces identical output."""
+    Complementary to `_live_objects`, not redundant with it: `leaks`
+    sees every allocation including libc's and including the raw
+    `malloc`s Omni's runtime still makes for secondary buffers, while
+    `_live_objects` sees only ARC-managed objects but runs on every
+    platform. A disagreement between them is information.
+
+    `via_ir` picks the lowering path, defaulting to whichever one
+    ordinary builds use, so a leak that exists in only one of them can be
+    pinned to it."""
     import shutil
     import subprocess
     import tempfile
@@ -1943,7 +2025,7 @@ def _leaked_bytes(source: str) -> int:
         pytest.skip("`leaks` is only available on macOS")
 
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
-        f.write(_compile_to_object_bytes(parse(source)))
+        f.write(compile_to_object(parse(source), via_ir=via_ir))
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
@@ -2247,11 +2329,585 @@ def test_instrumented_counters_are_actually_incremented():
         stats = dict(
             (field.split("=")[0], int(field.split("=")[1])) for field in match.group(1).split()
         )
-        # Ten instances built, each retained into its slot and released
-        # twice (statement temporary, then scope exit).
+        # Ten instances built, and ten released — one each, at scope
+        # exit.
+        #
+        # Through the AST backend this read `retain == 10, release == 30`:
+        # every `let n = ...` retained the fresh instance into its stack
+        # slot, released the statement temporary, and released the slot
+        # again on scope exit and once more on the next iteration's
+        # re-entry (a no-op on null, but still counted). Going through
+        # OmniIR (D2), a local is an SSA value rather than a slot, so
+        # binding a freshly built object to one is visibly a *move*:
+        # no retain, and a single release when the binding dies.
+        #
+        # Same output, same `leaks` result, 30 fewer reference-count
+        # operations — before D3, whose whole job this is, has started.
         assert stats["alloc"] == 10
-        assert stats["retain"] == 10
-        assert stats["release"] >= 20
+        assert stats["retain"] == 0
+        assert stats["release"] == 10
     finally:
         Path(object_path).unlink(missing_ok=True)
         Path(binary_path).unlink(missing_ok=True)
+
+
+# -- DSA stress-test findings ---------------------------------------------
+#
+# Every test below is a bug a data-structures-and-algorithms stress
+# program (`stress/dsa.om`, `stress/dsa_graphs.om`) found in code that
+# had already shipped. None of them were reachable from the existing
+# examples or benchmarks, because every `for` in those iterates a
+# variable or a range and none of them ever compares two Strings.
+
+
+def test_iterating_an_array_literal_does_not_free_it_after_one_iteration():
+    """`for w in ["a", "b", "c"]` — a use-after-free in the AST backend.
+
+    The iterable is a +1 temporary owned by the enclosing *statement*,
+    and the first statement in the loop body drained that list, freeing
+    the array. The next `array_len` then read freed memory and the loop
+    stopped after one iteration. Silent: no crash, just a short loop.
+    """
+    source = 'for w in ["delta", "alpha", "bravo"] {\n    println(w)\n}\n'
+    assert _compiled_source_output(source) == "delta\nalpha\nbravo\n"
+
+
+def test_a_map_built_from_an_array_literal_loop_gets_every_key():
+    """The same bug, in the shape that first exposed it: a set built by
+    iterating a literal ended up with one entry instead of four."""
+    source = (
+        "var m: Map<String, Bool> = {}\n"
+        'for w in ["delta", "alpha", "charlie", "alpha", "bravo"] {\n'
+        "    m[w] = true\n"
+        "}\n"
+        "println(len(m))\n"
+        'println(has(m, "alpha"))\n'
+    )
+    assert _compiled_source_output(source) == "4\ntrue\n"
+
+
+def test_strings_compare_with_ordering_operators_not_just_equality():
+    """Sorting an `Array<String>` needs `<`/`>`, which the type checker
+    rejected even though both runtimes could already do it — the
+    interpreter compares with Python's `<`, and the native backend's
+    `strcmp` is three-way, so equality was already paying for ordering."""
+    source = (
+        'println("apple" < "banana")\n'
+        'println("banana" < "apple")\n'
+        'println("apple" <= "apple")\n'
+        'println("b" > "a")\n'
+        'println("Zebra" < "apple")\n'
+    )
+    assert _compiled_source_output(source) == "true\nfalse\ntrue\ntrue\ntrue\n"
+
+
+def test_insertion_sorting_an_array_of_strings():
+    source = (
+        'var a = ["delta", "alpha", "charlie", "bravo"]\n'
+        "var i = 1\n"
+        "while i < len(a) {\n"
+        "    let key = a[i]\n"
+        "    var j = i - 1\n"
+        "    while j >= 0 && a[j] > key {\n"
+        "        a[j + 1] = a[j]\n"
+        "        j = j - 1\n"
+        "    }\n"
+        "    a[j + 1] = key\n"
+        "    i = i + 1\n"
+        "}\n"
+        "for v in a {\n    println(v)\n}\n"
+    )
+    assert _compiled_source_output(source) == "alpha\nbravo\ncharlie\ndelta\n"
+
+
+def test_a_loop_carried_array_reassigned_from_a_call_is_not_a_leak():
+    """An owned value passed across a control edge into an owned block
+    argument is a *move*. OmniIR's verifier did not know that, so a
+    `while` loop that reassigns an array from a call — radix sort's
+    digit passes — was rejected as an unconsumed value."""
+    source = (
+        "def bump(xs: Array<Int>) -> Array<Int> {\n"
+        "    var out: Array<Int> = []\n"
+        "    for v in xs {\n        push(out, v + 1)\n    }\n"
+        "    return out\n"
+        "}\n"
+        "var a = [1, 2, 3]\n"
+        "var n = 0\n"
+        "while n < 3 {\n"
+        "    a = bump(a)\n"
+        "    n = n + 1\n"
+        "}\n"
+        "for v in a {\n    println(v)\n}\n"
+    )
+    assert _compiled_source_output(source) == "4\n5\n6\n"
+
+
+def test_nested_loops_over_the_same_outer_variable_keep_it_live():
+    """SSA construction removed a block argument as trivial while a use
+    of it was still to be created, because a recursive variable read
+    cached a value that a *deeper* removal had already invalidated. The
+    shape that found it is an insertion sort: an inner `while` that
+    reads the outer loop's counter without touching it."""
+    source = (
+        "var total = 0\n"
+        "var i = 0\n"
+        "while i < 4 {\n"
+        "    var j = i\n"
+        "    while j > 0 {\n"
+        "        total = total + i\n"
+        "        j = j - 1\n"
+        "    }\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(total)\n"
+    )
+    assert _compiled_source_output(source) == "14\n"
+
+
+def test_returning_out_of_a_for_loop_releases_the_iterable():
+    """`for x in f() { ... return ... }` leaked the array `f` built.
+
+    The iterable was a statement temporary, and those are released at
+    the end of the statement that created them — a point an early
+    `return` never reaches. It is now scope-owned, so every exit path
+    unwinds it. Found by a graph program whose `connected(a, b)` returns
+    true from inside `for node in self.bfs(a)`.
+    """
+    source = (
+        "def evens(n: Int) -> Array<Int> {\n"
+        "    var out: Array<Int> = []\n"
+        "    var i = 0\n"
+        "    while i < n {\n        push(out, i * 2)\n        i = i + 1\n    }\n"
+        "    return out\n"
+        "}\n"
+        "def has_value(n: Int, target: Int) -> Bool {\n"
+        "    for v in evens(n) {\n"
+        "        if v == target {\n            return true\n        }\n"
+        "    }\n"
+        "    return false\n"
+        "}\n"
+        "var found = 0\n"
+        "var k = 0\n"
+        "while k < 2000 {\n"
+        "    if has_value(50, 10) {\n        found = found + 1\n    }\n"
+        "    k = k + 1\n"
+        "}\n"
+        "println(found)\n"
+    )
+    assert _compiled_source_output(source) == "2000\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_breaking_out_of_a_for_loop_releases_the_iterable():
+    source = (
+        "def evens(n: Int) -> Array<Int> {\n"
+        "    var out: Array<Int> = []\n"
+        "    var i = 0\n"
+        "    while i < n {\n        push(out, i * 2)\n        i = i + 1\n    }\n"
+        "    return out\n"
+        "}\n"
+        "var total = 0\n"
+        "var k = 0\n"
+        "while k < 2000 {\n"
+        "    for v in evens(50) {\n"
+        "        if v > 10 {\n            break\n        }\n"
+        "        total = total + 1\n"
+        "    }\n"
+        "    k = k + 1\n"
+        "}\n"
+        "println(total)\n"
+    )
+    assert _compiled_source_output(source) == "12000\n"
+    assert _leaked_bytes(source) == 0
+
+
+# -- M26b-2: Strings join the ARC header model ---------------------------
+#
+# Until this milestone a concatenated or interpolated buffer was
+# `malloc`'d and never freed — the last unmanaged heap type, and the only
+# thing `leaks` still reported anywhere. Every test below is a leak
+# check, because output tells you nothing here: a program that leaks
+# every string prints exactly what a correct one prints.
+
+
+def test_concatenating_in_a_loop_does_not_leak():
+    """The shape that made the gap impossible to ignore.
+
+    Each iteration abandons the previous accumulator, so before M26b-2
+    this leaked one buffer per iteration and grew without bound.
+    """
+    source = (
+        "var out = \"\"\n"
+        "var i = 0\n"
+        "while i < 5000 {\n"
+        "    out = out + \"x\"\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(len(out))\n"
+    )
+    assert _compiled_source_output(source) == "5000\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_interpolation_releases_every_intermediate():
+    """`"${a}-${b}"` folds parts pairwise, so an n-part interpolation
+    builds n-1 buffers and keeps one. The other n-2 used to leak."""
+    source = (
+        "var total = 0\n"
+        "var i = 0\n"
+        "while i < 2000 {\n"
+        "    let line = \"row ${i}: ${i * 2} and ${i % 7}\"\n"
+        "    total = total + len(line)\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(total > 0)\n"
+    )
+    assert _compiled_source_output(source) == "true\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_strings_stored_in_containers_are_released_with_them():
+    """No string-specific code made this work: the container runtime
+    already retained and released whatever `is_managed` called managed,
+    so `Array<String>` and `Map<String, Int>` picked it up from the one
+    predicate that changed."""
+    source = (
+        "var i = 0\n"
+        "while i < 500 {\n"
+        "    var names: Array<String> = []\n"
+        "    var counts: Map<String, Int> = {}\n"
+        "    var j = 0\n"
+        "    while j < 8 {\n"
+        "        let name = \"item-${j}\"\n"
+        "        push(names, name)\n"
+        "        counts[name] = j\n"
+        "        j = j + 1\n"
+        "    }\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(i)\n"
+    )
+    assert _compiled_source_output(source) == "500\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_a_string_field_is_released_when_its_instance_is():
+    source = (
+        "class Tag {\n    name: String\n\n"
+        "    def rename(next: String) {\n        self.name = next\n    }\n}\n"
+        "var i = 0\n"
+        "while i < 2000 {\n"
+        "    let t = Tag { name: \"first-${i}\" }\n"
+        "    t.rename(\"second-${i}\")\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(i)\n"
+    )
+    assert _compiled_source_output(source) == "2000\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_rendering_a_container_does_not_leak_the_text_it_prints():
+    """`array_str`/`map_str` build their result by repeated
+    concatenation, abandoning one buffer per element rendered. A
+    2000-element array leaked 4000 of them."""
+    source = (
+        "var xs: Array<String> = []\n"
+        "var i = 0\n"
+        "while i < 200 {\n"
+        "    push(xs, \"v${i}\")\n"
+        "    i = i + 1\n"
+        "}\n"
+        "let text = \"${xs}\"\n"
+        "println(len(text) > 200)\n"
+    )
+    assert _compiled_source_output(source) == "true\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_indexing_a_string_does_not_leak_the_character():
+    """`s[i]` allocates a length-1 String, so a scan over a string
+    allocates one per character."""
+    source = (
+        "let word = \"abcdefghij\"\n"
+        "var count = 0\n"
+        "var i = 0\n"
+        "while i < 5000 {\n"
+        "    var j = 0\n"
+        "    while j < len(word) {\n"
+        "        if word[j] == \"e\" {\n            count = count + 1\n        }\n"
+        "        j = j + 1\n"
+        "    }\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(count)\n"
+    )
+    assert _compiled_source_output(source) == "5000\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_a_string_literal_is_immortal_rather_than_counted():
+    """A literal's header starts at `IMMORTAL_REFCOUNT`, so it survives
+    any amount of retain/release traffic — including the deliberately
+    unbalanced release a literal stored in a class field receives when
+    the instance is destroyed. Releasing one 200,000 times must neither
+    free it nor change what it says."""
+    source = (
+        "class Tag {\n    name: String\n}\n"
+        "var i = 0\n"
+        "var seen = 0\n"
+        "while i < 100000 {\n"
+        "    let a = Tag { name: \"steady\" }\n"
+        "    let b = Tag { name: \"steady\" }\n"
+        "    if a.name == b.name {\n        seen = seen + 1\n    }\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(seen)\n"
+        "println(\"steady\")\n"
+    )
+    assert _compiled_source_output(source) == "100000\nsteady\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_string_literal_globals_carry_an_arc_header():
+    """The literal is `{ %omni.Header, [N x i8] }`, and the value handed
+    to the program is a pointer to field 1 — the characters — so every
+    `strlen`/`strcmp`/`puts` in the backend keeps working on it
+    unchanged. The global is no longer `constant`, because `release`
+    writes to the count."""
+    module = str(LLVMCodegen().compile_program(parse('println("hi")')))
+    assert '%"omni.Header" = type {i64, void (i8*)*}' in module
+    literal = [line for line in module.splitlines() if line.startswith('@".str.')]
+    assert literal, module
+    assert "constant" not in literal[0], literal[0]
+    assert f"i64 {IMMORTAL_REFCOUNT}" in literal[0], literal[0]
+
+
+def test_returning_out_of_a_for_loop_releases_the_iterable_on_both_paths():
+    """The AST tree walk had the same early-`return` leak the IR path was
+    fixed for, plus one of its own: iterating a `Map` snapshots the keys
+    into a fresh Array that nothing released at all. Both are the loop
+    owning its iterable in a scope of its own."""
+    source = (
+        "def counts() -> Map<String, Int> {\n"
+        "    var m: Map<String, Int> = {}\n"
+        "    m[\"a\"] = 1\n    m[\"b\"] = 2\n    m[\"c\"] = 3\n"
+        "    return m\n"
+        "}\n"
+        "def has_key(target: String) -> Bool {\n"
+        "    for k in counts() {\n"
+        "        if k == target {\n            return true\n        }\n"
+        "    }\n"
+        "    return false\n"
+        "}\n"
+        "var found = 0\n"
+        "var i = 0\n"
+        "while i < 2000 {\n"
+        "    if has_key(\"b\") {\n        found = found + 1\n    }\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(found)\n"
+    )
+    assert _compiled_source_output(source) == "2000\n"
+    assert _leaked_bytes(source) == 0
+    assert _leaked_bytes(source, via_ir=False) == 0
+
+
+# -- D2e: one cleanup stack ----------------------------------------------
+#
+# Every leak below is the same bug wearing a different shape: a value was
+# released by whichever construct happened to own it, and the construct
+# that unwound past it did not know to look. There is now one stack and
+# one `_emit_cleanups(depth)`, and the verifier rejects any owned value
+# that survives to a `ret` on some path — so these are pinned twice, once
+# by `leaks` and once by the compiler refusing to emit them.
+
+_EVENS = (
+    "def evens(n: Int) -> Array<Int> {\n"
+    "    var out: Array<Int> = []\n"
+    "    var i = 0\n"
+    "    while i < n {\n        push(out, i * 2)\n        i = i + 1\n    }\n"
+    "    return out\n"
+    "}\n"
+)
+
+
+def test_an_inner_return_releases_an_enclosing_statements_temporary():
+    """`if target in evens(n) { return true }` leaked the array.
+
+    The `if` statement's own temporary — from its *condition* — lived in
+    a frame the `return` inside the body never looked at, because
+    `return` drained only the innermost statement's temporaries and then
+    the scopes. 4,000 arrays, 1.15 MB, from a program whose output was
+    byte-identical to `omni run`.
+    """
+    source = _EVENS + (
+        "def check(n: Int, target: Int) -> Bool {\n"
+        "    if target in evens(n) {\n        return true\n    }\n"
+        "    return false\n"
+        "}\n"
+        "var found = 0\n"
+        "var k = 0\n"
+        "while k < 2000 {\n"
+        "    if check(50, 10) {\n        found = found + 1\n    }\n"
+        "    k = k + 1\n"
+        "}\n"
+        "println(found)\n"
+    )
+    assert _compiled_source_output(source) == "2000\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_a_loop_condition_releases_its_temporaries_every_iteration():
+    """A `while` condition re-executes per iteration while the statement
+    containing it ends once, so `while len(evens(4)) > i` allocated an
+    array per iteration and released exactly one of them."""
+    source = _EVENS + (
+        "var i = 0\n"
+        "var total = 0\n"
+        "while len(evens(400)) > i {\n"
+        "    total = total + i\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(total)\n"
+    )
+    assert _compiled_source_output(source) == "79800\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_a_short_circuit_right_operand_may_allocate():
+    """`a && (2 in evens(n))` did not compile at all before D2e.
+
+    The right operand is evaluated conditionally, so its temporary exists
+    on one path and not the other, and the `drop` waiting at the end of
+    the statement sat in the join block — which the definition does not
+    dominate. The verifier rejected it as malformed SSA. The right
+    operand now closes its own cleanup scope before branching."""
+    source = _EVENS + (
+        "def sc(a: Bool, n: Int) -> Bool {\n"
+        "    return a && (2 in evens(n))\n"
+        "}\n"
+        "var hits = 0\n"
+        "var k = 0\n"
+        "while k < 2000 {\n"
+        "    if sc(true, 6) {\n        hits = hits + 1\n    }\n"
+        "    if sc(false, 6) {\n        hits = hits + 1\n    }\n"
+        "    k = k + 1\n"
+        "}\n"
+        "println(hits)\n"
+    )
+    assert _compiled_source_output(source) == "2000\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_break_releases_the_temporaries_of_the_statement_it_sits_in():
+    source = _EVENS + (
+        "def brk(n: Int) -> Int {\n"
+        "    var seen = 0\n"
+        "    var i = 0\n"
+        "    while i < n {\n"
+        "        if 4 in evens(n) {\n"
+        "            seen = seen + 1\n            break\n"
+        "        }\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return seen\n"
+        "}\n"
+        "var total = 0\n"
+        "var k = 0\n"
+        "while k < 2000 {\n    total = total + brk(8)\n    k = k + 1\n}\n"
+        "println(total)\n"
+    )
+    assert _compiled_source_output(source) == "2000\n"
+    assert _leaked_bytes(source) == 0
+
+
+def test_returning_out_of_two_nested_loops_releases_both_iterables():
+    source = _EVENS + (
+        "def deep(n: Int) -> Int {\n"
+        "    var i = 0\n"
+        "    while i < n {\n"
+        "        for v in evens(n) {\n"
+        "            if v == 6 {\n                return v\n            }\n"
+        "        }\n"
+        "        i = i + 1\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "var total = 0\n"
+        "var k = 0\n"
+        "while k < 2000 {\n    total = total + deep(8)\n    k = k + 1\n}\n"
+        "println(total)\n"
+    )
+    assert _compiled_source_output(source) == "12000\n"
+    assert _leaked_bytes(source) == 0
+
+
+# -- The portable leak gate ----------------------------------------------
+#
+# The sweep that would have caught every leak this project has shipped,
+# on any platform, without `leaks` or a sanitizer. Deliberately over
+# whole programs rather than snippets: every one of the eight bugs in
+# this class needed a real program to reach the combination that exposed
+# it, and none was reachable from a test written against a feature.
+
+_LEAK_GATE_EXAMPLES = (
+    "01_hello.om",
+    "02_variables_and_arithmetic.om",
+    "03_functions_and_control_flow.om",
+    "04_collections.om",
+    "05_classes_and_traits.om",
+    "07_compute_modifiers.om",
+    "12_modules_export_import.om",
+    "17_encapsulation.om",
+)
+# 14_exit_and_panic_model.om is absent on purpose: it calls `exit()`,
+# which bypasses global teardown and the report by design.
+
+_LEAK_GATE_BENCHMARKS = (
+    "containers.om",
+    "escape_locals.om",
+    "matrix.om",
+    "rc_churn.om",
+    "sieve.om",
+    "word_frequency.om",
+)
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+_STRESS = _REPO_ROOT / "interpreter" / "stress"
+
+
+@pytest.mark.parametrize("name", _LEAK_GATE_EXAMPLES)
+def test_no_example_leaves_a_managed_object_alive(name):
+    path = _REPO_ROOT / "examples" / name
+    assert _live_objects(path.read_text(), path=path) == 0
+
+
+@pytest.mark.parametrize("name", _LEAK_GATE_BENCHMARKS)
+def test_no_benchmark_leaves_a_managed_object_alive(name):
+    source = (_REPO_ROOT / "interpreter" / "benchmarks" / "programs" / name).read_text()
+    assert _live_objects(source) == 0
+
+
+@pytest.mark.parametrize("name", ("dsa.om", "dsa_graphs.om"))
+def test_no_stress_program_leaves_a_managed_object_alive(name):
+    assert _live_objects((_STRESS / name).read_text()) == 0
+
+
+def test_module_level_globals_are_torn_down_at_exit():
+    """Without this, every program ends holding one live object per
+    managed global. `leaks` does not report them — they are reachable
+    from real roots — so the count looked like noise that a leak oracle
+    would have to be given a per-program fudge factor to ignore. Released
+    in reverse declaration order, the order C++ uses for statics, so a
+    later global's destructor can still see an earlier one."""
+    source = (
+        "class Box {\n    items: Array<Int>\n}\n"
+        "let first = [1, 2, 3]\n"
+        "let second = Box { items: [4, 5] }\n"
+        "var third: Map<String, Int> = {}\n"
+        "third[\"k\"] = 1\n"
+        "println(len(first) + len(second.items) + len(third))\n"
+    )
+    assert _compiled_source_output(source) == "6\n"
+    assert _live_objects(source) == 0

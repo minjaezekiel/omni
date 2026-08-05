@@ -41,6 +41,38 @@ _I32 = ir.IntType(32)
 _I64 = ir.IntType(64)
 _F64 = ir.DoubleType()
 
+# M26b-2 — the refcount a *string literal*'s header is born with.
+#
+# A literal lives in the module's data section for the whole run, so it
+# must never be freed however unbalanced the counting around it gets.
+# The cheapest way to say that is to start it so high that `release` can
+# never walk it down to zero: 2^62 releases at one per nanosecond is
+# roughly 146 years, and no other value in the program ever approaches
+# it.
+#
+# The alternative is CPython's: an explicit immortal *check* at the top
+# of retain and release (PEP 683). It was built and A/B timed against
+# this, rather than argued about — see ADR #32 and docs/references.md
+# §1.3. The check cost +0.95% on `rc_churn`, where a fifth of all
+# releases land on literals, and **+10.9% on `word_frequency`**, where
+# most strings are heap strings and the branch is pure overhead.
+#
+# The reason generalizes: the counter's cache line is loaded either way,
+# so the early-out skips only a subtract and a store into a line already
+# in L1, while adding a branch to the common path. The only price of
+# saturation is that literal globals must be writable rather than
+# `constant`.
+#
+# That trade flips when refcounts become atomic (see the biased-RC work
+# in docs/roadmap.md): the skipped work becomes a *contended atomic
+# read-modify-write* on a line shared by every thread, which is exactly
+# what PEP 683 exists to avoid, and the branch then pays for itself. If
+# that day comes, copy PEP 683's form precisely — mark with the top two
+# bits, test only the top one — because this count drifts downward (one
+# unmatched release per destroyed instance holding a literal), so an
+# equality test against a fixed sentinel would be wrong.
+IMMORTAL_REFCOUNT = 1 << 62
+
 
 class LLVMCodegenError(Exception):
     """A construct outside the native backend's currently-supported
@@ -263,6 +295,10 @@ class RuntimeHelpers:
             destroy = builder.load(self._field(builder, header, 1))
             builder.call(destroy, [payload])
             builder.call(self.cg._free(), [builder.bitcast(header, _I8_PTR)])
+            # Counted here and nowhere else: this is the *only* place an
+            # ARC-managed object's storage goes back, so `alloc - free`
+            # at exit is exactly the number still live. See STAT_NAMES.
+            self.bump_stat(builder, "free")
             builder.branch(done_block)
 
             builder.position_at_end(done_block)
@@ -274,7 +310,21 @@ class RuntimeHelpers:
 
     # -- instrumentation (D1) ---------------------------------------------
 
-    STAT_NAMES = ("alloc", "retain", "release", "boundscheck")
+    #: `free` is not just another metric — it is a **leak oracle**.
+    #:
+    #: `omni.alloc` is the only place an ARC-managed object is created and
+    #: the dealloc arm of `omni.release` is the only place one goes back,
+    #: so `alloc - free` at exit is precisely the number of Omni objects
+    #: still live. Nonzero means a leak, on any platform, with no
+    #: external tool.
+    #:
+    #: That last part is the point. Every leak test in this project was
+    #: `pytest.skip`ped without macOS `leaks`, and Apple's ASan refuses
+    #: `detect_leaks=1` (docs/references.md §6.4) — so a Linux or Windows
+    #: run proved nothing about memory at all. This counter is also
+    #: *more precise* than `leaks`: it counts Omni's own objects and is
+    #: blind to libc's allocations, so there is no noise to interpret.
+    STAT_NAMES = ("alloc", "free", "retain", "release", "boundscheck")
 
     def stat_global(self, name: str) -> ir.GlobalVariable:
         counter = self._stat_globals.get(name)
@@ -318,6 +368,24 @@ class RuntimeHelpers:
 
     def emit_release(self, builder: ir.IRBuilder, value: ir.Value) -> None:
         builder.call(self.release(), [builder.bitcast(value, _I8_PTR)])
+
+    def string_alloc(self, builder: ir.IRBuilder, byte_count: ir.Value) -> ir.Value:
+        """One ARC-managed character buffer of `byte_count` bytes,
+        including its NUL terminator, at refcount 1.
+
+        The header sits *behind* the bytes, exactly as it does for every
+        other managed object, so the value handed back is still an
+        ordinary `i8*` pointing at the first character. That is the whole
+        reason M26b-2 is a contained change rather than a rewrite: every
+        `strlen`, `strcmp`, `strstr`, `puts` and `printf("%s")` in this
+        backend keeps working on it untouched, and a String stays one
+        pointer wide.
+
+        A string owns nothing, so it shares `omni.destroy.noop` rather
+        than getting a destructor of its own — freeing the allocation is
+        all that reclaiming one ever means.
+        """
+        return builder.call(self.alloc(), [byte_count, self.no_op_destroy()])
 
     def heap_alloc(self, builder: ir.IRBuilder, ptr_type: ir.Type, destroy: ir.Value) -> ir.Value:
         """One ARC-managed heap cell sized for `ptr_type`'s pointee,
@@ -736,8 +804,12 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(sep_block)
+            # `fold_strings`, not `_concat_strings`: the accumulator this
+            # replaces is a +1 buffer nobody else holds, and before
+            # M26b-2 each iteration abandoned one. Rendering a
+            # 2000-element array leaked 4000 buffers.
             builder.store(
-                self.cg._concat_strings(
+                self.cg.fold_strings(
                     builder.load(result_slot), self.cg._string_constant(", ")
                 ),
                 result_slot,
@@ -747,7 +819,7 @@ class RuntimeHelpers:
             builder.position_at_end(elem_block)
             element = builder.load(builder.gep(data, [builder.load(index_slot)], inbounds=True))
             builder.store(
-                self.cg._concat_strings(
+                self.cg.fold_strings(
                     builder.load(result_slot), self.cg.repr_value(element)
                 ),
                 result_slot,
@@ -757,7 +829,7 @@ class RuntimeHelpers:
 
             builder.position_at_end(done_block)
             builder.ret(
-                self.cg._concat_strings(builder.load(result_slot), self.cg._string_constant("]"))
+                self.cg.fold_strings(builder.load(result_slot), self.cg._string_constant("]"))
             )
 
         return self._get_or_define(
@@ -1659,7 +1731,7 @@ class RuntimeHelpers:
 
             builder.position_at_end(sep_block)
             builder.store(
-                self.cg._concat_strings(
+                self.cg.fold_strings(
                     builder.load(result_slot), self.cg._string_constant(", ")
                 ),
                 result_slot,
@@ -1674,12 +1746,12 @@ class RuntimeHelpers:
             rendered_value = self.cg.repr_value(
                 builder.load(self._entry_field(builder, entries, at, 1))
             )
-            pair = self.cg._concat_strings(
-                self.cg._concat_strings(rendered_key, self.cg._string_constant(": ")),
+            pair = self.cg.fold_strings(
+                self.cg.fold_strings(rendered_key, self.cg._string_constant(": ")),
                 rendered_value,
             )
             builder.store(
-                self.cg._concat_strings(builder.load(result_slot), pair), result_slot
+                self.cg.fold_strings(builder.load(result_slot), pair), result_slot
             )
             builder.store(ir.Constant(_I1, 1), emitted)
             builder.branch(step_block)
@@ -1690,7 +1762,7 @@ class RuntimeHelpers:
 
             builder.position_at_end(done_block)
             builder.ret(
-                self.cg._concat_strings(builder.load(result_slot), self.cg._string_constant("}"))
+                self.cg.fold_strings(builder.load(result_slot), self.cg._string_constant("}"))
             )
 
         return self._get_or_define(
@@ -1734,7 +1806,7 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(ok_block)
-            buffer = builder.call(self.cg._malloc(), [ir.Constant(_I64, 2)])
+            buffer = self.string_alloc(builder, ir.Constant(_I64, 2))
             builder.store(
                 builder.load(builder.gep(text, [index], inbounds=True)),
                 builder.gep(buffer, [ir.Constant(_I64, 0)], inbounds=True),

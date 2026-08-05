@@ -130,23 +130,51 @@ OPCODES: dict[str, OpcodeInfo] = {
             attrs=("class",),
         ),
         _op("field_load", arity=1, ownership="borrowed", attrs=("field",)),
-        _op("field_store", arity=2, effects=True, consumes=(1,), attrs=("field",)),
+        # A *store into a slot* borrows. It does not consume, because the
+        # slot takes its own reference and releases whatever it displaced
+        # — retaining the new value before releasing the old one, so that
+        # `p.x = p.x` cannot free the value between the two.
+        #
+        # This is a calling convention, not a philosophical position, and
+        # it is the one the runtime already implements. `class_new` and
+        # `array_init` are the exceptions and they consume, because they
+        # *initialize*: there is no previous occupant to release and no
+        # reason to pay for a retain the caller already paid for.
+        _op("field_store", arity=2, effects=True, attrs=("field",)),
         # -- module-level slots -------------------------------------------
         _op("global_load", arity=1, ownership="borrowed", symbolic=(0,)),
-        _op("global_store", arity=2, effects=True, consumes=(1,), symbolic=(0,)),
+        _op("global_store", arity=2, effects=True, symbolic=(0,)),
         # -- arrays --------------------------------------------------------
         # `array_get` borrows: reading an element does not transfer its
         # +1, matching the convention M26b settled on (loads are +0).
+        # Takes a length, and leaves those elements *uninitialized* for
+        # `array_init` to fill. That is what makes an array literal one
+        # allocation plus N stores rather than N pushes, each with its
+        # own growth and bounds check.
         _op("array_new", arity=None, ownership="natural", effects=True, attrs=("element",)),
-        _op("array_push", arity=2, effects=True, consumes=(1,)),
+        # The unchecked companion to `array_set`, valid only for indices
+        # `array_new` just reserved. Not a safety hole: the index is a
+        # literal below a length the same instruction chose. D9 would
+        # eventually derive this from `array_set` via ABCD, but there is
+        # no reason to regress today's code and wait.
+        _op("array_init", arity=3, effects=True, consumes=(2,)),  # initializes: consumes
+        _op("array_push", arity=2, effects=True),
         _op("array_get", arity=2, ownership="borrowed", effects=True),
-        _op("array_set", arity=3, effects=True, consumes=(2,)),
+        # The unchecked read, for an index already known to be in range.
+        # Emitted for a `for x in someArray` element, where the loop's
+        # own condition established `index < len` on the line above; a
+        # check there would re-prove what the branch just proved.
+        # `array_init` is its write-side counterpart. Neither is a safety
+        # hole, and D9's ABCD is what will let ordinary `array_get`s be
+        # rewritten into these wherever the same proof holds.
+        _op("array_at", arity=2, ownership="borrowed"),
+        _op("array_set", arity=3, effects=True),
         _op("array_len", arity=1, ownership="natural"),
         _op("array_pop", arity=1, ownership="natural", effects=True),
         _op("array_contains", arity=2, ownership="natural"),
         # -- maps -----------------------------------------------------------
         _op("map_new", arity=0, ownership="natural", effects=True, attrs=("key", "value")),
-        _op("map_set", arity=3, effects=True, consumes=(1, 2)),
+        _op("map_set", arity=3, effects=True),
         _op("map_get", arity=2, ownership="borrowed", effects=True),
         _op("map_has", arity=2, ownership="natural"),
         _op("map_remove", arity=2, effects=True),
@@ -154,12 +182,16 @@ OPCODES: dict[str, OpcodeInfo] = {
         _op("map_values", arity=1, ownership="natural", effects=True),
         _op("map_len", arity=1, ownership="natural"),
         # -- strings ---------------------------------------------------------
-        # Unmanaged for now, so none of these produce an owned value —
-        # see `core.is_managed` and the M26b-2 note in the roadmap.
+        # Managed since M26b-2, so the ones that produce a String
+        # produce an owned one. `str_concat` has no effects: an unused
+        # concatenation is dead and may simply be deleted, which is the
+        # only reason building a string in a loop is ever cheap.
         _op("str_concat", arity=2, ownership="natural"),
-        # `pred` is "==" or "!=" — content comparison, never a pointer
-        # compare, which would silently answer a different question.
-        _op("str_eq", arity=2, ownership="natural", attrs=("pred",)),
+        # Content comparison, never a pointer compare, which would
+        # silently answer a different question. `pred` is any of the six
+        # relational operators: `strcmp` already returns a three-way
+        # result, so ordering costs exactly what equality costs.
+        _op("str_cmp", arity=2, ownership="natural", attrs=("pred",)),
         _op("str_len", arity=1, ownership="natural"),
         # Substring search, for `needle in haystack` — the one case where
         # `in` does not mean element-wise membership.
@@ -205,14 +237,52 @@ def result_ownership(inst: "Inst") -> Ownership:
     return Ownership.OWNED
 
 
+def branch_destination(inst: "Inst", index: int):
+    """For an operand of a `br`/`cond_br`, the block argument it is
+    passed to — or None for a `cond_br`'s condition, which goes nowhere.
+
+    The one place that knows how a terminator's operands map onto the
+    edges' argument lists, other than the builder that assembles them.
+    """
+    targets = inst.attrs.get("targets", ())
+    if inst.op == "br":
+        target, arg_index = targets[0], index
+    elif inst.op == "cond_br":
+        if index == 0:
+            return None  # the condition itself
+        then_argc = inst.attrs["then_argc"]
+        offset = index - 1
+        if offset < then_argc:
+            target, arg_index = targets[0], offset
+        else:
+            target, arg_index = targets[1], offset - then_argc
+    else:
+        return None
+    if arg_index >= len(target.args):
+        return None
+    return target.args[arg_index]
+
+
 def consumes_operand(inst: "Inst", index: int) -> bool:
     """Whether `inst` takes over the +1 of operand `index`.
 
-    `ret` is the one opcode whose answer depends on more than the table:
-    it is variadic (`ret` with no value, or with one), so index 0 is only
-    consumed when there is an operand to consume.
+    Two cases the table alone cannot answer:
+
+    `ret` is variadic (`ret` with no value, or with one), so index 0 is
+    only consumed when there is an operand to consume.
+
+    **A branch consumes what it passes to an owned block argument.**
+    Crossing a control edge into an owned parameter is a move: the
+    argument becomes the new owner, and the value must not be dropped
+    again on that path. This is the block-argument equivalent of passing
+    an owned value to a function that takes ownership, and missing it
+    made every loop-carried object look like a leak — which is how it was
+    found, on a `while` loop that reassigns an array from a call.
     """
     info = OPCODES[inst.op]
     if index >= len(inst.operands):
         return False
+    if info.terminator and inst.op in ("br", "cond_br"):
+        destination = branch_destination(inst, index)
+        return destination is not None and destination.ownership is Ownership.OWNED
     return info.consumes_all or index in info.consumes

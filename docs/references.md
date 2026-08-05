@@ -1,0 +1,563 @@
+# Engineering references — strings, memory, and verification
+
+What the literature and shipping implementations actually do about the
+problems Omni has hit or is about to hit, with the source for each claim
+and a recommendation for Omni.
+
+This is not a survey. Every section exists because a real bug, a real
+measurement, or a named open item in `roadmap.md` pointed at it. Read it
+before building the milestone it covers; update it when a measurement
+contradicts it.
+
+**Ground rule inherited from ADR #30, Decision 4:** nothing here becomes
+an Omni design decision on the strength of a citation alone. Where a
+number was measurable on this machine, it was measured, and the
+measurement wins over the paper. Section 1.3 is the first case where it
+did.
+
+---
+
+## 1. Strings
+
+### 1.1 Representation: where the metadata goes
+
+| Approach | Who | Cost |
+|---|---|---|
+| NUL-terminated, no metadata | C | `strlen` is O(n); no embedded NULs |
+| Length + capacity + pointer (24 bytes) | Rust `String` | O(1) length; 3 words per value |
+| Pointer + length fat pointer (16 bytes) | Rust `&str` | O(1) length; 2 words |
+| Tagged 16-byte struct, 4 representations | Swift `String` | O(1) length, no allocation under 16 bytes |
+| **NUL-terminated payload behind an ARC header** | **Omni (M26b-2)** | **1 word per value; `strlen` is O(n)** |
+
+Omni's choice keeps a String one word wide and every libc call working
+untouched, which is what made M26b-2 a contained change. The cost is
+real and named: `len(s)` and every concatenation pay an O(n) scan.
+
+**Swift's lesson is the one worth copying next.** Swift 5 collapsed two
+string encodings into one (UTF-8), and the article is explicit that the
+win was not the encoding itself but the *unification*: two
+representations meant every method existed twice, which blocked inlining
+and follow-on optimization. Swift also keeps its native storage
+NUL-terminated so `withCString` can hand out an interior pointer with no
+allocation and no transcoding — exactly Omni's arrangement.
+
+**Recommendation.** Keep the one-word `i8*` until there is a measured
+reason not to. When a length becomes worth caching, take Swift's shape
+rather than Rust's: a single tagged word with a small-string form, not
+a 3-word struct. Swift stores up to **15 UTF-8 code units inline on
+64-bit** with no heap allocation at all, which for Omni would eliminate
+the allocation behind `"item-${i}"` — the single most common string in
+the stress programs. Do it as its own milestone; folding a
+representation change into a leak fix would have made M26b-2
+unreviewable.
+
+### 1.2 Immortal literals — the technique, and who uses it
+
+Every reference-counted runtime that has looked at this arrives at the
+same place: mark data that lives for the whole process so the counter is
+never touched.
+
+- **CPython 3.12 / PEP 683** marks an object immortal by setting the
+  **top two available bits** of the refcount and detects it by
+  **bitwise-AND against just the top bit**. The asymmetry is
+  deliberate — immortality survives extension code that increments or
+  decrements the count without knowing about it.
+- **Swift** carries an `immortal` case in `_StringObject.Variant`
+  specifically for string literals, and a dedicated bit in the refcount
+  word for immortal objects generally.
+- **Lobster** allocates string constants once and keeps them alive
+  globally, so they can be *borrowed* everywhere "without reference
+  count churn".
+
+PEP 683's stated motivation is worth reading in full, because it is not
+about literals at all: it is about **cache-line invalidation and
+copy-on-write**. Two threads touching the same shared object invalidate
+each other's caches through the refcount alone, and `fork`-based
+pre-warming loses most of its benefit because refcount writes dirty
+otherwise-shared pages. That is the same argument that will apply to
+Omni the moment threads exist.
+
+### 1.3 Saturation vs. an explicit check — measured, not assumed
+
+M26b-2 chose **saturation** (start literals at 2^62, never check) over
+PEP 683's **explicit bit check**, on the reasoning that the check is
+paid by every class, array and map operation to benefit literals alone.
+PEP 683 reports a naive check costing "approximately 2% (3% with MSVC)",
+brought to roughly neutral only with additional specialization work.
+
+That reasoning was then tested directly on this machine, by implementing
+the PEP 683 form (`IMMORTAL_BIT = 1 << 62`, marker `(1<<62)|(1<<61)`,
+`count & IMMORTAL_BIT` early-out in both `omni.retain` and
+`omni.release`) and A/B timing the same binaries, interleaved, minimum
+of 35 runs each:
+
+| Benchmark | Saturation | Immortal check | Delta |
+|---|---|---|---|
+| `rc_churn` (22% of releases hit literals) | 109.21 ms | 110.25 ms | **+0.95%** |
+| `word_frequency` (string-heavy, mostly heap strings) | 13.35 ms | 14.81 ms | **+10.91%** |
+
+**Saturation wins, and the reason generalizes.** The check does not save
+the expensive part. The counter's cache line is loaded either way; what
+the early-out skips is a subtract and a store into a line already in L1.
+What it adds is a branch on the common path, taken only for literals.
+On `rc_churn`, where a fifth of all releases are on literals, that trade
+is a wash. On ordinary string code, where most strings are heap
+strings, it is a 10% loss.
+
+**Revisit exactly once: when refcounts become atomic.** Then the skipped
+work is a contended atomic read-modify-write on a line shared by every
+thread, not a private subtract, and the branch pays for itself many
+times over. PEP 683's whole motivation is that case. `IMMORTAL_REFCOUNT`
+in `llvm_runtime.py` carries this note; the experiment above is the
+evidence for the current answer, not an opinion about it.
+
+**One robustness improvement to adopt whenever the check does land:**
+PEP 683's mark-two-bits / test-one-bit asymmetry. Omni's saturation
+drifts *downward* — `rc_churn` performs 800,000 unmatched releases on
+literals, one per destroyed instance whose `String` field holds one — so
+the count is not a fixed value and cannot be compared for equality.
+Marking with two bits and testing one tolerates 2^61 unmatched
+operations in either direction.
+
+### 1.4 Interning — the trap to avoid
+
+Interning gives O(1) equality (pointer compare) and deduplicates memory,
+which is tempting for a language with `Map<String, V>` in its standard
+library. The reported costs are specific:
+
+- Allocating a string requires searching every existing string for a
+  match, and "at runtime this cost could be a very large fraction of the
+  time spent allocating strings."
+- "There are serious lifetime problems with interned strings, and the
+  safest thing to do is to make interned strings immortal, **which looks
+  like a memory leak**."
+
+That last point matters concretely for Omni: `leaks --atExit` is the
+project's leak oracle, and immortal interned strings would make it
+report noise forever. Omni's *literals* are already immortal and are
+invisible to `leaks` only because they live in `__DATA` rather than the
+malloc heap.
+
+**Recommendation.** Do not intern. Omni's `str_cmp` already gets
+three-way ordering out of one `strcmp`, and the small-string
+optimization in 1.1 addresses the same allocation pressure without the
+lifetime problem or the leak-detector noise.
+
+---
+
+## 2. Reference counting
+
+### 2.1 The convention: owned vs. borrowed
+
+Every fast RC implementation surveyed distinguishes these two, and Omni
+already does (`Ownership.OWNED` / `BORROWED` / `TRIVIAL` in
+`ir/core.py`). Perceus calls it borrow inference; Lobster calls it
+ownership matching; Swift calls it OSSA. The shared observation:
+
+> "The initial ownership and all borrows do not require any runtime
+> reference counting." — Lobster
+
+### 2.2 Elision — three algorithms, in increasing order of what Omni can adopt today
+
+**Lobster's lifetime analysis** removes ~95% of RC operations and is the
+most directly applicable, because it operates on AST/IR nodes rather
+than requiring a whole-program dataflow framework:
+
+- Each node *expects* an ownership kind from its children and *passes*
+  one to its parent. Three outcomes: agreement (the common case, no
+  code), parent-owns-child-borrows (insert an increment), and
+  parent-borrows-child-owns (insert an anonymous variable for deferred
+  deletion).
+- `if` unifies ownership across branches, defaulting to owned when they
+  differ, and detects escaping returns to refine that.
+- **Functions are specialized per caller ownership requirement**, so one
+  caller needing an owned result does not force every caller to pay.
+- String constants are the named special case: allocated once, kept
+  alive globally, borrowed freely.
+
+This maps almost line for line onto OmniIR's `_own_temporary` /
+`_as_owned` / `_claim`, which is encouraging: D3 is a refinement of
+machinery that exists, not a new subsystem.
+
+**Nim's ARC** contributes two ideas Omni does not have:
+
+- **Move analysis** — statically converting copies into moves. "Thanks
+  to move semantics, the construction of a data structure does not
+  involve RC operations."
+- **Cursor inference** — a form of copy elision that turns a copy into a
+  borrow (an alias) whenever neither source nor destination is mutated
+  afterwards. "Thanks to cursor inference, common data structure
+  traversals do not involve RC operations either." This is precisely the
+  `for x in someArray` case.
+
+**Perceus** (Koka) is the most complete and the most work: precise RC in
+a linear resource calculus with proofs of soundness and garbage-freedom,
+plus reuse analysis (in-place update of unique objects), drop
+specialization, and relaxed/non-atomic operations for unshared blocks.
+Its *reuse* half — recycling a dying object's allocation for a new one
+of the same shape — is a separate optimization from elision and should
+be its own milestone after D3.
+
+**Recommendation for D3, in order:** (a) delete `dup` whose result is
+unused and `drop` of a `TRIVIAL` value, which is pure bookkeeping;
+(b) Lobster-style ownership matching across branches, so a value owned
+on one path and borrowed on another does not force a `dup`;
+(c) Nim-style cursor inference for loop traversals; (d) function
+specialization by caller ownership. Reuse analysis after all of it.
+
+### 2.3 Biased reference counting — the thread story
+
+**Biased Reference Counting** (Choi, Shull, Torrellas, PACT 2018) is the
+measured answer to the atomic-refcount prerequisite already recorded in
+`roadmap.md`. Each object is biased toward its creating thread and keeps
+**two counters**: the owner thread updates its half non-atomically, all
+other threads update the shared half atomically. Reported: **7.3%
+average throughput gain**, with each RC operation "more than twice
+faster in the common case" — measured in the *Swift runtime*, which is
+the closest published analogue to Omni's model. CPython's free-threading
+work (PEP 703) took the same approach.
+
+### 2.4 Cycles
+
+Pure refcounting cannot reclaim cycles; `spec/04` already says so, and
+ADR #29 defers the answer to `weak`/`unowned` (M26c). Two techniques are
+worth committing to now:
+
+**Nim's ORC** uses Bacon–Rajan trial deletion: temporarily delete all
+edges reachable from candidate cycle roots, then restore the ones that
+still have incoming edges. Its reported production properties are
+directly relevant to Omni's slogan — "always wins on latency and memory
+consumption; plays nice with destructors, and hence with custom memory
+management; is independent of the heap size; tracks stack roots
+precisely and works cleanly with all sanitizers."
+
+**The optimization that makes it affordable is a type analysis, not a
+runtime trick.** Nim's compiler emits cycle-collector calls *only for
+types that can possibly be cyclic*, with an `acyclic` annotation to help
+it. "This annotation can be crucial in order to get ORC's performance
+close to ARC's."
+
+**And the warning that comes with it:** Nim shipped a long-standing bug
+in exactly that analysis, where compound types (`ref seq[int]`,
+`ref (int, int)`) were all conservatively treated as cyclic. The
+analysis being conservative is safe but silently costs everything the
+optimization was for. **If Omni builds this, the acyclicity of each type
+must be a *tested, printable* property, not an internal predicate** —
+the same argument that put `Ownership` in the IR printer.
+
+Lobster's fallback is worth noting as a cheap first step: report cycles
+at program exit so the programmer can see them, without collecting them.
+Omni's reference interpreter already detects cycles (M8), so the wording
+exists.
+
+---
+
+## 3. Scope and cleanup discipline
+
+**This is the section that matters most, because it is the bug class
+Omni has now hit four separate times**: a `for` loop's iterable leaking
+on early `return`; the same bug again in the other backend; the
+`map_keys` snapshot released on no path at all; and a temporary released
+at a statement end that a `break` never reached. Each was found by
+`leaks`, each was fixed locally, and each fix was a rediscovery of the
+same principle.
+
+Both mature implementations solve it structurally rather than
+case-by-case.
+
+### 3.1 Swift SILGen: one cleanup stack, one branch primitive
+
+`lib/SILGen/Cleanup.h` maintains a `DiverseStack<Cleanup>` with:
+
+- **`CleanupHandle`** — a stable pointer to one cleanup.
+- **`CleanupsDepth`** — the *set* of cleanups between a point and the
+  stack top. This is the abstraction Omni is missing: a scope is
+  identified by a depth, and "everything above depth N" is a first-class
+  thing you can emit.
+- **`emitBranchAndCleanups()`** — emits the cleanups and *then* branches,
+  **without popping the stack**. This one primitive is how `break`,
+  `continue`, `return`, and `throw` all unwind correctly through nested
+  scopes. There is no per-construct release logic anywhere.
+- **Cleanup states** — `Active`, `Dormant` (inactive, may reactivate),
+  `Dead` (inactive, will not), `PersistentlyActive` (becomes dormant
+  rather than dead when forwarded). Ownership transfers are expressed as
+  a *state change on a cleanup*, not as removal from a list.
+- **`CleanupStateRestorationScope`** — an RAII wrapper that temporarily
+  changes cleanup states and restores them, for conditional
+  deactivation during complex evaluation.
+
+The stack is only reaped up to `innermostScope`, the shallowest depth
+handed out to a live `Scope`, so a dead cleanup does not invalidate an
+outstanding depth.
+
+### 3.2 Rust MIR: drop elaboration and drop flags
+
+Rust inserts a `Drop` terminator at *every* place a drop might occur
+during MIR building, then runs **drop elaboration** to refine each one
+into "drop only if actually initialized", using **drop flags** where the
+answer is not static. Two documented correctness constraints are worth
+copying verbatim:
+
+- Flags must be cleared after an elaborated drop, **to avoid
+  double-drops**.
+- But when dropping an aggregate, you must **not clear a flag before it
+  is read**, or you leak.
+
+Rust also builds a **drop ladder** so the fields of an aggregate are
+dropped correctly on both the success path and the unwind path.
+
+### 3.3 What Omni did — D2e, and what it cost to not have done it sooner
+
+All four recommendations below were implemented as D2e (ADR #33):
+
+1. **A single cleanup stack** with depths, replacing `_scope_drops`,
+   `_temporaries`, and the loop stack's hand-rolled scope arithmetic.
+2. **One `_emit_cleanups(depth)` primitive**, used by `return`, `break`,
+   `continue`, scope exit and statement end alike. No construct emits a
+   `drop` directly.
+3. **Ownership transfer as a state change** (`active = False`) rather
+   than list removal, retiring `_claim`'s search-and-delete.
+4. **A verifier check** — but not the one guessed at above. "Every
+   cleanup active at a terminator is emitted on that edge" is a
+   statement about the *lowering*, which the verifier cannot see. The
+   checkable form is a statement about the *IR*: walk forward from each
+   owned definition and reject any path that reaches a `ret` still
+   holding it, or that arrives back at the definition with the previous
+   value unconsumed.
+
+**The check found three more bugs on its first run**, which is the
+strongest available argument for §3's whole thesis:
+
+- A `return` inside a statement leaked that statement's temporaries —
+  4,000 arrays, 1.15 MB, from a program whose output was byte-identical
+  to the interpreter's. The *fifth* instance of the original bug, still
+  live after four separate fixes.
+- A `while` condition leaked one allocation per iteration, because the
+  header re-executes while the statement containing it ends once.
+- `a && (2 in evens(n))` did not compile at all: a short-circuit's
+  conditionally-evaluated right operand put its `drop` in a block the
+  definition does not dominate.
+
+The generalizable lesson, which is why this section stays: **when the
+same bug is fixed more than twice, the fix is in the wrong place.** Four
+local fixes cost more than the refactor did, and left three instances
+standing.
+
+And on the verifier specifically: **prefer a rule stated about the
+artifact over one stated about the process that produced it.** The
+process rule was unimplementable; the artifact rule was fifty lines and
+catches lowering mistakes nobody has made yet.
+
+---
+
+## 4. SSA construction
+
+Omni builds SSA directly with Braun et al. (CC 2013), which is the right
+choice — no stack slots, no `mem2reg`, and no liveness analysis needed.
+
+**Known-hard parts, confirmed by practitioners:** "the phase transitions
+in the blocks (filled/sealed/…) are a little tricky to keep straight",
+and the incomplete-phi machinery per unsealed block is where the
+subtlety lives.
+
+Omni hit a specific instance the paper does not call out: `readVariable`
+memoizes, and `tryRemoveTrivialPhi` recursively removes *other* phis, so
+a cached definition can name a block argument that a deeper removal has
+already deleted. The fix — a forwarding map from removed arguments to
+their replacements, consulted on every read — is worth stating as a
+general rule:
+
+> **Any memoized definition must be resolved through the replacement map
+> at read time, not at write time.** Recursive trivial-phi removal makes
+> every cached value potentially stale.
+
+And the second-order lesson, from the bug the first fix introduced:
+**never key a compiler-internal table on `id()` in Python.** A removed
+block argument is unreferenced the moment it leaves its block, its id is
+recycled, and the table silently answers for an unrelated object. Key on
+the object; that is exact *and* keeps it alive.
+
+**Reference implementation to compare against:** Cranelift's, which is
+consistently recommended as the most readable version of this algorithm.
+
+---
+
+## 5. Bounds checks and allocation
+
+**ABCD** (Bodík, Gupta, Sarkar, PLDI 2000) remains the right target for
+D9: it adds a few edges to the SSA value graph and traverses it,
+removing **45% of dynamic bounds checks on average**, at "fewer than 10
+simple analysis steps per bounds check". It is demand-driven, so it can
+be pointed at hot checks only. Omni's counters already report bounds
+checks executed (`sieve`: 5.8M, `matrix`: 10.4M), so the number to move
+exists.
+
+**Partial escape analysis** (Stadler et al., CGO 2014, in Graal) is the
+correct form of D4, and the reason is a specific failure of the
+classical algorithm: all-or-nothing escape analysis gives up entirely as
+soon as *one* branch lets the object escape, however unlikely. Partial
+escape analysis is control-flow sensitive and can stack-allocate and
+scalar-replace on the branches where the object does not escape. Graal
+reports double-digit improvements, largest on Scala — i.e. on code with
+many short-lived objects, which is what Omni's `escape_locals`
+benchmark (500,000 allocations, `rc_per_alloc` 1.0) is.
+
+---
+
+## 6. How to verify any of this
+
+Omni's existing discipline — compile both ways, link, run, diff against
+`omni run`, then `leaks --atExit` and ASan — has found every real bug so
+far, and the record is worth stating plainly: **three D2 bugs and two
+M26b-2 leaks were found by tooling after passing a green suite.** The
+literature offers three additions.
+
+### 6.1 The rule Omni already learned the hard way
+
+Output equality proves nothing about memory. A program that leaks
+everything prints exactly what a correct one prints. Every memory claim
+needs a memory oracle. This is why `_leaked_bytes` exists and why nine
+of the M26b-2 tests assert on it rather than on stdout.
+
+### 6.2 EMI — differential testing without a second implementation
+
+**Equivalence Modulo Inputs** (Le, Afshari, Su, PLDI 2014) is the
+highest-leverage addition. Profile a program's execution, then mutate
+only the code that *did not execute*: the result must produce identical
+output on that input. Three published mutation strategies:
+
+- **Orion** — delete unexecuted statements.
+- **Athena** — insert code into unexecuted regions.
+- **Hermes** — mutate live regions too.
+
+This fits Omni exactly, because Omni already has the two halves it
+needs: a reference interpreter to get the profile, and a differential
+harness to compare. It is also the only technique here that finds
+*miscompilations* rather than crashes, and it is explicitly noted as
+cheaper in compute than generative fuzzing.
+
+### 6.3 Generative fuzzing and metamorphic testing
+
+**Csmith**-style random program generation has found hundreds of bugs in
+production C compilers, and the DSA stress pass is the manual version of
+the same idea — a whole program reaching combinations no feature test
+does. **Metamorphic testing** generates a program with a known oracle
+and then amplifies coverage by transformations that preserve it; the C4
+work reports reaching LLVM lines that neither LLVM's own test suite nor
+a sequential fuzzer reached.
+
+**Recommendation.** A small generator emitting type-correct Omni
+programs from the existing grammar, checked with the existing
+differential harness plus `leaks`, is worth more than more hand-written
+tests at this point — precisely because the bugs found recently were all
+combination bugs.
+
+### 6.4 Sanitizers, a platform gap, and why Omni stopped depending on them
+
+Upstream LLVM documents LeakSanitizer as supported on x86_64 macOS.
+**That is not what this machine does.** On x86_64 Darwin 24.6 with Apple
+clang 17.0.0, `ASAN_OPTIONS=detect_leaks=1` aborts with
+`AddressSanitizer: detect_leaks is not supported on this platform`.
+
+Combined with every leak test in the suite being `pytest.skip`ped without
+macOS `leaks`, the consequence was stark: **a Linux or Windows CI run
+proved nothing whatsoever about memory.**
+
+M27 (ADR #34) resolved this by not depending on a tool at all. Two
+oracles, both portable:
+
+- **The native binary counts itself.** `omni.alloc` is the only place a
+  managed object is born and the dealloc arm of `omni.release` the only
+  place one dies, so `alloc - free` from the instrumented build is
+  exactly the number alive at exit. No sanitizer, no platform
+  restriction, and *more* precise than `leaks` — it counts Omni's own
+  objects and is blind to libc's, so there is no noise to interpret. It
+  also sees leaks **below the IR**, which the OmniIR verifier
+  structurally cannot.
+- **The interpreter reports its own live set.** `omni run --check-leaks`
+  works wherever Python does, and covers the nine examples the native
+  backend cannot compile at all — whose memory behaviour nothing else in
+  the project checks.
+
+The general lesson, which is why this section keeps growing: **an oracle
+you can only run on one platform is an oracle you will eventually stop
+running.** Where the property can be measured by the program itself,
+measure it there.
+
+Remaining uses for the external tools, which are complementary rather
+than redundant:
+
+- **macOS**: `leaks --atExit -- <binary>` sees *every* allocation,
+  including the raw `malloc`s Omni's runtime still makes for secondary
+  buffers, which the ARC counter does not.
+- **ASan** (without leak detection) covers use-after-free and
+  double-free, which no counter can.
+- Three oracles disagreeing is information: that is how the AST
+  backend's 23,200-object leak surfaced, with `leaks` reporting zero
+  because the objects were reachable from roots.
+- `MallocStackLogging=1` with `leaks` gives allocation stacks, which is
+  how the AST backend's six leaked arrays were traced to
+  `omni.array.reserve` inside a `for`. Worth keeping in the toolkit; it
+  turned a count into a location in one run.
+- Guard-page allocators (`libgmalloc` on macOS, Electric Fence / DUMA on
+  Linux, Page Heap on Windows) are the fallback family for
+  out-of-bounds bugs sanitizers miss.
+
+---
+
+## 7. Open items, with the recommended answer
+
+| Item | Recommendation | Basis |
+|---|---|---|
+| String `len()` is O(n) | Swift-style tagged word with a 15-byte inline small-string form; keep NUL-termination for C interop | Swift UTF-8 String; unify representations rather than adding one |
+| Immortal literals cost unmatched releases | **Keep saturation.** Revisit only when refcounts become atomic; then adopt PEP 683's mark-two-bits/test-one-bit form | §1.3, measured on this machine |
+| ~~Cleanup bugs keep recurring~~ | **Done — D2e / ADR #33.** Cleanup stack + one `_emit_cleanups(depth)` + a coverage rule in the verifier. Found three more bugs on its first run | Swift SILGen `Cleanup.h`; Rust drop elaboration |
+| D3 (RC elision) | Lobster ownership matching → Nim cursor inference → function specialization by caller ownership; reuse analysis later | Lobster (~95% removed), Nim ARC, Perceus |
+| D4 (escape analysis) | Partial (control-flow-sensitive) escape analysis, not classical | Stadler et al., CGO 2014 |
+| D5 (cycles) | Bacon–Rajan trial deletion, gated by a **tested** per-type acyclicity analysis | Nim ORC, and the bug Nim shipped in exactly that analysis |
+| Atomic refcounts before threads | Biased reference counting (owner-thread half non-atomic, shared half atomic) | Choi et al., PACT 2018 — measured in the Swift runtime |
+| D9 (bounds checks) | ABCD, demand-driven on hot checks | Bodík et al., PLDI 2000 — 45% of dynamic checks |
+| Test coverage of combinations | EMI (Orion-style dead-code pruning) on top of the existing differential harness | Le et al., PLDI 2014 |
+| ~~Leak checking off macOS~~ | **Done — M27 / ADR #34.** The program measures itself: `alloc - free` natively, `--check-leaks` in the interpreter. No sanitizer, every platform | §6.4; the LSan-in-CI recommendation is superseded |
+| String interning | **Do not.** Lifetime problems, and immortal interned strings read as leaks | §1.4 |
+
+---
+
+## Sources
+
+Reference counting and immortality
+- [PEP 683 – Immortal Objects, Using a Fixed Refcount](https://peps.python.org/pep-0683/)
+- [Introducing Immortal Objects for Python — Engineering at Meta](https://engineering.fb.com/2023/08/15/developer-tools/immortal-objects-for-python-instagram-meta/)
+- [Perceus: Garbage Free Reference Counting with Reuse (PLDI 2021)](https://www.microsoft.com/en-us/research/publication/perceus-garbage-free-reference-counting-with-reuse-2/) · [PDF](https://xnning.github.io/papers/perceus.pdf)
+- [Memory Management in Lobster](https://aardappel.github.io/lobster/memory_management.html)
+- [Introduction to ARC/ORC in Nim](https://nim-lang.org/blog/2020/10/15/introduction-to-arc-orc-in-nim.html)
+- [Nim Destructors and Move Semantics](https://nim-lang.org/docs/destructors.html)
+- [ORC — Vorsprung durch Algorithmen (Nim)](https://nim-lang.org/blog/2020/12/08/introducing-orc.html)
+- [Nim's Memory Management](https://nim-lang.org/docs/mm.html)
+- [Biased Reference Counting: Minimizing Atomic Operations in Garbage Collection (PACT 2018)](https://iacoma.cs.uiuc.edu/iacoma-papers/pact18.pdf)
+- [Concurrent Cycle Collection in Reference Counted Systems (Bacon & Rajan, ECOOP 2001)](https://pages.cs.wisc.edu/~cymen/misc/interests/Bacon01Concurrent.pdf)
+
+Strings
+- [UTF-8 String — Swift.org](https://www.swift.org/blog/utf8-string/)
+- [swift/stdlib/public/core/StringGuts.swift](https://github.com/apple/swift/blob/master/stdlib/public/core/StringGuts.swift)
+- [What is string interning? — C++ for Arduino](https://cpp4arduino.com/2018/10/23/what-is-string-interning.html)
+- [String interning and String.Empty — Eric Lippert](https://ericlippert.com/2009/09/28/string-interning-and-string-empty/)
+- [Accepting Strings — Rust Design Patterns](https://rust-unofficial.github.io/patterns/idioms/ffi/accepting-strings.html)
+
+Cleanup, ownership, and IR
+- [swift/lib/SILGen/Cleanup.h](https://github.com/apple/swift/blob/main/lib/SILGen/Cleanup.h)
+- [Swift Intermediate Language (SIL)](https://apple-swift.readthedocs.io/en/latest/SIL.html)
+- [rustc elaborate_drops](https://github.com/rust-lang/rust/blob/main/compiler/rustc_mir_transform/src/elaborate_drops.rs) · [DropCtxt docs](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_mir_dataflow/elaborate_drops/struct.DropCtxt.html)
+- [Simple and Efficient Construction of Static Single Assignment Form (Braun et al., CC 2013)](https://c9x.me/compile/bib/braun13cc.pdf)
+- [A catalog of ways to generate SSA — Max Bernstein](https://bernsteinbear.com/blog/ssa/)
+
+Optimization
+- [ABCD: Eliminating Array Bounds Checks on Demand (PLDI 2000)](https://www.classes.cs.uchicago.edu/archive/2006/spring/32630-1/papers/p321-bodik.pdf)
+- [Partial Escape Analysis and Scalar Replacement for Java (CGO 2014)](https://ssw.jku.at/Research/Papers/Stadler14/Stadler2014-CGO-PEA.pdf)
+
+Verification
+- [Compiler Validation via Equivalence Modulo Inputs (PLDI 2014)](https://fm.csl.sri.com/SSFT14/PLDI14-Orion.pdf)
+- [High-coverage metamorphic testing of concurrency support in C compilers](https://johnwickerson.github.io/papers/c4_stvr.pdf)
+- [AddressSanitizer / LeakSanitizer wiki](https://github.com/google/sanitizers/wiki//AddressSanitizerLeakSanitizer)
+- [Comparison of memory tools (Google sanitizers wiki)](https://github.com/google/sanitizers/wiki/AddressSanitizerComparisonOfMemoryTools)
+- [Memory error checking in C and C++: Sanitizers vs Valgrind — Red Hat](https://developers.redhat.com/blog/2021/05/05/memory-error-checking-in-c-and-c-comparing-sanitizers-and-valgrind)

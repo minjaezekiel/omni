@@ -339,10 +339,40 @@ same "fail clearly, not silently" standard `compiler/omnic/
   `leaks` reporting **zero** leaked instances/arrays/maps across every
   example and stress program; AddressSanitizer finding no double-free
   or use-after-free; and peak RSS staying flat (614KB -> 676KB) when the
-  allocation count grows tenfold. Strings are the one remaining
-  unmanaged heap type — a concatenated or interpolated buffer is still
-  never freed. That is M26b-2, which joins them to this same header
-  model via an immortal refcount on literal globals.
+  allocation count grows tenfold.
+
+- **M26b-2 — Strings join the header model.** The last unmanaged heap
+  type, and until now the only thing `leaks` still reported anywhere: a
+  concatenated or interpolated buffer was `malloc`'d and never freed.
+
+  A String is still exactly one `i8*` at NUL-terminated bytes; what
+  changed is that those bytes now always sit immediately after an
+  `%omni.Header`, whether they came from `omni.alloc`
+  (`RuntimeHelpers.string_alloc`) or from a literal global, which is
+  emitted as `{ %omni.Header, [N x i8] }` with the value handed to the
+  program pointing at field 1. Every `strlen`, `strcmp`, `strstr`,
+  `puts` and `printf("%s")` in this file works on it untouched, which is
+  what kept the change contained.
+
+  Literals are born with `IMMORTAL_REFCOUNT` (2^62) rather than a
+  checked immortal flag, so retain and release stay branch-free for
+  every type — a literal simply cannot be counted down to zero. The
+  trade is that literal globals are writable rather than `constant`;
+  see `IMMORTAL_REFCOUNT` in llvm_runtime.py for when that should be
+  revisited.
+
+  `is_managed` gaining one clause is most of the milestone: the
+  container runtime already asked it about element and key/value types,
+  so `Array<String>` and `Map<String, V>` retain and release their
+  contents with no string-specific path anywhere. What needed writing
+  by hand was the string *builders* — `fold_strings` releasing each
+  intermediate in `_concat_strings`, `array_str`, `map_str`,
+  `repr_value` and `build_message`, each of which abandoned one buffer
+  per element it rendered.
+
+  Measured: peak RSS on the string-heavy benchmark fell 68% (1,816KB ->
+  576KB) and `leaks` reports zero bytes on both stress programs, all
+  nine natively-compiling examples, and both lowering paths.
 
 NOTE — reference *cycles* are not collected, exactly as spec/04
 describes: pure refcounting cannot reclaim them. `weak`/`unowned` are
@@ -444,6 +474,7 @@ from .llvm_runtime import (  # noqa: F401  (LLVMCodegenError is re-exported)
     _I8_PTR,
     _I32,
     _I64,
+    IMMORTAL_REFCOUNT,
     LLVMCodegenError,
     RuntimeHelpers,
 )
@@ -469,6 +500,14 @@ _FLOAT_ORDER_OPS = {"<": "olt", ">": "ogt", "<=": "ole", ">=": "oge"}
 _FLOAT_EQ_OPS = {"==": "oeq", "!=": "one"}
 _ORDER_OPS = frozenset({"<", ">", "<=", ">="})
 _EQ_OPS = frozenset({"==", "!="})
+
+#: Whether code generation goes through OmniIR (Phase D, D2) rather than
+#: the original AST tree walk. Flipped to True once the IR path was
+#: verified to produce identical output on every example, every stress
+#: program and every benchmark; kept as a switch so the two paths can
+#: still be diffed, and so a regression has an obvious first thing to
+#: try.
+USE_OMNIIR = True
 
 # S6b (Float printing) — see LLVMCodegen._print_float. `%f`'s precision
 # means digits *after* the decimal point, not significant digits: the
@@ -604,6 +643,29 @@ class LLVMCodegen:
         self._body_block: ir.Block | None = None
 
     def compile_program(self, program: Program) -> ir.Module:
+        """AST -> LLVM module, by walking the AST.
+
+        **This is no longer how Omni compiles.** `compile_to_object` —
+        the path `omni build` and every produced binary go through — runs
+        the front end into OmniIR and lowers that instead (see
+        `llvm_from_ir.py`, and `USE_OMNIIR` above). What survives here is
+        the older tree walk, kept for two reasons and no others:
+
+        1. It is the other half of the differential test that justified
+           the switch-over. `compile_to_object(..., via_ir=False)` still
+           reaches it, and being able to compile a program both ways and
+           diff the result is worth keeping while the IR is young.
+        2. Roughly a hundred tests in `tests/test_llvm_codegen.py` assert
+           on the LLVM text this returns.
+
+        Point 2 is the one to fix. Those tests pin details the IR path
+        legitimately changed — stack slots that are now SSA values,
+        errors the type checker now catches earlier and words better —
+        so migrating them is a real pass over each assertion, not a
+        rename, and it is recorded as remaining D2d work in
+        `docs/roadmap.md` rather than rushed. Until it is done, this
+        method must keep behaving exactly as it always did.
+        """
         # M23 — two-pass: every top-level FunctionDecl's signature is
         # declared first (so a call can reference a function regardless
         # of textual order — forward references and self-/mutual
@@ -651,10 +713,26 @@ class LLVMCodegen:
             # them anyway, but it keeps a `leaks`/ASan run clean enough
             # that a *real* leak stands out.
             self._release_scopes(0)
+            self._release_globals()
             self._emit_stat_report()
             self.builder.ret(ir.Constant(_I32, 0))
         self._finish_function_body()
         return self.module
+
+    def _release_globals(self) -> None:
+        """Give back the reference each module-level slot holds, in
+        reverse declaration order.
+
+        Without this a program ends holding one live object per managed
+        global, which `leaks` does not report — they are reachable from
+        real roots — but which makes `alloc - free` nonzero, and a leak
+        counter that needs a per-program fudge factor is not a leak
+        counter. Reverse order so a later global's destructor can still
+        see an earlier one, the same order C++ uses for statics."""
+        assert self.builder is not None
+        for global_var in reversed(list(self._globals.values())):
+            if self.is_managed(global_var.type.pointee):
+                self._emit_release(self.builder.load(global_var))
 
     def _emit_stat_report(self) -> None:
         """Prints the instrumentation counters to stderr just before
@@ -677,6 +755,11 @@ class LLVMCodegen:
             self._write(),
             [ir.Constant(_I32, 2), self._string_constant("\n"), ir.Constant(_I64, 1)],
         )
+        # Released even though `main` is about to return: this runs
+        # under the same `leaks --atExit` check as everything else, and
+        # an instrumented build that reported a leak of its own report
+        # would be its own worst false positive.
+        self._emit_release(message)
 
     _GLOBAL_LITERAL_CONSTANTS = {
         IntLiteral: lambda v: ir.Constant(_I64, v.value),
@@ -897,11 +980,23 @@ class LLVMCodegen:
         name = pointee.name[len("Class.") :]
         return name if name in self._classes else None
 
+    def _class_field_names(self, class_name: str) -> list[str]:
+        """This class's fields, in layout order.
+
+        The one place the per-class helpers below ask what a class's
+        fields are called. Factored out so the IR-driven backend can
+        answer from an `ir.ClassLayout` instead of from a `ClassDecl`
+        without reimplementing `_class_str`, `_class_equals` and
+        `_field_index` alongside it. Field *types* are not asked for
+        here: the identified struct's own `elements` already holds them,
+        resolved once."""
+        return [field.name for field in self._classes[class_name].fields]
+
     def _field_index(self, class_name: str, field_name: str) -> int:
-        for index, field in enumerate(self._classes[class_name].fields):
-            if field.name == field_name:
-                return index
-        raise LLVMCodegenError(f"'{class_name}' has no field '{field_name}'")
+        names = self._class_field_names(class_name)
+        if field_name not in names:
+            raise LLVMCodegenError(f"'{class_name}' has no field '{field_name}'")
+        return names.index(field_name)
 
     def _resolve_method(self, class_name: str, method_name: str) -> FunctionDecl | None:
         """Own method first, then the conformed trait's default — the
@@ -1365,6 +1460,14 @@ class LLVMCodegen:
         # same counted loop over an `i64` induction variable; only what
         # the bound is and what the loop variable gets bound to differ.
         assert self.builder is not None
+        # Whatever this loop has to keep alive for its own duration: the
+        # iterable when it is a +1 temporary, and the key snapshot when
+        # iterating a Map. Given a scope of its own, entered here and
+        # left at `for.after`, so that a `return` out of the loop body —
+        # which never reaches `for.after` — still releases it, because
+        # `return` already unwinds every scope. A `break` releases
+        # nothing extra: it jumps *to* `for.after`, which does it.
+        iterable_scope: dict[str, ir.Value] = {}
         if isinstance(stmt.iterable, RangeExpr):
             # `0..5` is end-*exclusive* — `_eval_RangeExpr` builds a
             # Python `range(start, end)`. Both bounds are evaluated once,
@@ -1379,18 +1482,39 @@ class LLVMCodegen:
             start = ir.Constant(_I64, 0)
             end = None
             array = self._lower_expr(stmt.iterable)
+            # `for x in [1, 2, 3]` — the iterable is a +1 temporary owned
+            # by the enclosing *statement*, and the first statement in
+            # the loop body drains that list. The array would be freed
+            # after one iteration, and the next `array_len` would read
+            # freed memory. Claimed here and released at `for.after`
+            # instead, so the loop owns it for exactly as long as it
+            # iterates it.
+            #
+            # Never surfaced before because every `for` in the examples
+            # and benchmarks iterates a *variable* or a range; a stress
+            # test that wrote `for w in ["a", "b", "c"]` found it
+            # immediately. The IR backend has always got this right —
+            # see `ir/lower.py`'s `_lower_for`.
+            if self._claim_temporary(array):
+                self._own_in_scope(iterable_scope, "for.seq", array)
             kind, types = self._container_operand(array, "'for'")
             if kind == "map":
                 # Iterating a Map yields its keys, matching `_iterate`'s
                 # `list(value.keys())`. Snapshotting them into an Array
                 # up front also matches: `list(...)` is a copy, so a body
                 # that mutates the map doesn't disturb the iteration.
+                # That snapshot is a fresh +1 nobody else names, so the
+                # loop owns it too.
                 key_type, value_type = types
                 array = self.builder.call(
                     self.runtime.map_keys(key_type, value_type), [array]
                 )
+                self._own_in_scope(iterable_scope, "for.keys", array)
                 types = key_type
             element_type = types
+
+        iterable_depth = len(self._scopes)
+        self._scopes.append(iterable_scope)
 
         index_slot = self._alloca(_I64, name="for.index")
         self.builder.store(start, index_slot)
@@ -1457,6 +1581,8 @@ class LLVMCodegen:
         self.builder.branch(cond_block)
 
         self.builder.position_at_end(after_block)
+        self._release_scopes(iterable_depth)
+        self._scopes.pop()
         if self.is_managed(element_type):
             self._emit_release(self.builder.load(loop_var))
 
@@ -1754,7 +1880,11 @@ class LLVMCodegen:
             index = self._lower_expr(expr.index)
             if index.type != _I64:
                 raise LLVMCodegenError("a String index must be an Int")
-            return self.builder.call(self.runtime.string_char_at(), [container, index])
+            # Freshly allocated, so unlike every other index read this
+            # one hands back +1.
+            return self._own_temporary(
+                self.builder.call(self.runtime.string_char_at(), [container, index])
+            )
         kind, types = self._container_operand(container, "indexing")
         if kind == "array":
             index = self._lower_expr(expr.index)
@@ -1790,14 +1920,23 @@ class LLVMCodegen:
 
     def is_managed(self, value_type: ir.Type) -> bool:
         """Whether a value of this type is an ARC-managed heap object —
-        a class instance, an Array, or a Map. Scalars aren't, and neither
-        are Strings *yet*: joining them to the same header model is
-        M26b-2, and until then a String is exactly what it was before
-        (an `i8*` into a global constant, or a `malloc`'d buffer that is
-        never freed). One predicate, so every retain/release site agrees
-        about what is worth counting."""
+        a class instance, an Array, a Map, or (since M26b-2) a String.
+        Scalars aren't. One predicate, so every retain/release site
+        agrees about what is worth counting.
+
+        This is the single line M26b-2 turned on, and it reaches much
+        further than it looks: the container runtime already asks this
+        question about its element and key/value types, so flipping it
+        made `Array<String>` and `Map<String, V>` retain and release
+        their contents with no separate string path anywhere.
+
+        `String` is `i8*` here, and every `i8*` that reaches this
+        predicate really is a String — the type-erased `i8*` that
+        `omni.retain`/`omni.release` themselves take never flows through
+        Omni-level lowering."""
         return (
-            self._class_of(value_type) is not None
+            value_type == _I8_PTR
+            or self._class_of(value_type) is not None
             or self._container_of_type(value_type) is not None
         )
 
@@ -1863,6 +2002,32 @@ class LLVMCodegen:
         if self.is_managed(value.type):
             assert self.builder is not None
             self.runtime.emit_release(self.builder, value)
+
+    def _own_in_scope(
+        self, scope: dict[str, ir.Value], name: str, value: ir.Value
+    ) -> None:
+        """Park an already-owned (+1) value in a slot belonging to
+        `scope`, so that scope's exit releases it on every path.
+
+        Stored, not `_store_into_slot`d: the +1 is already in hand and
+        retaining it again would be a leak. The key carries a leading
+        space so it can never collide with a source-level identifier —
+        this binding is the compiler's, not the program's.
+        """
+        assert self.builder is not None
+        slot = self._alloca(value.type, name=name)
+        self.builder.store(value, slot)
+        scope[f" {name}"] = slot
+
+    def _claim_temporary(self, value: ir.Value) -> bool:
+        """Take a pending +1 temporary out of the statement's release
+        list, so the caller becomes responsible for releasing it."""
+        for pending in self._owned_temporaries:
+            for index, existing in enumerate(pending):
+                if existing is value:
+                    del pending[index]
+                    return True
+        return False
 
     def _own_temporary(self, value: ir.Value) -> ir.Value:
         """Records a freshly *produced* (+1) value as owned by the
@@ -2066,16 +2231,16 @@ class LLVMCodegen:
         """`Player { name: "Aria", health: 100 }` — matching
         `interpreter.py`'s `_stringify`, which renders field values with
         `_repr` (so a nested String is quoted)."""
-        fields = self._classes[class_name].fields
+        field_names = self._class_field_names(class_name)
 
         def build(fn, builder):
             instance = fn.args[0]
             instance.name = "self"
             parts: list[str | ir.Value] = [f"{class_name} {{ "]
-            for index, field in enumerate(fields):
+            for index, field_name in enumerate(field_names):
                 if index:
                     parts.append(", ")
-                parts.append(f"{field.name}: ")
+                parts.append(f"{field_name}: ")
                 parts.append(
                     self.repr_value(
                         builder.load(self.runtime.struct_field(builder, instance, index))
@@ -2095,15 +2260,15 @@ class LLVMCodegen:
         which compares `class_name` and then the whole field mapping.
         Never a pointer comparison: two separately built instances with
         equal fields are equal, and `examples/05` checks exactly that."""
-        fields = self._classes[class_name].fields
-        for field in fields:
-            field_type = self._resolve_value_type(
-                field.type_annotation, f"field '{class_name}.{field.name}'"
-            )
+        field_names = self._class_field_names(class_name)
+        # Field types come from the identified struct, which already
+        # holds them resolved — re-resolving the annotation here would be
+        # a second answer free to disagree with the first.
+        for field_name, field_type in zip(field_names, self._class_types[class_name].elements):
             if self._container_of_type(field_type) is not None:
                 raise LLVMCodegenError(
                     f"the native backend can't compare '{class_name}' instances yet — "
-                    f"field '{field.name}' is a container, and container equality isn't "
+                    f"field '{field_name}' is a container, and container equality isn't "
                     f"supported yet"
                 )
 
@@ -2111,7 +2276,7 @@ class LLVMCodegen:
             left, right = fn.args
             left.name, right.name = "left", "right"
             unequal_block = fn.append_basic_block(name="unequal")
-            for index in range(len(fields)):
+            for index in range(len(field_names)):
                 left_value = builder.load(self.runtime.struct_field(builder, left, index))
                 right_value = builder.load(self.runtime.struct_field(builder, right, index))
                 nested = self._class_of(left_value.type)
@@ -2312,39 +2477,62 @@ class LLVMCodegen:
         raise LLVMCodegenError(f"the native backend doesn't support '{op}' on Float operands yet")
 
     def _lower_string_binary(self, op: str, left: ir.Value, right: ir.Value) -> ir.Value:
-        # M24a — `+` concatenates (via `malloc`+`strcpy`+`strcat`, since
-        # the result length isn't known at compile time); `==`/`!=` do
-        # real content comparison via `strcmp`, not `icmp eq i8*, i8*`
-        # (which would compare addresses, not the interpreter's actual
-        # structural string equality). DELIBERATE, NAMED SCOPE CUT: the
-        # concatenated buffer is `malloc`'d and never freed — real
-        # memory management for heap-allocated Strings needs a real
-        # ownership story, deferred until Classes/ARC land in this
-        # backend (a future milestone), not silently assumed away.
+        # M24a — `+` concatenates (since the result length isn't known
+        # at compile time); `==`/`!=` do real content comparison via
+        # `strcmp`, not `icmp eq i8*, i8*` (which would compare
+        # addresses, not the interpreter's actual structural string
+        # equality). M24a's named scope cut — the concatenated buffer
+        # was never freed — was closed by M26b-2: the result is a +1
+        # String owned by the current statement.
         assert self.builder is not None
         if left.type != _I8_PTR or right.type != _I8_PTR:
             raise LLVMCodegenError(f"'{op}' needs two String operands")
         if op == "+":
-            return self._concat_strings(left, right)
-        if op in ("==", "!="):
+            return self._own_temporary(self._concat_strings(left, right))
+        if op in _EQ_OPS or op in _ORDER_OPS:
+            # `strcmp` is three-way, so ordering comes out of the same
+            # call equality already used.
             comparison = self.builder.call(self._strcmp(), [left, right])
             return self.builder.icmp_signed(op, comparison, ir.Constant(_I32, 0))
         raise LLVMCodegenError(f"the native backend doesn't support '{op}' on String operands yet")
 
     def _concat_strings(self, left: ir.Value, right: ir.Value) -> ir.Value:
-        # Shared by `+` (M24a) and string interpolation (M24b, which
-        # folds an arbitrary number of parts together via repeated
-        # pairwise concatenation, reusing this exact primitive rather
-        # than a separate multi-part algorithm). Same M24a scope cut
-        # applies here too: the buffer is never freed.
+        """`left + right` as a fresh +1 String, borrowing both operands.
+
+        Shared by `+` (M24a) and string interpolation (M24b, which folds
+        an arbitrary number of parts together via repeated pairwise
+        concatenation, reusing this exact primitive rather than a
+        separate multi-part algorithm).
+
+        M26b-2 changed exactly one line of it — `omni.alloc` instead of
+        `malloc` — and that is what closed the leak M24a named as a
+        deliberate scope cut. The buffer now carries a header, so
+        whoever ends up owning it can release it like any other object.
+        """
         assert self.builder is not None
         left_len = self.builder.call(self._strlen(), [left])
         right_len = self.builder.call(self._strlen(), [right])
         total_len = self.builder.add(self.builder.add(left_len, right_len), ir.Constant(_I64, 1))
-        buf = self.builder.call(self._malloc(), [total_len])
+        buf = self.runtime.string_alloc(self.builder, total_len)
         self.builder.call(self._strcpy(), [buf, left])
         self.builder.call(self._strcat(), [buf, right])
         return buf
+
+    def fold_strings(self, accumulated: ir.Value, piece: ir.Value) -> ir.Value:
+        """Concatenate, then release both operands — the step used when
+        a string is built up piece by piece.
+
+        Every operand here is either a +1 temporary nobody else holds or
+        a literal, and releasing a literal is a no-op by construction
+        (its count is immortal), so one rule covers both without the
+        caller having to track which is which. Used by `array_str`,
+        `map_str`, `repr_value` and `build_message`, each of which used
+        to leak one buffer per element it rendered.
+        """
+        result = self._concat_strings(accumulated, piece)
+        self._emit_release(accumulated)
+        self._emit_release(piece)
+        return result
 
     def _lower_interpolated_string(self, expr: InterpolatedStringExpr) -> ir.Value:
         # M24b — `parts` alternates literal segments (StringLiteral)
@@ -2353,19 +2541,29 @@ class LLVMCodegen:
         # is stringified first (_stringify_value), then every part is
         # folded together left-to-right via the same `_concat_strings`
         # primitive `+` already uses — no separate multi-part
-        # algorithm, and the same "buffer is never freed" scope cut
-        # from M24a applies to each intermediate concatenation here too.
+        # algorithm. Since M26b-2 each intermediate is released as it is
+        # folded away (`fold_strings`), so an interpolation costs one
+        # surviving buffer rather than one per part.
         result: ir.Value | None = None
         for part in expr.parts:
             if isinstance(part, StringLiteral):
                 part_value = self._string_constant(part.value)
             else:
                 part_value = self._stringify_value(self._lower_expr(part))
-            result = part_value if result is None else self._concat_strings(result, part_value)
+            result = part_value if result is None else self.fold_strings(result, part_value)
         assert result is not None  # parts is always non-empty (odd length, >= 1)
-        return result
+        return self._own_temporary(result)
 
     def _stringify_value(self, value: ir.Value) -> ir.Value:
+        """`value` rendered as a String, always at **+1**.
+
+        Uniform ownership matters more here than saving a retain: these
+        results are folded together by `fold_strings`, which releases
+        what it consumes, and a mixture of owned and borrowed results
+        would mean every caller tracking which branch produced which. A
+        String argument is therefore retained rather than passed
+        through — the one case that would otherwise be +0.
+        """
         if value.type == _I64:
             return self._stringify_int(value)
         if value.type == _I1:
@@ -2373,6 +2571,7 @@ class LLVMCodegen:
         if value.type == _F64:
             return self._stringify_float(value)
         if value.type == _I8_PTR:
+            self._emit_retain(value)
             return value
         rendered = self._stringify_container(value)
         if rendered is not None:
@@ -2400,20 +2599,26 @@ class LLVMCodegen:
     def repr_value(self, value: ir.Value) -> ir.Value:
         """`_stringify_value`, but with Strings quoted — the display form
         used *inside* a container, mirroring `interpreter.py`'s `_repr`
-        (`[1, "two", 3]`, not `[1, two, 3]`)."""
+        (`[1, "two", 3]`, not `[1, two, 3]`). +1, like
+        `_stringify_value`."""
         if value.type == _I8_PTR:
             quote = self._string_constant('"')
-            return self._concat_strings(self._concat_strings(quote, value), quote)
+            # `value` is a *borrowed* element of the container being
+            # rendered, so the opening concatenation may not consume it;
+            # only the intermediate may be folded away.
+            opened = self._concat_strings(quote, value)
+            return self.fold_strings(opened, quote)
         return self._stringify_value(value)
 
     def build_message(self, *parts: str | ir.Value) -> ir.Value:
-        """Folds literal text and already-stringified `i8*` values into
-        one runtime message. Used for panic wording, so a native
-        program's stderr matches `omni run`'s byte for byte."""
+        """Folds literal text and already-stringified +1 `i8*` values
+        into one runtime message, at +1. Used for panic wording, so a
+        native program's stderr matches `omni run`'s byte for byte, and
+        for `_class_str`."""
         result: ir.Value | None = None
         for part in parts:
             piece = self._string_constant(part) if isinstance(part, str) else part
-            result = piece if result is None else self._concat_strings(result, piece)
+            result = piece if result is None else self.fold_strings(result, piece)
         assert result is not None
         return result
 
@@ -2507,7 +2712,9 @@ class LLVMCodegen:
             return self.builder.call(self._puts(), [value])
         rendered = self._stringify_container(value)
         if rendered is not None:
-            return self.builder.call(self._puts(), [rendered])
+            printed = self.builder.call(self._puts(), [rendered])
+            self._emit_release(rendered)
+            return printed
         raise LLVMCodegenError(
             "the native backend's print/println only supports String, Int, "
             "Bool, Float, Array, and Map values so far"
@@ -2639,7 +2846,13 @@ class LLVMCodegen:
         # 24 bytes: an i64's longest possible decimal rendering is 20
         # digits (`-9223372036854775808`) + a null terminator = 21,
         # with headroom.
-        buf = self._alloca_bytes(24, name="ibuf")
+        # Heap, not stack, since M26b-2: the result is a real String
+        # value that flows out of here at +1 and is released by whoever
+        # ends up owning it, and releasing a stack pointer would read a
+        # header that isn't there. Every one of these was already being
+        # copied straight into a `malloc`'d concatenation buffer, so the
+        # allocation is a step earlier rather than an extra one.
+        buf = self.runtime.string_alloc(self.builder, ir.Constant(_I64, 24))
         self.builder.call(self._snprintf(), [buf, ir.Constant(_I64, 24), fmt_ptr, value])
         return buf
 
@@ -2688,16 +2901,28 @@ class LLVMCodegen:
     # contains either letter), append `.0` to match Python's own
     # `str(3.0) == "3.0"`.
     def _print_float(self, value: ir.Value) -> ir.Value:
+        # Formats into a *stack* buffer: printing a Float produces no
+        # String value, so there is nothing for anyone to own and no
+        # reason to pay for an allocation. `_stringify_float` runs the
+        # identical formatter into a heap buffer for the case where the
+        # result really is a value.
         assert self.builder is not None
-        buf = self._stringify_float(value)
+        buf = self._format_float(value, self._alloca_bytes(_FLOAT_BUF_SIZE, name="fbuf"))
         return self.builder.call(self._puts(), [buf])
 
     def _stringify_float(self, value: ir.Value) -> ir.Value:
         # M24b — the "format into a buffer" half of what used to be
-        # `_print_float`'s whole body; `_print_float` above is now a
-        # thin wrapper (this buffer + `puts`). Returns the buffer
-        # itself (not yet printed) so string interpolation can
-        # concatenate it like any other String value.
+        # `_print_float`'s whole body. Returns the buffer itself (not
+        # yet printed) so string interpolation can concatenate it like
+        # any other String value — which since M26b-2 means it must be a
+        # real +1 String with an ARC header, not the stack buffer
+        # `_print_float` is content with.
+        assert self.builder is not None
+        return self._format_float(
+            value, self.runtime.string_alloc(self.builder, ir.Constant(_I64, _FLOAT_BUF_SIZE))
+        )
+
+    def _format_float(self, value: ir.Value, buf: ir.Value) -> ir.Value:
         assert self.builder is not None
         f_fmt_ptr = self._string_constant("%.*f")
         e_fmt_ptr = self._string_constant("%.*e")
@@ -2712,7 +2937,6 @@ class LLVMCodegen:
         use_scientific = self.builder.and_(not_zero, out_of_fixed_range)
         fmt_ptr = self.builder.select(use_scientific, e_fmt_ptr, f_fmt_ptr)
 
-        buf = self._alloca_bytes(_FLOAT_BUF_SIZE, name="fbuf")
         buf_size = ir.Constant(_I64, _FLOAT_BUF_SIZE)
 
         loop_entry_block = self.builder.block
@@ -2758,28 +2982,62 @@ class LLVMCodegen:
         return buf
 
     def _get_or_create_string_global(self, text: str) -> ir.GlobalVariable:
+        """The module-level `{ %omni.Header, [N x i8] }` behind a string
+        literal (M26b-2).
+
+        A literal carries a real ARC header, laid out exactly as
+        `omni.alloc` lays one out — header first, characters immediately
+        after — so `omni.retain`/`omni.release` work on a literal without
+        knowing it is one. The header is born
+        `IMMORTAL_REFCOUNT`-strong, which is what makes that safe: a
+        literal can be retained and released as freely as any other
+        String and can never be freed.
+
+        Two consequences worth naming. The global is no longer
+        `constant`, because release writes to the count — literals move
+        from `__TEXT` to `__DATA`. And it is still `unnamed_addr`, so
+        LLVM may merge two literals with identical bytes; that is
+        harmless precisely because the count is immortal in both.
+        """
         global_var = self._string_constants.get(text)
         if global_var is None:
             data = bytearray(text.encode("utf-8")) + b"\x00"
             arr_ty = ir.ArrayType(_I8, len(data))
+            header_ty = self.runtime.header_type()
+            literal_ty = ir.LiteralStructType([header_ty, arr_ty])
             name = f".str.{self._string_counter}"
             self._string_counter += 1
-            global_var = ir.GlobalVariable(self.module, arr_ty, name=name)
-            global_var.global_constant = True
+            global_var = ir.GlobalVariable(self.module, literal_ty, name=name)
             global_var.linkage = "private"
             global_var.unnamed_addr = True
-            global_var.initializer = ir.Constant(arr_ty, data)
+            global_var.align = 8
+            global_var.initializer = ir.Constant(
+                literal_ty,
+                [
+                    ir.Constant(
+                        header_ty,
+                        [
+                            ir.Constant(_I64, IMMORTAL_REFCOUNT),
+                            self.runtime.no_op_destroy(),
+                        ],
+                    ),
+                    ir.Constant(arr_ty, data),
+                ],
+            )
             self._string_constants[text] = global_var
         return global_var
 
     def _string_constant(self, text: str) -> ir.Value:
         # Instruction form (a real `getelementptr` in the current
         # block) — for use inside a function/`main` body, where a
-        # builder position exists.
+        # builder position exists. Field 1 is the character data; field
+        # 0 is the ARC header nothing outside retain/release ever names.
         assert self.builder is not None
         global_var = self._get_or_create_string_global(text)
         zero = ir.Constant(_I32, 0)
-        return self.builder.gep(global_var, [zero, zero], inbounds=True)
+        return self.builder.gep(
+            global_var, [zero, ir.Constant(_I32, 1), zero], inbounds=True
+        )
 
     def _string_constant_static(self, text: str) -> ir.Constant:
         # Constant-expression form (no builder/basic block needed) —
@@ -2789,17 +3047,40 @@ class LLVMCodegen:
         # body (and its builder) exists.
         global_var = self._get_or_create_string_global(text)
         zero = ir.Constant(_I32, 0)
-        return global_var.gep([zero, zero])
+        return global_var.gep([zero, ir.Constant(_I32, 1), zero])
 
 
 def compile_to_object(
-    program: Program, module_name: str = "omni_module", instrument: bool = False
+    program: Program,
+    module_name: str = "omni_module",
+    instrument: bool = False,
+    via_ir: bool | None = None,
 ) -> bytes:
     """AST -> verified LLVM module -> native object-file bytes, all via
     llvmlite's own bundled LLVM. No system LLVM/clang involved for this
-    step — only the final link (see cli.py's `cmd_build`) needs one."""
-    codegen = LLVMCodegen(module_name, instrument=instrument)
-    module = codegen.compile_program(program)
+    step — only the final link (see cli.py's `cmd_build`) needs one.
+
+    `via_ir` selects the path from source to LLVM: through OmniIR (Phase
+    D, D2) or through the original AST tree walk. It exists so the two
+    can be diffed against each other on real programs — the switch-over's
+    entire verification argument is that they produce identical output —
+    and defaults to `USE_OMNIIR` below.
+    """
+    if via_ir is None:
+        via_ir = USE_OMNIIR
+    if via_ir:
+        from .infer import TypeChecker
+        from .llvm_from_ir import compile_typed_program
+
+        # A program reaching the backend has normally been type-checked
+        # already (`cmd_build` does it), but `compile_to_object` is also
+        # called directly, and OmniIR is typed — so the checker runs here
+        # rather than the IR guessing.
+        typed = TypeChecker().check_program(program, {}, "")
+        module = compile_typed_program(typed, module_name, instrument=instrument)
+    else:
+        codegen = LLVMCodegen(module_name, instrument=instrument)
+        module = codegen.compile_program(program)
 
     llvm_binding.initialize_native_target()
     llvm_binding.initialize_native_asmprinter()

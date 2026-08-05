@@ -9,35 +9,107 @@ has to implement them for real at the LLVM IR level.
 
 ## Scope
 
-Only `ClassInstance` values are tracked (`ArcSimulator.is_heap`). Arrays,
-maps, and closures are real heap values too and will need the same
-treatment eventually, but classes are the only construct that can form a
-reference cycle today (a class field can hold another class instance; an
-array/map can't yet hold a reference back to its own container in a way
-that matters here), so they're the only ones this milestone tracks. This
-keeps the simulation focused on the thing it exists to validate: does the
-retain/release accounting actually balance, and can it detect a cycle.
+Class instances, arrays and maps are tracked (`ArcSimulator.is_heap`).
+
+**Strings are deliberately excluded**, and the reason is about the host
+rather than the language: Omni strings are Python `str`, which CPython
+interns, so two equal literals share an `id()` and identity-based
+accounting would be *unsound* rather than merely incomplete. Native
+`leaks` and the backend's own `alloc - free` counter cover string leaks,
+and the bug class this simulation exists to catch is type-independent —
+the lowering does not special-case types — so a leak reachable with a
+String is reachable with an Array.
+
+> **This scope was too narrow for nineteen milestones, and it cost eight
+> real leaks.** Until M27 only class instances were tracked, and only
+> those *bound to a name*. That made the simulation structurally unable
+> to observe the one failure mode that has actually shipped: a
+> **temporary** — a value produced by an expression, bound to nothing,
+> and released on some paths out of its statement but not others.
+> Differential testing against `omni run` is the method that has caught
+> nearly every other bug in this project, and for this class it could
+> never fire. See ADR #34.
 
 **Tracking is always on, as of M15** — refcount bookkeeping is no longer
 opt-in, because `weak`/`unowned` references (below) need it to actually
 *do* something (auto-nil, dangling-access detection), not just power a
-debug flag. `Interpreter(track_arc=...)` is still accepted for backward
-compatibility but no longer gates anything; `trace_arc`/`omni run
---trace-arc file.om` still controls only whether `[arc] ...` events are
-*printed*. This has no observable effect on programs that don't use
-`weak`/`unowned` and don't inspect `interp.arc` directly — the bookkeeping
-itself never raises or changes a returned value, only what an explicit
-`--trace-arc` run prints.
+debug flag. `Interpreter(track_arc=...)` no longer gates the accounting
+either; it now asks for the human-readable `events` log, which is
+otherwise off because building it costs a formatted string on every
+retain and release — and since temporaries joined the model, that is
+every expression in the program. `trace_arc`/`omni run --trace-arc`
+controls whether those events are *printed*. None of this has an
+observable effect on a program that doesn't use `weak`/`unowned`: the
+bookkeeping never raises and never changes a returned value.
+
+## The ownership convention
+
+Four rules, and everything below is a consequence of them.
+
+1. **A producer hands back +1.** A class/array/map literal, a constructor,
+   a function or method result, `pop`, `keys`, `values`, a string
+   concatenation — each yields a reference its receiver owns.
+2. **A load hands back +0 (borrowed).** An identifier, a field read, an
+   index read, a map get: each names something somebody else owns.
+   Borrowing costs nothing and obliges nothing.
+3. **A store into a slot retains**, taking the new value *before*
+   releasing the one it displaces, so `x = x` cannot free the value
+   between the two.
+4. **A `return` hands back +1 and does not release.** Ownership transfers
+   to the caller; the returned value is exempt from its function's
+   scope-exit releases.
+
+Rule 4 replaces an earlier simplification in which the simulation
+released a returned value and let the caller retain it again. That always
+reached the right final number, but it dipped the count through zero on
+the way — logging a "deallocated" line for a value that was alive one
+statement later — and, more importantly, it described a model the native
+backend could not be compared against. Both now implement the same
+convention.
+
+## The coverage invariant
+
+> **Every +1 reference is released exactly once on every path from its
+> creation to the point where its function exits.**
+
+"Exactly once" is the half that prevents a double free. **"Every path" is
+the half that prevents a leak, and it is the half that was missing from
+this document until M27.** Three corollaries, each of which corresponds
+to a real bug that shipped:
+
+- **An early `return`, `break` or `continue` releases every pending +1 it
+  unwinds past** — including the temporaries of statements it is jumping
+  out of the middle of, not merely the innermost one.
+- **A region that executes a different number of times than the statement
+  containing it owns its own temporaries.** A `while` condition is
+  re-evaluated every iteration while its statement ends once; a
+  short-circuit's right operand is evaluated conditionally. Both must
+  release what they allocate, where they allocate it.
+- **A value moved into a longer lifetime is released by exactly one
+  owner** — the one it moved to.
+
+### How each layer enforces it
+
+| Layer | Mechanism |
+|---|---|
+| Reference interpreter | **By construction.** `Interpreter._exec` pushes a temporary frame and pops it in a `finally`; `return`/`break`/`continue` are exceptions, so every exit path unwinds through it. |
+| OmniIR | **By verification.** `verify.py`'s `_check_cleanup_coverage` walks forward from each owned definition and rejects any path reaching a `ret` still holding it. |
+| Native binary | **By counting.** `alloc - free` from the instrumented build is the number of managed objects alive at exit; nonzero is a leak. Works on every platform, with no sanitizer. |
+
+The interpreter gets the invariant free from its host language. A
+compiler has to construct it, which is why the native backend needed a
+single cleanup stack (ADR #33) after getting it wrong once per construct.
 
 ## Retain/release rules
 
-Every rule below fires only when the value involved is a class instance
+Every rule below fires only when the value involved is heap-allocated
 (`ArcSimulator.retain`/`release` no-op otherwise) — **except a `weak`- or
 `unowned`-declared field, which never retains at all** (see "weak /
 unowned references" below):
 
 | Event | Rule |
 |---|---|
+| **expression producing a value bound to nothing** | **the enclosing statement owns it; release it when that statement ends, by whatever path it ends** |
 | `let`/`var` binding | retain the bound value |
 | function/method parameter binding | retain each argument |
 | method call | retain the receiver bound to `self` |
@@ -45,14 +117,24 @@ unowned references" below):
 | identifier reassignment (`x = ...`) | release the old value, retain the new one |
 | class field overwrite (`obj.field = ...`) | release the old field value, retain the new one (unless `weak`/`unowned` — see below) |
 | class literal construction | retain every class-typed field value being stored into it (unless `weak`/`unowned`) |
+| **object deallocation** | **release everything it owns — its fields — before its own storage goes back** |
 | block / function / method scope exit | release every value bound directly in that scope |
-| `break` / `continue` | release the current loop iteration's loop variable before leaving |
+| `return` | transfer +1 to the caller; the returned value is exempt from this function's scope-exit releases |
+| `break` / `continue` | release the current loop iteration's loop variable, and every pending temporary being jumped past, before leaving |
+| program exit | release the program's own top-level bindings, so that anything still alive afterwards is a genuine leak |
+
+The first row is the one this table lacked until M27, and it is where
+every leak in this project's history lived. The
+**object deallocation** row is its mirror: class fields were retained at
+construction from M8 onward and never released, so in the simulation
+every instance with a managed field leaked one object — invisible for
+nineteen milestones because nothing ever asked what was still alive at
+the end.
 
 ## Returning a value doesn't leak or double-free it
 
-A function's scope-exit release (the last rule above) applies uniformly,
-**including** to a value being `return`ed out of that scope — there's no
-special-cased "skip the value that's escaping" logic. Concretely, for:
+`return` takes a reference *before* anything unwinds, and the returned
+value is then exempt from its function's scope-exit releases. Concretely:
 
 ```
 def make() -> Box {
@@ -62,22 +144,22 @@ def make() -> Box {
 let kept = make()
 ```
 
-the simulated sequence is: `let b` retains (→1), the block's scope-exit
-release on `return` drops it to 0 (simulated dealloc), and `let kept`
-retains it fresh (→1). The **final** count is correct (exactly one live
-reference, owned by `kept`) — the same value was never actually freed by
-CPython, only *our bookkeeping* dipped to zero and back. This was a
-deliberate simplification decided during implementation: the alternative
-(skip releasing a value identified as "the one being returned") turns out
-to *under-count* it, because the value already carries the retain from its
-original `let` — skipping the release and then having the caller retain
-again double-counts it. Always-release-then-re-retain is simpler and always
-lands on the right final number; the cost is a momentary "deallocated" line
-in a `--trace-arc` log for a value that's actually still very much alive
-one line later. Real ARC implementations avoid that blip with a "+1
-returned, no release" calling convention — worth adopting in Phase C, not
-necessary for a bookkeeping simulation whose only job is to get the final
-answer right.
+`let b` retains (→1); `return b` retains for the transfer (→2); the
+statement's own temporaries and then the function's scope go, releasing
+`b`'s binding (→1); the caller receives the value already owned and
+`let kept` claims it. The count never reaches zero, so nothing is
+reported deallocated, and the final answer — exactly one live reference,
+owned by `kept` — is the same as before.
+
+**This replaces an earlier simplification** (M8–M26) in which the
+returned value was released with everything else and re-retained by the
+caller. That also landed on the right final number, but it dipped through
+zero on the way, printing a "deallocated" line in a `--trace-arc` log for
+a value that was alive one line later. The document called the real
+convention "worth adopting in Phase C" — and adopting it turned out to
+matter for more than log cleanliness: while the interpreter modelled
+ownership differently from the backend, the two could not be compared,
+and a leak in one could not be detected by diffing against the other.
 
 ## `weak` / `unowned` references (M15)
 

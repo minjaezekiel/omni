@@ -26,6 +26,10 @@ from .values import (
     equals,
 )
 
+#: Bound once at import so `_eval`'s per-expression pre-filter is a bare
+#: set lookup rather than an attribute chain. See `ArcSimulator.MAYBE_HEAP`.
+_MAYBE_HEAP = ArcSimulator.MAYBE_HEAP
+
 # A placeholder CallExpr for map/filter/reduce's internal callback
 # invocations — _call only uses `expr.callee.name` to name the callee in
 # its "not callable" error, which can't trigger for an already-typed
@@ -97,13 +101,22 @@ class Interpreter:
         # M15 — always on: `weak`/`unowned` fields need real refcount
         # bookkeeping to auto-nil / detect a dangling access, not just
         # `--trace-arc`'s debug printing, so ARC can no longer be fully
-        # opt-in the way M8 originally shipped it. `track_arc` is kept as
-        # an accepted parameter for backward compatibility but no longer
-        # gates anything; `trace_arc` still controls only whether
-        # retain/release/dealloc events are printed. See
+        # opt-in the way M8 originally shipped it. `trace_arc` still
+        # controls only whether events are printed. See
         # spec/04-memory-model-arc.md.
-        self.arc = ArcSimulator(trace=trace_arc)
+        #
+        # `track_arc` no longer gates the accounting either, but it does
+        # ask for the human-readable `events` log, which is otherwise off
+        # because building it is pure overhead on every retain and
+        # release — and since temporaries joined the model, that is every
+        # expression in the program.
+        self.arc = ArcSimulator(trace=trace_arc, record=track_arc)
         self._install_builtins(program_args or [])
+        # Snapshotted after the builtins and before the program runs, so
+        # `_release_program_globals` can tell the program's own top-level
+        # bindings (which ARC retained) from `args`/`print`/… (which it
+        # never did).
+        self._builtin_names = frozenset(self.globals.values)
 
     # -- builtins ---------------------------------------------------------
     # print/println/Ok/Err/none/args plus the pure-Python builtins.BUILTINS
@@ -198,6 +211,23 @@ class Interpreter:
                 await self._exec(stmt, self.globals)
         except _PropagateErr:
             raise OmniRuntimeError("'?' can only be used inside a function")
+        finally:
+            self._release_program_globals()
+
+    def _release_program_globals(self) -> None:
+        """Give back what the program's own top-level bindings hold, so
+        that anything still alive afterwards is a genuine leak.
+
+        Without this every program ends holding one live object per
+        managed global and the leak report would need a per-program fudge
+        factor — the same reason `main` tears its globals down in the
+        native backend. Only the program's bindings: the builtins
+        installed before it ran were never retained, and releasing them
+        would count down something that was never counted up."""
+        self.arc.snapshot()
+        for name, value in list(self.globals.values.items()):
+            if name not in self._builtin_names:
+                self.arc.release(value, f"program exit, global '{name}'")
 
     # -- statements -----------------------------------------------------
 
@@ -205,7 +235,17 @@ class Interpreter:
         method = getattr(self, f"_exec_{type(stmt).__name__}", None)
         if method is None:
             raise OmniRuntimeError(f"cannot execute {type(stmt).__name__} yet")
-        await method(stmt, env)
+        # A statement owns the temporaries it produces (spec/04). The
+        # `finally` is the whole point: `return`, `break` and `continue`
+        # are exceptions here, so every exit path unwinds through it and
+        # the coverage invariant holds by construction rather than by
+        # each construct remembering to release. The native backend has
+        # no such mechanism and had to grow one — see ADR #33.
+        self.arc.push_frame()
+        try:
+            await method(stmt, env)
+        finally:
+            self.arc.pop_frame()
 
     async def _exec_LetStmt(self, stmt: ast.LetStmt, env: Environment) -> None:
         value = _coerce_int_to_declared_float(await self._eval(stmt.value, env), stmt.type_annotation)
@@ -244,6 +284,13 @@ class Interpreter:
 
     async def _exec_ReturnStmt(self, stmt: ast.ReturnStmt, env: Environment) -> None:
         value = await self._eval(stmt.value, env) if stmt.value is not None else None
+        # **+1 returned, no release.** Taken here, before the exception
+        # unwinds anything, which is what makes `return Node { ... }`
+        # correct: the fresh instance is this statement's temporary and
+        # its frame is about to release it. The extra reference is the
+        # one the caller receives. Exactly the backend's `_as_owned`
+        # followed by an unwind that keeps the returned value (ADR #33).
+        self.arc.retain(value, "return value handed to caller")
         raise _Return(value)
 
     async def _exec_WhileStmt(self, stmt: ast.WhileStmt, env: Environment) -> None:
@@ -389,7 +436,10 @@ class Interpreter:
         method = getattr(self, f"_eval_{type(expr).__name__}", None)
         if method is None:
             raise OmniRuntimeError(f"cannot evaluate {type(expr).__name__} yet")
-        return await method(expr, env)
+        value = await method(expr, env)
+        if type(value) in _MAYBE_HEAP:
+            self.arc.account_fresh(value)
+        return value
 
     async def _eval_IntLiteral(self, expr: ast.IntLiteral, env: Environment) -> Any:
         return expr.value
@@ -663,6 +713,11 @@ class Interpreter:
         if op == "in":
             return _contains(left, right)
         if op in _COMPARISON_OPS:
+            if isinstance(left, str) and isinstance(right, str):
+                # Lexicographic, by code point — Python's own string
+                # ordering, which is what `strcmp` gives the native
+                # backend for the same comparison.
+                return _COMPARISON_OPS[op](left, right)
             _check_numbers(left, right, op)
             return _COMPARISON_OPS[op](left, right)
         raise OmniRuntimeError(f"unknown binary operator '{op}'")
@@ -811,6 +866,15 @@ class Interpreter:
         finally:
             if self.arc:
                 self.arc.release_many(call_env.values.values(), reason=arc_reason)
+                # The +1 `_exec_ReturnStmt` took now belongs to whichever
+                # statement made this call — the innermost frame, which is
+                # the caller's, since the callee's own frames have all
+                # been popped by the unwind above. That replaces the
+                # documented "release then re-retain" simplification,
+                # whose cost was not only a spurious "deallocated" line
+                # in a --trace-arc log but a model the backend could not
+                # be compared against.
+                self.arc.own_temporary(result)
 
         if propagate is not None:
             return propagate.err_value

@@ -1,5 +1,10 @@
 # Omni — Roadmap (living document)
 
+See [references.md](./references.md) for the researched best practice
+behind the memory, string and verification milestones below — including
+the recommended algorithm for each remaining Phase D item and the
+measurements that chose between competing ones.
+
 See [decisions.md](./decisions.md) for the locked design decisions this
 roadmap builds on.
 
@@ -1087,12 +1092,69 @@ See ADR #29 for the full write-up.
   stays flat (614KB -> 676KB) with **ten times** the allocations. 10 new
   tests. **741 tests passing.**
 
+## M26b-2 — strings join the ARC header model (complete)
+
+See ADR #32 for the full write-up.
+
+- [x] A String is still one `i8*` at NUL-terminated bytes; those bytes
+  now always sit immediately behind an `%omni.Header`. Heap strings come
+  from `RuntimeHelpers.string_alloc` (`omni.alloc` + the shared no-op
+  destructor); literals are emitted as `{ %omni.Header, [N x i8] }`
+  globals whose payload pointer is field 1. Every `strlen`, `strcmp`,
+  `strstr`, `puts` and `printf("%s")` in the backend works on both
+  unchanged.
+- [x] **Literals are immortal by saturation, not by a checked flag.** A
+  literal's count starts at `IMMORTAL_REFCOUNT` (2^62), so `release` can
+  never walk it to zero and `retain`/`release` stay branch-free for
+  *every* managed type. CPython's PEP 683 takes the other branch, so
+  that variant was built and A/B timed rather than argued about: the
+  check cost **+0.95%** on `rc_churn` and **+10.9%** on
+  `word_frequency`. The counter's cache line is loaded either way, so
+  the early-out skips only a subtract into L1 while adding a branch to
+  the common path. The trade flips once refcounts become atomic, where
+  the skipped work is a contended atomic RMW; the constant's own comment
+  and `docs/references.md` §1.3 record it.
+- [x] A string literal is `TRIVIAL` in OmniIR despite `String` being
+  managed, which is what makes `let s = "hi"` cost exactly what it cost
+  before strings were counted: zero.
+- [x] `is_managed` gaining one clause did most of the work. The
+  container runtime already asked it about element and key/value types,
+  so `Array<String>` and `Map<String, V>` picked up retain/release with
+  no string-specific path. What needed writing was the string
+  *builders*: `fold_strings` now releases each intermediate in
+  `_concat_strings`, `array_str`, `map_str`, `repr_value` and
+  `build_message`, each of which used to abandon one buffer per element
+  rendered.
+- [x] **Two further leaks found while verifying this**, both pre-existing
+  and neither string-related: iterating a `Map` snapshots its keys into
+  a fresh Array that *nothing* released, and the AST tree walk still had
+  the early-`return`-out-of-a-`for` leak the IR path was fixed for. Both
+  are now the loop owning its iterable in a scope of its own, on both
+  paths.
+- [x] Verified on both lowering paths: `leaks --atExit` reports **zero
+  bytes** on both stress programs, all nine natively-compiling examples,
+  and a purpose-built string-torture program; AddressSanitizer finds no
+  double-free or use-after-free; output stays byte-identical to `omni
+  run` throughout. Peak RSS on the string-heavy benchmark fell **68%**
+  (1,816KB -> 576KB). 9 new tests. **830 tests passing.**
+
+**Benchmark counters were re-baselined, deliberately.** Allocation and
+RC counts rose sharply on string-heavy programs (`word_frequency`:
+1,200 -> 76,400 allocations) because string allocations now go through
+`omni.alloc` and are *counted*, where before they were raw `malloc`s
+that were invisible to the instrumentation and never freed. The honest
+comparison is peak RSS, which fell by two thirds. Wall time was flat or
+better everywhere (`rc_churn` -18%).
+
+The one genuinely wasteful item the numbers expose: `rc_churn` gained
+800,000 RC operations, exactly one release per destroyed instance whose
+`String` field holds a *literal*. Those releases are no-ops on an
+immortal object. D3's elision removes the `drop`-side half; the
+destructor-side half needs either the immortal check above or per-field
+static knowledge, and is recorded here rather than hidden.
+
 ### Carried forward
 
-- **M26b-2 — strings**: a concatenated or interpolated buffer is still
-  never freed, and is the only thing `leaks` still reports anywhere.
-  Joins the same header model, with an immortal refcount sentinel on
-  string-literal globals so a literal is never freed.
 - **M26c — `weak`/`unowned`**: reference cycles are not collected, as
   spec/04 describes — pure refcounting cannot. These are the answer and
   are Optional-typed, so they are blocked on `Option<T>` reaching this
@@ -1275,13 +1337,177 @@ the test suite lower and verify. Scope cuts are word-for-word the
 existing backend's, so a program that could not compile natively still
 cannot, and says so identically.
 
-**D2d — OmniIR -> LLVM (next, not started).** `llvm_codegen.py` becomes a
-straight lowering and loses the analysis it currently improvises;
-`_static_type_of` disappears. **Must change nothing observable**: all
-tests green, all natively-compiling examples byte-identical, every stress
-program still diffing clean against `omni run`, ASan clean, `leaks`
-zero. Until this lands, the IR is built and verified on every compile
-path in the test suite but does not yet generate code.
+**D2d — OmniIR -> LLVM (complete).** `llvm_from_ir.py`. Every binary
+Omni produces is now lowered from OmniIR: `compile_to_object` runs the
+front end into the IR, verifies it, and emits LLVM from that.
+
+`LLVMCodegen` is subclassed rather than replaced. About half of it was
+never analysis — libc declarations, string constants, the `_stringify_*`
+formatters that make native output match `omni run` byte for byte, the
+container runtime, entry-block allocas, the ARC header — and
+reimplementing that would have risked precisely the byte-level
+divergences the verification bar exists to catch. The front half is
+overridden; the back half is inherited. Block arguments become phi nodes,
+created empty and filled in after every block is lowered, because a back
+edge carries a value defined further down the function.
+
+**Verification.** All 812 tests green. Every example and benchmark
+program compiled *both ways*, linked, run, and diffed: 15 of 15
+byte-identical in stdout and exit status. `leaks --atExit` zero and
+AddressSanitizer clean on an ARC-heavy stress program whose output is
+byte-identical to `omni run`. Benchmarks: no counter regressions.
+
+**What the switch-over cost, and what it paid.** Three real bugs were
+found by the differential harness rather than by reasoning: string
+constants materialized while patching phis landed *after* a terminator;
+blocks were lowered in creation order rather than reverse postorder, so
+a nested loop could use a value before its definition; and `main`
+returned `i64` instead of C's `i32` — invisible on x86-64, where the
+exit status comes from the low half of the register anyway, which is
+exactly why it is now stated in the code rather than left to a test that
+cannot see it.
+
+The payment, before D3 has started:
+
+| benchmark | RC ops before | after | change |
+|---|---|---|---|
+| escape_locals | 3,500,000 | 500,000 | **-85.7%** |
+| sieve | 80 | 20 | **-75.0%** |
+| word_frequency | 6,800 | 2,000 | **-70.6%** |
+| matrix | 688 | 250 | **-63.7%** |
+| rc_churn | 7,600,000 | 2,800,000 | **-63.2%** |
+
+`rc_per_alloc` on `rc_churn` fell from 6.33 to 2.33, and on
+`escape_locals` from 7.00 to 1.00. None of this is an optimisation pass;
+it falls out of SSA making a fact visible that stack slots hid. Binding
+a freshly built object to a local is a **move** — the temporary already
+holds the +1 — where the AST backend could only see a store into a slot
+and dutifully emitted a retain, then released the temporary, then
+released the slot at scope exit, then released it again on the next
+iteration's re-entry. Allocation counts and bounds-check counts are
+unchanged to the digit, which is the evidence that nothing else moved.
+
+**Remaining D2d cleanup (not done).** `LLVMCodegen.compile_program`, the
+AST tree walk, still exists and still runs when asked. Two things keep it
+alive: it is the other half of the differential harness, and ~100 tests
+in `tests/test_llvm_codegen.py` assert on the LLVM text it returns.
+Those assertions pin details the IR path legitimately changed — stack
+slots that are now SSA values, errors the type checker now catches
+earlier and words better — so migrating them is a considered pass over
+each assertion rather than a rename. Until that is done the tree walk,
+and `_static_type_of` with it, cannot be deleted.
+
+### D2e — One cleanup stack (complete)
+
+See ADR #33. **Named because the same bug had been fixed four times**
+and, when this milestone started by looking for a fifth, found three
+more.
+
+- [x] **One cleanup stack**, replacing `_scope_drops` and `_temporaries`
+  and the loop stack's hand-rolled scope arithmetic. A depth names
+  "every cleanup above point N", exactly as SILGen's `CleanupsDepth`
+  does, so an exit path unwinds to a level instead of enumerating what
+  to release.
+- [x] **One `_emit_cleanups(depth)` primitive**, used by `return`,
+  `break`, `continue`, scope exit and statement end alike. No construct
+  emits a `drop` of its own. It does not pop the stack, because the code
+  that follows on the *other* path still needs those cleanups.
+- [x] **Ownership transfer as a state change** (`active = False`), not
+  list removal, retiring `_claim`'s search-and-delete.
+- [x] **A verifier rule** — `_check_cleanup_coverage`. The ownership
+  check only ever asked "does a consumer exist?"; this walks the CFG
+  forward from each definition and rejects any path that reaches a `ret`
+  still holding the value, or that arrives back at the definition with
+  the previous one unconsumed. `exit`/`panic` end the process rather
+  than the function and are exempt.
+
+**Three more real bugs, all found by the new check on the first run:**
+
+1. **A `return` inside a statement leaked that statement's temporaries.**
+   `if target in evens(n) { return true }` — the `if`'s condition made an
+   array, and `return` drained only the innermost statement's frame.
+   4,000 arrays, 1.15 MB, output byte-identical to `omni run`.
+2. **A `while` condition leaked one allocation per iteration.** The
+   header re-executes every iteration; the statement containing it ends
+   once. `while len(evens(4)) > i` released exactly one of the arrays it
+   made. Conditions now close their own cleanup scope inside the header,
+   which is sound because a condition's result is a `Bool` and never
+   managed.
+3. **`a && (2 in evens(n))` did not compile at all.** The right operand
+   of a short-circuit is evaluated conditionally, so its temporary's
+   `drop` landed in the join block, which the definition does not
+   dominate — a verifier error, not a leak. Fixed by the same
+   own-cleanup-scope treatment. **A capability gained, not just a leak
+   closed.**
+
+Verified: `leaks --atExit` zero on both stress programs, all nine
+natively-compiling examples, and every probe; ASan clean; output
+byte-identical throughout; no benchmark counter changes. 9 new tests,
+**839 passing**.
+
+### M27 — the leak bug class, fixed at its root (complete)
+
+See ADR #34. D2e fixed the *proximate* cause of eight leaks. This fixes
+the root, which was one layer further down and in two places at once.
+
+- [x] **The invariant is written down.** `spec/04`'s rules table was
+  binding-centric and had no row for a value produced and bound to
+  nothing — a temporary — nor any statement of coverage. Every one of the
+  eight bugs lived in that silence. spec/04 now carries the ownership
+  convention as four rules, the missing temporary row, the **coverage
+  invariant** ("released exactly once on *every* path from creation to
+  function exit") with its three corollaries, and a table naming how each
+  layer enforces it.
+- [x] **The reference interpreter models all of it.** `ArcSimulator`
+  tracks classes, arrays and maps; a fresh value starts at +1 owned by
+  the executing statement; `_exec` pushes a frame and pops it in a
+  `finally`, so `return`/`break`/`continue` — exceptions — unwind through
+  it and the interpreter is correct on every path *for free*. Strings are
+  excluded on purpose: CPython interns `str`, so identity-based
+  accounting would be unsound.
+- [x] **`+1 returned, no release`**, replacing the release-then-re-retain
+  simplification. Not for the cosmetic reason spec/04 gave, but because
+  while the two models differed they could not be compared.
+- [x] **A destructor the model never had.** Class fields were retained at
+  construction from M8 and never released — every instance with a managed
+  field leaked one object in the simulation, invisible for nineteen
+  milestones because nothing had asked what was alive at the end.
+- [x] **A portable leak oracle for the backend**: a `free` counter beside
+  D1's `alloc`, making `alloc - free` the exact live count at exit. No
+  sanitizer, every platform, and *more* precise than `leaks`. Required
+  **tearing down module-level globals** in reverse declaration order —
+  without which every program ends holding one object per managed global
+  and the counter would need a per-program fudge factor.
+- [x] **A portable leak oracle for the interpreter**: `omni run
+  --check-leaks`, which covers the **nine examples the native backend
+  cannot compile at all** — memory behaviour nothing else in this project
+  had ever checked.
+
+**Why this mattered: before M27, a Linux or Windows CI run proved nothing
+about memory.** Every leak test was `pytest.skip`ped without macOS
+`leaks`, and Apple's ASan refuses `detect_leaks=1`.
+
+**The oracle was proven to fire before being trusted.** With
+`fold_strings`' releases reverted in a scratch tree, the same program
+reported **799 live objects** against **0** in the fixed tree — a leak
+*below* OmniIR, which the D2e verifier structurally cannot see. Reverting
+the D2e while-condition fix instead is caught by the verifier at compile
+time, before the counter runs: the two checks are complementary, and that
+is demonstrated rather than asserted.
+
+**It then found a leak nothing else had.** `word_frequency` leaves
+**23,200 objects alive on the AST tree-walk path** — `if w[i] == "o"`
+inside a loop releases the condition's temporary only on iterations where
+the body runs. The D2e bug class, still live in the deprecated backend.
+Deliberately **not patched**: patching a path scheduled for deletion is
+the temporary fix. It gives D2d a correctness justification it lacked.
+
+Cost, measured: the interpreter is **+18% slower on arithmetic-heavy and
++34% on allocation-heavy** code, down from +54% after three optimisations
+(flat temporary list with marks, a `type(...) in <set>` pre-filter on the
+per-expression path, and an opt-in event log — every retain and release
+had been formatting a string nothing would read). Made cheaper, not
+optional. **880 tests passing.**
 
 ### D3 — Reference-count elision
 
@@ -1291,12 +1517,38 @@ Perceus (PLDI 2021) is the reference design; Lobster reports ~95% of RC
 operations removed at compile time, and Nim's `--mm:arc` adopted that
 algorithm. Target metric: RC operations per allocation.
 
+Recommended order, from `docs/references.md` §2.2 — each step is a
+refinement of machinery OmniIR already has, not a new subsystem:
+
+1. Delete `dup` whose result is unused, and `drop` of a `TRIVIAL` value.
+   Pure bookkeeping, and the largest single win available.
+2. **Lobster-style ownership matching** across branches, so a value
+   owned on one path and borrowed on another does not force a `dup`.
+   Lobster unifies at `if`, defaulting to owned, and detects escaping
+   returns to refine it.
+3. **Nim-style cursor inference** — turn a copy into a borrow whenever
+   neither source nor destination is mutated afterwards. This is exactly
+   the `for x in someArray` traversal.
+4. **Function specialization by caller ownership**, so one caller
+   needing an owned result does not make every caller pay.
+
+Reuse analysis (Perceus's other half) after all of it, as its own
+milestone.
+
 ### D4 — Escape analysis: the cheapest object is the one never allocated
 
 Connection-graph and *partial* escape analysis -> stack allocation and
 **scalar replacement** (the object never exists, only its fields, in
 registers). Region inference (Tofte–Talpin) for bulk lifetimes. A
 non-escaping object should cost zero.
+
+**Partial, and the "partial" is the whole point.** Classical escape
+analysis is all-or-nothing: one branch on which the object escapes, no
+matter how unlikely, disables the optimization everywhere. Stadler et
+al. (CGO 2014, in Graal) made it control-flow sensitive so each branch
+is decided separately, and report double-digit gains — largest on code
+with many short-lived objects, which is exactly what `escape_locals`
+(500,000 allocations, `rc_per_alloc` 1.0) is.
 
 ### D5 — Backup cycle collector
 
@@ -1307,6 +1559,19 @@ the objects whose count dropped without reaching zero, which reference
 counting already knows — plus SCC + union-find for frozen immutable
 graphs (ISMM 2024). **`weak`/`unowned` become optimisations that avoid
 the collector, not obligations without which a program leaks.**
+
+**What makes it affordable is a type analysis, not a runtime trick.**
+Nim's ORC emits cycle-collector calls only for types that can possibly
+be cyclic, and its own documentation says that annotation "can be
+crucial in order to get ORC's performance close to ARC's". Omni should
+infer acyclicity rather than requiring an annotation, per ADR #30.
+
+**And Nim shipped a bug in exactly that analysis** — compound types
+(`ref seq[int]`, `ref (int, int)`) were all conservatively treated as
+cyclic for a long time, which is safe but silently costs everything the
+optimization was for. So: **acyclicity must be a tested, printable
+property of each type**, not an internal predicate. Same argument that
+put `Ownership` in the IR printer.
 
 ### D6 — The written memory model
 
@@ -1347,6 +1612,34 @@ Purity is already statically enforced and then used for nothing. A pure
 function is parallelizable, memoizable, reorderable, and cannot race —
 the cheapest available source of both optimisation and safety
 information.
+
+### D11 — EMI, and a program generator
+
+The verification bar (compile both ways, diff against `omni run`,
+`leaks`, ASan) has found every real bug so far, including three in D2
+and two in M26b-2 that a green suite had passed. The next step up is
+cheap because both halves already exist.
+
+**Equivalence Modulo Inputs** (Le, Afshari & Su, PLDI 2014) needs only a
+profile and a differential harness, and Omni has both. Run a program,
+record which statements executed, then mutate **only the code that did
+not** — the output on that input must be byte-identical. Orion prunes
+unexecuted statements, Athena inserts into unexecuted regions, Hermes
+mutates live code too. It is the one technique here that finds
+*miscompilations* rather than crashes, and it is reported as cheaper in
+compute than generative fuzzing.
+
+**A small generator** emitting type-correct Omni programs, run through
+the existing harness plus `leaks`, is worth more than more hand-written
+feature tests at this point — every bug found recently was a
+*combination* bug that no feature test could reach. Csmith is the
+precedent; `stress/` is the manual version of the same idea.
+
+Also here: **enable LeakSanitizer in a Linux CI job.** Apple clang's
+bundled ASan runtime refuses `detect_leaks=1` on x86_64 macOS
+(observed on Darwin 24.6 / clang 17), so `leaks --atExit` is the macOS
+oracle and LSan has to run somewhere else to be part of the ordinary
+sanitizer pass. See `docs/references.md` §6.4.
 
 ## Toolchain distribution (future, not started)
 

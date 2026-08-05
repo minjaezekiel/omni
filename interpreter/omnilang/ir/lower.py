@@ -60,6 +60,7 @@ from .core import (
     Global,
     GlobalRef,
     Module,
+    Ownership,
     Param,
     Value,
     is_managed,
@@ -104,6 +105,51 @@ class _Local:
         self.mutable = mutable
 
 
+class _Cleanup:
+    """One pending `drop`, on the single stack every exit path unwinds.
+
+    Three flavours, and the difference is only *what to drop*:
+
+    - a **temporary** holds a specific SSA value, the +1 result of an
+      expression that nothing has claimed;
+    - a **local** cleanup holds a variable key and reads it at emit time,
+      because a local's current value is whatever the last assignment or
+      the loop's block argument made it, not what it was when the
+      variable was declared;
+    - a **global** cleanup holds a `GlobalRef` and loads it at emit time,
+      releasing the reference the module-level slot holds. Registered on
+      `main`'s stack at its outermost depth, so falling off the end of
+      `main` and returning from it both tear globals down — for free,
+      through the same unwind every other exit path uses.
+
+    `active` is how ownership transfer is expressed. Claiming a value
+    marks its cleanup dead rather than removing it, so a stack depth
+    handed out earlier stays valid — the mistake that made `_claim`'s
+    old search-and-delete the site of an aliasing bug.
+    """
+
+    __slots__ = ("key", "value", "global_ref", "active")
+
+    def __init__(
+        self,
+        *,
+        key: str | None = None,
+        value: Value | None = None,
+        global_ref: GlobalRef | None = None,
+    ) -> None:
+        self.key = key
+        self.value = value
+        self.global_ref = global_ref
+        self.active = True
+
+    @property
+    def is_temporary(self) -> bool:
+        """Whether this cleanup dies at the end of the statement that
+        made it. Locals and globals outlive their statement; a `let`
+        inside a statement must not be released when it ends."""
+        return self.value is not None
+
+
 class ASTToIR:
     def __init__(self, typed: TypedProgram, module_name: str = "omni_module") -> None:
         self.typed = typed
@@ -118,8 +164,15 @@ class ASTToIR:
         self.builder: IRBuilder | None = None
         self.function: Function | None = None
         self._scopes: list[dict[str, _Local]] = []
-        self._scope_drops: list[list[str]] = []
-        self._temporaries: list[list[Value]] = []
+        #: The cleanup stack (D2e). One stack for scope-owned locals and
+        #: statement temporaries alike, because every exit path has to
+        #: unwind both and keeping them apart is what let a `return`
+        #: skip an enclosing statement's temporaries for five milestones.
+        self._cleanups: list[_Cleanup] = []
+        #: Cleanup depth at each scope's entry — the `CleanupsDepth` of
+        #: Swift's SILGen, naming "everything above point N" so an exit
+        #: path can unwind to a level rather than enumerate what to drop.
+        self._scope_marks: list[int] = []
         self._loop_stack: list[tuple[Block, Block, int]] = []
         self._return_type: Type = VOID
         self._counter = 0
@@ -232,9 +285,22 @@ class ASTToIR:
             Param(param_type, index, p.name)
             for index, (p, param_type) in enumerate(zip(decl.params, signature.params))
         ]
-        function = Function(decl.name, params, signature.ret, origin=decl)
-        self.function_types[decl.name] = (tuple(signature.params), signature.ret)
+        return_type = self._return_type_of(decl, signature.ret)
+        function = Function(decl.name, params, return_type, origin=decl)
+        self.function_types[decl.name] = (tuple(signature.params), return_type)
         return self.module.add_function(function)
+
+    @staticmethod
+    def _return_type_of(decl: ast.FunctionDecl, declared: Type) -> Type:
+        """A function with no `-> T` returns nothing.
+
+        The checker types an unannotated return as `Any` — deliberately,
+        since it is checking assignability and `Any` accepts everything.
+        `Any` has no machine representation, so at the IR boundary the
+        absence of an annotation has to mean void rather than "some type
+        to be determined."
+        """
+        return VOID if decl.return_type is None else declared
 
     def _declare_methods(self) -> None:
         for class_name, layout in self.module.classes.items():
@@ -252,7 +318,11 @@ class ASTToIR:
                 if decl is None or signature is None:
                     continue
                 self._declare_method(
-                    class_name, self_type, decl, tuple(signature.params), signature.ret
+                    class_name,
+                    self_type,
+                    decl,
+                    tuple(signature.params),
+                    self._return_type_of(decl, signature.ret),
                 )
             init_decl = self._resolve_method(class_name, "__init__")
             init_signature = self.typed.class_init.get(class_name)
@@ -339,10 +409,19 @@ class ASTToIR:
                         self._bind_param(param)
                     self._lower_body(decl.body.statements, init_self=method_name == "__init__")
 
+    #: C's `main` returns `int`, which is 32 bits — not Omni's `Int`,
+    #: which is 64. Getting this wrong is invisible on x86-64, where the
+    #: exit status is taken from the low half of the register anyway, so
+    #: it is stated here rather than left to a differential test that
+    #: cannot see it.
+    MAIN_RETURN_TYPE = SizedIntType(32, True)
+
     def _define_main(self, main_statements: tuple[ast.Stmt, ...]) -> None:
-        main = self.module.add_function(Function("main", [], INT))
+        main = self.module.add_function(Function("main", [], self.MAIN_RETURN_TYPE))
         with self._in_function(main):
-            self._lower_body(main_statements, implicit_return=Const(INT, 0))
+            self._lower_body(
+                main_statements, implicit_return=Const(self.MAIN_RETURN_TYPE, 0)
+            )
 
     def _bind_param(self, param: Param) -> None:
         assert self.builder is not None
@@ -362,7 +441,7 @@ class ASTToIR:
         assert self.builder is not None and self.function is not None
         self._lower_statements(statements)
         if self.builder.block is not None and not self.builder.block.is_terminated:
-            self._drop_scopes(0)
+            self._emit_cleanups(0)
             if init_self:
                 self.builder.ret(self._read_self_at_plus_one())
             elif implicit_return is not None:
@@ -392,8 +471,8 @@ class ASTToIR:
             low.builder.seal(entry)
             low.builder.position_at(entry)
             low._scopes = [{}]
-            low._scope_drops = [[]]
-            low._temporaries = [[]]
+            low._cleanups = []
+            low._scope_marks = [0]
             low._loop_stack = []
             low._return_type = self.function.return_type
 
@@ -411,28 +490,91 @@ class ASTToIR:
 
     # -- scopes and ownership --------------------------------------------------
 
+    # -- the cleanup stack (D2e) -----------------------------------------------
+    #
+    # Modelled on Swift SILGen's `CleanupManager` (lib/SILGen/Cleanup.h),
+    # for a reason the bug history makes plain: before this existed, five
+    # separate leaks were five rediscoveries of the same principle, each
+    # found by `leaks` on a program large enough to expose it. Scope
+    # exits, `return`, `break` and `continue` each carried their own idea
+    # of what to release, and the one that had to enumerate two different
+    # lists in the right order got it wrong every time.
+    #
+    # There is now exactly one stack, one depth type, and one primitive
+    # that unwinds to a depth. No statement emits a `drop` of its own.
+
+    def _mark(self) -> int:
+        """The current cleanup depth — everything pushed after this point
+        is "above" it and is released by unwinding to it."""
+        return len(self._cleanups)
+
+    def _emit_cleanups(
+        self,
+        depth: int,
+        *,
+        keeping: Value | None = None,
+        temporaries_only: bool = False,
+    ) -> None:
+        """Emit a `drop` for every active cleanup above `depth`, innermost
+        first, **without popping the stack**.
+
+        Not popping is the point, and it is what `emitBranchAndCleanups`
+        does in SILGen: an early exit unwinds the scopes it is leaving,
+        but the code that follows it on the *other* path still needs
+        those cleanups to be there. Truncation belongs to scope exit
+        alone (`_pop_scope`).
+
+        `temporaries_only` marks the one boundary that is not a lexical
+        scope: the end of a statement. `let p = Point { ... }` registers
+        a temporary for the `class_new` *and*, once the value is moved
+        into the variable, a scope cleanup for `p` — and `p` outlives the
+        statement that declared it. SILGen draws the same line between a
+        full-expression and a lexical scope.
+        """
+        assert self.builder is not None
+        if self.builder.block is None or self.builder.block.is_terminated:
+            return
+        for cleanup in reversed(self._cleanups[depth:]):
+            if not cleanup.active:
+                continue
+            if cleanup.is_temporary:
+                if cleanup.value is not keeping:
+                    self.builder.emit("drop", (cleanup.value,))
+            elif temporaries_only:
+                continue
+            elif cleanup.global_ref is not None:
+                loaded = self.builder.emit(
+                    "global_load", (cleanup.global_ref,), cleanup.global_ref.type
+                )
+                self.builder.emit("drop", (loaded,))
+            else:
+                assert cleanup.key is not None
+                self.builder.emit("drop", (self.builder.read_variable(cleanup.key),))
+
+    def _end_temporaries(self, mark: int) -> None:
+        """Close a *temporary* scope: drop everything unclaimed above
+        `mark` and retire it, leaving scope cleanups alone.
+
+        Three places need this, and they are exactly the three regions
+        that can execute a different number of times than the statement
+        containing them: the end of a statement, a `while` condition
+        (re-evaluated per iteration), and a short-circuit's right operand
+        (evaluated conditionally). Anywhere a temporary outlives the
+        region that made it, it is either leaked or dropped in a block
+        its definition does not dominate.
+        """
+        self._emit_cleanups(mark, temporaries_only=True)
+        self._cleanups[mark:] = [c for c in self._cleanups[mark:] if not c.is_temporary]
+
     def _push_scope(self) -> None:
         self._scopes.append({})
-        self._scope_drops.append([])
+        self._scope_marks.append(self._mark())
 
     def _pop_scope(self) -> None:
-        assert self.builder is not None
-        if self.builder.block is not None and not self.builder.block.is_terminated:
-            self._drop_scope_at(len(self._scopes) - 1)
+        self._emit_cleanups(self._scope_marks[-1])
+        del self._cleanups[self._scope_marks[-1] :]
         self._scopes.pop()
-        self._scope_drops.pop()
-
-    def _drop_scope_at(self, depth: int) -> None:
-        assert self.builder is not None
-        for key in reversed(self._scope_drops[depth]):
-            self.builder.emit("drop", (self.builder.read_variable(key),))
-
-    def _drop_scopes(self, down_to: int) -> None:
-        """Release every managed local from the innermost scope down to
-        (and including) `down_to`. Used at a scope exit, a `return`, and
-        a `break`/`continue` that jumps out of scopes."""
-        for depth in range(len(self._scopes) - 1, down_to - 1, -1):
-            self._drop_scope_at(depth)
+        self._scope_marks.pop()
 
     def _lookup(self, name: str) -> _Local | None:
         for scope in reversed(self._scopes):
@@ -441,18 +583,57 @@ class ASTToIR:
         return None
 
     def _own_temporary(self, value: Value) -> Value:
-        """Register a freshly produced +1 value as owned by the current
-        statement. If nothing claims it before the statement ends, it is
-        dropped there."""
+        """Register a freshly produced +1 value on the cleanup stack. If
+        nothing claims it before its statement ends, it is dropped
+        there — and if an exit path leaves first, that path drops it."""
         if is_managed(value.type):
-            self._temporaries[-1].append(value)
+            self._cleanups.append(_Cleanup(value=value))
         return value
 
+    def _own_local(self, key: str) -> None:
+        """Register a named local for release when its scope is left, by
+        any path. Reads the variable at emit time, so a reassigned or
+        loop-carried local releases whatever it currently holds."""
+        self._cleanups.append(_Cleanup(key=key))
+
+    def _own_in_scope(self, value: Value, name: str) -> None:
+        """Move an unclaimed +1 temporary into the current scope, so that
+        scope's exit — and every `return` that unwinds through it —
+        drops it. A no-op for anything the current statement does not
+        own, which is the common `for x in someVariable` case: the
+        variable keeps its own reference and the loop borrows it."""
+        assert self.builder is not None
+        if not self._claim(value):
+            return
+        key = self._fresh(name)
+        self.builder.write_variable(key, value, display=name)
+        self._own_local(key)
+
+    def _own_global(self, slot: GlobalRef) -> None:
+        """Register a module-level slot for release at `main`'s exit.
+
+        A global's +1 has to go back somewhere, or every program ends
+        holding one live object per managed global — which is exactly
+        what `alloc - free` reported before this existed, and it would
+        have made the leak counter need a per-program fudge factor
+        instead of the flat `live == 0` it now has. Released in reverse
+        declaration order, so a later global's destructor can still see
+        an earlier one, the same order C++ uses for statics.
+        """
+        self._cleanups.append(_Cleanup(global_ref=slot))
+
     def _claim(self, value: Value) -> bool:
-        """Take an unclaimed temporary's +1, if this value is one."""
-        for pending in self._temporaries:
-            if any(existing is value for existing in pending):
-                pending[:] = [existing for existing in pending if existing is not value]
+        """Take an unclaimed temporary's +1, if this value is one.
+
+        Marks the cleanup **dead** rather than removing it, so every
+        depth handed out so far keeps meaning what it meant. That is
+        SILGen's rule, and it is not cosmetic: the previous version
+        searched a list of lists and deleted, which is how a claimed
+        value could be matched against a stale entry.
+        """
+        for cleanup in reversed(self._cleanups):
+            if cleanup.active and cleanup.is_temporary and cleanup.value is value:
+                cleanup.active = False
                 return True
         return False
 
@@ -465,22 +646,17 @@ class ASTToIR:
         `dup` is needed. Every one of those `dup`s is a candidate for D3
         to prove unnecessary; the point of D2 is that they are now
         written down where a pass can see them.
+
+        A trivial value of a *managed* type is the one case worth
+        naming: that is a string literal, which is immortal, so a `dup`
+        of it would be a retain on something that can never die.
         """
         assert self.builder is not None
-        if not is_managed(value.type):
+        if not is_managed(value.type) or value.ownership is Ownership.TRIVIAL:
             return value
         if self._claim(value):
             return value
         return self.builder.emit("dup", (value,), value.type)
-
-    def _drop_temporaries(self, keeping: Value | None = None) -> None:
-        assert self.builder is not None
-        pending = self._temporaries[-1]
-        self._temporaries[-1] = []
-        for value in pending:
-            if value is keeping:
-                continue
-            self.builder.emit("drop", (value,))
 
     # -- statements -------------------------------------------------------------
 
@@ -490,11 +666,12 @@ class ASTToIR:
             if self.builder.block is None or self.builder.block.is_terminated:
                 # Dead code after a `return`/`break`/`continue`.
                 break
-            self._temporaries.append([])
+            mark = self._mark()
             self._lower_stmt(stmt)
-            if self.builder.block is not None and not self.builder.block.is_terminated:
-                self._drop_temporaries()
-            self._temporaries.pop()
+            # Only the *temporaries* this statement made are retired: a
+            # `let` inside it registered a scope cleanup, which belongs
+            # to the enclosing scope and outlives the statement.
+            self._end_temporaries(mark)
 
     def _lower_stmt(self, stmt: ast.Stmt) -> None:
         if isinstance(stmt, ast.ExprStmt):
@@ -538,23 +715,32 @@ class ASTToIR:
 
         is_global = len(self._scopes) == 1 and self.function is not None and self.function.name == "main"
         if is_global and stmt.name in self.module.globals:
+            if self.module.globals[stmt.name].initializer is not None:
+                # Folded into the global's own initializer — no store,
+                # and no code at all for `let LIMIT = 5`.
+                self._scopes[-1][stmt.name] = _Local(
+                    f"@{stmt.name}", declared, isinstance(stmt, ast.VarStmt)
+                )
+                return
             slot = GlobalRef(declared, stmt.name)
-            self.builder.emit("global_store", (slot, self._as_owned(value)))
+            self.builder.emit("global_store", (slot, value))
             self._scopes[-1][stmt.name] = _Local(f"@{stmt.name}", declared, isinstance(stmt, ast.VarStmt))
+            if is_managed(declared):
+                self._own_global(slot)
             return
 
         key = self._fresh(stmt.name)
         self.builder.write_variable(key, self._as_owned(value), display=stmt.name)
         self._scopes[-1][stmt.name] = _Local(key, declared, isinstance(stmt, ast.VarStmt))
         if is_managed(declared):
-            self._scope_drops[-1].append(key)
+            self._own_local(key)
 
     def _lower_if(self, stmt: ast.IfStmt) -> None:
         assert self.builder is not None
         condition = self._as_bool(self._lower_expr(stmt.condition))
         then_block = self.builder.new_block("if.then")
         else_block = self.builder.new_block("if.else")
-        join = self.builder.new_block("if.join")
+        join = self.builder.new_block("if.merge")
 
         self.builder.cond_br(condition, then_block, else_block)
         self.builder.seal(then_block)
@@ -590,11 +776,26 @@ class ASTToIR:
         # reason SSA construction defers, and the case `build.py`'s
         # incomplete-argument machinery is for.
         self.builder.position_at(header)
-        self.builder.cond_br(self._as_bool(self._lower_expr(stmt.condition)), body, after)
+        # The condition gets a cleanup scope of its own, closed *inside
+        # the header* before the branch.
+        #
+        # Everywhere else a statement's temporaries can wait until the
+        # statement ends, because the statement runs once. A `while`
+        # condition is the exception: the header re-executes every
+        # iteration while the statement ends only once, so
+        # `while len(evens(4)) > i { ... }` allocated an array per
+        # iteration and released exactly one of them. Closing the scope
+        # here is correct because the condition's result is a Bool, which
+        # is never managed — nothing the condition produced is still
+        # needed once it has been computed.
+        condition_mark = self._mark()
+        condition = self._as_bool(self._lower_expr(stmt.condition))
+        self._end_temporaries(condition_mark)
+        self.builder.cond_br(condition, body, after)
 
         self.builder.seal(body)
         self.builder.position_at(body)
-        self._loop_stack.append((header, after, len(self._scopes)))
+        self._loop_stack.append((header, after, self._mark()))
         self._push_scope()
         self._lower_statements(stmt.body.statements)
         self._pop_scope()
@@ -617,6 +818,23 @@ class ASTToIR:
         assert self.builder is not None
         iterable_is_range = isinstance(stmt.iterable, ast.RangeExpr)
 
+        # Everything the loop has to keep alive gets a scope of its own,
+        # entered before the loop and left at `for.after`.
+        #
+        # None of it can stay a statement temporary: those are drained
+        # only at the end of the statement that made them, and a `return`
+        # inside the loop body never reaches that point. `for node in
+        # self.bfs(a) { if node == b { return true } }` then leaks the
+        # array `bfs` built — which is exactly how this was found. Making
+        # it scope-owned means every exit path releases it, because
+        # `return` already unwinds every scope.
+        #
+        # Iterating a Map produces *two* such values, which is the part
+        # that was missed the first time: the map itself, and the key
+        # snapshot taken from it. Owning only the snapshot left the map
+        # to a statement end the `return` never saw.
+        self._push_scope()
+
         if iterable_is_range:
             start = self._lower_expr(stmt.iterable.start)
             limit_value = self._lower_expr(stmt.iterable.end)
@@ -633,6 +851,7 @@ class ASTToIR:
                 # Snapshotting the keys into an Array up front matches
                 # `_iterate`'s `list(value.keys())` — a copy, so a body
                 # that mutates the map doesn't disturb the iteration.
+                self._own_in_scope(sequence, "for.map")
                 sequence = self._own_temporary(
                     self.builder.emit("map_keys", (sequence,), ArrayType(sequence_type.key))
                 )
@@ -644,6 +863,7 @@ class ASTToIR:
                     f"the native backend doesn't support iterating a "
                     f"{sequence_type} yet"
                 )
+            self._own_in_scope(sequence, "for.seq")
 
         index_key = self._fresh("for.index")
         self.builder.write_variable(index_key, start, display="for.index")
@@ -675,16 +895,24 @@ class ASTToIR:
         if sequence is None:
             element: Value = index
         else:
+            # Unchecked: the loop condition immediately above is
+            # exactly `index < len`, so a bounds check here would
+            # re-prove what the branch just proved. The data pointer is
+            # re-read each iteration, so a `push` that reallocates
+            # mid-loop is still seen correctly.
             element = self._as_owned(
-                self.builder.emit("array_get", (sequence, index), element_type)
+                self.builder.emit("array_at", (sequence, index), element_type)
             )
         var_key = self._fresh(stmt.var_name)
         self.builder.write_variable(var_key, element, display=stmt.var_name)
         self._scopes[-1][stmt.var_name] = _Local(var_key, element_type, mutable=False)
         if is_managed(element_type):
-            self._scope_drops[-1].append(var_key)
+            self._own_local(var_key)
 
-        self._loop_stack.append((step, after, len(self._scopes) - 1))
+        # `break`/`continue` unwind down to the loop-variable scope, not
+        # to the iterable's: `for.after` releases the iterable once, on
+        # every path that reaches it.
+        self._loop_stack.append((step, after, self._scope_marks[-1]))
         self._lower_statements(stmt.body.statements)
         self._loop_stack.pop()
         self._pop_scope()
@@ -702,11 +930,7 @@ class ASTToIR:
 
         self.builder.seal(after)
         self.builder.position_at(after)
-        if sequence is not None and self._claim(sequence):
-            # The snapshotted key array (or a temporary the iterable
-            # produced) is released once the loop is done with it, not at
-            # the enclosing statement's end — the loop outlives that.
-            self.builder.emit("drop", (sequence,))
+        self._pop_scope()
 
     def _lower_break_or_continue(self, *, is_break: bool) -> None:
         assert self.builder is not None
@@ -715,10 +939,11 @@ class ASTToIR:
                 f"'{'break' if is_break else 'continue'}' outside of a loop"
             )
         continue_target, break_target, depth = self._loop_stack[-1]
-        self._drop_temporaries()
-        # Everything declared inside the loop is released before jumping
-        # out of it; `depth` is the scope level the loop body started at.
-        self._drop_scopes(depth)
+        # Everything the loop body owns — locals *and* the temporaries of
+        # whatever statement this `break` sits inside — is released
+        # before jumping out. One unwind to one depth; there is nothing
+        # here that knows what a temporary is.
+        self._emit_cleanups(depth)
         self.builder.br(break_target if is_break else continue_target)
 
     def _lower_return(self, stmt: ast.ReturnStmt) -> None:
@@ -731,8 +956,7 @@ class ASTToIR:
                 # constructor's signature hands back the instance, so a
                 # value-less return would be invalid.
                 instance = self._read_self_at_plus_one()
-                self._drop_temporaries()
-                self._drop_scopes(0)
+                self._emit_cleanups(0)
                 self.builder.ret(instance)
                 return
             if not isinstance(self._return_type, VOID.__class__):
@@ -740,8 +964,7 @@ class ASTToIR:
                     f"the native backend doesn't support a bare 'return' from a function "
                     f"declared to return {self._return_type} yet"
                 )
-            self._drop_temporaries()
-            self._drop_scopes(0)
+            self._emit_cleanups(0)
             self.builder.ret()
             return
 
@@ -751,8 +974,12 @@ class ASTToIR:
         # `return localVariable` correct: the local's own release still
         # happens, and the caller gets a reference that outlives it.
         value = self._as_owned(value)
-        self._drop_temporaries(keeping=value)
-        self._drop_scopes(0)
+        # Unwinds the *whole* stack, not just the innermost statement's
+        # temporaries. That distinction is the bug this milestone was
+        # named for: `if target in evens(n) { return true }` leaked the
+        # array `evens` built, because the `if` statement's temporary
+        # lived in a frame the `return` never looked at.
+        self._emit_cleanups(0, keeping=value)
         self.builder.ret(value)
 
     # -- expressions -----------------------------------------------------------
@@ -894,9 +1121,9 @@ class ASTToIR:
         if not isinstance(left.type, StringType) or not isinstance(right.type, StringType):
             raise LoweringError(f"'{op}' needs two String operands")
         if op == "+":
-            return self.builder.emit("str_concat", (left, right), STRING)
-        if op in EQ_OPS:
-            return self.builder.emit("str_eq", (left, right), BOOL, {"pred": op})
+            return self._own_temporary(self.builder.emit("str_concat", (left, right), STRING))
+        if op in EQ_OPS or op in ORDER_OPS:
+            return self.builder.emit("str_cmp", (left, right), BOOL, {"pred": op})
         raise LoweringError(f"the native backend doesn't support '{op}' on String operands yet")
 
     def _lower_short_circuit(self, expr: ast.BinaryExpr) -> Value:
@@ -906,13 +1133,22 @@ class ASTToIR:
         already decides the answer, so this is a branch and a join, not
         a bitwise operation. In SSA the result is the join block's
         argument, which is what a phi would have been.
+
+        **The right operand also gets a cleanup scope of its own** (D2e),
+        closed inside `sc.rhs` before the branch to the join. It is
+        conditionally executed, so anything it allocates exists on one
+        path and not the other, and a `drop` waiting at the end of the
+        statement would sit in a block the definition does not dominate.
+        `a && (2 in evens(n))` did not compile before this — it failed
+        the verifier's SSA-dominance check — which is a capability gained
+        rather than only a leak closed.
         """
         assert self.builder is not None
         is_and = expr.op == "&&"
         left = self._as_bool(self._lower_expr(expr.left))
-        rhs_block = self.builder.new_block("and.rhs" if is_and else "or.rhs")
-        join = self.builder.new_block("and.join" if is_and else "or.join")
-        short = self.builder.new_block("and.short" if is_and else "or.short")
+        rhs_block = self.builder.new_block("sc.rhs")
+        join = self.builder.new_block("sc.merge")
+        short = self.builder.new_block("sc.short")
 
         if is_and:
             self.builder.cond_br(left, rhs_block, short)
@@ -925,7 +1161,9 @@ class ASTToIR:
 
         self.builder.seal(rhs_block)
         self.builder.position_at(rhs_block)
+        rhs_mark = self._mark()
         right = self._as_bool(self._lower_expr(expr.right))
+        self._end_temporaries(rhs_mark)
         self.builder.br(join, (right,))
 
         result = join.add_arg(BOOL, "sc")
@@ -960,14 +1198,23 @@ class ASTToIR:
         raise LoweringError(f"the native backend doesn't support 'in' on a {container_type} yet")
 
     def _lower_interpolation(self, expr: ast.InterpolatedStringExpr) -> Value:
+        """`"a $b c"` — folded left to right by repeated concatenation.
+
+        Every intermediate is a +1 temporary registered with the current
+        statement, so an interpolation inside a loop reclaims each
+        partial result rather than accumulating one buffer per part per
+        iteration. That was the largest single leak the DSA stress
+        programs exposed, and it is fixed by ownership tracking that was
+        already here rather than by anything string-specific.
+        """
         assert self.builder is not None
         result: Value | None = None
         for part in expr.parts:
             piece = self._lower_expr(part)
             if not isinstance(piece.type, StringType):
-                piece = self.builder.emit("to_str", (piece,), STRING)
-            result = piece if result is None else self.builder.emit(
-                "str_concat", (result, piece), STRING
+                piece = self._own_temporary(self.builder.emit("to_str", (piece,), STRING))
+            result = piece if result is None else self._own_temporary(
+                self.builder.emit("str_concat", (result, piece), STRING)
             )
         return result if result is not None else Const(STRING, "")
 
@@ -995,9 +1242,13 @@ class ASTToIR:
                 f"the native backend doesn't support this use of '{target.name}' yet"
             )
         value = self._coerce(self._lower_expr(value_expr, declared), declared)
-        owned = self._as_owned(value)
 
         if local is not None and not local.key.startswith("@"):
+            # A local is an SSA value, not a slot, so there is no store
+            # instruction to hide the convention inside: the +1 has to be
+            # taken here, and the previous value released here. A global
+            # goes through `global_store`, which does both itself.
+            owned = self._as_owned(value)
             if is_managed(declared):
                 # The slot's previous occupant loses its owner. Released
                 # *after* the new value is at +1, so `p = p` — or
@@ -1006,11 +1257,7 @@ class ASTToIR:
                 self.builder.emit("drop", (self.builder.read_variable(local.key),))
             self.builder.write_variable(local.key, owned, display=target.name)
         else:
-            slot = GlobalRef(declared, target.name)
-            if is_managed(declared):
-                previous = self.builder.emit("global_load", (slot,), declared)
-                self.builder.emit("drop", (self.builder.emit("dup", (previous,), declared),))
-            self.builder.emit("global_store", (slot, owned))
+            self.builder.emit("global_store", (GlobalRef(declared, target.name), value))
         return value
 
     def _lower_field_assign(self, target: ast.MemberExpr, value_expr: ast.Expr) -> Value:
@@ -1021,14 +1268,7 @@ class ASTToIR:
         layout = self.module.classes[obj.type.name]
         field_type = layout.field_type(target.name)
         value = self._coerce(self._lower_expr(value_expr, field_type), field_type)
-        if is_managed(field_type):
-            previous = self.builder.emit(
-                "field_load", (obj,), field_type, {"field": target.name}
-            )
-            self.builder.emit("drop", (self.builder.emit("dup", (previous,), field_type),))
-        self.builder.emit(
-            "field_store", (obj, self._as_owned(value)), VOID, {"field": target.name}
-        )
+        self.builder.emit("field_store", (obj, value), VOID, {"field": target.name})
         return value
 
     def _lower_index_assign(self, target: ast.IndexExpr, value_expr: ast.Expr) -> Value:
@@ -1042,7 +1282,7 @@ class ASTToIR:
             value = self._coerce(
                 self._lower_expr(value_expr, container_type.element), container_type.element
             )
-            self.builder.emit("array_set", (container, index, self._as_owned(value)))
+            self.builder.emit("array_set", (container, index, value))
             return value
         if isinstance(container_type, MapType):
             key = self._coerce(
@@ -1051,9 +1291,7 @@ class ASTToIR:
             value = self._coerce(
                 self._lower_expr(value_expr, container_type.value), container_type.value
             )
-            self.builder.emit(
-                "map_set", (container, self._as_owned(key), self._as_owned(value))
-            )
+            self.builder.emit("map_set", (container, key, value))
             return value
         raise LoweringError(f"the native backend doesn't support indexed assignment on {container_type}")
 
@@ -1067,14 +1305,17 @@ class ASTToIR:
                 "the native backend can't work out this array literal's element type yet"
             )
         element_type = array_type.element
+        # One allocation at the literal's exact length, with the elements
+        # left uninitialized for the stores below — no per-element push,
+        # growth check or bounds check.
         array = self._own_temporary(
             self.builder.emit(
                 "array_new", (Const(INT, len(expr.elements)),), array_type, {"element": element_type}
             )
         )
-        for element in expr.elements:
+        for index, element in enumerate(expr.elements):
             value = self._coerce(self._lower_expr(element, element_type), element_type)
-            self.builder.emit("array_push", (array, self._as_owned(value)))
+            self.builder.emit("array_init", (array, Const(INT, index), self._as_owned(value)))
         return array
 
     def _lower_map_literal(self, expr: ast.MapLiteral, expected: Type | None) -> Value:
@@ -1092,9 +1333,7 @@ class ASTToIR:
         for key_expr, value_expr in expr.pairs:
             key = self._coerce(self._lower_expr(key_expr, map_type.key), map_type.key)
             value = self._coerce(self._lower_expr(value_expr, map_type.value), map_type.value)
-            self.builder.emit(
-                "map_set", (map_value, self._as_owned(key), self._as_owned(value))
-            )
+            self.builder.emit("map_set", (map_value, key, value))
         return map_value
 
     def _lower_class_literal(self, expr: ast.ClassLiteral) -> Value:
@@ -1134,11 +1373,14 @@ class ASTToIR:
         container_type = container.type
         if isinstance(container_type, StringType):
             # Read-only character access: a length-1 String, since Omni
-            # has no separate Char type.
+            # has no separate Char type. Freshly allocated, so unlike
+            # every other index read this one hands back +1.
             index = self._lower_expr(expr.index)
             if not self._is_int(index.type):
                 raise LoweringError("a String index must be an Int")
-            return self.builder.emit("str_index", (container, index), STRING)
+            return self._own_temporary(
+                self.builder.emit("str_index", (container, index), STRING)
+            )
         if isinstance(container_type, ArrayType):
             index = self._lower_expr(expr.index)
             if not self._is_int(index.type):
@@ -1286,7 +1528,7 @@ class ASTToIR:
             element = container_type.element
             if name == "push":
                 value = self._coerce(self._lower_expr(expr.args[1], element), element)
-                self.builder.emit("array_push", (container, self._as_owned(value)))
+                self.builder.emit("array_push", (container, value))
                 return Const(VOID, None)
             if name == "pop":
                 return self._own_temporary(self.builder.emit("array_pop", (container,), element))

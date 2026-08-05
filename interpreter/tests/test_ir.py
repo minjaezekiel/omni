@@ -376,6 +376,108 @@ def test_dropping_in_both_arms_of_a_branch_is_not_a_double_free():
     verify_function(fn)
 
 
+# -- D2e: cleanup coverage on every path ---------------------------------
+#
+# "Has a consumer somewhere" and "is consumed on every path" are
+# different questions, and the gap between them held five shipped leaks.
+# These pin the second one.
+
+
+def test_dropping_on_only_one_arm_of_a_branch_is_a_leak():
+    """The check the ownership rules could not make. A `drop` exists, so
+    the older "owned but never consumed" test passes — but the other arm
+    returns without one."""
+    fn, b = _function(params=[Param(BOOL, 0, "c")], return_type=VOID)
+    point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
+    then_block, else_block = b.new_block("then"), b.new_block("else")
+    b.cond_br(fn.params[0], then_block, else_block)
+
+    b.seal(then_block)
+    b.position_at(then_block)
+    b.emit("drop", (point,))
+    b.ret()
+
+    b.seal(else_block)
+    b.position_at(else_block)
+    b.ret()
+
+    with pytest.raises(VerificationError, match="still owned when \\^else returns"):
+        verify_function(fn)
+
+
+def test_a_value_allocated_each_iteration_but_dropped_after_the_loop_is_a_leak():
+    """The loop-carried temporary: `while len(evens(4)) > i { ... }`
+    allocated an array per iteration and released exactly one of them.
+    Control reaching the defining block again with the value still owned
+    is the signature."""
+    fn, b = _function(params=[Param(BOOL, 0, "c")], return_type=VOID)
+    header, body, after = b.new_block("cond"), b.new_block("body"), b.new_block("after")
+    b.br(header)
+
+    b.position_at(header)
+    point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
+    b.cond_br(fn.params[0], body, after)
+
+    b.seal(body)
+    b.position_at(body)
+    b.br(header)
+    b.seal(header)
+
+    b.seal(after)
+    b.position_at(after)
+    b.emit("drop", (point,))
+    b.ret()
+
+    with pytest.raises(VerificationError, match="reaches \\^cond again"):
+        verify_function(fn)
+
+
+def test_a_value_dropped_before_the_back_edge_is_fine():
+    """The same loop, lowered correctly — which is what `_end_temporaries`
+    now does for a `while` condition."""
+    fn, b = _function(params=[Param(BOOL, 0, "c")], return_type=VOID)
+    header, body, after = b.new_block("cond"), b.new_block("body"), b.new_block("after")
+    b.br(header)
+
+    b.position_at(header)
+    point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
+    b.emit("drop", (point,))
+    b.cond_br(fn.params[0], body, after)
+
+    b.seal(body)
+    b.position_at(body)
+    b.br(header)
+    b.seal(header)
+
+    b.seal(after)
+    b.position_at(after)
+    b.ret()
+
+    verify_function(fn)
+
+
+def test_a_value_outstanding_at_a_panic_is_not_reported():
+    """`panic` and `exit` end the process, not the function. Unwinding on
+    the way out would be work with no observer, so the lowering does not
+    emit it and the verifier does not ask for it — even though the very
+    same shape with a `ret` instead of a `panic` is a reported leak."""
+    fn, b = _function(params=[Param(BOOL, 0, "c")], return_type=VOID)
+    point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
+    ok_block, bad_block = b.new_block("ok"), b.new_block("bad")
+    b.cond_br(fn.params[0], ok_block, bad_block)
+
+    b.seal(ok_block)
+    b.position_at(ok_block)
+    b.emit("drop", (point,))
+    b.ret()
+
+    b.seal(bad_block)
+    b.position_at(bad_block)
+    b.emit("panic", (Const(StringType(), "boom"),))
+
+    verify_function(fn)
+
+
 def test_a_returned_value_counts_as_consumed():
     fn, b = _function(return_type=POINT)
     point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
@@ -384,13 +486,28 @@ def test_a_returned_value_counts_as_consumed():
     verify_function(fn)
 
 
-def test_storing_into_a_field_transfers_ownership():
+def test_a_field_store_borrows_because_the_slot_takes_its_own_reference():
+    """The store convention, which is the runtime's and not a choice made
+    here: a slot retains the new value and releases whatever it
+    displaced. So the caller keeps its +1 and still has to drop it —
+    unlike `class_new`, which *initializes* and therefore consumes."""
+    fn, b = _function(params=[Param(POINT, 0, "self")], return_type=VOID)
+    inner = b.emit("class_new", (), POINT, {"class": "Point"}, name="inner")
+    b.emit("field_store", (fn.params[0], inner), VOID, {"field": "origin"})
+    b.emit("drop", (inner,))
+    b.ret()
+
+    verify_function(fn)
+
+
+def test_forgetting_to_drop_after_a_field_store_is_caught():
     fn, b = _function(params=[Param(POINT, 0, "self")], return_type=VOID)
     inner = b.emit("class_new", (), POINT, {"class": "Point"}, name="inner")
     b.emit("field_store", (fn.params[0], inner), VOID, {"field": "origin"})
     b.ret()
 
-    verify_function(fn)
+    with pytest.raises(VerificationError, match="owned but never consumed"):
+        verify_function(fn)
 
 
 def test_a_managed_parameter_is_borrowed_and_dup_makes_it_owned():
@@ -543,8 +660,17 @@ def test_managed_types_are_exactly_the_heap_allocated_ones():
 
     assert is_managed(POINT)
     assert is_managed(ArrayType(INT))
+    # Strings joined the ARC header model in M26b-2, which is the entire
+    # change: every `dup`, `drop` and scope-exit release around them
+    # follows from this one predicate.
+    assert is_managed(StringType())
     assert not is_managed(INT)
     assert not is_managed(BOOL)
-    # Strings are not managed *yet* — see M26b-2 in docs/roadmap.md. If
-    # this flips, `is_managed` is the one place that changed.
-    assert not is_managed(StringType())
+
+
+def test_a_string_literal_is_trivial_despite_being_managed():
+    # An immortal literal owes nothing and is owed nothing, so it costs
+    # no reference counting at all — the reason `let s = "hi"` is exactly
+    # as cheap as it was before strings were counted.
+    assert Const(StringType(), "hi").ownership is Ownership.TRIVIAL
+    assert is_managed(StringType())

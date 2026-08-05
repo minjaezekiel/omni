@@ -1,0 +1,414 @@
+// Data structures and algorithms — a compiler stress test.
+//
+// Deliberately written the way someone would actually write it, not the
+// way that is convenient to compile: classes with methods, arrays that
+// grow, nested loops, recursion, string building. Every result is
+// printed so the native binary can be diffed against `omni run`.
+
+// ---------------------------------------------------------------- Stack
+
+class Stack {
+    items: Array<Int>
+
+    def push_item(v: Int) {
+        push(self.items, v)
+    }
+
+    def pop_item() -> Int {
+        return pop(self.items)
+    }
+
+    def peek() -> Int {
+        return self.items[len(self.items) - 1]
+    }
+
+    def size() -> Int {
+        return len(self.items)
+    }
+
+    def is_empty() -> Bool {
+        return len(self.items) == 0
+    }
+}
+
+// ---------------------------------------------------------------- Queue
+
+// A ring-free queue: `head` advances instead of shifting every element,
+// so enqueue and dequeue are both O(1) amortized.
+class Queue {
+    items: Array<Int>
+    head: Int
+
+    def enqueue(v: Int) {
+        push(self.items, v)
+    }
+
+    def dequeue() -> Int {
+        let v = self.items[self.head]
+        self.head = self.head + 1
+        return v
+    }
+
+    def size() -> Int {
+        return len(self.items) - self.head
+    }
+
+    def is_empty() -> Bool {
+        return self.size() == 0
+    }
+}
+
+// ----------------------------------------------------------- Linked list
+
+// Nodes live in an arena and refer to each other by index, with -1 as
+// the null link. Written this way on purpose: it is a real technique
+// (cache-friendly, no per-node allocation), and it keeps the list free
+// of optional references.
+class LinkedList {
+    values: Array<Int>
+    next: Array<Int>
+    head: Int
+    count: Int
+
+    def prepend(v: Int) {
+        push(self.values, v)
+        push(self.next, self.head)
+        self.head = len(self.values) - 1
+        self.count = self.count + 1
+    }
+
+    def append(v: Int) {
+        push(self.values, v)
+        push(self.next, -1)
+        let added = len(self.values) - 1
+        if self.head == -1 {
+            self.head = added
+        } else {
+            var cursor = self.head
+            while self.next[cursor] != -1 {
+                cursor = self.next[cursor]
+            }
+            self.next[cursor] = added
+        }
+        self.count = self.count + 1
+    }
+
+    def to_array() -> Array<Int> {
+        var out: Array<Int> = []
+        var cursor = self.head
+        while cursor != -1 {
+            push(out, self.values[cursor])
+            cursor = self.next[cursor]
+        }
+        return out
+    }
+
+    def contains_value(v: Int) -> Bool {
+        var cursor = self.head
+        while cursor != -1 {
+            if self.values[cursor] == v {
+                return true
+            }
+            cursor = self.next[cursor]
+        }
+        return false
+    }
+
+    def reverse() {
+        var previous = -1
+        var cursor = self.head
+        while cursor != -1 {
+            let following = self.next[cursor]
+            self.next[cursor] = previous
+            previous = cursor
+            cursor = following
+        }
+        self.head = previous
+    }
+}
+
+// ------------------------------------------------------------- Sorting
+
+def bubble_sort(input: Array<Int>) -> Array<Int> {
+    var a = copy_array(input)
+    let n = len(a)
+    var pass_index = 0
+    while pass_index < n {
+        var swapped = false
+        var i = 0
+        while i < n - pass_index - 1 {
+            if a[i] > a[i + 1] {
+                let hold = a[i]
+                a[i] = a[i + 1]
+                a[i + 1] = hold
+                swapped = true
+            }
+            i = i + 1
+        }
+        if !swapped {
+            break
+        }
+        pass_index = pass_index + 1
+    }
+    return a
+}
+
+def merge_sort(input: Array<Int>) -> Array<Int> {
+    if len(input) <= 1 {
+        return copy_array(input)
+    }
+    let middle = len(input) / 2
+    let left = merge_sort(slice_array(input, 0, middle))
+    let right = merge_sort(slice_array(input, middle, len(input)))
+    return merge(left, right)
+}
+
+def merge(left: Array<Int>, right: Array<Int>) -> Array<Int> {
+    var out: Array<Int> = []
+    var i = 0
+    var j = 0
+    while i < len(left) && j < len(right) {
+        if left[i] <= right[j] {
+            push(out, left[i])
+            i = i + 1
+        } else {
+            push(out, right[j])
+            j = j + 1
+        }
+    }
+    while i < len(left) {
+        push(out, left[i])
+        i = i + 1
+    }
+    while j < len(right) {
+        push(out, right[j])
+        j = j + 1
+    }
+    return out
+}
+
+// LSD radix sort, base 10, non-negative inputs. Ten counting buckets per
+// digit, stable, so the passes compose.
+def radix_sort(input: Array<Int>) -> Array<Int> {
+    var a = copy_array(input)
+    if len(a) == 0 {
+        return a
+    }
+    var largest = a[0]
+    for v in a {
+        if v > largest {
+            largest = v
+        }
+    }
+    var place = 1
+    while largest / place > 0 {
+        a = counting_pass(a, place)
+        place = place * 10
+    }
+    return a
+}
+
+def counting_pass(a: Array<Int>, place: Int) -> Array<Int> {
+    var counts: Array<Int> = []
+    var d = 0
+    while d < 10 {
+        push(counts, 0)
+        d = d + 1
+    }
+    for v in a {
+        let digit = (v / place) % 10
+        counts[digit] = counts[digit] + 1
+    }
+    // Prefix sums turn the counts into end-positions.
+    var k = 1
+    while k < 10 {
+        counts[k] = counts[k] + counts[k - 1]
+        k = k + 1
+    }
+    var out = copy_array(a)
+    var i = len(a) - 1
+    while i >= 0 {
+        let digit = (a[i] / place) % 10
+        counts[digit] = counts[digit] - 1
+        out[counts[digit]] = a[i]
+        i = i - 1
+    }
+    return out
+}
+
+// ------------------------------------------------------------ Searching
+
+def binary_search(sorted: Array<Int>, target: Int) -> Int {
+    var low = 0
+    var high = len(sorted) - 1
+    while low <= high {
+        let middle = low + (high - low) / 2
+        let value = sorted[middle]
+        if value == target {
+            return middle
+        }
+        if value < target {
+            low = middle + 1
+        } else {
+            high = middle - 1
+        }
+    }
+    return -1
+}
+
+def linear_search(values: Array<Int>, target: Int) -> Int {
+    var i = 0
+    while i < len(values) {
+        if values[i] == target {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// ------------------------------------------------------------- Helpers
+
+def copy_array(input: Array<Int>) -> Array<Int> {
+    var out: Array<Int> = []
+    for v in input {
+        push(out, v)
+    }
+    return out
+}
+
+def slice_array(input: Array<Int>, start: Int, stop: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    var i = start
+    while i < stop {
+        push(out, input[i])
+        i = i + 1
+    }
+    return out
+}
+
+def render(values: Array<Int>) -> String {
+    var out = "["
+    var i = 0
+    while i < len(values) {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + "${values[i]}"
+        i = i + 1
+    }
+    return out + "]"
+}
+
+def is_sorted(values: Array<Int>) -> Bool {
+    var i = 1
+    while i < len(values) {
+        if values[i - 1] > values[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// A deterministic pseudo-random generator, so the stress input is large
+// and irregular but the expected output is fixed.
+def next_seed(seed: Int) -> Int {
+    return (seed * 1103515245 + 12345) % 2147483648
+}
+
+// ------------------------------------------------------------ Exercises
+
+println("== Stack ==")
+let stack = Stack { items: [] }
+for v in 1..6 {
+    stack.push_item(v * v)
+}
+println("size ${stack.size()}")
+println("peek ${stack.peek()}")
+var drained = "["
+while !stack.is_empty() {
+    if len(drained) > 1 {
+        drained = drained + ", "
+    }
+    drained = drained + "${stack.pop_item()}"
+}
+println(drained + "]")
+println("empty ${stack.is_empty()}")
+
+println("== Queue ==")
+let queue = Queue { items: [], head: 0 }
+for v in 1..6 {
+    queue.enqueue(v * 10)
+}
+println("size ${queue.size()}")
+println("first ${queue.dequeue()}")
+println("second ${queue.dequeue()}")
+println("size ${queue.size()}")
+
+println("== Linked list ==")
+let list = LinkedList { values: [], next: [], head: -1, count: 0 }
+list.append(10)
+list.append(20)
+list.append(30)
+list.prepend(5)
+println(render(list.to_array()))
+println("count ${list.count}")
+println("has 20: ${list.contains_value(20)}")
+println("has 99: ${list.contains_value(99)}")
+list.reverse()
+println("reversed ${render(list.to_array())}")
+
+println("== Sorting ==")
+let unsorted = [42, 7, 19, 3, 88, 1, 56, 23, 7, 91, 14, 60]
+println("input    ${render(unsorted)}")
+println("bubble   ${render(bubble_sort(unsorted))}")
+println("merge    ${render(merge_sort(unsorted))}")
+println("radix    ${render(radix_sort(unsorted))}")
+println("agree ${render(bubble_sort(unsorted)) == render(merge_sort(unsorted))}")
+println("sorted ${is_sorted(merge_sort(unsorted))}")
+
+println("== Searching ==")
+let ordered = merge_sort(unsorted)
+for target in 0..4 {
+    let probe = ordered[target * 3]
+    println("find ${probe} -> ${binary_search(ordered, probe)}")
+}
+println("missing -> ${binary_search(ordered, 1000)}")
+println("linear agrees ${binary_search(ordered, 56) == linear_search(ordered, 56)}")
+
+println("== Stress ==")
+var big: Array<Int> = []
+var seed = 20260805
+var made = 0
+while made < 2000 {
+    seed = next_seed(seed)
+    push(big, seed % 10000)
+    made = made + 1
+}
+let by_merge = merge_sort(big)
+let by_radix = radix_sort(big)
+let by_bubble = bubble_sort(big)
+println("n ${len(big)}")
+println("merge sorted ${is_sorted(by_merge)}")
+println("radix sorted ${is_sorted(by_radix)}")
+println("bubble sorted ${is_sorted(by_bubble)}")
+var agree = true
+var idx = 0
+while idx < len(by_merge) {
+    if by_merge[idx] != by_radix[idx] {
+        agree = false
+    }
+    if by_merge[idx] != by_bubble[idx] {
+        agree = false
+    }
+    idx = idx + 1
+}
+println("all three agree ${agree}")
+var checksum = 0
+for v in by_merge {
+    checksum = (checksum * 31 + v) % 1000000007
+}
+println("checksum ${checksum}")
+println("median ${by_merge[len(by_merge) / 2]}")
+println("min ${by_merge[0]} max ${by_merge[len(by_merge) - 1]}")

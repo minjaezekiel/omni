@@ -73,6 +73,25 @@ class IRBuilder:
         # reader of the IR should have to see, so the source name is kept
         # alongside it for printing.
         self._display: dict[str, str] = {}
+        # Block arguments that turned out to be trivial, mapped to what
+        # replaced them.
+        #
+        # Removal can happen *during* a recursive variable read, deeper
+        # in the cascade than the frame that is about to cache the
+        # result — so a frame can hold a value that was valid when it
+        # was computed and stale by the time it is stored. Rewriting the
+        # `_defs` table at removal time cannot fix that, because the
+        # stale write has not happened yet. Forwarding can, because it
+        # is consulted on the way out. See `_resolve`.
+        #
+        # Keyed by the *object*, not by `id()`. A removed argument is
+        # unreferenced the moment it leaves `block.args`, so its id can
+        # be handed straight back to the next allocation — and an
+        # id-keyed table would then forward an unrelated value. Holding
+        # the key object keeps it alive and makes the lookup exact.
+        # (`Value` hashes and compares by identity, so this is still an
+        # identity map.)
+        self._replaced: dict[Value, Value] = {}
 
     # -- blocks ----------------------------------------------------------
 
@@ -121,8 +140,27 @@ class IRBuilder:
         assert target is not None
         local = self._defs.setdefault(id(target), {})
         if key in local:
-            return local[key]
+            resolved = self._resolve(local[key])
+            local[key] = resolved
+            return resolved
         return self._read_recursive(key, target)
+
+    def _resolve(self, value: Value) -> Value:
+        """Follow a value through any trivial block arguments that have
+        been removed since it was computed.
+
+        Chains are possible — removing one argument can make another
+        trivial — so this walks to a fixed point. The visited set is
+        paranoia rather than necessity: a cycle would mean an argument
+        was replaced by something that resolves back to it, which the
+        triviality check rules out, and an infinite loop inside the
+        compiler is a much worse failure than an assertion.
+        """
+        seen: set[Value] = set()
+        while value in self._replaced and value not in seen:
+            seen.add(value)
+            value = self._replaced[value]
+        return value
 
     def _read_recursive(self, key: str, block: Block) -> Value:
         if not block._sealed:
@@ -146,6 +184,7 @@ class IRBuilder:
             arg = block.add_arg(self._types.get(key, VOID), self._display.get(key, key))
             self._defs[id(block)][key] = arg
             value = self._add_arg_operands(key, arg)
+        value = self._resolve(value)
         self._defs[id(block)][key] = value
         return value
 
@@ -204,6 +243,7 @@ class IRBuilder:
         block.args.pop(arg.index)
         for index, remaining in enumerate(block.args):
             remaining.index = index
+        self._replaced[arg] = same
         for definitions in self._defs.values():
             for key, value in list(definitions.items()):
                 if value is arg:

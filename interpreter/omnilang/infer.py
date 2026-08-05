@@ -1162,6 +1162,15 @@ class TypeChecker:
             raise self._error(f"'in' expects an Array, Map, or String on the right, got {right}")
 
         if op in _COMPARISON_OPS:
+            if isinstance(left, StringType) and isinstance(right, StringType):
+                # Lexicographic ordering, by code unit. The runtime has
+                # always been able to do this — the interpreter's
+                # comparison table is Python's own `<`, and the native
+                # backend already calls `strcmp` for `==` — so this was
+                # a hole in the *checker* rather than a missing feature,
+                # and sorting an Array<String> is too ordinary a thing to
+                # want for it to stay one.
+                return BoolType()
             if isinstance(left, SizedIntType) or isinstance(right, SizedIntType):
                 # M17 — unlike arithmetic (where the result type would be
                 # ambiguous between two different sized types), a

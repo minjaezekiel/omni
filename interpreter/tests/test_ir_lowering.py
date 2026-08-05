@@ -109,9 +109,9 @@ def test_a_variable_assigned_in_both_arms_joins_through_a_block_argument():
         """,
         "pick",
     )
-    assert "^if.join(%x: Int):" in text
-    assert "br ^if.join(1)" in text
-    assert "br ^if.join(2)" in text
+    assert "^if.merge(%x: Int):" in text
+    assert "br ^if.merge(1)" in text
+    assert "br ^if.merge(2)" in text
 
 
 def test_short_circuit_and_is_real_control_flow():
@@ -125,9 +125,9 @@ def test_short_circuit_and_is_real_control_flow():
         """,
         "both",
     )
-    assert "cond_br %a, ^and.rhs, ^and.short" in text
-    assert "br ^and.join(false)" in text
-    assert "^and.join(%sc: Bool):" in text
+    assert "cond_br %a, ^sc.rhs, ^sc.short" in text
+    assert "br ^sc.merge(false)" in text
+    assert "^sc.merge(%sc: Bool):" in text
 
 
 def test_a_for_loop_over_a_range_is_a_counted_loop():

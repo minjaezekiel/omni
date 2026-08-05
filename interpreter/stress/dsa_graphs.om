@@ -1,0 +1,363 @@
+// Part two of the DSA stress test: map-backed structures, graph
+// traversal, a binary heap, and the degenerate inputs that usually break
+// a sort — empty, single, already sorted, reversed, all-equal.
+
+// ------------------------------------------------------------ Hash sets
+
+// A set over Strings, backed by the built-in Map. Exercises Map with a
+// String key and an Array<String> value, which is a different
+// monomorphization from anything the earlier benchmarks reach.
+class StringSet {
+    entries: Map<String, Bool>
+
+    def add(v: String) {
+        self.entries[v] = true
+    }
+
+    def contains_key(v: String) -> Bool {
+        return has(self.entries, v)
+    }
+
+    def size() -> Int {
+        return len(self.entries)
+    }
+
+    def sorted_members() -> Array<String> {
+        var out: Array<String> = []
+        for k in self.entries {
+            push(out, k)
+        }
+        return sort_strings(out)
+    }
+}
+
+def sort_strings(input: Array<String>) -> Array<String> {
+    var a: Array<String> = []
+    for v in input {
+        push(a, v)
+    }
+    var i = 1
+    while i < len(a) {
+        let key = a[i]
+        var j = i - 1
+        while j >= 0 && a[j] > key {
+            a[j + 1] = a[j]
+            j = j - 1
+        }
+        a[j + 1] = key
+        i = i + 1
+    }
+    return a
+}
+
+// ---------------------------------------------------------------- Graph
+
+// Adjacency lists in a Map from node id to its neighbours. Undirected.
+class Graph {
+    edges: Map<Int, Array<Int>>
+    order: Array<Int>
+
+    def add_node(id: Int) {
+        if !has(self.edges, id) {
+            var empty: Array<Int> = []
+            self.edges[id] = empty
+            push(self.order, id)
+        }
+    }
+
+    def add_edge(a: Int, b: Int) {
+        self.add_node(a)
+        self.add_node(b)
+        push(self.edges[a], b)
+        push(self.edges[b], a)
+    }
+
+    def degree(id: Int) -> Int {
+        if !has(self.edges, id) {
+            return 0
+        }
+        return len(self.edges[id])
+    }
+
+    // Breadth-first, using an index-advancing queue rather than
+    // shifting the front off an array.
+    def bfs(start: Int) -> Array<Int> {
+        var visited: Map<Int, Bool> = {}
+        var frontier: Array<Int> = []
+        var out: Array<Int> = []
+        push(frontier, start)
+        visited[start] = true
+        var head = 0
+        while head < len(frontier) {
+            let node = frontier[head]
+            head = head + 1
+            push(out, node)
+            for neighbour in self.edges[node] {
+                if !has(visited, neighbour) {
+                    visited[neighbour] = true
+                    push(frontier, neighbour)
+                }
+            }
+        }
+        return out
+    }
+
+    // Depth-first, iterative, so a deep graph can't overflow the stack.
+    def dfs(start: Int) -> Array<Int> {
+        var visited: Map<Int, Bool> = {}
+        var stack: Array<Int> = []
+        var out: Array<Int> = []
+        push(stack, start)
+        while len(stack) > 0 {
+            let node = pop(stack)
+            if !has(visited, node) {
+                visited[node] = true
+                push(out, node)
+                let neighbours = self.edges[node]
+                var i = len(neighbours) - 1
+                while i >= 0 {
+                    if !has(visited, neighbours[i]) {
+                        push(stack, neighbours[i])
+                    }
+                    i = i - 1
+                }
+            }
+        }
+        return out
+    }
+
+    def connected(a: Int, b: Int) -> Bool {
+        for node in self.bfs(a) {
+            if node == b {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+// ----------------------------------------------------------- Binary heap
+
+// A min-heap in a flat array, the standard implicit-tree layout: the
+// children of `i` are `2i+1` and `2i+2`.
+class MinHeap {
+    items: Array<Int>
+
+    def insert(v: Int) {
+        push(self.items, v)
+        var child = len(self.items) - 1
+        while child > 0 {
+            let parent = (child - 1) / 2
+            if self.items[parent] <= self.items[child] {
+                break
+            }
+            let hold = self.items[parent]
+            self.items[parent] = self.items[child]
+            self.items[child] = hold
+            child = parent
+        }
+    }
+
+    def extract_min() -> Int {
+        let smallest = self.items[0]
+        let last = pop(self.items)
+        if len(self.items) > 0 {
+            self.items[0] = last
+            var parent = 0
+            while true {
+                let left = parent * 2 + 1
+                let right = parent * 2 + 2
+                var winner = parent
+                if left < len(self.items) && self.items[left] < self.items[winner] {
+                    winner = left
+                }
+                if right < len(self.items) && self.items[right] < self.items[winner] {
+                    winner = right
+                }
+                if winner == parent {
+                    break
+                }
+                let hold = self.items[parent]
+                self.items[parent] = self.items[winner]
+                self.items[winner] = hold
+                parent = winner
+            }
+        }
+        return smallest
+    }
+
+    def size() -> Int {
+        return len(self.items)
+    }
+}
+
+def heap_sort(input: Array<Int>) -> Array<Int> {
+    var heap = MinHeap { items: [] }
+    for v in input {
+        heap.insert(v)
+    }
+    var out: Array<Int> = []
+    while heap.size() > 0 {
+        push(out, heap.extract_min())
+    }
+    return out
+}
+
+// ------------------------------------------------------------- Helpers
+
+def quick_sort(input: Array<Int>) -> Array<Int> {
+    if len(input) <= 1 {
+        var trivial: Array<Int> = []
+        for v in input {
+            push(trivial, v)
+        }
+        return trivial
+    }
+    let pivot = input[len(input) / 2]
+    var smaller: Array<Int> = []
+    var equal: Array<Int> = []
+    var larger: Array<Int> = []
+    for v in input {
+        if v < pivot {
+            push(smaller, v)
+        } else {
+            if v > pivot {
+                push(larger, v)
+            } else {
+                push(equal, v)
+            }
+        }
+    }
+    var out = quick_sort(smaller)
+    for v in equal {
+        push(out, v)
+    }
+    for v in quick_sort(larger) {
+        push(out, v)
+    }
+    return out
+}
+
+def render(values: Array<Int>) -> String {
+    var out = "["
+    var i = 0
+    while i < len(values) {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + "${values[i]}"
+        i = i + 1
+    }
+    return out + "]"
+}
+
+def render_strings(values: Array<String>) -> String {
+    var out = "["
+    var i = 0
+    while i < len(values) {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + values[i]
+        i = i + 1
+    }
+    return out + "]"
+}
+
+def is_sorted(values: Array<Int>) -> Bool {
+    var i = 1
+    while i < len(values) {
+        if values[i - 1] > values[i] {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ------------------------------------------------------------ Exercises
+
+println("== String set ==")
+let words = StringSet { entries: {} }
+for w in ["delta", "alpha", "charlie", "alpha", "bravo", "delta"] {
+    words.add(w)
+}
+println("size ${words.size()}")
+println("has alpha ${words.contains_key("alpha")}")
+println("has echo ${words.contains_key("echo")}")
+println(render_strings(words.sorted_members()))
+
+println("== Graph ==")
+let g = Graph { edges: {}, order: [] }
+g.add_edge(1, 2)
+g.add_edge(1, 3)
+g.add_edge(2, 4)
+g.add_edge(3, 4)
+g.add_edge(4, 5)
+g.add_node(9)
+println("nodes ${len(g.order)}")
+println("degree(4) ${g.degree(4)}")
+println("degree(9) ${g.degree(9)}")
+println("degree(77) ${g.degree(77)}")
+println("bfs ${render(g.bfs(1))}")
+println("dfs ${render(g.dfs(1))}")
+println("connected(1,5) ${g.connected(1, 5)}")
+println("connected(1,9) ${g.connected(1, 9)}")
+
+println("== Heap ==")
+let heap = MinHeap { items: [] }
+for v in [9, 4, 7, 1, 8, 2, 6, 3, 5] {
+    heap.insert(v)
+}
+println("size ${heap.size()}")
+println("min ${heap.extract_min()}")
+println("next ${heap.extract_min()}")
+println("remaining ${heap.size()}")
+println("heap sort ${render(heap_sort([9, 4, 7, 1, 8, 2, 6, 3, 5]))}")
+
+println("== Degenerate inputs ==")
+var empty: Array<Int> = []
+println("empty quick  ${render(quick_sort(empty))}")
+println("empty heap   ${render(heap_sort(empty))}")
+println("single       ${render(quick_sort([42]))}")
+println("presorted    ${render(quick_sort([1, 2, 3, 4, 5]))}")
+println("reversed     ${render(quick_sort([5, 4, 3, 2, 1]))}")
+println("all equal    ${render(quick_sort([7, 7, 7, 7]))}")
+println("two          ${render(heap_sort([2, 1]))}")
+println("negatives    ${render(quick_sort([3, -1, 4, -1, 5, -9, 2, 6]))}")
+
+println("== Cross-check ==")
+var sample: Array<Int> = []
+var seed = 12345
+var made = 0
+while made < 600 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    push(sample, seed % 5000)
+    made = made + 1
+}
+let by_quick = quick_sort(sample)
+let by_heap = heap_sort(sample)
+println("quick sorted ${is_sorted(by_quick)}")
+println("heap sorted  ${is_sorted(by_heap)}")
+var same = true
+var i = 0
+while i < len(by_quick) {
+    if by_quick[i] != by_heap[i] {
+        same = false
+    }
+    i = i + 1
+}
+println("agree ${same}")
+println("n ${len(by_quick)} min ${by_quick[0]} max ${by_quick[len(by_quick) - 1]}")
+
+println("== Big graph ==")
+let ring = Graph { edges: {}, order: [] }
+var node = 0
+while node < 400 {
+    ring.add_edge(node, (node + 1) % 400)
+    node = node + 1
+}
+let walk = ring.bfs(0)
+println("visited ${len(walk)}")
+println("first five ${render([walk[0], walk[1], walk[2], walk[3], walk[4]])}")
+println("connected(0,200) ${ring.connected(0, 200)}")
