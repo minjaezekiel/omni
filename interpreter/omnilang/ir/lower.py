@@ -42,9 +42,12 @@ from ..types import (
     ArrayType,
     BoolType,
     ClassTypeRef,
+    EnumTypeRef,
     FloatType,
     IntType,
     MapType,
+    OptionType,
+    ResultType,
     SizedIntType,
     StringType,
     TaskType,
@@ -53,8 +56,10 @@ from ..types import (
 from .build import IRBuilder
 from .core import (
     VOID,
+    IRError,
     Block,
     ClassLayout,
+    EnumLayout,
     Const,
     FuncRef,
     Function,
@@ -170,6 +175,7 @@ class ASTToIR:
         self.module = Module(module_name)
 
         self.class_decls: dict[str, ast.ClassDecl] = {}
+        self.enum_decls: dict[str, ast.EnumDecl] = {}
         self.trait_decls: dict[str, ast.TraitDecl] = {}
         self.function_decls: dict[str, ast.FunctionDecl] = {}
         self.function_types: dict[str, tuple[tuple[Type, ...], Type]] = {}
@@ -199,6 +205,7 @@ class ASTToIR:
 
         self._collect_declarations(statements)
         self._declare_classes()
+        self._declare_enums()
 
         function_decls = [s for s in statements if isinstance(s, ast.FunctionDecl)]
         main_statements = tuple(
@@ -228,6 +235,8 @@ class ASTToIR:
                 self.class_decls[stmt.name] = stmt
             elif isinstance(stmt, ast.TraitDecl):
                 self.trait_decls[stmt.name] = stmt
+            elif isinstance(stmt, ast.EnumDecl):
+                self.enum_decls[stmt.name] = stmt
             elif isinstance(stmt, ast.FunctionDecl):
                 self.function_decls[stmt.name] = stmt
                 self._collect_declarations(stmt.body.statements)
@@ -258,6 +267,16 @@ class ASTToIR:
                 if field.name in resolved
             )
             self.module.classes[name] = ClassLayout(name, fields, self._method_names(decl))
+
+    def _declare_enums(self) -> None:
+        for name, decl in self.enum_decls.items():
+            resolved = self.typed.enum_variants.get(name, {})
+            # Declaration order, because the order *is* the discriminant.
+            variants = tuple(
+                (variant.name, resolved.get(variant.name, ()))
+                for variant in decl.variants
+            )
+            self.module.enums[name] = EnumLayout(name, variants)
 
     def _method_names(self, decl: ast.ClassDecl) -> tuple[str, ...]:
         names = [m.name for m in decl.methods if m.name != "__init__"]
@@ -750,7 +769,9 @@ class ASTToIR:
             self._lower_break_or_continue(is_break=False)
         elif isinstance(stmt, ast.ReturnStmt):
             self._lower_return(stmt)
-        elif isinstance(stmt, (ast.ClassDecl, ast.TraitDecl, ast.FunctionDecl)):
+        elif isinstance(stmt, ast.MatchStmt):
+            self._lower_match(stmt)
+        elif isinstance(stmt, (ast.ClassDecl, ast.TraitDecl, ast.FunctionDecl, ast.EnumDecl)):
             # Declarations, already hoisted. A *nested* one reaches here
             # and lowering it is correctly a no-op.
             return
@@ -834,6 +855,213 @@ class ASTToIR:
                 f"the native backend can't work out a concrete type for '{stmt.name}' "
                 f"(inferred {declared}) — add a type annotation"
             )
+
+    # -- M29: sum types ------------------------------------------------------
+
+    def _enum_of(self, type_: Type) -> "tuple[str, EnumLayout] | None":
+        """The layout describing `type_`, for a user enum, an `Option` or
+        a `Result` alike.
+
+        The built-ins are lowered as ordinary enums, built on demand per
+        concrete instantiation. `Option<T>` really is
+        `enum { none, Some(T) }`, and giving it a second representation
+        would mean a second `match`, a second destructor and a second set
+        of bugs.
+        """
+        if isinstance(type_, EnumTypeRef):
+            layout = self.module.enums.get(type_.name)
+            return (type_.name, layout) if layout is not None else None
+        if isinstance(type_, OptionType):
+            return self._builtin_enum("Option", (("none", ()), ("Some", (type_.some,))))
+        if isinstance(type_, ResultType):
+            return self._builtin_enum(
+                "Result", (("Ok", (type_.ok,)), ("Err", (type_.err,)))
+            )
+        return None
+
+    def _builtin_enum(
+        self, base: str, variants: tuple[tuple[str, tuple[Type, ...]], ...]
+    ) -> tuple[str, EnumLayout]:
+        name = base + "".join(
+            "." + str(t).replace("<", "_").replace(">", "").replace(", ", "_").replace(" ", "")
+            for _, payload in variants
+            for t in payload
+        )
+        layout = self.module.enums.get(name)
+        if layout is None:
+            layout = EnumLayout(name, variants)
+            self.module.enums[name] = layout
+        return name, layout
+
+    def _lower_enum_construct(
+        self, type_: Type, variant: str, args: tuple[ast.Expr, ...]
+    ) -> Value:
+        assert self.builder is not None
+        found = self._enum_of(type_)
+        if found is None:
+            raise LoweringError(f"the native backend can't work out this enum's type yet")
+        name, layout = found
+        payload = layout.payload_of(variant)
+        if len(args) != len(payload):
+            raise LoweringError(
+                f"'{variant}' takes {len(payload)} payload value(s), got {len(args)}"
+            )
+        operands = [
+            self._as_owned(self._coerce(self._lower_expr(arg, field), field))
+            for arg, field in zip(args, payload)
+        ]
+        return self._own_temporary(
+            self.builder.emit(
+                "enum_new", tuple(operands), type_, {"enum": name, "variant": variant}
+            )
+        )
+
+    def _lower_try(self, expr: ast.TryExpr) -> Value:
+        """`expr?` — unwrap `Ok(v)` to `v`, or return `Err(e)` from here.
+
+        The same `switch` a `match` uses, with the `Err` arm returning
+        instead of joining. The payload is retained *before* the original
+        `Result` is dropped: on the error path it moves into a freshly
+        built `Err` at this function's own return type, and on the Ok
+        path it becomes this expression's value — either way it must
+        outlive the value it came out of.
+        """
+        assert self.builder is not None and self.function is not None
+        subject = self._lower_expr(expr.expr)
+        found = self._enum_of(subject.type)
+        if found is None or not isinstance(subject.type, ResultType):
+            raise LoweringError(f"'?' expects a Result, got {subject.type}")
+        name, layout = found
+
+        return_type = self._return_type
+        if not isinstance(return_type, ResultType):
+            raise LoweringError(
+                f"'?' propagates an error, so the enclosing function must return a "
+                f"Result — this one returns {return_type}"
+            )
+
+        ok_block = self.builder.new_block("try.ok")
+        err_block = self.builder.new_block("try.err")
+        self.builder.switch(
+            self.builder.emit("enum_tag", (subject,), INT, {"enum": name}),
+            err_block,
+            ((layout.tag_of("Ok"), ok_block),),
+        )
+        self.builder.seal(ok_block)
+        self.builder.seal(err_block)
+
+        self.builder.position_at(err_block)
+        error = self._as_owned(
+            self.builder.emit(
+                "enum_payload",
+                (subject,),
+                subject.type.err,
+                {"enum": name, "variant": "Err", "index": 0},
+            )
+        )
+        # Deliberately *not* registered as a statement temporary: it is
+        # returned on the next instruction, so nothing downstream should
+        # ever try to drop it — and the block that would emit that drop
+        # is a different one, which the verifier catches as a use of a
+        # value that does not dominate it.
+        propagated = self.builder.emit(
+            "enum_new",
+            (error,),
+            return_type,
+            {"enum": self._enum_of(return_type)[0], "variant": "Err"},
+        )
+        self._emit_cleanups(0, keeping=propagated)
+        self.builder.ret(propagated)
+
+        self.builder.position_at(ok_block)
+        return self._as_owned(
+            self.builder.emit(
+                "enum_payload",
+                (subject,),
+                subject.type.ok,
+                {"enum": name, "variant": "Ok", "index": 0},
+            )
+        )
+
+    def _lower_match(self, stmt: ast.MatchStmt) -> None:
+        """`match` becomes a `switch` on the discriminant.
+
+        Each arm reads its own payload out of the subject rather than
+        receiving it on the edge, which is why the `switch` carries no
+        block arguments: the subject is already a value in scope, and the
+        tag has been proved by the time the arm runs.
+        """
+        assert self.builder is not None
+        subject = self._lower_expr(stmt.subject)
+        found = self._enum_of(subject.type)
+        if found is None:
+            raise LoweringError(
+                f"the native backend can't 'match' on a {subject.type} yet"
+            )
+        name, layout = found
+
+        join = self.builder.new_block("match.join")
+        default = None
+        cases: list[tuple[int, Block]] = []
+        arms: list[tuple[Block, ast.MatchArm]] = []
+        for arm in stmt.arms:
+            if isinstance(arm.pattern, ast.ElsePattern):
+                default = self.builder.new_block("match.else")
+                arms.append((default, arm))
+                continue
+            block = self.builder.new_block(f"match.{arm.pattern.variant_name}")
+            cases.append((layout.tag_of(arm.pattern.variant_name), block))
+            arms.append((block, arm))
+
+        if default is None:
+            # Exhaustive — `_check_MatchStmt` has already rejected a
+            # `match` that misses a variant and has no `else`, so the
+            # default is genuinely unreachable rather than a fall-through.
+            default = self.builder.new_block("match.unreachable")
+
+        tag = self.builder.emit("enum_tag", (subject,), INT, {"enum": name})
+        self.builder.switch(tag, default, tuple(cases))
+        for block, _ in arms:
+            self.builder.seal(block)
+        self.builder.seal(default)
+        self.builder.seal(join)
+
+        for block, arm in arms:
+            self.builder.position_at(block)
+            self._push_scope()
+            if not isinstance(arm.pattern, ast.ElsePattern):
+                payload = layout.payload_of(arm.pattern.variant_name)
+                for index, binding in enumerate(arm.pattern.bindings):
+                    value = self.builder.emit(
+                        "enum_payload",
+                        (subject,),
+                        payload[index],
+                        {
+                            "enum": name,
+                            "variant": arm.pattern.variant_name,
+                            "index": index,
+                        },
+                    )
+                    key = self._fresh(binding)
+                    # A payload read is borrowed (+0), so the binding takes
+                    # its own reference exactly as a `let` would.
+                    self.builder.write_variable(key, self._as_owned(value), display=binding)
+                    self._scopes[-1][binding] = _Local(key, payload[index], mutable=False)
+                    if is_managed(payload[index]):
+                        self._own_local(key)
+            self._lower_statements(self._statements_of(arm.body))
+            self._pop_scope()
+            if not self.builder.block.is_terminated:
+                self.builder.br(join)
+
+        if not any(block is default for block, _ in arms):
+            self.builder.position_at(default)
+            self.builder.emit("unreachable")
+
+        self.builder.position_at(join)
+        if not join.preds:
+            # Every arm returned or panicked.
+            self.builder.emit("unreachable")
 
     def _lower_if(self, stmt: ast.IfStmt) -> None:
         assert self.builder is not None
@@ -1099,7 +1327,7 @@ class ASTToIR:
         if isinstance(expr, ast.InterpolatedStringExpr):
             return self._lower_interpolation(expr)
         if isinstance(expr, ast.Identifier):
-            return self._lower_identifier(expr)
+            return self._lower_identifier(expr, expected)
         if isinstance(expr, ast.UnaryExpr):
             return self._lower_unary(expr)
         if isinstance(expr, ast.BinaryExpr):
@@ -1117,7 +1345,9 @@ class ASTToIR:
         if isinstance(expr, ast.IndexExpr):
             return self._lower_index(expr)
         if isinstance(expr, ast.CallExpr):
-            return self._lower_call(expr)
+            return self._lower_call(expr, expected)
+        if isinstance(expr, ast.TryExpr):
+            return self._lower_try(expr)
         if isinstance(expr, ast.AwaitExpr):
             return self._lower_await(expr, expected)
         if isinstance(expr, ast.SpawnExpr):
@@ -1184,12 +1414,19 @@ class ASTToIR:
             )
         )
 
-    def _lower_identifier(self, expr: ast.Identifier) -> Value:
+    def _lower_identifier(self, expr: ast.Identifier, expected: Type | None = None) -> Value:
         assert self.builder is not None
         local = self._lookup(expr.name)
         if local is None:
             global_ = self.module.globals.get(expr.name)
             if global_ is None:
+                # A payload-less variant used as a value: `Empty`, or the
+                # built-in `none`. The checker hoists these as ordinary
+                # bindings of the enum's own type, so the type it
+                # recorded is all that is needed to build one.
+                variant = self._payload_less_variant(expr, expected)
+                if variant is not None:
+                    return variant
                 raise LoweringError(
                     f"the native backend doesn't support this use of '{expr.name}' yet"
                 )
@@ -1202,6 +1439,30 @@ class ASTToIR:
                 "global_load", (GlobalRef(global_.type, expr.name),), global_.type
             )
         return self.builder.read_variable(local.key)
+
+    @staticmethod
+    def _enum_target(expected: Type | None, inferred: Type | None) -> Type | None:
+        if expected is not None and not _contains_any(expected):
+            if isinstance(expected, (EnumTypeRef, OptionType, ResultType)):
+                return expected
+        return inferred
+
+    def _payload_less_variant(
+        self, expr: ast.Identifier, expected: Type | None = None
+    ) -> Value | None:
+        type_ = self._enum_target(expected, self.typed.type_of(expr))
+        if type_ is None:
+            return None
+        found = self._enum_of(type_)
+        if found is None:
+            return None
+        _, layout = found
+        try:
+            if layout.payload_of(expr.name):
+                return None
+        except IRError:
+            return None
+        return self._lower_enum_construct(type_, expr.name, ())
 
     def _lower_unary(self, expr: ast.UnaryExpr) -> Value:
         assert self.builder is not None
@@ -1557,7 +1818,7 @@ class ASTToIR:
 
     # -- calls --------------------------------------------------------------------------
 
-    def _lower_call(self, expr: ast.CallExpr) -> Value:
+    def _lower_call(self, expr: ast.CallExpr, expected: Type | None = None) -> Value:
         assert self.builder is not None
         if isinstance(expr.callee, ast.MemberExpr):
             return self._lower_method_call(expr)
@@ -1567,6 +1828,23 @@ class ASTToIR:
         name = expr.callee.name
         if name in self.class_decls:
             return self._lower_construct(expr)
+        # A variant constructor: `Circle(2)`, `Some(x)`, `Ok(v)`,
+        # `Err(e)`. Typed by the checker, so the enum it belongs to comes
+        # from the call's own type rather than from a name lookup.
+        # The *expected* type wins over the inferred one. `none` and a
+        # payload-less `Err` synthesize as `Option<Any>`/`Result<_, Any>`
+        # — the checker has nothing to infer from — and `Any` has no
+        # machine representation. The annotation or return type at the
+        # use site does, and that is the type the value must be built at.
+        constructed = self._enum_target(expected, self.typed.type_of(expr))
+        if constructed is not None and self._enum_of(constructed) is not None:
+            _, layout = self._enum_of(constructed)
+            try:
+                layout.tag_of(name)
+            except IRError:
+                pass
+            else:
+                return self._lower_enum_construct(constructed, name, expr.args)
         if name in PRINT_BUILTINS:
             return self._lower_print(expr, newline=name == "println")
         # A user-defined function wins over a same-named builtin, exactly

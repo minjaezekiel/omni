@@ -467,6 +467,11 @@ class RuntimeHelpers:
             struct_ptr, [ir.Constant(_I32, 0), ir.Constant(_I32, index)], inbounds=True
         )
 
+    def sizeof(self, builder: ir.IRBuilder, ty: ir.Type) -> ir.Value:
+        """Public form of `_sizeof`, for the enum lowering, which needs
+        the size of a struct this module does not itself build."""
+        return self._sizeof(builder, ty)
+
     @staticmethod
     def _sizeof(builder: ir.IRBuilder, ty: ir.Type) -> ir.Value:
         """`sizeof(ty)` as an i64 — the standard "GEP one past a null

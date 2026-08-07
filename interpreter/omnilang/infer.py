@@ -110,6 +110,7 @@ class TypedProgram:
         "function_types",
         "stmt_types",
         "trait_method_types",
+        "enum_variants",
     )
 
     def __init__(
@@ -123,6 +124,7 @@ class TypedProgram:
         function_types: dict[str, "FunctionType"] | None = None,
         stmt_types: dict[int, Type] | None = None,
         trait_method_types: dict[str, dict[str, "FunctionType"]] | None = None,
+        enum_variants: dict[str, dict[str, tuple[Type, ...]]] | None = None,
     ) -> None:
         self.program = program
         self.expr_types = expr_types
@@ -141,6 +143,10 @@ class TypedProgram:
         #: trait name -> its default methods' signatures, private ones
         #: included (see the note where these are collected).
         self.trait_method_types = trait_method_types or {}
+        #: M29 — enum name -> variant name -> payload field types, in
+        #: declaration order. The order *is* the discriminant, so the
+        #: backend reads it from here rather than re-deriving it.
+        self.enum_variants = enum_variants or {}
         # Expressions synthesized at more than one type. A generic
         # function or trait default checked against several
         # instantiations reaches the same AST node with different
@@ -383,6 +389,7 @@ class TypeChecker:
             function_types=function_types,
             stmt_types=self.stmt_types,
             trait_method_types=self.trait_method_types,
+            enum_variants=self.enum_variants,
         )
 
     @contextmanager

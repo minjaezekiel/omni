@@ -101,7 +101,14 @@ def format_inst(inst: Inst, names: _Names) -> str:
 
     operand_texts = [names.of(o) for o in inst.operands]
 
-    if inst.op in ("br", "cond_br"):
+    if inst.op == "switch":
+        targets: tuple[Block, ...] = inst.attrs["targets"]
+        cases = inst.attrs["cases"]
+        arms = ", ".join(
+            f"{value} => ^{block.label}" for value, block in zip(cases, targets[1:])
+        )
+        parts.append(f" {operand_texts[0]} [{arms}] else ^{targets[0].label}")
+    elif inst.op in ("br", "cond_br"):
         targets: tuple[Block, ...] = inst.attrs["targets"]
         if inst.op == "br":
             args = ", ".join(operand_texts)

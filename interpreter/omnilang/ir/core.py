@@ -114,13 +114,41 @@ def is_managed(type_: Type) -> bool:
     that stays free of it, and does so through `Const` being trivial
     rather than through a special case here — see `Const.ownership`.
     """
-    from ..types import ArrayType, ClassTypeRef, MapType, StringType, TaskType
+    from ..types import (
+        ArrayType,
+        ClassTypeRef,
+        EnumTypeRef,
+        MapType,
+        OptionType,
+        ResultType,
+        StringType,
+        TaskType,
+    )
 
     # `Task<T>` joined in M28c. A task is a heap object with a lifetime
     # like any other: its destructor destroys the coroutine, so a spawned
     # task that goes out of scope reclaims its frame through the same
     # path a dropped Array reclaims its buffer.
-    return isinstance(type_, (ClassTypeRef, ArrayType, MapType, StringType, TaskType))
+    #
+    # The sum types joined in M29, and `Option`/`Result` are on this list
+    # for the same reason a user `enum` is: they *are* enums, lowered by
+    # the same machinery, so leaving them off would mean a value that
+    # allocates and never releases. The leak counter said `alloc=3
+    # free=0` the first time an enum ran natively, which is how the
+    # omission was found rather than reasoned about.
+    return isinstance(
+        type_,
+        (
+            ClassTypeRef,
+            ArrayType,
+            MapType,
+            StringType,
+            TaskType,
+            EnumTypeRef,
+            OptionType,
+            ResultType,
+        ),
+    )
 
 
 def natural_ownership(type_: Type) -> Ownership:
@@ -478,7 +506,40 @@ class Function:
         return f"<Function {self.name}/{len(self.params)}>"
 
 
-@dataclass
+@dataclass(frozen=True)
+class EnumLayout:
+    """An enum as the IR sees it: an ordered variant list, each with its
+    own payload types.
+
+    **Variant order is the discriminant.** The tag is the index into
+    `variants`, so it is recorded here rather than derived anywhere else
+    — the constructor, the `match` lowering and the destructor all have
+    to agree on the same number, and one table is how they do.
+
+    `Option<T>` and `Result<T, E>` are described by this too, built on
+    demand per concrete instantiation (`Option.i64`, `Result.i64.p_i8`).
+    They are enums that happen to be spelled by the language rather than
+    by the programmer, and giving them a second representation would mean
+    a second `match`.
+    """
+
+    name: str
+    variants: tuple[tuple[str, tuple[Type, ...]], ...] = ()
+
+    def tag_of(self, variant: str) -> int:
+        for index, (name, _) in enumerate(self.variants):
+            if name == variant:
+                return index
+        raise IRError(f"enum '{self.name}' has no variant '{variant}'")
+
+    def payload_of(self, variant: str) -> tuple[Type, ...]:
+        for name, types in self.variants:
+            if name == variant:
+                return types
+        raise IRError(f"enum '{self.name}' has no variant '{variant}'")
+
+
+@dataclass(frozen=True)
 class ClassLayout:
     """A class as the IR sees it: an ordered field list and the methods
     defined on it.
@@ -506,13 +567,14 @@ class ClassLayout:
 class Module:
     """A whole compilation unit."""
 
-    __slots__ = ("name", "functions", "globals", "classes")
+    __slots__ = ("name", "functions", "globals", "classes", "enums")
 
     def __init__(self, name: str = "omni_module") -> None:
         self.name = name
         self.functions: dict[str, Function] = {}
         self.globals: dict[str, Global] = {}
         self.classes: dict[str, ClassLayout] = {}
+        self.enums: dict[str, EnumLayout] = {}
 
     def add_function(self, function: Function) -> Function:
         if function.name in self.functions:

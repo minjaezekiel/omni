@@ -130,6 +130,39 @@ OPCODES: dict[str, OpcodeInfo] = {
             attrs=("class",),
         ),
         _op("field_load", arity=1, ownership="borrowed", attrs=("field",)),
+        # -- sum types (M29) -----------------------------------------------
+        # An enum value is a heap object with the same ARC discipline as a
+        # class instance: `enum_new` consumes each payload operand because
+        # the constructed value becomes their owner, and a `drop` runs a
+        # destructor that switches on the tag.
+        #
+        # Deliberately *not* a second lifetime discipline. Rust makes an
+        # enum an unboxed tagged union living in a register or on the
+        # stack; here it is a counted heap object exactly like every
+        # other Omni aggregate, so `is_managed`, the cleanup stack, the
+        # verifier and the leak oracle all apply unchanged. D4 (partial
+        # escape analysis + scalar replacement) is the milestone that
+        # makes a non-escaping one cost nothing, and it does that for
+        # classes and enums with one mechanism rather than two.
+        _op(
+            "enum_new",
+            arity=None,
+            ownership="natural",
+            effects=True,
+            consumes_all=True,
+            attrs=("enum", "variant"),
+        ),
+        #: The discriminant, at a fixed offset every variant shares — the
+        #: one thing that can be read without knowing which variant it is.
+        _op("enum_tag", arity=1, ownership="natural", attrs=("enum",)),
+        #: A payload field, valid only where the tag has been proved.
+        #: Borrowed, like `field_load`: reading does not transfer the +1.
+        _op(
+            "enum_payload",
+            arity=1,
+            ownership="borrowed",
+            attrs=("enum", "variant", "index"),
+        ),
         # A *store into a slot* borrows. It does not consume, because the
         # slot takes its own reference and releases whatever it displaced
         # — retaining the new value before releasing the old one, so that
@@ -226,6 +259,18 @@ OPCODES: dict[str, OpcodeInfo] = {
         # every CFG walk read it rather than pattern-matching on opcode.
         _op("br", arity=None, terminator=True, attrs=("targets",)),
         _op("cond_br", arity=None, terminator=True, attrs=("targets", "then_argc")),
+        # `match` on a discriminant. `targets[0]` is the default arm and
+        # `targets[1:]` line up with `cases`.
+        #
+        # A real multi-way branch rather than a chain of `cond_br`s,
+        # because LLVM turns a `switch` into a jump table or a binary
+        # search and turns a compare chain into a compare chain — at O0,
+        # which is where this compiler runs (ADR #37), nothing rewrites
+        # it later. **Its edges carry no block arguments**: a match arm
+        # reads its payload out of the subject, which it already has, so
+        # there is nothing for an edge to carry and the per-target
+        # argument lists a general `switch` would need never arise.
+        _op("switch", arity=None, terminator=True, attrs=("targets", "cases")),
         _op("ret", arity=None, terminator=True, consumes=(0,)),
         # `exit` and `panic` never return, so they terminate a block just
         # as `ret` does — which is what lets the verifier insist every
@@ -262,6 +307,8 @@ def branch_destination(inst: "Inst", index: int):
     edges' argument lists, other than the builder that assembles them.
     """
     targets = inst.attrs.get("targets", ())
+    if inst.op == "switch":
+        return None  # a switch's edges carry nothing; only the tag is an operand
     if inst.op == "br":
         target, arg_index = targets[0], index
     elif inst.op == "cond_br":

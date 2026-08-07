@@ -1581,3 +1581,45 @@
   Nine bugs have now come from stress programs rather than from tests
   written against a feature. **928 passing**, no benchmark counter
   changes.
+
+- **M29 — sum types natively: `match`, enums, `Option`, `Result` and
+  `?`** (ADR #39). The largest remaining native scope cut.
+  `examples/06_result_and_try.om` and
+  `examples/11_enums_and_pattern_matching.om` compile natively and match
+  their expected output byte for byte, leaving six of the original nine
+  non-compiling examples.
+
+  **`Option` and `Result` are lowered as enums, not as built-ins.**
+  `Option<T>` really is `enum { none, Some(T) }`; giving it its own
+  representation would mean a second `match`, a second destructor and a
+  second set of ARC rules for a type whose whole definition is already
+  expressible. Printing `Err("bad")` with the string quoted, matching
+  `interpreter.py`'s `_repr`, then took no code at all.
+
+  **An enum value is an ARC-managed heap object laid out at the
+  constructed variant's exact size** — `%Enum.Shape = { i64 tag }` as
+  the prefix every variant shares, `%Enum.Shape.Circle = { i64 tag,
+  i64 radius }` per variant. `omni.alloc` takes a runtime size, so a
+  payload-less `Empty` costs one word where an unboxed union costs as
+  much as the widest arm in every value. Heap rather than unboxed
+  because every other Omni aggregate is: one lifetime discipline rather
+  than an exception, with D4 making non-escaping classes, tasks and
+  enums free through one mechanism.
+
+  **`match` lowers to a real `switch`**, a new OmniIR terminator. At O0
+  — where this compiler runs, deliberately — nothing rewrites a compare
+  chain afterwards, and LLVM turns a `switch` into a jump table or a
+  binary search. Its edges carry no block arguments, because an arm
+  reads its payload out of the subject it already holds. `?` reuses the
+  same `switch` with the `Err` arm returning instead of joining, at the
+  enclosing function's own return type.
+
+  **The portable leak counter found the one bug, for the fourth
+  milestone running.** The first enum program to run natively reported
+  `alloc=3 free=0` — `is_managed` had not been told about
+  `EnumTypeRef`/`OptionType`/`ResultType`, so no `drop` was ever
+  emitted. Correct output, silent leak.
+
+  **942 passing**, no benchmark counter changes. The remaining blocker
+  for `10_generics_and_option_sugar.om` is generic functions —
+  monomorphization, the last whole-declaration scope cut.

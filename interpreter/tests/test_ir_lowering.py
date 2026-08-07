@@ -36,8 +36,10 @@ NATIVE_EXAMPLES = (
     "03_functions_and_control_flow.om",
     "04_collections.om",
     "05_classes_and_traits.om",
+    "06_result_and_try.om",  # M29 — Result, `?`
     "07_compute_modifiers.om",
     "08_async_await.om",  # M28c — `async def`, `spawn`, `await`
+    "11_enums_and_pattern_matching.om",  # M29 — enums, `match`, Option
     "12_modules_export_import.om",
     "14_exit_and_panic_model.om",
     "17_encapsulation.om",
@@ -287,17 +289,6 @@ def test_class_field_types_come_from_the_checker():
     "source, message",
     [
         (
-            """
-            enum Direction { North, South, }
-            let d = North
-            match d {
-                case North => { println("n") }
-                case South => { println("s") }
-            }
-            """,
-            "doesn't support 'EnumDecl' yet",
-        ),
-        (
             'extern def c_abs(x: Int) -> Int from "libc"',
             "doesn't support 'ExternFunctionDecl' yet",
         ),
@@ -314,6 +305,66 @@ def test_class_field_types_come_from_the_checker():
 def test_unsupported_constructs_report_the_same_gap_as_the_backend(source, message):
     with pytest.raises(LoweringError, match=message):
         _lower(source)
+
+
+# -- M29: sum types ---------------------------------------------------------------
+
+
+def test_an_enum_declaration_becomes_a_layout_whose_order_is_the_discriminant():
+    module = _lower(
+        "enum Shape { Circle(Int), Square(Int), Empty }\n"
+        "def area(s: Shape) -> Int {\n"
+        "    match s {\n"
+        "        case Circle(r) => return r\n"
+        "        case Square(w) => return w\n"
+        "        case Empty => return 0\n"
+        "    }\n}\n"
+        "println(area(Empty))\n"
+    )
+    layout = module.enums["Shape"]
+    assert [name for name, _ in layout.variants] == ["Circle", "Square", "Empty"]
+    assert layout.tag_of("Empty") == 2
+    assert [str(t) for t in layout.payload_of("Circle")] == ["Int"]
+
+
+def test_match_lowers_to_a_switch_not_a_chain_of_comparisons():
+    """LLVM turns a `switch` into a jump table or a binary search, and a
+    compare chain into a compare chain. At O0 — where this compiler runs
+    (ADR #37) — nothing rewrites it afterwards, so the choice is made
+    here or not at all."""
+    text = _function_text(
+        "enum Shape { Circle(Int), Square(Int), Empty }\n"
+        "def area(s: Shape) -> Int {\n"
+        "    match s {\n"
+        "        case Circle(r) => return r\n"
+        "        case Square(w) => return w\n"
+        "        case Empty => return 0\n"
+        "    }\n}\n"
+        "println(area(Empty))\n",
+        "area",
+    )
+    assert "enum_tag" in text, text
+    assert "switch" in text, text
+    assert "icmp" not in text, text
+
+
+def test_option_and_result_are_lowered_as_ordinary_enums():
+    """Not a fifth and sixth special case. `Option<T>` really is
+    `enum { none, Some(T) }`, so it gets the same layout, the same
+    `switch`, the same destructor and the same leak accounting — one
+    `match` rather than three."""
+    module = _lower(
+        "def find(n: Int) -> Option<Int> {\n"
+        "    if n > 0 { return Some(n) }\n    return none\n}\n"
+        "def show(o: Option<Int>) -> Int {\n"
+        "    match o {\n        case Some(v) => return v\n"
+        "        case none => return 0\n    }\n}\n"
+        "println(show(find(1)))\n"
+    )
+    names = [n for n in module.enums if n.startswith("Option")]
+    assert names, list(module.enums)
+    layout = module.enums[names[0]]
+    assert [name for name, _ in layout.variants] == ["none", "Some"]
 
 
 def test_comparing_two_arrays_is_rejected_rather_than_lowered_wrong():

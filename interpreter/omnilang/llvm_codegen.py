@@ -760,6 +760,18 @@ class LLVMCodegen:
             or self._class_of(value_type) is not None
             or self._container_of_type(value_type) is not None
             or self._is_task_type(value_type)
+            or self._is_named_pointer(value_type, "Enum.")
+        )
+
+    @staticmethod
+    def _is_named_pointer(value_type: ir.Type, prefix: str) -> bool:
+        """A pointer to an identified struct whose name starts with
+        `prefix` — how the enum types (M29) announce that they are
+        ARC-managed heap objects like every other Omni aggregate."""
+        return (
+            isinstance(value_type, ir.PointerType)
+            and isinstance(value_type.pointee, ir.IdentifiedStructType)
+            and value_type.pointee.name.startswith(prefix)
         )
 
     def _is_task_type(self, value_type: ir.Type) -> bool:
@@ -1022,6 +1034,9 @@ class LLVMCodegen:
         )
 
     def _stringify_container(self, value: ir.Value) -> ir.Value | None:
+        rendered = self._stringify_sum(value)
+        if rendered is not None:
+            return rendered
         container = self._container_of(value)
         if container is None:
             class_name = self._class_of(value.type)
@@ -1035,6 +1050,12 @@ class LLVMCodegen:
             return self.builder.call(self.runtime.array_str(types), [value])
         key_type, value_type = types
         return self.builder.call(self.runtime.map_str(key_type, value_type), [value])
+
+    def _stringify_sum(self, value: ir.Value) -> ir.Value | None:
+        """Overridden by `IRToLLVM`, which is the only backend that knows
+        about enums (M29). Here so `_stringify_container` can ask without
+        `llvm_codegen` importing the IR."""
+        return None
 
     def repr_value(self, value: ir.Value) -> ir.Value:
         """`_stringify_value`, but with Strings quoted — the display form

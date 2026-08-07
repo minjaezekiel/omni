@@ -2598,6 +2598,90 @@ gated on byte-identical output and zero live objects.
 
 ---
 
+## 39. M29 — sum types natively: one enum representation, not four
+
+**Context**: `match`, user `enum`s, `Option`, `Result` and `?` were the
+largest remaining native scope cut — three of the nine examples the
+backend could not compile at all, and the reason
+`stress/s2_control.om` had to be rewritten before it could be compiled
+during M28's stress pass.
+
+**Decision 1 — `Option` and `Result` are enums, not built-ins.**
+
+`Option<T>` really is `enum { none, Some(T) }` and `Result<T, E>` really
+is `enum { Ok(T), Err(E) }`. Lowering them as anything else would mean a
+second `match`, a second destructor, a second set of ARC rules and a
+second set of bugs, for two types whose whole definition is already
+expressible. They are built on demand per concrete instantiation
+(`Option.Int`, `Result.Int.String`), monomorphized the way `Array<T>`'s
+helpers already are.
+
+The payoff showed up immediately: printing `Ok("bad")` as `Err("bad")`
+with the string quoted, matching `interpreter.py`'s `_repr`, took no
+code at all — `Ok` and `Err` are variants, and the enum renderer already
+handled variants.
+
+**Decision 2 — an enum value is an ARC-managed heap object, laid out at
+the constructed variant's exact size.**
+
+    %Enum.Shape        = { i64 tag }               <- the common prefix
+    %Enum.Shape.Circle = { i64 tag, i64 radius }   <- one struct per variant
+
+Reading the tag needs only the prefix, which every variant shares.
+Reading a payload happens where the tag has already been proved, so the
+bitcast to the variant's own struct is always sound. `omni.alloc` takes
+a **runtime** size, so a payload-less `Empty` costs one word — where a
+Rust-style unboxed union costs as much as the widest arm, in every
+value, forever.
+
+**Heap-allocated rather than unboxed, and this is the part worth
+defending.** Rust puts an enum in a register or on the stack. Omni does
+not, and the reason is not that unboxing is hard: it is that *every
+other Omni aggregate is a counted heap object*. Making enums the one
+exception would mean a second lifetime discipline — a second answer to
+"what does copying this cost", a second story for `is_managed`, the
+cleanup stack, the verifier and the leak oracle. ADR #30's rule is that
+the compiler does the proving and the fallback is uniform; D4 (partial
+escape analysis and scalar replacement) is the milestone that makes a
+non-escaping aggregate free, and it does that for classes, tasks and
+enums with **one** mechanism rather than three.
+
+So the cost is real and temporary, and the alternative was permanent
+complexity. Under this project's standing rule — take the design that is
+supported long term — that is not a close call.
+
+**Decision 3 — `match` lowers to a `switch`, not a chain of compares.**
+
+A new OmniIR terminator, because at O0 — where this compiler runs, and
+deliberately (ADR #37) — nothing rewrites a compare chain afterwards.
+LLVM turns a `switch` into a jump table or a binary search; it turns a
+compare chain into a compare chain. Choosing here is choosing at all.
+
+**Its edges carry no block arguments**, which is what kept it small: a
+match arm reads its payload out of the subject it already holds, so
+there is nothing for an edge to carry and the per-target argument lists
+a general `switch` would need never arise.
+
+`?` reuses the same `switch` with the `Err` arm returning instead of
+joining. The payload is retained *before* the original `Result` is
+dropped, because on the error path it moves into a freshly built `Err`
+at the enclosing function's own return type.
+
+**The leak oracle found the one bug, again.** The first enum program to
+run natively reported `alloc=3 free=0`: `is_managed` in `ir/core.py` had
+not been told about `EnumTypeRef`, `OptionType` or `ResultType`, so
+`_own_temporary` never claimed a constructed value and no `drop` was
+ever emitted. Correct output, silent leak — the fourth milestone running
+in which `alloc - free` caught something no other check would have.
+
+**Consequences**: `examples/06` and `examples/11` compile natively and
+match their expected output byte for byte. **Six of the original nine
+non-compiling examples remain**, and `10_generics_and_option_sugar.om`
+is now blocked only on generic functions — monomorphization, which is a
+milestone of its own and the last whole-declaration scope cut left.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

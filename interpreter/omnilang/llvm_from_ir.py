@@ -45,9 +45,12 @@ from .types import (
     ArrayType,
     BoolType,
     ClassTypeRef,
+    EnumTypeRef,
     FloatType,
     IntType,
     MapType,
+    OptionType,
+    ResultType,
     SizedIntType,
     StringType,
     TaskType,
@@ -116,6 +119,9 @@ class IRToLLVM(LLVMCodegen):
         # `await` splits a block in two, so the predecessor a phi should
         # name is no longer the block lowering started in.
         self._block_tails: dict[int, ir.Block] = {}
+        # M29 — `Enum.<name>` prefix structs and `Enum.<name>.<variant>`
+        # payload structs, both built on demand.
+        self._enum_types: dict[str, ir.IdentifiedStructType] = {}
 
     # -- entry point --------------------------------------------------------
 
@@ -153,6 +159,9 @@ class IRToLLVM(LLVMCodegen):
             return self.runtime.map_ptr_type(
                 self._llvm_type(type_.key), self._llvm_type(type_.value)
             )
+        enum = self._enum_layout(type_)
+        if enum is not None:
+            return self._enum_struct(enum.name).as_pointer()
         if isinstance(type_, TaskType):
             # M28c — `Task<T>` is one machine type regardless of `T`: the
             # value lives in the coroutine's promise, not in the task, so
@@ -173,6 +182,234 @@ class IRToLLVM(LLVMCodegen):
                 "the native backend needs a concrete type here — 'Any' can't be lowered yet"
             )
         raise LLVMCodegenError(f"the native backend doesn't support the type {type_} yet")
+
+    # -- M29: sum types --------------------------------------------------
+    #
+    # An enum value is an ARC-managed heap object, laid out as
+    #
+    #     %Enum.Shape        = { i64 tag }                 <- common prefix
+    #     %Enum.Shape.Circle = { i64 tag, i64 radius }     <- one per variant
+    #
+    # and **allocated at the constructed variant's exact size**, not at
+    # the largest variant's. `omni.alloc` takes a runtime size, so a
+    # payload-less `Empty` costs one word where a Rust-style union would
+    # cost as much as the widest arm. Reading the tag needs only the
+    # prefix, which every variant shares; reading a payload happens where
+    # the tag has already been proved, so the bitcast to the variant's
+    # own struct is always sound.
+    #
+    # Heap-allocated rather than an unboxed tagged union because that is
+    # what every other Omni aggregate is: one ARC discipline, one
+    # destructor mechanism, one leak oracle. D4 (partial escape analysis
+    # and scalar replacement) is what makes a non-escaping one free, and
+    # it does that for classes and enums together rather than twice.
+
+    def _enum_layout(self, type_: Type) -> omniir.EnumLayout | None:
+        module = self._ir_module
+        if module is None:
+            return None
+        if isinstance(type_, EnumTypeRef):
+            return module.enums.get(type_.name)
+        if isinstance(type_, (OptionType, ResultType)):
+            for layout in module.enums.values():
+                if self._matches_builtin(layout, type_):
+                    return layout
+        return None
+
+    @staticmethod
+    def _matches_builtin(layout: omniir.EnumLayout, type_: Type) -> bool:
+        names = tuple(name for name, _ in layout.variants)
+        if isinstance(type_, OptionType):
+            return names == ("none", "Some") and layout.variants[1][1] == (type_.some,)
+        return (
+            names == ("Ok", "Err")
+            and layout.variants[0][1] == (type_.ok,)
+            and layout.variants[1][1] == (type_.err,)
+        )
+
+    def _enum_struct(self, name: str) -> ir.IdentifiedStructType:
+        struct = self._enum_types.get(name)
+        if struct is None:
+            struct = self.module.context.get_identified_type(f"Enum.{name}")
+            struct.set_body(_I64)
+            self._enum_types[name] = struct
+        return struct
+
+    def _variant_struct(self, layout: omniir.EnumLayout, variant: str) -> ir.IdentifiedStructType:
+        key = f"{layout.name}.{variant}"
+        struct = self._enum_types.get(key)
+        if struct is None:
+            struct = self.module.context.get_identified_type(f"Enum.{key}")
+            struct.set_body(
+                _I64, *(self._llvm_type(field) for field in layout.payload_of(variant))
+            )
+            self._enum_types[key] = struct
+        return struct
+
+    def _enum_destroy(self, layout: omniir.EnumLayout) -> ir.Function:
+        """One destructor per enum, switching on the tag.
+
+        A variant whose payload is all scalars releases nothing; one that
+        carries a String, an Array or an instance releases exactly those.
+        Reached through the ordinary ARC path, so nothing about dropping
+        an enum is special-cased anywhere else.
+        """
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            prefix = builder.bitcast(payload, self._enum_struct(layout.name).as_pointer())
+            tag = builder.load(
+                builder.gep(prefix, [ir.Constant(_I32, 0), ir.Constant(_I32, 0)], inbounds=True)
+            )
+            done = builder.function.append_basic_block("done")
+            arms = []
+            for index, (variant, fields) in enumerate(layout.variants):
+                if not any(self.is_managed(self._llvm_type(field)) for field in fields):
+                    continue
+                arms.append((index, variant, fields, builder.function.append_basic_block(variant)))
+            switch = builder.switch(tag, done)
+            for index, _, _, block in arms:
+                switch.add_case(ir.Constant(_I64, index), block)
+
+            saved = self.builder
+            for _, variant, fields, block in arms:
+                self.builder = ir.IRBuilder(block)
+                typed = self.builder.bitcast(
+                    payload, self._variant_struct(layout, variant).as_pointer()
+                )
+                for position, field in enumerate(fields):
+                    if not self.is_managed(self._llvm_type(field)):
+                        continue
+                    self._emit_release(
+                        self.builder.load(_gep_field(self.builder, typed, position + 1))
+                    )
+                self.builder.branch(done)
+            self.builder = saved
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self.runtime.define_helper(
+            f"omni.enum.{layout.name}.destroy",
+            ir.FunctionType(ir.VoidType(), [_I8_PTR]),
+            build,
+        )
+
+    def _emit_enum_new(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        variant = inst.attrs["variant"]
+        struct = self._variant_struct(layout, variant)
+        size = self.runtime.sizeof(self.builder, struct)
+        raw = self.builder.call(
+            self.runtime.alloc(), [size, self._enum_destroy(layout)], name="enum"
+        )
+        typed = self.builder.bitcast(raw, struct.as_pointer())
+        self.builder.store(
+            ir.Constant(_I64, layout.tag_of(variant)), _gep_field(self.builder, typed, 0)
+        )
+        for position, value in enumerate(self._operands(inst)):
+            self.builder.store(value, _gep_field(self.builder, typed, position + 1))
+        return self.builder.bitcast(raw, self._enum_struct(layout.name).as_pointer())
+
+    def _emit_enum_tag(self, inst: omniir.Inst) -> ir.Value:
+        subject = self._operands(inst)[0]
+        return self.builder.load(_gep_field(self.builder, subject, 0), name="tag")
+
+    def _emit_enum_payload(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.operands[0].type)
+        assert layout is not None
+        variant = inst.attrs["variant"]
+        typed = self.builder.bitcast(
+            self._operands(inst)[0], self._variant_struct(layout, variant).as_pointer()
+        )
+        return self.builder.load(
+            _gep_field(self.builder, typed, inst.attrs["index"] + 1), name="payload"
+        )
+
+    def _stringify_sum(self, value: ir.Value) -> ir.Value | None:
+        if not self._is_named_pointer(value.type, "Enum."):
+            return None
+        name = value.type.pointee.name[len("Enum.") :]
+        module = self._ir_module
+        layout = module.enums.get(name) if module else None
+        if layout is None:
+            return None
+        return self.builder.call(self._enum_str(layout), [value])
+
+    def _enum_str(self, layout: omniir.EnumLayout) -> ir.Function:
+        """`Variant` for a payload-less one, `Variant(a, b)` otherwise,
+        with nested Strings quoted — `interpreter.py`'s `_repr`, so a
+        native `print` of an enum matches `omni run` byte for byte.
+
+        `Ok`, `Err`, `Some` and `none` come out right for free, because
+        they are variants of an ordinary enum here rather than four
+        special cases.
+        """
+
+        def build(fn, builder):
+            subject = fn.args[0]
+            subject.name = "value"
+            done = builder.function.append_basic_block("done")
+            blocks = [
+                (index, variant, fields, builder.function.append_basic_block(variant))
+                for index, (variant, fields) in enumerate(layout.variants)
+            ]
+            switch = builder.switch(
+                builder.load(
+                    builder.gep(
+                        subject, [ir.Constant(_I32, 0), ir.Constant(_I32, 0)], inbounds=True
+                    )
+                ),
+                blocks[0][3],
+            )
+            for index, _, _, block in blocks:
+                switch.add_case(ir.Constant(_I64, index), block)
+
+            saved = self.builder
+            rendered: list[tuple[ir.Value, ir.Block]] = []
+            for _, variant, fields, block in blocks:
+                self.builder = ir.IRBuilder(block)
+                if not fields:
+                    text = self._string_constant(variant)
+                    self._emit_retain(text)
+                else:
+                    typed = self.builder.bitcast(
+                        subject, self._variant_struct(layout, variant).as_pointer()
+                    )
+                    text = self.build_message(variant, "(")
+                    for position, field in enumerate(fields):
+                        if position:
+                            text = self.fold_strings(text, self._string_constant(", "))
+                        element = self.builder.load(
+                            _gep_field(self.builder, typed, position + 1)
+                        )
+                        text = self.fold_strings(text, self.repr_value(element))
+                    text = self.fold_strings(text, self._string_constant(")"))
+                rendered.append((text, self.builder.block))
+                self.builder.branch(done)
+            self.builder = saved
+
+            # A phi rather than a stack slot: every arm produces exactly
+            # one string and the join needs no memory to merge them.
+            builder.position_at_end(done)
+            merged = builder.phi(_I8_PTR, name="rendered")
+            for text, block in rendered:
+                merged.add_incoming(text, block)
+            builder.ret(merged)
+
+        return self.runtime.define_helper(
+            f"omni.enum.{layout.name}.str",
+            ir.FunctionType(_I8_PTR, [self._enum_struct(layout.name).as_pointer()]),
+            build,
+        )
+
+    def _emit_switch(self, inst: omniir.Inst) -> None:
+        targets = inst.attrs["targets"]
+        switch = self.builder.switch(self._operands(inst)[0], self._blocks[id(targets[0])])
+        for value, target in zip(inst.attrs["cases"], targets[1:]):
+            switch.add_case(ir.Constant(_I64, value), self._blocks[id(target)])
 
     def _class_field_names(self, class_name: str) -> list[str]:
         return [name for name, _ in self._layouts[class_name].fields]
@@ -503,6 +740,8 @@ class IRToLLVM(LLVMCodegen):
 
     @staticmethod
     def _edge_arguments(terminator: omniir.Inst, target: omniir.Block) -> tuple:
+        if terminator.op == "switch":
+            return ()  # a match arm reads its payload from the subject
         if terminator.op == "br":
             return terminator.operands
         then_block, _ = terminator.successors()

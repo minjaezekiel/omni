@@ -304,6 +304,35 @@ class IRBuilder:
             {"targets": (then_block, else_block), "then_argc": len(then_args)},
         )
 
+    def switch(
+        self, value: Value, default: Block, cases: tuple[tuple[int, Block], ...]
+    ) -> Inst:
+        """A multi-way branch on an integer, for `match` (M29).
+
+        Carries no block arguments on any edge — a match arm reads its
+        payload out of the subject it already has — so there is no
+        per-target argument list to get wrong.
+        """
+        assert self.block is not None
+        targets = [default]
+        values = []
+        for case_value, block in cases:
+            if block is default or block in targets:
+                raise IRError(
+                    "switch's targets must be distinct blocks — two edges to "
+                    "one block read as a single edge (see build.py's cond_br)"
+                )
+            targets.append(block)
+            values.append(case_value)
+        for block in targets:
+            block.preds.append(self.block)
+        return self.emit(
+            "switch",
+            (value,),
+            VOID,
+            {"targets": tuple(targets), "cases": tuple(values)},
+        )
+
     def ret(self, value: Value | None = None) -> Inst:
         return self.emit("ret", () if value is None else (value,))
 

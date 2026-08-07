@@ -124,15 +124,11 @@ def test_unsupported_expression_raises_a_clear_codegen_error():
 
 
 def test_unsupported_statement_raises_a_clear_codegen_error():
-    # `if`/`while`/`for` are all supported now (M21/M25) -- `match` is
-    # the live example of a still-unsupported statement.
-    program = parse(
-        "enum Color {\n    Red,\n    Green,\n}\n"
-        "def show(c: Color) {\n"
-        "    match c {\n        case Red => print(1)\n        case Green => print(2)\n    }\n"
-        "}\n"
-    )
-    with pytest.raises(LLVMCodegenError):
+    # `if`/`while`/`for` landed in M21/M25 and `match` in M29, so the
+    # live example of a still-unsupported statement is a generic
+    # function — the last whole-declaration scope cut left.
+    program = parse("def identity<T>(x: T) -> T { return x }\nprintln(identity(1))\n")
+    with pytest.raises(LLVMCodegenError, match="doesn't support generic functions yet"):
         _module(program)
 
 
@@ -1051,6 +1047,131 @@ def test_example_08_compiles_natively_and_matches_its_expected_output():
     root = pathlib.Path(__file__).resolve().parents[2]
     source = (root / "examples" / "08_async_await.om").read_text()
     expected = (root / "examples" / "expected" / "08_async_await.expected").read_text()
+
+    assert _compiled_source_output(source) == expected
+
+
+# -- M29: sum types natively ---------------------------------------------
+#
+# `match`, user enums, `Option`, `Result` and `?`. `Option` and `Result`
+# are lowered *as enums* rather than as two more special cases: they are
+# enums the language spells rather than the programmer, and giving them
+# their own representation would mean a second `match`, a second
+# destructor and a second set of bugs.
+
+
+def test_a_user_enum_and_match_run_natively():
+    source = (
+        "enum Shape { Circle(Int), Square(Int), Empty }\n"
+        "def area(s: Shape) -> Int {\n"
+        "    match s {\n"
+        "        case Circle(r) => return 3 * r * r\n"
+        "        case Square(side) => return side * side\n"
+        "        case Empty => return 0\n"
+        "    }\n}\n"
+        "println(area(Circle(2)))\n"
+        "println(area(Square(5)))\n"
+        "println(area(Empty))\n"
+    )
+    assert _compiled_source_output(source) == "12\n25\n0\n"
+    assert _live_objects(source) == 0
+
+
+def test_an_enum_is_allocated_at_its_own_variants_size():
+    """Not at the widest variant's, which is what a Rust-style unboxed
+    union costs. `omni.alloc` takes a runtime size, so a payload-less
+    `Empty` is one word."""
+    ir_text = str(
+        _module(
+            "enum Shape { Circle(Int), Empty }\n"
+            "def f(s: Shape) -> Int {\n"
+            "    match s {\n        case Circle(r) => return r\n"
+            "        case Empty => return 0\n    }\n}\n"
+            "println(f(Empty))\n"
+        )
+    )
+    assert '%"Enum.Shape" = type {i64}' in ir_text, ir_text
+    assert '%"Enum.Shape.Circle" = type {i64, i64}' in ir_text, ir_text
+
+
+def test_an_enum_payload_is_released_with_the_value():
+    """One destructor per enum, switching on the tag. A variant carrying
+    a String releases it; one carrying only scalars releases nothing, and
+    neither needs a special case anywhere else."""
+    source = (
+        'enum Msg { Text(String), Empty }\n'
+        "def render(m: Msg) -> String {\n"
+        '    match m {\n        case Text(s) => return "[" + s + "]"\n'
+        '        case Empty => return "[]"\n    }\n}\n'
+        'println(render(Text("hi")))\n'
+        "println(render(Empty))\n"
+    )
+    assert _compiled_source_output(source) == "[hi]\n[]\n"
+    assert _live_objects(source) == 0
+    assert _leaked_bytes(source) == 0
+
+
+def test_option_runs_natively():
+    source = (
+        "def find(n: Int) -> Option<Int> {\n"
+        "    if n > 0 { return Some(n * 2) }\n    return none\n}\n"
+        "def show(o: Option<Int>) -> Int {\n"
+        "    match o {\n        case Some(v) => return v\n"
+        "        case none => return 0 - 1\n    }\n}\n"
+        "println(show(find(5)))\n"
+        "println(show(find(-1)))\n"
+    )
+    assert _compiled_source_output(source) == "10\n-1\n"
+    assert _live_objects(source) == 0
+
+
+def test_result_and_the_try_operator_run_natively():
+    """`?` becomes the same `switch` a `match` uses, with the `Err` arm
+    returning instead of joining. The payload is retained *before* the
+    original `Result` is dropped — on the error path it moves into a
+    freshly built `Err` at this function's own return type."""
+    source = (
+        "def checked(n: Int) -> Result<Int, String> {\n"
+        '    if n < 0 { return Err("negative") }\n    return Ok(n)\n}\n'
+        "def scaled(n: Int) -> Result<Int, String> {\n"
+        "    let v = checked(n)?\n    return Ok(v * 10)\n}\n"
+        "def show(r: Result<Int, String>) -> String {\n"
+        '    match r {\n        case Ok(v) => return "ok:${v}"\n'
+        '        case Err(e) => return "err:${e}"\n    }\n}\n'
+        "println(show(scaled(4)))\n"
+        "println(show(scaled(-2)))\n"
+    )
+    assert _compiled_source_output(source) == "ok:40\nerr:negative\n"
+    assert _live_objects(source) == 0
+    assert _leaked_bytes(source) == 0
+
+
+def test_printing_a_sum_value_matches_omni_run():
+    """`Variant`, or `Variant(a, b)` with nested Strings quoted —
+    `interpreter.py`'s `_repr`. `Ok`/`Err`/`Some`/`none` come out right
+    for free, because they are variants of an ordinary enum here."""
+    source = (
+        "enum Shape { Circle(Int), Empty }\n"
+        "println(Circle(3))\n"
+        "println(Empty)\n"
+        'let r: Result<Int, String> = Err("bad")\n'
+        "println(r)\n"
+        "let o: Option<Int> = Some(7)\n"
+        "println(o)\n"
+    )
+    assert _compiled_source_output(source) == 'Circle(3)\nEmpty\nErr("bad")\nSome(7)\n'
+
+
+@pytest.mark.parametrize(
+    "name", ("06_result_and_try.om", "11_enums_and_pattern_matching.om")
+)
+def test_sum_type_examples_compile_natively_and_match_their_expected_output(name):
+    """Two more of the nine examples the native backend could not compile
+    at all. Six left, and the remaining blocker for `10` is generic
+    functions rather than anything about sum types."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "examples" / name).read_text()
+    expected = (root / "examples" / "expected" / name.replace(".om", ".expected")).read_text()
 
     assert _compiled_source_output(source) == expected
 
@@ -3308,8 +3429,10 @@ _LEAK_GATE_EXAMPLES = (
     "03_functions_and_control_flow.om",
     "04_collections.om",
     "05_classes_and_traits.om",
+    "06_result_and_try.om",
     "07_compute_modifiers.om",
     "08_async_await.om",
+    "11_enums_and_pattern_matching.om",
     "12_modules_export_import.om",
     "17_encapsulation.om",
 )
