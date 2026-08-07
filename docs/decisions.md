@@ -2358,13 +2358,76 @@ It goes up when there is a baseline to compare it against.
 Verified: 893 tests still pass, every benchmark counter identical to the
 digit, and every program still byte-identical to `omni run`.
 
-**Consequences**: the remaining work is M28b (an `async def` becomes a
-coroutine), M28c (the task object, the scheduler, `spawn` and `await`),
-and M28d (structured joins at scope exit and panic propagation across
-tasks). The ARC interaction is the part to watch: a coroutine frame
-outlives the stack frame that created it, so anything managed and live
-across a suspension is owned by the frame, and the cleanup stack
-(ADR #33) has to know it.
+**M28b, landed here: an `async def` is a coroutine.** The shape, and the
+one part of it that is not obvious:
+
+    entry:   promise = alloca T
+             id      = coro.id(align, promise, null, null)
+             frame   = omni.alloc(coro.size(), destroy.noop)
+             handle  = coro.begin(id, frame)
+    body:    ... store result -> promise ; br final
+    final:   coro.suspend(none, isFinal = true)     <- the frame survives
+    cleanup: omni.release(coro.free(id, handle))
+    suspend: coro.end(handle, false, none) ; ret handle
+
+**The final suspend is not optional.** Without it the coroutine runs
+entry -> body -> cleanup -> suspend and frees its own frame *before*
+returning, so the caller reads the promise out of memory that has
+already gone back to the allocator. C++20 spells this `final_suspend`.
+It is the reason a coroutine that never suspends still needs a suspend
+point, and it was found by building the shape in raw LLVM and running
+the binary — not by reasoning about the intrinsics.
+
+**The frame is `omni.alloc`, not `malloc`.** It is a heap object with a
+lifetime, and M27 made "every heap object is counted" the property the
+portable leak oracle rests on: `alloc - free` at exit is the live count,
+so a frame allocated behind the runtime's back would make that number a
+lie. One header per task, in exchange for a coroutine that cannot leak
+unnoticed.
+
+OmniIR gained exactly one field, `Function.is_coroutine`, and
+`return_type` stays the *plain* declared type. `Task<T>` describes what
+a caller sees — which is what makes "forgot to await" an ordinary
+assignability error rather than a bespoke diagnostic — while OmniIR
+describes what the function computes. The handle-and-promise shape is
+code generation's business.
+
+`await` on a direct call lowers to the call, which is not a
+simplification: a tree-walker has no mid-expression suspension, so a
+directly called async function has already finished by the time `await`
+sees it, and spec/06 says so normatively. Lowering it to anything more
+elaborate would be implementing something the language does not
+specify.
+
+Verified against a real binary and byte-identical to `omni run` across
+an Int-returning async function, an async *method* with a `self`,
+`await` on a direct call, a String return (a managed value crossing the
+promise) and a void async function. `alloc == free`, `leaks --atExit`
+zero, no benchmark counter changes. 900 tests passing.
+
+Two llvmlite adaptations, both narrow and both recorded because they
+will look arbitrary otherwise:
+
+- **There is no `TokenType`.** LLVM's `token` is opaque by design — it
+  cannot be stored, phi'd or bitcast, and exists only to tie an
+  intrinsic to the one that produced it — so nothing llvmlite was
+  written for needed it. One is defined in `llvm_runtime.py`; the
+  entire implementation is its spelling.
+- **`attributes.add` rejects `presplitcoroutine`**, validating against a
+  list of known function attributes that predates coroutines. `set.add`
+  is the same set's unvalidated insert and renders identically —
+  preferred over widening `ir.FunctionAttributes._known`, which would
+  mutate a third-party class for every llvmlite user in the process
+  rather than just this module.
+
+**Consequences**: the remaining work is M28c (the task object, the
+scheduler, `spawn` and `await` on a spawned task) and M28d (structured
+joins at scope exit and panic propagation across tasks). The ARC
+interaction is the part to watch: a coroutine frame outlives the stack
+frame that created it, so anything managed and live across a suspension
+is owned by the frame, and the cleanup stack (ADR #33) has to know it.
+M28b does not exercise this — with no `spawn` nothing is live across a
+suspension yet — which is precisely why it was a separate milestone.
 
 ---
 

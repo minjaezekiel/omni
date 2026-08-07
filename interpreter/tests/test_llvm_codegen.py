@@ -811,9 +811,133 @@ def test_if_else_where_only_one_branch_returns_still_requires_a_later_return():
         _module(program)
 
 
-def test_async_def_is_explicitly_unsupported():
-    program = parse("async def f(n: Int) -> Int { return n }")
-    with pytest.raises(LLVMCodegenError, match="doesn't support 'async def' yet"):
+# -- M28b: `async def` is an LLVM coroutine ------------------------------
+#
+# See ADR #37. `spec/06-concurrency.md` closed with "Phase C: native
+# scheduler (open risk) — deferred"; this is the first half of paying it
+# off. `spawn` and the scheduler are M28c, so everything here is the
+# case spec/06 calls out as *not* concurrent: a directly called async
+# function has already run to completion by the time `await` sees it.
+
+
+def test_an_async_function_compiles_to_a_coroutine():
+    ir_text = str(_module("async def square(n: Int) -> Int { return n * n }\nprintln(square(7))"))
+
+    # The two halves of the shape. `presplitcoroutine` is what tells
+    # LLVM's CoroSplit pass to rewrite this function at all, and the
+    # handle is what the caller gets instead of the value.
+    assert 'define i8* @"square"(i64 %".1") presplitcoroutine' in ir_text, ir_text
+    assert "llvm.coro.id" in ir_text
+    assert "llvm.coro.begin" in ir_text
+
+
+def test_the_coroutine_frame_is_allocated_through_arc():
+    """Not `malloc`. A frame is a heap object with a lifetime, and M27
+    made `alloc - free` the portable leak oracle — a frame allocated
+    behind the runtime's back would make that count a lie."""
+    ir_text = str(_module("async def f() -> Int { return 1 }\nprintln(f())"))
+
+    frame = [line for line in ir_text.splitlines() if "coro.frame" in line and "call" in line]
+    assert frame, ir_text
+    assert 'call i8* @"omni.alloc"' in frame[0], frame[0]
+    assert 'call void @"omni.release"' in ir_text
+
+
+def test_the_result_crosses_a_final_suspend():
+    """The load-bearing detail. Without `isFinal = true` the coroutine
+    runs straight through to its cleanup path and frees its own frame
+    before returning, so the caller reads the promise out of memory that
+    has already gone back to the allocator. C++20 spells this
+    `final_suspend`; it is why a coroutine that never suspends still
+    needs a suspend point."""
+    ir_text = str(_module("async def f() -> Int { return 1 }\nprintln(f())"))
+
+    assert 'call i8 @"llvm.coro.suspend"(token none, i1 1)' in ir_text, ir_text
+    # The caller reads the value off the handle, then destroys it — in
+    # that order, because the promise lives in the frame.
+    promise = ir_text.index('@"llvm.coro.promise"')
+    destroy = ir_text.index('@"llvm.coro.destroy"')
+    assert promise < destroy, ir_text
+
+
+def test_the_pass_pipeline_lowers_every_coroutine_intrinsic():
+    """M28a exists for this. `llvm.coro.*` are placeholders that LLVM's
+    own CoroSplit replaces; an object file emitted without running the
+    pipeline references symbols that do not exist, and fails at link
+    time rather than here."""
+    import llvmlite.binding as binding
+
+    from omnilang.llvm_codegen import run_pass_pipeline
+
+    module = _module("async def f() -> Int { return 1 }\nprintln(f())")
+    binding.initialize_native_target()
+    binding.initialize_native_asmprinter()
+    mod_ref = binding.parse_assembly(str(module))
+    mod_ref.verify()
+    target = binding.Target.from_triple(binding.get_process_triple())
+    run_pass_pipeline(mod_ref, target.create_target_machine(reloc="pic", codemodel="small"))
+
+    text = str(mod_ref)
+    left = [
+        line for line in text.splitlines()
+        if "llvm.coro" in line and not line.strip().startswith("declare")
+    ]
+    assert left == [], left
+    assert "f.resume" in text or "f.destroy" in text, text
+
+
+_ASYNC_PROGRAM = (
+    "async def square(n: Int) -> Int { return n * n }\n"
+    "\n"
+    "class Doubler {\n"
+    "    factor: Int\n"
+    "    async def apply(n: Int) -> Int { return n * self.factor }\n"
+    "}\n"
+    "\n"
+    "async def double_both(d: Doubler, a: Int, b: Int) -> Int {\n"
+    "    let x = await d.apply(a)\n"
+    "    let y = await d.apply(b)\n"
+    "    return x + y\n"
+    "}\n"
+    "\n"
+    'async def greet(name: String) -> String { return "hi " + name }\n'
+    "\n"
+    'async def shout(n: Int) { println("shout ${n}") }\n'
+    "\n"
+    "println(square(7))\n"
+    "let d = Doubler { factor: 3 }\n"
+    "println(double_both(d, 5, 7))\n"
+    'println(greet("omni"))\n'
+    "shout(1)\n"
+)
+
+
+def test_a_real_async_binary_matches_omni_run():
+    """The bar every milestone in this file is held to, now applied to
+    coroutines: an Int-returning async function, an async *method* with
+    a `self`, `await` on a direct call, a String return (a managed value
+    crossing the promise), and a void async function."""
+    assert _compiled_source_output(_ASYNC_PROGRAM) == "49\n36\nhi omni\nshout 1\n"
+
+
+def test_async_leaves_no_coroutine_frame_alive():
+    """A frame is allocated per call and reclaimed when the caller
+    destroys the handle. `alloc - free` is the whole check — no
+    sanitizer, every platform (M27)."""
+    assert _live_objects(_ASYNC_PROGRAM) == 0
+
+
+def test_async_is_leak_free_under_macos_leaks():
+    assert _leaked_bytes(_ASYNC_PROGRAM) == 0
+
+
+def test_spawn_says_which_milestone_it_is_waiting_for():
+    program = parse(
+        "async def f() -> Int { return 1 }\n"
+        "async def g() -> Int { let t = spawn f()\n    return await t }\n"
+        "println(g())"
+    )
+    with pytest.raises(LLVMCodegenError, match="doesn't support 'spawn' yet"):
         _module(program)
 
 

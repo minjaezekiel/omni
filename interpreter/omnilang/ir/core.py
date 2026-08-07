@@ -415,7 +415,16 @@ class Global:
 class Function:
     """A function, method, or `main`."""
 
-    __slots__ = ("name", "params", "return_type", "blocks", "_names", "is_method", "origin")
+    __slots__ = (
+        "name",
+        "params",
+        "return_type",
+        "blocks",
+        "_names",
+        "is_method",
+        "is_coroutine",
+        "origin",
+    )
 
     def __init__(
         self,
@@ -423,6 +432,7 @@ class Function:
         params: list[Param],
         return_type: Type,
         is_method: bool = False,
+        is_coroutine: bool = False,
         origin: object | None = None,
     ) -> None:
         self.name = name
@@ -430,6 +440,13 @@ class Function:
         self.return_type = return_type
         self.blocks: list[Block] = []
         self.is_method = is_method
+        # M28b — an `async def`. `return_type` stays the *plain* type the
+        # source declared: the `Task<T>` wrapping describes what a caller
+        # sees, and OmniIR describes what the function computes. The
+        # coroutine shape (an LLVM function returning a handle, with the
+        # value held in a promise across a final suspend) belongs to code
+        # generation, not to the IR.
+        self.is_coroutine = is_coroutine
         self.origin = origin
         self._names: dict[str, int] = {}
 

@@ -47,6 +47,7 @@ from ..types import (
     MapType,
     SizedIntType,
     StringType,
+    TaskType,
     Type,
 )
 from .build import IRBuilder
@@ -290,20 +291,16 @@ class ASTToIR:
 
     @staticmethod
     def _reject_unsupported_function_form(decl: ast.FunctionDecl) -> None:
-        """The two whole-function scope cuts, named at the declaration.
+        """The whole-function scope cut, named at the declaration.
 
-        Both used to be reported here by the AST tree walk. Through
-        OmniIR they surfaced instead as whatever the body happened to
-        trip over first — an `async def` as "cannot use a Int value
-        where Task<Int> is expected", a generic as "doesn't support the
-        type T yet" — neither of which tells a developer that the
-        *feature* is what is unsupported. Restored in D2d's cleanup.
+        This used to be reported here by the AST tree walk. Through
+        OmniIR it surfaced instead as whatever the body happened to trip
+        over first — "doesn't support the type T yet" — which does not
+        tell a developer that the *feature* is what is unsupported.
+        Restored in D2d's cleanup.
+
+        `async def` was the other one, until M28b made it a coroutine.
         """
-        if decl.is_async:
-            raise LoweringError(
-                f"the native backend doesn't support 'async def' yet — '{decl.name}' "
-                f"needs the async runtime, which only 'omni run' has so far"
-            )
         if decl.type_params:
             raise LoweringError(
                 f"the native backend doesn't support generic functions yet — "
@@ -324,7 +321,9 @@ class ASTToIR:
             for index, (p, param_type) in enumerate(zip(decl.params, signature.params))
         ]
         return_type = self._return_type_of(decl, signature.ret)
-        function = Function(decl.name, params, return_type, origin=decl)
+        function = Function(
+            decl.name, params, return_type, is_coroutine=decl.is_async, origin=decl
+        )
         self.function_types[decl.name] = (tuple(signature.params), return_type)
         return self.module.add_function(function)
 
@@ -337,8 +336,17 @@ class ASTToIR:
         `Any` has no machine representation, so at the IR boundary the
         absence of an annotation has to mean void rather than "some type
         to be determined."
+
+        An `async def` is declared `-> T` and typed `Task<T>` by the
+        checker, because `Task<T>` is what a *caller* sees and is what
+        makes "forgot to await" an ordinary assignability error. OmniIR
+        records what the function computes, so the wrapping comes back
+        off here — the coroutine shape that carries it is code
+        generation's concern (M28b).
         """
-        return VOID if decl.return_type is None else declared
+        if decl.return_type is None:
+            return VOID
+        return declared.inner if isinstance(declared, TaskType) else declared
 
     def _declare_methods(self) -> None:
         for class_name, layout in self.module.classes.items():
@@ -389,7 +397,16 @@ class ASTToIR:
         for index, (p, param_type) in enumerate(zip(decl.params, param_types), start=1):
             params.append(Param(param_type, index, p.name))
         self.function_types[symbol] = (tuple(p.type for p in params), return_type)
-        self.module.add_function(Function(symbol, params, return_type, is_method=True, origin=decl))
+        self.module.add_function(
+            Function(
+                symbol,
+                params,
+                return_type,
+                is_method=True,
+                is_coroutine=decl.is_async,
+                origin=decl,
+            )
+        )
 
     def _declare_globals(self, main_statements: tuple[ast.Stmt, ...]) -> None:
         # Only *directly* top-level bindings, matching what the reference
@@ -1101,7 +1118,36 @@ class ASTToIR:
             return self._lower_index(expr)
         if isinstance(expr, ast.CallExpr):
             return self._lower_call(expr)
+        if isinstance(expr, ast.AwaitExpr):
+            return self._lower_await(expr, expected)
+        if isinstance(expr, ast.SpawnExpr):
+            raise LoweringError(
+                "the native backend doesn't support 'spawn' yet — an `async def` is a "
+                "coroutine as of M28b, but the task scheduler that runs several of them "
+                "concurrently is M28c. `await` on a direct call already works."
+            )
         raise LoweringError(f"the native backend doesn't support '{type(expr).__name__}' yet")
+
+    def _lower_await(self, expr: ast.AwaitExpr, expected: Type | None) -> Value:
+        """`await <direct call>` runs the call and hands back its value.
+
+        Not a simplification — it is what `omni run` does. A tree-walker
+        has no mid-expression suspension, so a directly-called async
+        function has already run to completion by the time `await` sees
+        it, and spec/06 states the pass-through explicitly: *real
+        concurrency only comes from `spawn`*. Lowering it to anything
+        more elaborate would be lowering something the language does not
+        say.
+
+        Awaiting a *spawned* task is the case that genuinely suspends,
+        and it arrives with `spawn` in M28c.
+        """
+        if not isinstance(expr.expr, ast.CallExpr):
+            raise LoweringError(
+                "the native backend only supports 'await' on a call so far — awaiting a "
+                "spawned task needs the scheduler (M28c)"
+            )
+        return self._lower_expr(expr.expr, expected)
 
     def _lower_identifier(self, expr: ast.Identifier) -> Value:
         assert self.builder is not None

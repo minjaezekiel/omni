@@ -39,7 +39,7 @@ from . import ir as omniir
 from .infer import TypedProgram
 from .ir.lower import LoweringError, lower_program
 from .llvm_codegen import LLVMCodegen
-from .llvm_runtime import _F64, _I1, _I8_PTR, _I32, _I64, LLVMCodegenError
+from .llvm_runtime import _F64, _I1, _I8, _I8_PTR, _I32, _I64, LLVMCodegenError
 from .types import (
     AnyType,
     ArrayType,
@@ -65,6 +65,28 @@ _FLOAT_PREDICATES = {
 _INT_ARITH = {"iadd": "add", "isub": "sub", "imul": "mul", "idiv": "sdiv", "imod": "srem"}
 _FLOAT_ARITH = {"fadd": "fadd", "fsub": "fsub", "fmul": "fmul", "fdiv": "fdiv"}
 
+#: Alignment of a coroutine's promise slot (M28b). 8 covers every type
+#: Omni can currently return — i64, double and every pointer — and the
+#: *caller* has to name the same number to `llvm.coro.promise`, so it is
+#: one constant rather than a per-function property neither side could
+#: derive from the other.
+_PROMISE_ALIGN = 8
+
+
+class _Coroutine:
+    """The handful of values the body of an `async def` needs to reach:
+    where to put its result, and where to jump when it has one."""
+
+    __slots__ = ("coro_id", "handle", "promise", "final_block", "cleanup_block", "suspend_block")
+
+    def __init__(self, coro_id, handle, promise, final_block, cleanup_block, suspend_block) -> None:
+        self.coro_id = coro_id
+        self.handle = handle
+        self.promise = promise
+        self.final_block = final_block
+        self.cleanup_block = cleanup_block
+        self.suspend_block = suspend_block
+
 
 class IRToLLVM(LLVMCodegen):
     """Lowers an OmniIR module to LLVM."""
@@ -82,6 +104,9 @@ class IRToLLVM(LLVMCodegen):
         self._values: dict[int, ir.Value] = {}
         self._blocks: dict[int, ir.Block] = {}
         self._phis: dict[int, ir.PhiInstr] = {}
+        # M28b — set while an `async def` body is being emitted; see
+        # `_begin_coroutine`.
+        self._coroutine: _Coroutine | None = None
 
     # -- entry point --------------------------------------------------------
 
@@ -171,10 +196,29 @@ class IRToLLVM(LLVMCodegen):
     # -- functions ---------------------------------------------------------------
 
     def _declare_ir_function(self, function: omniir.Function) -> None:
-        return_type = self._llvm_type(function.return_type)
         param_types = [self._llvm_type(param.type) for param in function.params]
+        if function.is_coroutine:
+            # M28b — an `async def` returns a coroutine *handle*, not its
+            # value. The value lives in the frame's promise, which the
+            # caller reads off the handle before destroying it; see
+            # `_begin_coroutine`.
+            return_type = _I8_PTR
+        else:
+            return_type = self._llvm_type(function.return_type)
         fn_type = ir.FunctionType(return_type, param_types)
         llvm_fn = ir.Function(self.module, fn_type, name=self._symbol(function.name))
+        if function.is_coroutine:
+            # `attributes.add` validates against llvmlite's own list of
+            # known function attributes, which predates coroutines and
+            # does not include this one. `set.add` is the same set's
+            # unvalidated insert, and it renders identically — verified
+            # by parsing and verifying the result, which is the only
+            # thing that decides whether an attribute is real.
+            #
+            # Preferred over widening `ir.FunctionAttributes._known`,
+            # which would mutate a third-party class for every llvmlite
+            # user in the process, not just this module.
+            set.add(llvm_fn.attributes, "presplitcoroutine")
         # Parameters are left with llvmlite's default numbering rather
         # than named after the source. Names belong in OmniIR's own
         # printed form, which is where anyone debugging this pipeline
@@ -203,8 +247,13 @@ class IRToLLVM(LLVMCodegen):
         # per iteration.
         self._begin_function_body(llvm_fn)
         self._current_return_type = (
-            None if isinstance(function.return_type, omniir.VoidType) else llvm_fn.return_value.type
+            None
+            if isinstance(function.return_type, omniir.VoidType)
+            else self._llvm_type(function.return_type)
         )
+        self._coroutine = None
+        if function.is_coroutine:
+            self._coroutine = self._begin_coroutine(function, llvm_fn)
 
         for param, llvm_param in zip(function.params, llvm_fn.args):
             self._values[id(param)] = llvm_param
@@ -255,7 +304,110 @@ class IRToLLVM(LLVMCodegen):
         # function, so no single traversal order could fill them in as it
         # went.
         self._patch_phis(function)
+        if self._coroutine is not None:
+            self._finish_coroutine(self._coroutine)
+            self._coroutine = None
         self._finish_function_body()
+
+    # -- M28b: `async def` is a coroutine ------------------------------------
+    #
+    # The shape, and why each piece is load-bearing:
+    #
+    #     entry:   promise = alloca T
+    #              id      = coro.id(align, promise, null, null)
+    #              frame   = omni.alloc(coro.size(), destroy.noop)
+    #              handle  = coro.begin(id, frame)
+    #     body:    ... the function ...
+    #              store result -> promise ; br final
+    #     final:   coro.suspend(none, isFinal=true)     <- the frame stays alive
+    #     cleanup: omni.release(coro.free(id, handle))
+    #     suspend: coro.end(handle, false, none) ; ret handle
+    #
+    # **The final suspend is not optional.** Without it the coroutine
+    # runs entry -> body -> cleanup -> suspend and frees its own frame
+    # before returning, so the caller reads the promise out of memory
+    # that has already gone back to the allocator. This is exactly what
+    # C++20 spells `final_suspend`, and it is the whole reason a
+    # coroutine that never suspends still needs a suspend point.
+    #
+    # **The frame is allocated through `omni.alloc`, not `malloc`.** It
+    # is a heap object with a lifetime, and M27 made "every heap object
+    # is counted" the property the portable leak oracle depends on:
+    # `alloc - free` at exit is the live count, and a frame allocated
+    # behind the runtime's back would make that number a lie. It costs
+    # one header per task and buys a coroutine that cannot leak
+    # unnoticed.
+
+    def _begin_coroutine(self, function: omniir.Function, llvm_fn: ir.Function) -> "_Coroutine":
+        assert self._entry_builder is not None
+        entry = self._entry_builder
+        returns_value = not isinstance(function.return_type, omniir.VoidType)
+        promise_type = self._llvm_type(function.return_type) if returns_value else _I8
+        promise = entry.alloca(promise_type, name="promise")
+        promise.align = _PROMISE_ALIGN
+        # `coro.id`'s promise argument is what makes `coro.promise` able
+        # to find this alloca again from nothing but the handle: LLVM
+        # gives it a known offset in the frame.
+        coro_id = entry.call(
+            self.runtime.coro("id"),
+            [
+                ir.Constant(_I32, _PROMISE_ALIGN),
+                entry.bitcast(promise, _I8_PTR),
+                ir.Constant(_I8_PTR, None),
+                ir.Constant(_I8_PTR, None),
+            ],
+            name="coro.id",
+        )
+        size = entry.call(self.runtime.coro("size.i64"), [], name="coro.size")
+        frame = entry.call(
+            self.runtime.alloc(), [size, self.runtime.no_op_destroy()], name="coro.frame"
+        )
+        handle = entry.call(self.runtime.coro("begin"), [coro_id, frame], name="coro.handle")
+
+        final_block = llvm_fn.append_basic_block("coro.final")
+        cleanup_block = llvm_fn.append_basic_block("coro.cleanup")
+        suspend_block = llvm_fn.append_basic_block("coro.suspend")
+        return _Coroutine(
+            coro_id=coro_id,
+            handle=handle,
+            promise=promise,
+            final_block=final_block,
+            cleanup_block=cleanup_block,
+            suspend_block=suspend_block,
+        )
+
+    def _finish_coroutine(self, coro: "_Coroutine") -> None:
+        builder = ir.IRBuilder(coro.final_block)
+        # `isFinal=true` says the coroutine can be destroyed but never
+        # resumed from here, which is what lets LLVM drop the resume arm.
+        state = builder.call(
+            self.runtime.coro("suspend"),
+            [self.runtime.token_none(), ir.Constant(_I1, 1)],
+            name="coro.state",
+        )
+        switch = builder.switch(state, coro.suspend_block)
+        # 0 means "resumed", which a final suspend cannot be.
+        resumed = builder.function.append_basic_block("coro.resumed")
+        ir.IRBuilder(resumed).unreachable()
+        switch.add_case(ir.Constant(_I8, 0), resumed)
+        switch.add_case(ir.Constant(_I8, 1), coro.cleanup_block)
+
+        self.builder = builder = ir.IRBuilder(coro.cleanup_block)
+        memory = builder.call(
+            self.runtime.coro("free"), [coro.coro_id, coro.handle], name="coro.mem"
+        )
+        # `omni.release` rather than `free`: the frame carries an ARC
+        # header like every other heap object, so the portable leak
+        # oracle's `alloc - free` stays exact (M27).
+        self._emit_release(memory)
+        builder.branch(coro.suspend_block)
+
+        builder = ir.IRBuilder(coro.suspend_block)
+        builder.call(
+            self.runtime.coro("end"),
+            [coro.handle, ir.Constant(_I1, 0), self.runtime.token_none()],
+        )
+        builder.ret(coro.handle)
 
     def _patch_phis(self, function: omniir.Function) -> None:
         reachable = {id(block) for block in omniir.reachable_blocks(function)}
@@ -586,7 +738,47 @@ class IRToLLVM(LLVMCodegen):
         if target is None:
             target = self._class_helper(callee.func_name)
         result = self.builder.call(target, self._operands(inst)[1:])
+        ir_callee = self._ir_module.functions.get(callee.func_name) if self._ir_module else None
+        if ir_callee is not None and ir_callee.is_coroutine:
+            return self._drive_to_completion(result, ir_callee)
         return None if isinstance(result.type, ir.VoidType) else result
+
+    def _drive_to_completion(
+        self, handle: ir.Value, function: omniir.Function
+    ) -> ir.Value | None:
+        """Run a called `async def` to its result and hand that back.
+
+        In M28b there is nothing to drive: with no `spawn`, a coroutine
+        reaches its final suspend on the initial call, so the value is
+        already in the promise. This reads it out and destroys the frame.
+
+        That is not a shortcut around the scheduler — it is what
+        `omni run` does. spec/06 is explicit that a directly called async
+        function has already run to completion by the time `await` sees
+        it, and that *real concurrency only comes from `spawn`*. When
+        M28c adds `spawn`, a coroutine can suspend before its final one,
+        and this becomes "resume until done, running other ready tasks in
+        between".
+        """
+        returns_value = not isinstance(function.return_type, omniir.VoidType)
+        promise = self.builder.call(
+            self.runtime.coro("promise"),
+            [handle, ir.Constant(_I32, _PROMISE_ALIGN), ir.Constant(_I1, 0)],
+            name="coro.promise",
+        )
+        value = None
+        if returns_value:
+            slot = self.builder.bitcast(
+                promise, self._llvm_type(function.return_type).as_pointer()
+            )
+            loaded = self.builder.load(slot, name="coro.result")
+            loaded.align = _PROMISE_ALIGN
+            value = loaded
+        # Destroying resumes the coroutine at its cleanup path, which
+        # releases the frame. Done *after* the value is read: the promise
+        # lives in the frame.
+        self.builder.call(self.runtime.coro("destroy"), [handle])
+        return value
 
     def _class_helper(self, symbol: str) -> ir.Function:
         """`Point.__eq__` — the structural comparison the lowering emits
@@ -640,6 +832,14 @@ class IRToLLVM(LLVMCodegen):
         )
 
     def _emit_ret(self, inst: omniir.Inst) -> None:
+        if self._coroutine is not None:
+            # A coroutine does not return its value; it stores it in the
+            # frame's promise and falls into the final suspend, where the
+            # frame stays alive until the caller has read it out.
+            if inst.operands:
+                self.builder.store(self._value(inst.operands[0]), self._coroutine.promise)
+            self.builder.branch(self._coroutine.final_block)
+            return
         if not inst.operands:
             if self.builder.function.name == "main":
                 # `main`'s reported counters go out just before it

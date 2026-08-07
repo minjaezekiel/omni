@@ -1454,3 +1454,38 @@
   out to be in the **O0** pipeline, so async imposes no optimisation
   level on the rest of the language; and **`llvm.coro.end` returns
   `void` in LLVM 22**, not the `i1` the documentation shows.
+
+- **M28b — an `async def` is an LLVM coroutine** (ADR #37). The first
+  half of paying off `spec/06-concurrency.md`'s "Phase C: native
+  scheduler (open risk) — deferred". An `async def` now compiles to a
+  `presplitcoroutine` function returning a handle, with its result held
+  in a promise the caller reads off that handle.
+
+  **The final suspend is the load-bearing detail.** Without
+  `isFinal = true` a coroutine runs entry -> body -> cleanup -> suspend
+  and frees its own frame *before* returning, so the caller reads the
+  promise out of memory already back with the allocator. C++20 spells
+  this `final_suspend`; it is why a coroutine that never suspends still
+  needs a suspend point, and it was found by building the shape in raw
+  LLVM and running the binary rather than by reasoning about it.
+
+  **The frame is allocated through `omni.alloc`, not `malloc`** — a
+  frame is a heap object with a lifetime, and M27 made `alloc - free`
+  the portable leak oracle, so a frame allocated behind the runtime's
+  back would make that count a lie.
+
+  OmniIR gained one field, `Function.is_coroutine`. The IR's
+  `return_type` stays the *plain* declared type: `Task<T>` describes
+  what a caller sees, which is what makes "forgot to await" an ordinary
+  assignability error, while OmniIR describes what the function
+  computes. `await` on a direct call lowers to the call — not a
+  simplification but what `omni run` does, since a tree-walker has no
+  mid-expression suspension and spec/06 states the pass-through
+  normatively.
+
+  Verified against a real native binary, byte-identical to `omni run`,
+  across an Int-returning async function, an async *method* with a
+  `self`, `await` on a direct call, a String return (a managed value
+  crossing the promise) and a void async function. `alloc == free`,
+  `leaks --atExit` zero, no benchmark counter changes. 7 new tests,
+  **900 passing**. `spawn` and the scheduler are M28c, and say so.

@@ -41,6 +41,41 @@ _I32 = ir.IntType(32)
 _I64 = ir.IntType(64)
 _F64 = ir.DoubleType()
 
+
+class _TokenType(ir.Type):
+    """LLVM's `token` — the type `llvm.coro.id` hands back.
+
+    llvmlite's IR builder has no `TokenType`, because nothing it was
+    written for needed one. A token is opaque by design: it cannot be
+    stored, phi'd, or bitcast, and exists only to tie an intrinsic to
+    the one that produced it. So the entire implementation is its
+    spelling.
+    """
+
+    def _to_string(self) -> str:
+        return "token"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _TokenType)
+
+    def __hash__(self) -> int:
+        return hash("token")
+
+
+_TOKEN = _TokenType()
+
+
+class _TokenNone(ir.Value):
+    """The literal `token none`, for the coroutine intrinsics that take a
+    token they do not need — `llvm.coro.suspend`'s save token at a final
+    suspend, and `llvm.coro.end`'s result token."""
+
+    def __init__(self) -> None:
+        self.type = _TOKEN
+
+    def get_reference(self) -> str:
+        return "none"
+
 # M26b-2 — the refcount a *string literal*'s header is born with.
 #
 # A literal lives in the module's data section for the whole run, so it
@@ -142,6 +177,44 @@ class RuntimeHelpers:
         finally:
             self.cg._finish_function_body()
             (self.cg.builder, self.cg._entry_builder, self.cg._body_block) = saved
+
+    # -- M28: coroutine intrinsics ---------------------------------------
+    #
+    # Declared, never defined: LLVM's own `CoroSplit` pass replaces every
+    # one of them, which is why `compile_to_object` runs a pass pipeline
+    # at all (ADR #37). An object file emitted without it references
+    # `llvm.coro.*` symbols that do not exist.
+    #
+    # `llvm.coro.end` returns **void** in LLVM 22, not the `i1` the
+    # documentation and every tutorial show. Getting it wrong fails as
+    # "Intrinsic has incorrect return type!", which names neither the
+    # expected type nor the offending argument.
+
+    _CORO_SIGNATURES = {
+        "llvm.coro.id": (_TOKEN, [_I32, _I8_PTR, _I8_PTR, _I8_PTR]),
+        "llvm.coro.size.i64": (_I64, []),
+        "llvm.coro.begin": (_I8_PTR, [_TOKEN, _I8_PTR]),
+        "llvm.coro.suspend": (_I8, [_TOKEN, _I1]),
+        "llvm.coro.end": (ir.VoidType(), [_I8_PTR, _I1, _TOKEN]),
+        "llvm.coro.free": (_I8_PTR, [_TOKEN, _I8_PTR]),
+        "llvm.coro.promise": (_I8_PTR, [_I8_PTR, _I32, _I1]),
+        "llvm.coro.destroy": (ir.VoidType(), [_I8_PTR]),
+        "llvm.coro.resume": (ir.VoidType(), [_I8_PTR]),
+        "llvm.coro.done": (_I1, [_I8_PTR]),
+    }
+
+    def coro(self, name: str) -> ir.Function:
+        full = f"llvm.coro.{name}"
+        fn = self._fns.get(full)
+        if fn is None:
+            return_type, param_types = self._CORO_SIGNATURES[full]
+            fn = ir.Function(self.module, ir.FunctionType(return_type, param_types), name=full)
+            self._fns[full] = fn
+        return fn
+
+    @staticmethod
+    def token_none() -> _TokenNone:
+        return _TokenNone()
 
     def _get_or_define(self, name: str, fn_type: ir.FunctionType, build) -> ir.Function:
         fn = self._fns.get(name)

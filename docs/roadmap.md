@@ -1585,11 +1585,47 @@ is the mechanism Rust, Swift and C++20 all chose.
   show — the verifier says only "Intrinsic has incorrect return type!",
   naming neither the expected type nor the argument.
 
-- [ ] **M28b — an `async def` becomes a coroutine.** `presplitcoroutine`,
-  `llvm.coro.id`/`size`/`begin`/`end`, the frame allocated through
-  `omni.alloc` so it is ARC-managed like everything else. No suspension
-  points yet: a coroutine that never suspends must behave exactly as the
-  ordinary function it replaces, which is the checkpoint.
+- [x] **M28b — an `async def` is a coroutine (complete).**
+  `presplitcoroutine`, `llvm.coro.id`/`size`/`begin`/`suspend`/`free`/
+  `end`, and the frame allocated through **`omni.alloc`, not `malloc`**
+  — a frame is a heap object with a lifetime, and M27 made `alloc -
+  free` the portable leak oracle, so a frame allocated behind the
+  runtime's back would make that count a lie.
+
+  **The final suspend is the load-bearing detail.** Without
+  `isFinal = true`, a coroutine runs entry -> body -> cleanup -> suspend
+  and frees its own frame *before* returning, so the caller reads the
+  promise out of memory already back with the allocator. C++20 spells
+  this `final_suspend`. It is why a coroutine that never suspends still
+  needs a suspend point, and it was found by building the shape in raw
+  LLVM first rather than by reasoning about it.
+
+  OmniIR gained one field, `Function.is_coroutine`. `return_type` stays
+  the *plain* declared type: `Task<T>` is what a caller sees and is what
+  makes "forgot to await" an ordinary assignability error, while OmniIR
+  records what the function computes. The coroutine shape — a function
+  returning a handle, with the value in a promise — belongs to code
+  generation.
+
+  `await` on a direct call lowers to the call. **Not a simplification —
+  it is what `omni run` does**: a tree-walker has no mid-expression
+  suspension, so spec/06 states the pass-through explicitly and says
+  real concurrency only comes from `spawn`.
+
+  Verified against a real binary, byte-identical to `omni run`, across
+  an Int-returning async function, an async *method* with a `self`,
+  `await` on a direct call, a String return (a managed value crossing
+  the promise) and a void async function. `alloc == free`,
+  `leaks --atExit` zero. 7 new tests, **900 passing**.
+
+  Two adaptations worth recording. llvmlite has no `TokenType` (nothing
+  it was written for needed LLVM's opaque `token`), so one is defined
+  here — the entire implementation is its spelling. And
+  `attributes.add` validates against a list of known function
+  attributes that predates coroutines and rejects `presplitcoroutine`;
+  `set.add` is the same set's unvalidated insert, preferred over
+  widening `ir.FunctionAttributes._known`, which would mutate a
+  third-party class for every llvmlite user in the process.
 - [ ] **M28c — the task object, the scheduler, `spawn` and `await`.** A
   FIFO ready queue with `asyncio`'s ordering; `spawn` allocates a task
   and enqueues it; `await` suspends the current coroutine and registers
