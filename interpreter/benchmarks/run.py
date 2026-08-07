@@ -48,7 +48,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from omnilang.llvm_codegen import LLVMCodegen, compile_to_object  # noqa: E402
+from omnilang.infer import TypeChecker  # noqa: E402
+from omnilang.llvm_codegen import compile_to_object  # noqa: E402
+from omnilang.llvm_from_ir import compile_typed_program  # noqa: E402
 from omnilang.parser import parse  # noqa: E402
 
 BENCHMARKS_DIR = Path(__file__).resolve().parent
@@ -81,7 +83,13 @@ def _static_counts(source: str) -> dict[str, int]:
     runs. Tracking both tells you which kind of win a change actually
     was.
     """
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    # Through OmniIR — the path `compile_to_object` takes, so the static
+    # counts describe the same binary the dynamic counts were measured
+    # on. Until D2d's cleanup this read the AST tree walk, a backend that
+    # had already stopped shipping, so the two halves of this table were
+    # measuring two different compilers.
+    typed = TypeChecker().check_program(parse(source), {}, "")
+    ir_text = str(compile_typed_program(typed))
     return {
         "static_retain_sites": ir_text.count('call void @"omni.retain"'),
         "static_release_sites": ir_text.count('call void @"omni.release"'),

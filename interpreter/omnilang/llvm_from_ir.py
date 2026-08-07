@@ -3,14 +3,16 @@
 Phase D, D2d. The last step of the IR milestone: code generation stops
 walking the AST and starts lowering OmniIR.
 
-What this deletes is the point. The AST-driven backend had to re-derive,
-at emission time, everything the front end already knew — an expression's
-type (`_static_type_of`), which variable a name referred to
-(`_lookup_var`, `_scopes`), whether a value was a container and of what
+What this deletes is the point, and as of D2d's cleanup the deletion is
+literal. The AST-driven backend had to re-derive, at emission time,
+everything the front end already knew — an expression's type
+(`_static_type_of`), which variable a name referred to (`_lookup_var`,
+`_scopes`), whether a value was a container and of what
 (`_container_of`), where a scope ended and what it owned
 (`_release_scopes`), and where a retain or release belonged. All of that
-is decided in `ir/lower.py` now and written down in the IR. This module
-reads it.
+is decided in `ir/lower.py` now and written down in the IR; this module
+reads it, and all 1,672 lines of the tree walk are gone from
+`llvm_codegen.py`.
 
 What it keeps is deliberate too. `LLVMCodegen` is subclassed rather than
 replaced, because roughly half of it is not analysis at all — libc
@@ -82,12 +84,6 @@ class IRToLLVM(LLVMCodegen):
         self._phis: dict[int, ir.PhiInstr] = {}
 
     # -- entry point --------------------------------------------------------
-
-    def compile_program(self, program):  # pragma: no cover - wrong entry point
-        raise LLVMCodegenError(
-            "IRToLLVM lowers OmniIR — call compile_ir_module, or "
-            "llvm_from_ir.compile_typed_program to start from a checked program"
-        )
 
     def compile_ir_module(self, module: omniir.Module) -> ir.Module:
         self._ir_module = module

@@ -1366,3 +1366,55 @@
   Interpreter cost measured, not assumed: +18% on arithmetic-heavy code,
   +34% on allocation-heavy, down from +54% after three optimisations.
   Made cheaper, not optional. 41 new tests, suite **880 passing**.
+
+- **D2d cleanup — the AST tree walk is deleted, and the soundness hole it
+  was hiding is fixed** (ADR #36). `LLVMCodegen.compile_program`,
+  `_static_type_of`, the `via_ir` switch and 56 other methods: **1,672
+  lines**. `llvm_codegen.py` is now the shared runtime half —- libc
+  declarations, string constants and the ARC header, entry-block
+  allocas, the `_stringify_*` formatters that keep native output
+  byte-identical to `omni run` -— which `IRToLLVM` inherits. All ~115
+  tests that asserted on the tree walk's LLVM text were migrated onto the
+  shipping path one assertion at a time.
+
+  **A value-returning function must return on every path — and that rule
+  had gone missing.** It lived only in the tree walk, so when D2d made
+  OmniIR the shipping backend the rule left with it, and
+  `def f(x: Int) -> Int { if x > 0 { return 1 } }` began compiling to a
+  fall-through marked `unreachable`: undefined behaviour LLVM is
+  entitled to optimise around. It is now enforced in `infer.py`, where
+  it belongs — a rule of the language rather than of one of its
+  implementations, so `omni run` and `omni build` agree and the
+  interpreter never invents a nil for a function declared to return an
+  `Int`. Conservative in the same places as the `__init__`
+  definite-assignment analysis, with two exceptions: `while true` with no
+  `break` counts as not falling through (Java's rule, so
+  `loop { ... return ... }` stays writable), and an **exhaustive `match`
+  counts** — the checker has already rejected a non-exhaustive one, and
+  without this `examples/11` would have been rejected.
+
+  **Four diagnostics restored.** `async def`, generic functions, a void
+  call initializing a variable, and an empty `[]`/`{}` literal had all
+  degraded to a single message that named none of them — "the native
+  backend needs a concrete type here — 'Any' can't be lowered yet".
+  Each is now reported at the declaration or binding where the mistake
+  is, rather than wherever `_llvm_type` first met a bare `Any`. Fixed in
+  the compiler rather than by weakening the assertions: a test migration
+  that lowers its bar to match a regression has migrated nothing.
+
+  **The benchmark harness had been measuring two compilers.**
+  `_static_counts` still read the tree walk while every dynamic counter
+  beside it described the OmniIR binary. Pointed at the shipping path,
+  static retain sites fall by roughly half (`matrix` 8 -> 4, `rc_churn`
+  7 -> 2, `word_frequency` 15 -> 7, `sieve` 1 -> 0) — the first correct
+  measurement rather than a change. The baseline was re-recorded on a
+  verified tree: `matrix` and `containers` sat above their stored
+  `rc_ops` because it had been saved partway through M26b-2, before
+  strings became managed.
+
+  Tests that asserted on stack slots (`alloca i64`, `store`, `load`) had
+  no referent once locals became SSA values; they were rewritten to state
+  the stronger property that replaced them — an unread local costs *zero*
+  instructions, not one stack slot — rather than deleted. 13 new tests,
+  suite **893 passing**; every example, benchmark and stress program
+  byte-identical to `omni run`, `alloc == free`, `leaks --atExit` zero.

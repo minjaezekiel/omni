@@ -3,11 +3,12 @@
 Phase D, D2. Until now Omni went straight from AST to LLVM: `infer.py`
 computed a type for every expression and discarded it, and
 `llvm_codegen.py` walked the raw AST, re-deriving what it needed as it
-went. That works, and it is verified — but it makes every optimisation
+went. That worked, and it was verified — but it made every optimisation
 in Phase D unreachable, because RC elision (Perceus/Lobster), escape
 analysis, region inference and bounds-check elimination (ABCD) are all
 dataflow algorithms over SSA. You cannot run a dataflow algorithm on a
-tree walk. This module is what makes them possible.
+tree walk. This module is what makes them possible; D2d's cleanup
+deleted the tree walk once they were.
 
 Three design decisions, each deliberate:
 

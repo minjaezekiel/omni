@@ -122,36 +122,26 @@ class RuntimeHelpers:
         """Builds `fn`'s body with the codegen's own builder (so codegen
         helpers like `_stringify_int`/`_concat_strings` can be reused
         verbatim), restoring whatever it was mid-lowering afterwards."""
-        saved = (
-            self.cg.builder,
-            self.cg._scopes,
-            self.cg._loop_stack,
-            self.cg._entry_builder,
-            self.cg._body_block,
-        )
+        saved = (self.cg.builder, self.cg._entry_builder, self.cg._body_block)
         # The same alloca-only-entry-block structure ordinary functions
         # get (see `LLVMCodegen._begin_function_body`): a helper that
         # reuses a codegen formatter such as `_stringify_float` would
         # otherwise have that formatter's buffer `alloca` land in the
         # *enclosing* function's entry block, where it is out of scope.
-        # Pushed *before* the body is started: a helper is built in the
-        # middle of lowering some statement, and its own ARC temporaries
-        # must neither be drained into that statement's list nor
-        # displace it (M26b).
-        self.cg._owned_temporaries.append([])
+        #
+        # `_scopes`, `_loop_stack` and `_owned_temporaries` were saved
+        # here too until D2d's cleanup: they were the AST tree walk's
+        # state, and a helper built mid-statement had to avoid draining
+        # or displacing the enclosing statement's ARC temporaries. All
+        # three are gone — `ir/lower.py` owns scoping, loop targets and
+        # cleanups now, and it has finished running before this module
+        # emits a single helper.
         self.cg._begin_function_body(fn)
         try:
             yield self.cg.builder
         finally:
-            self.cg._owned_temporaries.pop()
             self.cg._finish_function_body()
-            (
-                self.cg.builder,
-                self.cg._scopes,
-                self.cg._loop_stack,
-                self.cg._entry_builder,
-                self.cg._body_block,
-            ) = saved
+            (self.cg.builder, self.cg._entry_builder, self.cg._body_block) = saved
 
     def _get_or_define(self, name: str, fn_type: ir.FunctionType, build) -> ir.Function:
         fn = self._fns.get(name)

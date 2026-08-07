@@ -1387,15 +1387,44 @@ released the slot at scope exit, then released it again on the next
 iteration's re-entry. Allocation counts and bounds-check counts are
 unchanged to the digit, which is the evidence that nothing else moved.
 
-**Remaining D2d cleanup (not done).** `LLVMCodegen.compile_program`, the
-AST tree walk, still exists and still runs when asked. Two things keep it
-alive: it is the other half of the differential harness, and ~100 tests
-in `tests/test_llvm_codegen.py` assert on the LLVM text it returns.
-Those assertions pin details the IR path legitimately changed — stack
-slots that are now SSA values, errors the type checker now catches
-earlier and words better — so migrating them is a considered pass over
-each assertion rather than a rename. Until that is done the tree walk,
-and `_static_type_of` with it, cannot be deleted.
+**D2d cleanup — the tree walk is deleted (complete).** See ADR #36.
+`compile_program`, `_static_type_of`, the `via_ir` switch and 56 other
+methods: **1,672 lines**, leaving `llvm_codegen.py` as the shared
+runtime half that `IRToLLVM` inherits. All ~115 tests migrated onto the
+shipping path one assertion at a time.
+
+The migration is what justified it, not the line count:
+
+- [x] **A soundness hole, live since D2d.** "A value-returning function
+  must return on every path" existed *only* in the tree walk. When
+  OmniIR became the shipping path the rule left with it, and
+  `def f(x: Int) -> Int { if x > 0 { return 1 } }` began compiling to a
+  fall-through marked `unreachable` — undefined behaviour. **Fixed in
+  `infer.py`**, so it is a rule of the language and both `omni run` and
+  `omni build` see it. `while true` with no `break` and an exhaustive
+  `match` both count as returning; without the latter, `examples/11`
+  would have been rejected. 13 new tests.
+- [x] **Four diagnostics restored.** `async def`, generic functions, a
+  void call initializing a variable, and an empty `[]`/`{}` literal had
+  all degraded to one message — `'Any' can't be lowered yet` — that
+  named none of them. Reported at the declaration or binding now.
+  **Fixed in the compiler, not by lowering the assertions.**
+- [x] **The benchmark harness was measuring two compilers.**
+  `_static_counts` still read the tree walk while every dynamic counter
+  beside it described the OmniIR binary. Pointed at the shipping path,
+  static retain sites fall by about half (`matrix` 8 -> 4, `rc_churn`
+  7 -> 2, `word_frequency` 15 -> 7, `sieve` 1 -> 0) — the first correct
+  measurement, not a change.
+- [x] **Baseline re-recorded.** `matrix` and `containers` sat above
+  their stored `rc_ops` because the baseline was saved partway through
+  M26b-2/D2e/M27, before strings became managed. `matrix`'s extra op is
+  one per loop-carried `var row = []` re-store — exactly what D3's first
+  two steps elide.
+
+Cost: the differential harness loses the half that compared two of our
+own compilers to each other. It keeps the half that matters — `omni run`
+against the native binary — and the three leak oracles are untouched.
+**893 tests passing.**
 
 ### D2e — One cleanup stack (complete)
 

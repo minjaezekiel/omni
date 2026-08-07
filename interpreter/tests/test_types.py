@@ -1518,3 +1518,111 @@ def test_generic_higher_order_function_infers_a_string_return_type_var():
     def describe(x: Int) -> String { return "n=${x}" }
     let ys: Array<String> = map_array([1, 2, 3], describe)
     """)
+
+
+# -- D2d: a value-returning function must return on every path ----------
+#
+# The rule lived in the AST tree walk alone until D2d's cleanup. When
+# OmniIR became the shipping backend it left with the tree walk, and
+# `def f(x: Int) -> Int { if x > 0 { return 1 } }` compiled to a
+# fall-through marked `unreachable` — undefined behaviour LLVM is
+# entitled to optimise around. Found by migrating the codegen tests onto
+# the path that actually ships.
+#
+# It belongs here rather than in either backend: `omni run` and
+# `omni build` now agree, and the interpreter never has to invent a nil
+# for a function declared to return an Int. Rust, Java, Go and C# reject
+# the same program.
+
+
+def test_a_value_returning_function_must_return_on_every_path():
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        check("def f(x: Int) -> Int { if x > 0 { return 1 } }")
+
+
+def test_an_empty_else_does_not_count_as_returning():
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        check("def f(x: Int) -> Int {\n    if x > 0 { return 1 }\n    else { }\n}")
+
+
+def test_both_arms_returning_is_total():
+    check("def f(x: Int) -> Int { if x > 0 { return 1 } else { return 2 } }")
+
+
+def test_a_trailing_return_makes_a_partial_if_total():
+    check("def f(x: Int) -> Int {\n    if x > 0 { return 1 }\n    return 0\n}")
+
+
+def test_panic_counts_as_leaving_the_function():
+    # `panic` and `exit` end the process, so control never reaches the
+    # end of the function — the same exemption the ARC verifier's
+    # cleanup-coverage check makes for them.
+    check('def f(x: Int) -> Int {\n    if x > 0 { return 1 }\n    panic("negative")\n}')
+
+
+def test_a_loop_that_cannot_finish_counts_as_returning():
+    # Java's rule for `while (true)`, and for the same reason: a loop
+    # with a constant-true condition and no `break` has no normal exit,
+    # so `loop { ... return ... }` stays writable.
+    check("def f() -> Int { while true { return 1 } }")
+
+
+def test_a_while_true_with_a_break_does_not_count():
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        check("def f() -> Int { while true { break } }")
+
+
+def test_a_for_loop_never_counts_as_returning():
+    # It may iterate zero times. Conservative in the same place, and for
+    # the same reason, as the __init__ definite-assignment analysis.
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        check("def f(xs: Array<Int>) -> Int { for x in xs { return x } }")
+
+
+def test_an_exhaustive_match_whose_arms_all_return_is_total():
+    # examples/11 is written this way — a `match` over every variant of
+    # an enum with no `else`, as the whole body of a value-returning
+    # function. The checker has already proved exhaustiveness by the
+    # time the every-path rule runs, so the rule may rely on it.
+    check(
+        "enum Shape { Circle, Square }\n"
+        "def area(s: Shape) -> Int {\n"
+        "    match s {\n"
+        "        case Circle => return 3\n"
+        "        case Square => return 4\n"
+        "    }\n"
+        "}"
+    )
+
+
+def test_an_exhaustive_match_with_a_falling_through_arm_is_not_total():
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        check(
+            "enum Shape { Circle, Square }\n"
+            "def area(s: Shape) -> Int {\n"
+            "    match s {\n"
+            "        case Circle => return 3\n"
+            '        case Square => println("square")\n'
+            "    }\n"
+            "}"
+        )
+
+
+def test_a_void_function_may_fall_off_its_end():
+    check("def f(x: Int) { if x > 0 { return } }")
+
+
+def test_an_unannotated_function_may_fall_off_its_end():
+    # No declared return type means nil is the value, which is what
+    # falling off the end produces — nothing to enforce.
+    check("def f(x: Int) { if x > 0 { return } }\nf(1)")
+
+
+def test_a_method_must_also_return_on_every_path():
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        check(
+            "class Counter {\n"
+            "    n: Int\n"
+            "    def sign(self) -> Int { if self.n > 0 { return 1 } }\n"
+            "}"
+        )

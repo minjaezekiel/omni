@@ -2148,6 +2148,118 @@ oracle that has caught nearly every real bug in this project.
 
 ---
 
+## 36. D2d cleanup — deleting the second backend, and the soundness hole it was hiding
+
+**Context**: D2d switched code generation onto OmniIR and left the AST
+tree walk in place. Two things kept it alive: it was the other half of
+the differential harness, and ~115 tests in `tests/test_llvm_codegen.py`
+asserted on the LLVM text `LLVMCodegen.compile_program` returned. The
+roadmap recorded the migration as "a considered pass over each
+assertion", not a rename, and it was right to.
+
+**Decision**: delete it — `compile_program`, `_static_type_of`, the
+`via_ir` switch and 56 other methods, 1,672 lines in all.
+
+**Why now, and why not sooner.** M27 measured the tree walk leaking
+**23,200 objects** on `word_frequency`: `if w[i] == "o"` inside a loop
+released the condition's temporary only on iterations where the body
+ran. It was deliberately not patched, because patching a path scheduled
+for deletion is the temporary fix. That left the project keeping a
+*leakier* backend as a correctness oracle, which is backwards. The real
+bar — a native binary whose stdout, stderr and exit status match
+`omni run` byte for byte — never depended on the tree walk, and the
+three leak oracles (IR verifier, native `alloc - free`, interpreter
+`leak_report`) all outlive it.
+
+**What the migration found, which is the actual argument for doing it.**
+
+*A soundness hole, live since D2d.* The rule that a value-returning
+function must return on every path existed **only in the tree walk**.
+When OmniIR became the shipping path the rule left with it, and
+
+```omni
+def f(x: Int) -> Int { if x > 0 { return 1 } }
+```
+
+began compiling — to a fall-through marked `unreachable`. That is
+undefined behaviour LLVM is entitled to optimise around; `f(0)` had no
+defined meaning in a native build for the whole of D2d, D2e and M27.
+Nothing caught it because the only test for the rule asserted on the
+backend that still had it.
+
+**The fix is in `infer.py`, not in either backend.** This is M27's lesson
+applied without being re-learned: a rule that belongs to the language
+does not belong to one of its implementations. `omni run` and
+`omni build` now agree, and the interpreter never has to invent a nil for
+a function declared to return an `Int`. Rust, Java, Go and C# reject the
+same program. The analysis is conservative in the same places, and for
+the same reasons, as the `__init__` definite-assignment analysis beside
+it — with two exceptions worth stating:
+
+- **`while true` with no `break` counts as not falling through**, Java's
+  rule, so `loop { ... return ... }` stays writable.
+- **An exhaustive `match` counts.** `_check_MatchStmt` already *rejects*
+  a match over an enum, Option or Result that misses a variant and has
+  no `else`, so an else-less match that reaches the every-path rule is
+  exhaustive by construction. Without this, `examples/11`'s
+  `match s { case Circle(r) => return ... }` — a shipped example — would
+  have been rejected.
+
+*Four diagnostics that had silently degraded.* Errors are user-facing
+work product, and "as easy as Python" is not compatible with a compiler
+that says `the native backend needs a concrete type here — 'Any' can't
+be lowered yet` for three unrelated mistakes. Through OmniIR they had
+collapsed into whatever the body happened to trip over first:
+
+| program | tree walk said | OmniIR had degraded to | now |
+|---|---|---|---|
+| `async def f(...)` | "async def" | `cannot use a Int value where Task<Int> is expected` | names `async def` and that only `omni run` has the runtime |
+| `def f<T>(x: T)` | "generic functions" | `doesn't support the type T yet` | names the function and that monomorphization isn't implemented |
+| `let x = f()`, `f` void | "void function" | `'Any' can't be lowered yet` | `'f' is a void function — it returns no value` |
+| `let xs = []` | "empty array literal" | `'Any' can't be lowered yet` | shows the annotation to write |
+
+Reported at the declaration or the binding, where the mistake is,
+rather than wherever `_llvm_type` first met a bare `Any` — which by
+construction can say nothing about where it came from. **Fixing the
+messages rather than weakening the assertions was the point**; a test
+migration that lowers its bar to match a regression has migrated
+nothing.
+
+*And what the tests could no longer say.* Several asserted on stack
+slots — `alloca i64`, `store i64`, `load i64` — because the tree walk
+gave every `let`/`var` one: walking an AST, it could not tell a binding
+from a mutable location. OmniIR builds SSA, so those assertions had no
+referent. They were rewritten to state the stronger property that
+replaced them (a local is a value, and an unread one costs *zero*
+instructions, not one stack slot), not deleted. `test_every_alloca_
+lives_in_the_entry_block` still tests a live invariant — the only
+`alloca` left is `snprintf`'s Float buffer — so its sample program now
+prints a Float in a loop.
+
+**Also corrected: the benchmark harness was measuring two compilers.**
+`_static_counts` still read `LLVMCodegen().compile_program`, so the
+static call-site columns described the tree walk while every dynamic
+counter beside them described the OmniIR binary. Pointed at the shipping
+path, static retain sites fall by roughly half (`matrix` 8 -> 4,
+`rc_churn` 7 -> 2, `word_frequency` 15 -> 7, `sieve` 1 -> 0) — not a
+change, just the first correct measurement.
+
+The baseline was also stale in the other direction: `matrix` and
+`containers` sit above their recorded `rc_ops` because the baseline was
+saved partway through M26b-2/D2e/M27, before strings became managed.
+Re-recorded on a verified tree rather than carried as a phantom
+regression. `matrix`'s extra op is one per loop-carried `var row = []`
+re-store — precisely what D3's first two steps exist to elide.
+
+**Consequences**: one backend, one path from source to object code, and
+no second implementation to keep in step. The differential harness keeps
+its important half (`omni run` vs the native binary) and loses only the
+half that compared two of our own compilers to each other. 893 tests
+pass; every example, benchmark and stress program is byte-identical to
+`omni run`, `alloc == free`, and `leaks --atExit` is zero.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

@@ -39,18 +39,34 @@ import llvmlite.binding as llvm_binding
 import pytest
 
 from omnilang.errors import OmniTypeError
+from omnilang.infer import TypeChecker
 from omnilang.llvm_codegen import (
     IMMORTAL_REFCOUNT,
-    LLVMCodegen,
     LLVMCodegenError,
     compile_to_object,
 )
+from omnilang.llvm_from_ir import compile_typed_program
 from omnilang.parser import parse
+
+
+def _module(program, *, instrument: bool = False):
+    """Source or AST -> checked -> OmniIR -> LLVM module.
+
+    Every test in this file goes through here, which is the same route
+    `compile_to_object` takes, so an assertion about the emitted LLVM is
+    an assertion about what `omni build` actually produces. Before D2d's
+    cleanup these tests called `LLVMCodegen().compile_program`, a second
+    backend that had already stopped being the one that ships.
+    """
+    if isinstance(program, str):
+        program = parse(program)
+    typed = TypeChecker().check_program(program, {}, "")
+    return compile_typed_program(typed, instrument=instrument)
 
 
 def test_hello_world_program_produces_a_verifiable_module():
     program = parse('print("Hello, Omni!")')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
 
     mod_ref = llvm_binding.parse_assembly(str(module))
     mod_ref.verify()  # raises if llvmlite's own verifier rejects it
@@ -58,7 +74,7 @@ def test_hello_world_program_produces_a_verifiable_module():
 
 def test_hello_world_module_declares_and_calls_puts():
     program = parse('print("Hello, Omni!")')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     assert 'declare i32 @"puts"' in ir_text
@@ -67,7 +83,7 @@ def test_hello_world_module_declares_and_calls_puts():
 
 def test_string_literal_becomes_a_null_terminated_global_constant():
     program = parse('println("hi")')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     # "hi" (2 bytes) + a null terminator = a 3-byte array constant.
@@ -77,7 +93,7 @@ def test_string_literal_becomes_a_null_terminated_global_constant():
 
 def test_repeated_identical_string_literals_share_one_global():
     program = parse('print("same") print("same")')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
 
     string_globals = [g for g in module.global_values if g.name.startswith(".str.")]
     assert len(string_globals) == 1
@@ -85,7 +101,7 @@ def test_repeated_identical_string_literals_share_one_global():
 
 def test_main_returns_zero():
     program = parse('print("ok")')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     assert "ret i32 0" in ir_text
@@ -94,7 +110,7 @@ def test_main_returns_zero():
 def test_print_and_println_are_both_supported():
     for source in ('print("a")', 'println("a")'):
         program = parse(source)
-        module = LLVMCodegen().compile_program(program)
+        module = _module(program)
         llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -103,8 +119,8 @@ def test_unsupported_expression_raises_a_clear_codegen_error():
     # access is the live example of a still-unsupported expression now
     # (it needs classes, which this backend doesn't have yet).
     program = parse('let s = "x"\nlet n = s.length')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="cannot access '.length' on a String"):
+        _module(program)
 
 
 def test_unsupported_statement_raises_a_clear_codegen_error():
@@ -117,13 +133,13 @@ def test_unsupported_statement_raises_a_clear_codegen_error():
         "}\n"
     )
     with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 def test_print_with_multiple_arguments_raises_a_clear_codegen_error():
     program = parse('print("a", "b")')
     with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 def test_compile_to_object_produces_real_object_bytes():
@@ -137,29 +153,36 @@ def test_compile_to_object_produces_real_object_bytes():
 # -- M20: let/var, Int/Bool arithmetic, short-circuit &&/||, print -----
 
 
-def test_let_and_var_produce_alloca_store_load():
-    # Inside a function body, so this keeps testing local `alloca`s --
-    # a *directly top-level* `let`/`var` is promoted to a real LLVM
-    # global instead (see the global-variable section below).
+def test_a_function_local_is_an_ssa_value_with_no_stack_slot():
+    # This asserted `alloca i64`/`store i64`/`load i64` until D2d's
+    # cleanup, because the AST tree walk gave every `let`/`var` a stack
+    # slot: walking an AST, it could not tell a binding from a mutable
+    # location. OmniIR builds SSA (Braun et al.), so a local that is
+    # never reassigned is just a value — which is where D2's -85.7% in
+    # RC operations came from, not from any optimisation pass.
+    #
+    # A *directly top-level* `let`/`var` is still promoted to a real
+    # LLVM global (see the global-variable section below); this one is
+    # inside a function body.
     program = parse("def go() -> Int { let a = 5\nvar total = a + 10\nreturn total }\nprint(go())")
-    module = LLVMCodegen().compile_program(program)
-    ir_text = str(module)
+    ir_text = str(_module(program))
 
-    assert "alloca i64" in ir_text
-    assert "store i64" in ir_text
-    assert "load i64" in ir_text
+    body = ir_text[ir_text.index('define i64 @"go"') :]
+    body = body[: body.index("\n}\n")]
+    assert "alloca" not in body, body
+    assert "add i64 5, 10" in body, body
 
 
 def test_reassignment_stores_into_the_same_alloca():
     program = parse("var total = 5\ntotal = total * 2\nprint(total)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
 def test_int_arithmetic_and_comparison_operators_are_supported():
     for op in ("+", "-", "*", "/", "%", "<", ">", "<=", ">=", "==", "!="):
         program = parse(f"print(1 {op} 2)")
-        module = LLVMCodegen().compile_program(program)
+        module = _module(program)
         llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -168,7 +191,7 @@ def test_division_lowers_to_sdiv():
     # real truncating Int/Int division/modulo, matching LLVM's own
     # `sdiv`/`srem` exactly -- `/` is no longer excluded.
     program = parse("let x = 10 / 2")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert "sdiv i64" in ir_text
@@ -176,7 +199,7 @@ def test_division_lowers_to_sdiv():
 
 def test_modulo_lowers_to_srem():
     program = parse("let x = 10 % 3")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert "srem i64" in ir_text
@@ -201,7 +224,7 @@ def test_negative_operand_division_and_modulo_match_the_interpreter():
         "print(neg7 / neg2)\nprint(neg7 % neg2)\n"
         "print(7 / neg2)\nprint(7 % neg2)"
     )
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -214,17 +237,21 @@ def test_float_literal_and_arithmetic_are_now_supported():
     # later fix promotes to an LLVM global instead of an alloca — see
     # the "global variables" tests near the end of this file) keeps
     # this test's original point (a real stack alloca) intact.
-    program = parse("def f() -> Float { let x = 2.5\nreturn x }")
-    module = LLVMCodegen().compile_program(program)
-    ir_text = str(module)
+    # `alloca double` until D2d's cleanup — see
+    # test_a_function_local_is_an_ssa_value_with_no_stack_slot for why
+    # a local is no longer a stack slot. What matters here is unchanged:
+    # a Float local is a real f64, not an i64 with a cast.
+    program = parse("def f(n: Float) -> Float { let x = n * 2.5\nreturn x }")
+    ir_text = str(_module(program))
     llvm_binding.parse_assembly(ir_text).verify()
-    assert "alloca double" in ir_text
+    assert 'define double @"f"(double' in ir_text
+    assert "fmul double" in ir_text
 
 
 def test_float_arithmetic_operators_lower_to_f_prefixed_instructions():
     for op, instr in (("+", "fadd"), ("-", "fsub"), ("*", "fmul"), ("/", "fdiv")):
         program = parse(f"let x = 2.5 {op} 1.5")
-        module = LLVMCodegen().compile_program(program)
+        module = _module(program)
         ir_text = str(module)
         llvm_binding.parse_assembly(ir_text).verify()
         assert f"{instr} double" in ir_text
@@ -233,7 +260,7 @@ def test_float_arithmetic_operators_lower_to_f_prefixed_instructions():
 def test_float_comparison_operators_lower_to_ordered_fcmp():
     for op, predicate in (("<", "olt"), (">", "ogt"), ("<=", "ole"), (">=", "oge"), ("==", "oeq"), ("!=", "one")):
         program = parse(f"let x = 2.5 {op} 1.5")
-        module = LLVMCodegen().compile_program(program)
+        module = _module(program)
         ir_text = str(module)
         llvm_binding.parse_assembly(ir_text).verify()
         assert f"fcmp {predicate} double" in ir_text
@@ -241,7 +268,7 @@ def test_float_comparison_operators_lower_to_ordered_fcmp():
 
 def test_mixed_int_float_arithmetic_widens_the_int_operand():
     program = parse("let a = 2.5\nlet b = 3\nlet c = a + b")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert "sitofp i64" in ir_text
@@ -253,7 +280,7 @@ def test_float_division_is_not_the_int_truncating_division():
     # S4's Int/Int truncating `/` (sdiv) -- confirmed by checking the
     # actual constant folds to the true-division result, not truncated.
     program = parse("let x = 7.0 / 2.0")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert "fdiv double" in ir_text
@@ -265,7 +292,7 @@ def test_float_modulo_is_still_explicitly_unsupported():
     # oversight, see _lower_float_binary's docstring.
     program = parse("let x = 7.0 % 2.0")
     with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 # -- Stabilization pass, S6b: Float print formatting (ADR #19) ---------
@@ -273,13 +300,13 @@ def test_float_modulo_is_still_explicitly_unsupported():
 
 def test_printing_a_float_produces_a_verifiable_module():
     program = parse("print(2.5)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
 def test_printing_a_float_declares_the_s6b_externs():
     program = parse("print(2.5)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     for name in ("snprintf", "strtod", "strpbrk", "strlen", "fabs"):
         assert f'declare' in ir_text and f'@"{name}"' in ir_text
@@ -421,7 +448,7 @@ def test_compiled_float_printing_handles_inf_and_nan():
 
 def test_and_uses_real_short_circuit_branching_not_eager_and():
     program = parse("print(1 < 2 && 3 > 2)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -432,7 +459,7 @@ def test_and_uses_real_short_circuit_branching_not_eager_and():
 
 def test_or_uses_real_short_circuit_branching():
     program = parse("print(1 > 2 || 3 > 2)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -443,7 +470,7 @@ def test_or_uses_real_short_circuit_branching():
 
 def test_print_of_an_int_expression_calls_printf():
     program = parse("let a = 5\nprint(a + 1)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -453,7 +480,7 @@ def test_print_of_an_int_expression_calls_printf():
 
 def test_print_of_a_bool_expression_selects_true_or_false_then_puts():
     program = parse("print(1 < 2)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -463,8 +490,8 @@ def test_print_of_a_bool_expression_selects_true_or_false_then_puts():
 
 def test_undefined_variable_raises_a_clear_codegen_error():
     program = parse("print(undefined_name)")
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="undefined variable 'undefined_name'"):
+        _module(program)
 
 
 def test_assigning_to_a_field_of_a_non_instance_is_explicitly_rejected():
@@ -472,27 +499,34 @@ def test_assigning_to_a_field_of_a_non_instance_is_explicitly_rejected():
     # on a real class instance. A field assignment on anything else must
     # say so rather than miscompile.
     program = parse('var s = "text"\ns.length = 5')
-    with pytest.raises(LLVMCodegenError, match="on a class instance"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="cannot assign a field on a String"):
+        _module(program)
 
 
 # -- M21: if/else/else-if, while, break/continue ------------------------
 
 
 def test_if_without_else_branches_to_merge_on_the_false_edge():
-    program = parse("if 1 < 2 { print(1) }")
-    module = LLVMCodegen().compile_program(program)
-    ir_text = str(module)
+    # The false edge must reach the merge — an `if` with no `else` is
+    # not allowed to fall off a cliff. The tree walk expressed that by
+    # branching straight to `if.merge` and emitting no `if.else` block
+    # at all, which is what this used to assert. OmniIR always creates
+    # both successors so the CFG has one shape regardless of source
+    # form, and the empty `if.else` is a single unconditional branch
+    # that LLVM folds away. The property is the same; only where the
+    # edge is written down moved.
+    ir_text = str(_module("if 1 < 2 { print(1) }"))
 
     llvm_binding.parse_assembly(ir_text).verify()
     assert "if.then" in ir_text
     assert "if.merge" in ir_text
-    assert "if.else" not in ir_text
+    body = ir_text[ir_text.index("if.else:") :]
+    assert body[: body.index("if.merge:")].count("br ") == 1, body
 
 
 def test_if_else_produces_both_branches():
     program = parse("if 1 < 2 { print(1) } else { print(2) }")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -505,13 +539,13 @@ def test_else_if_chain_is_a_nested_if_and_verifies():
     program = parse(
         "if 1 > 2 { print(1) } else if 2 > 3 { print(2) } else { print(3) }"
     )
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
 def test_while_loop_has_a_back_edge_to_its_condition_block():
     program = parse("var i = 0\nwhile i < 3 { i = i + 1 }")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -524,7 +558,7 @@ def test_while_loop_has_a_back_edge_to_its_condition_block():
 
 def test_break_branches_to_the_after_block_not_the_condition_block():
     program = parse("while true { break }")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -534,7 +568,7 @@ def test_break_branches_to_the_after_block_not_the_condition_block():
 
 def test_continue_branches_to_the_condition_block():
     program = parse("while true { continue }")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
 
     llvm_binding.parse_assembly(ir_text).verify()
@@ -543,14 +577,14 @@ def test_continue_branches_to_the_condition_block():
 
 def test_break_outside_a_loop_raises_a_clear_codegen_error():
     program = parse("break")
-    with pytest.raises(LLVMCodegenError, match="'break' outside a loop"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(LLVMCodegenError, match="'break' outside of a loop"):
+        _module(program)
 
 
 def test_continue_outside_a_loop_raises_a_clear_codegen_error():
     program = parse("continue")
-    with pytest.raises(LLVMCodegenError, match="'continue' outside a loop"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(LLVMCodegenError, match="'continue' outside of a loop"):
+        _module(program)
 
 
 def test_a_block_ending_in_break_does_not_get_a_bogus_extra_terminator():
@@ -561,7 +595,7 @@ def test_a_block_ending_in_break_does_not_get_a_bogus_extra_terminator():
     # terminator in the same block (invalid IR, caught by the verifier
     # if the guard were missing).
     program = parse("while true { if true { break } print(1) }")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -570,7 +604,7 @@ def test_dead_code_after_break_is_skipped_not_lowered():
     # unreachable -- must not raise (e.g. from appending to a
     # terminated block) and must still verify.
     program = parse("while true { break\nprint(999) }")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -585,7 +619,7 @@ def test_nested_loops_break_and_continue_target_the_innermost_loop():
         }
         """
     )
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -594,20 +628,20 @@ def test_for_loop_over_an_unsupported_iterable_fails_cleanly():
     # iterable in Omni at all (`_iterate` rejects it), and codegen must
     # say so rather than miscompile.
     program = parse('for c in "abc" { print(c) }')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="cannot iterate over String"):
+        _module(program)
 
 
 def test_if_condition_must_be_bool():
     program = parse("if 1 { print(1) }")
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="'if' condition must be a Bool, got Int"):
+        _module(program)
 
 
 def test_while_condition_must_be_bool():
     program = parse("while 1 { print(1) }")
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="'while' condition must be a Bool, got Int"):
+        _module(program)
 
 
 # -- Stabilization pass, S3: real block scoping (ADR #19) --------------
@@ -631,26 +665,26 @@ def test_while_condition_must_be_bool():
 
 def test_variable_declared_inside_if_then_block_is_not_visible_after_it():
     program = parse('if true { let x = 5 } print(x)')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="undefined variable 'x'"):
+        _module(program)
 
 
 def test_variable_declared_inside_if_else_block_is_not_visible_after_it():
     program = parse('if false { print(1) } else { let x = 5 } print(x)')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="undefined variable 'x'"):
+        _module(program)
 
 
 def test_variable_declared_inside_while_body_is_not_visible_after_it():
     program = parse('while false { let x = 5 } print(x)')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="undefined variable 'x'"):
+        _module(program)
 
 
 def test_variable_declared_inside_nested_if_is_not_visible_one_level_up():
     program = parse('if true { if true { let x = 5 } print(x) }')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="undefined variable 'x'"):
+        _module(program)
 
 
 def test_shadowing_a_variable_inside_a_block_still_verifies():
@@ -663,11 +697,17 @@ def test_shadowing_a_variable_inside_a_block_still_verifies():
     # fix -- see the "global variables" tests near the end of this
     # file), so only the *inner*, nested `x` produces an alloca.
     program = parse('var x = 1\nif true { var x = 2\nx = 99 }\nprint(x)')
-    module = LLVMCodegen().compile_program(program)
-    ir_text = str(module)
+    ir_text = str(_module(program))
     llvm_binding.parse_assembly(ir_text).verify()
-    assert ir_text.count("alloca i64") == 1
+    # The outer `x` is a real LLVM global and the `print` reads *it*.
+    # The inner `x` is now a dead SSA value rather than a second
+    # `alloca i64` (what this counted before D2d's cleanup) — nothing
+    # ever reads it, so nothing is emitted for it, and that it costs
+    # zero instructions is a stronger statement of the same property
+    # than counting its stack slot was.
     assert '@".global.x"' in ir_text
+    assert "alloca" not in ir_text, ir_text
+    assert ir_text.count('store i64 99') == 0, ir_text
 
 
 def test_outer_variable_still_usable_and_assignable_inside_a_nested_block():
@@ -675,7 +715,7 @@ def test_outer_variable_still_usable_and_assignable_inside_a_nested_block():
     # *outer* variable it doesn't shadow -- scoping must not become so
     # aggressive it hides everything from an enclosing scope.
     program = parse('var total = 0\nif true { total = total + 1 }\nprint(total)')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -684,7 +724,7 @@ def test_outer_variable_still_usable_and_assignable_inside_a_nested_block():
 
 def test_simple_function_with_params_and_return_verifies():
     program = parse("def add(a: Int, b: Int) -> Int { return a + b }\nprint(add(2, 3))")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert 'define i64 @"add"(i64 %".1", i64 %".2")' in ir_text
@@ -693,7 +733,7 @@ def test_simple_function_with_params_and_return_verifies():
 
 def test_void_function_compiles_and_gets_an_implicit_ret_void():
     program = parse("def log(n: Int) { print(n) }\nlog(1)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert 'define void @"log"(i64 %".1")' in ir_text
@@ -708,7 +748,7 @@ def test_self_recursion_produces_a_verifiable_module():
         "}\n"
         "print(factorial(10))"
     )
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -727,7 +767,7 @@ def test_forward_referenced_mutual_recursion_resolves_regardless_of_order():
         "}\n"
         "print(isEven(10))"
     )
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -737,8 +777,8 @@ def test_function_not_returning_on_every_path_raises_a_clear_codegen_error():
     # but native code has no way to represent that for an i64-typed
     # function, so this backend requires a provable return on every path.
     program = parse("def f(x: Int) -> Int { if x > 0 { return 1 } }")
-    with pytest.raises(LLVMCodegenError, match="must return a value on every path"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        _module(program)
 
 
 def test_if_else_if_else_where_every_branch_returns_is_recognized_as_total():
@@ -756,7 +796,7 @@ def test_if_else_if_else_where_every_branch_returns_is_recognized_as_total():
         "    else { return \"positive\" }\n"
         "}\n"
     )
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert "unreachable" in ir_text
@@ -767,26 +807,26 @@ def test_if_else_where_only_one_branch_returns_still_requires_a_later_return():
     # reachable fall-through target (not marked unreachable) whenever
     # at least one branch doesn't terminate on its own.
     program = parse('def f(x: Int) -> Int {\n    if x > 0 { return 1 }\n    else { }\n}\n')
-    with pytest.raises(LLVMCodegenError, match="must return a value on every path"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="must return a value on every path"):
+        _module(program)
 
 
 def test_async_def_is_explicitly_unsupported():
     program = parse("async def f(n: Int) -> Int { return n }")
-    with pytest.raises(LLVMCodegenError, match="async def"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(LLVMCodegenError, match="doesn't support 'async def' yet"):
+        _module(program)
 
 
 def test_generic_function_is_explicitly_unsupported():
     program = parse("def f<T>(x: T) -> T { return x }")
-    with pytest.raises(LLVMCodegenError, match="generic functions"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(LLVMCodegenError, match="doesn't support generic functions yet"):
+        _module(program)
 
 
 def test_nested_function_declaration_is_explicitly_unsupported():
     program = parse("def outer() -> Int {\n    def inner() -> Int { return 1 }\n    return inner()\n}")
     with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 def test_string_parameter_is_now_supported():
@@ -794,13 +834,13 @@ def test_string_parameter_is_now_supported():
     # LLVMCodegenError (see M23's own test of the same name), now it
     # compiles and verifies cleanly.
     program = parse('def f(s: String) -> Int { return 1 }')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
 def test_string_return_type_is_now_supported():
     program = parse('def f() -> String { return "x" }')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert 'define i8* @"f"()' in ir_text
@@ -808,39 +848,44 @@ def test_string_return_type_is_now_supported():
 
 def test_wrong_arity_call_raises_a_clear_codegen_error():
     program = parse("def f(a: Int, b: Int) -> Int { return a + b }\nprint(f(1))")
-    with pytest.raises(LLVMCodegenError, match="expects 2 argument"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="expects 2 argument"):
+        _module(program)
 
 
 def test_bare_return_from_a_value_returning_function_is_unsupported():
     program = parse("def f() -> Int { return }")
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="declared to return Int, but this returns nil"):
+        _module(program)
 
 
 def test_returning_a_value_from_a_void_function_is_unsupported():
     program = parse("def f() { return 5 }")
     with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 def test_void_function_result_cannot_initialize_a_variable():
     program = parse("def f() { print(1) }\nlet x = f()")
-    with pytest.raises(LLVMCodegenError, match="void function"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(LLVMCodegenError, match="is a void function — it returns no value"):
+        _module(program)
 
 
 def test_int_argument_widens_to_float_parameter():
-    program = parse("def widen(x: Float) -> Float { return x }\nprint(widen(5))")
-    module = LLVMCodegen().compile_program(program)
-    ir_text = str(module)
+    # The argument is deliberately *not* a literal: OmniIR folds
+    # `widen(5)` to a `double 5.0` constant outright, which is better
+    # code but tests constant folding rather than the widening this
+    # test is named for.
+    program = parse(
+        "def widen(x: Float) -> Float { return x }\nvar n = 3\nn = n + 1\nprint(widen(n))"
+    )
+    ir_text = str(_module(program))
     llvm_binding.parse_assembly(ir_text).verify()
     assert "sitofp i64" in ir_text
 
 
 def test_int_return_widens_to_float_return_type():
     program = parse("def widen(n: Int) -> Float { return n }")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert "sitofp i64" in ir_text
@@ -901,15 +946,18 @@ def test_string_literal_is_a_general_value_not_just_print_s_own_arg():
     # tests near the end of this file) so this keeps testing a real
     # stack alloca, this test's original point.
     program = parse('def f() -> String { let s = "hello"\nreturn s }\nprint(f())')
-    module = LLVMCodegen().compile_program(program)
-    ir_text = str(module)
+    ir_text = str(_module(program))
     llvm_binding.parse_assembly(ir_text).verify()
-    assert "alloca i8*" in ir_text
+    # `alloca i8*` before D2d's cleanup; a String local is an SSA `i8*`
+    # now. The point stands: a String is a first-class value that a
+    # function can bind, return, and a caller can consume.
+    assert 'define i8* @"f"()' in ir_text
+    assert '%".2" = call i8* @"f"()' in ir_text
 
 
 def test_string_concatenation_lowers_to_malloc_strcpy_strcat():
     program = parse('let s = "a" + "b"')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     for name in ("malloc", "strcpy", "strcat"):
@@ -918,7 +966,7 @@ def test_string_concatenation_lowers_to_malloc_strcpy_strcat():
 
 def test_string_equality_lowers_to_strcmp_not_pointer_comparison():
     program = parse('let x = "a" == "b"')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert '@"strcmp"' in ir_text
@@ -927,14 +975,14 @@ def test_string_equality_lowers_to_strcmp_not_pointer_comparison():
 
 def test_string_inequality_is_also_supported():
     program = parse('let x = "a" != "b"')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
 def test_string_modulo_is_explicitly_unsupported():
     program = parse('let x = "a" % "b"')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="operator '%' expects numbers"):
+        _module(program)
 
 
 def test_compiled_string_operations_match_omni_run():
@@ -984,13 +1032,13 @@ def test_compiled_string_operations_match_omni_run():
 
 def test_interpolated_string_produces_a_verifiable_module():
     program = parse('let name = "Aria"\nprint("hello ${name}")')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
 def test_interpolation_of_each_supported_type_reuses_stringify_helpers():
     program = parse('print("${1}${true}${2.5}${"s"}")')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     # Int interpolation reuses the snprintf-based stringify path (not
@@ -1005,8 +1053,8 @@ def test_interpolating_an_unsupported_expression_still_fails_cleanly():
     # interpolation-lowering loop propagates that error correctly
     # rather than masking it or crashing differently.
     program = parse('let s = "x"\nprint("${s.length}")')
-    with pytest.raises(LLVMCodegenError):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="cannot access '.length' on a String"):
+        _module(program)
 
 
 def test_compiled_string_interpolation_matches_omni_run():
@@ -1054,7 +1102,7 @@ def test_compiled_string_interpolation_matches_omni_run():
 
 def test_literal_initialized_top_level_let_becomes_a_real_global():
     program = parse('let greeting = "hi"\nprint(greeting)')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
     assert '@".global.greeting" = private global i8*' in ir_text
@@ -1062,7 +1110,7 @@ def test_literal_initialized_top_level_let_becomes_a_real_global():
 
 def test_function_can_read_a_top_level_global():
     program = parse('let base = 10\ndef addBase(x: Int) -> Int { return x + base }\nprint(addBase(5))')
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -1074,7 +1122,7 @@ def test_function_can_mutate_a_top_level_global():
     # confirmed against interpreter.py) that M23's fresh per-function
     # scope had no way to represent at all.
     program = parse("var counter = 0\ndef increment() { counter = counter + 1 }\nincrement()\nprint(counter)")
-    module = LLVMCodegen().compile_program(program)
+    module = _module(program)
     llvm_binding.parse_assembly(str(module)).verify()
 
 
@@ -1084,11 +1132,17 @@ def test_nested_declaration_shadowing_a_global_name_still_gets_its_own_local():
     # declaration and must still get its own real local alloca, not be
     # silently treated as a no-op because its name matches a global.
     program = parse('var x = 1\nif true { var x = 2\nprint(x) }\nprint(x)')
-    module = LLVMCodegen().compile_program(program)
-    ir_text = str(module)
+    ir_text = str(_module(program))
     llvm_binding.parse_assembly(ir_text).verify()
-    assert "alloca i64" in ir_text
     assert '@".global.x"' in ir_text
+    # The inner `print` must print the *local* 2, and the outer one must
+    # load the global. Asserted directly rather than via "an alloca
+    # exists" (what this checked before D2d's cleanup, when a local was
+    # a stack slot) — this is the property that fix was actually about.
+    then_block = ir_text[ir_text.index("if.then:") : ir_text.index("if.merge:")]
+    assert "i64 2)" in then_block, then_block
+    assert 'load i64, i64* @".global.x"' not in then_block, then_block
+    assert ir_text.count('load i64, i64* @".global.x"') == 1, ir_text
 
 
 def test_non_literal_top_level_initializer_is_now_promoted_too():
@@ -1097,7 +1151,7 @@ def test_non_literal_top_level_initializer_is_now_promoted_too():
     # a zero-initialized global plus its real store emitted in `main`,
     # so a function can reference it like any other global.
     program = parse("def calc() -> Int { return 42 }\nvar x = calc()\ndef readIt() -> Int { return x }")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert '@".global.x" = private global i64 0' in ir_text
     assert "alloca i64" not in ir_text
@@ -1151,21 +1205,21 @@ def test_compiled_global_variable_mutation_matches_omni_run():
 
 def test_unary_minus_on_an_int_lowers_to_a_real_negation():
     program = parse("let x = 7\nprintln(-x)\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert "sub i64 0," in ir_text
 
 
 def test_unary_minus_on_a_float_lowers_to_fneg():
     program = parse("let x = 2.5\nprintln(-x)\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert "fneg double" in ir_text
 
 
 def test_unary_not_on_a_bool_lowers_to_a_real_negation():
     program = parse("let b = true\nprintln(!b)\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert "xor i1" in ir_text
 
@@ -1176,14 +1230,14 @@ def test_a_negative_literal_still_becomes_a_constant_initialized_global():
     # `_constant_initializer` a negative constant would silently lose
     # its global promotion (and with it, visibility from functions).
     program = parse("let x = -5\ndef readIt() -> Int { return x }\nprintln(readIt())\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert '@".global.x" = private global i64 -5' in ir_text
 
 
 def test_a_negative_float_literal_also_folds_into_its_global():
     program = parse("let x = -1.5\ndef readIt() -> Float { return x }\nprintln(readIt())\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert '@".global.x" = private global double ' in ir_text
     assert "alloca double" not in ir_text
@@ -1191,13 +1245,13 @@ def test_a_negative_float_literal_also_folds_into_its_global():
 
 def test_unary_minus_on_a_string_fails_cleanly():
     program = parse('let s = "hi"\nprintln(-s)\n')
-    with pytest.raises(LLVMCodegenError, match="unary '-' only supports Int and Float"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="operator '-' expects a number, got String"):
+        _module(program)
 
 
 def test_exit_lowers_to_libc_exit_marked_noreturn():
     program = parse("exit(3)\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert 'declare void @"exit"(i32 %".1") noreturn' in ir_text
     assert 'call void @"exit"' in ir_text
@@ -1254,7 +1308,7 @@ def _compiled_source_streams(source: str):
 
 def test_array_literal_allocates_a_real_header_and_data_buffer():
     program = parse("let xs = [1, 2, 3]\nprintln(len(xs))\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert "%\"Array.i64\" = type {i64, i64, i64*}" in ir_text
     assert '@"omni.array.new.i64"' in ir_text
@@ -1265,7 +1319,7 @@ def test_array_element_types_are_monomorphized_not_boxed():
     # unboxed and contiguous (Rust's `Vec<T>` layout), not as pointers
     # to individually-allocated values.
     program = parse('let a = [1, 2]\nlet b = [1.5]\nlet c = ["x"]\nprintln(len(a) + len(b) + len(c))\n')
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert "%\"Array.i64\" = type {i64, i64, i64*}" in ir_text
     assert "%\"Array.f64\" = type {i64, i64, double*}" in ir_text
@@ -1274,14 +1328,14 @@ def test_array_element_types_are_monomorphized_not_boxed():
 
 def test_nested_array_types_fall_out_of_recursive_resolution():
     program = parse("let grid = [[1, 2], [3]]\nprintln(grid[0][1])\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert '%"Array.p.Array_i64"' in ir_text
 
 
 def test_indexing_is_bounds_checked():
     program = parse("let xs = [1, 2, 3]\nprintln(xs[1])\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert '@"omni.panic"' in ir_text
     assert "out of range for Array of length" in ir_text
@@ -1289,13 +1343,13 @@ def test_indexing_is_bounds_checked():
 
 def test_an_empty_array_literal_needs_an_annotation():
     program = parse("let xs = []\nprintln(len(xs))\n")
-    with pytest.raises(LLVMCodegenError, match="empty array literal"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(LLVMCodegenError, match="empty array literal needs a type annotation"):
+        _module(program)
 
 
 def test_an_annotated_empty_array_literal_compiles():
     program = parse("let xs: Array<Int> = []\nprintln(len(xs))\n")
-    llvm_binding.parse_assembly(str(LLVMCodegen().compile_program(program))).verify()
+    llvm_binding.parse_assembly(str(_module(program))).verify()
 
 
 def test_int_elements_widen_into_a_declared_float_array():
@@ -1303,7 +1357,7 @@ def test_int_elements_widen_into_a_declared_float_array():
     # `_coerce_int_to_declared_float` -- `Array<Float>` really holds
     # doubles, not silently-untouched i64s.
     program = parse("let xs: Array<Float> = [1, 2]\nprintln(xs[0])\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert '%"Array.f64"' in ir_text
     assert '%"Array.i64"' not in ir_text
@@ -1315,7 +1369,7 @@ def test_equality_on_two_arrays_is_rejected_rather_than_comparing_addresses():
     # `equals`. Must fail loudly, not silently.
     program = parse("let a = [1]\nlet b = [1]\nprintln(a == b)\n")
     with pytest.raises(LLVMCodegenError, match="on Array or Map operands"):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 def test_for_over_a_range_is_end_exclusive():
@@ -1484,7 +1538,7 @@ def test_a_top_level_array_is_promoted_to_a_global_a_function_can_reach():
         "}\n"
         "println(total())\n"
     )
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
     assert '@".global.xs"' in ir_text
     assert _compiled_source_output(source) == "6\n"
 
@@ -1517,7 +1571,7 @@ def test_shadowing_a_container_builtin_is_rejected_by_the_type_checker():
 
 def test_map_literal_builds_a_real_hash_table_not_an_association_list():
     program = parse('let m = {"a": 1}\nprintln(len(m))\n')
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     # entries + a separate open-addressed index table, i.e. the compact
     # ordered-dict layout, not a flat list of pairs scanned linearly.
@@ -1529,7 +1583,7 @@ def test_map_literal_builds_a_real_hash_table_not_an_association_list():
 
 def test_string_keys_hash_by_content_not_by_pointer():
     program = parse('let m = {"a": 1}\nprintln(has(m, "a"))\n')
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     # FNV-1a's prime -- proof the String hash walks the bytes rather
     # than hashing the pointer (which would make two equal strings from
@@ -1540,13 +1594,13 @@ def test_string_keys_hash_by_content_not_by_pointer():
 
 def test_an_empty_map_literal_needs_an_annotation():
     program = parse("let m = {}\nprintln(len(m))\n")
-    with pytest.raises(LLVMCodegenError, match="empty map literal"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(LLVMCodegenError, match="empty map literal needs a type annotation"):
+        _module(program)
 
 
 def test_an_annotated_empty_map_literal_compiles():
     program = parse("let m: Map<String, Int> = {}\nprintln(len(m))\n")
-    llvm_binding.parse_assembly(str(LLVMCodegen().compile_program(program))).verify()
+    llvm_binding.parse_assembly(str(_module(program))).verify()
 
 
 def test_compiled_maps_match_omni_run():
@@ -1741,16 +1795,22 @@ def test_string_index_out_of_range_panics_with_the_string_wording():
 
 def test_substring_in_requires_a_string_on_the_left():
     program = parse('println(1 in "abc")')
-    with pytest.raises(LLVMCodegenError, match="expects a String on the left"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="expects a String on the left"):
+        _module(program)
 
 
 def test_an_unlowerable_call_names_the_callee():
     # "doesn't support 'CallExpr' yet" said nothing about *which* call
     # failed, which made a build error on a real program hard to act on.
-    program = parse("let xs = [1, 2]\nlet ys = map(xs, double)")
+    # `double` is declared so the program type-checks — otherwise the
+    # checker rejects it for an undefined name and this never reaches
+    # the backend at all, which is what happened when D2d's cleanup
+    # routed these tests through the path that actually ships.
+    program = parse(
+        "def double(n: Int) -> Int { return n * 2 }\nlet xs = [1, 2]\nlet ys = map(xs, double)"
+    )
     with pytest.raises(LLVMCodegenError, match="calling 'map'"):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 # -- M26a: classes, traits, methods, and constructors --------------------
@@ -1758,7 +1818,7 @@ def test_an_unlowerable_call_names_the_callee():
 
 def test_a_class_becomes_a_real_struct_with_a_pointer_handle():
     program = parse("class Point {\n    x: Int\n    y: Int\n}\nlet p = Point { x: 1, y: 2 }\nprintln(p.x)\n")
-    ir_text = str(LLVMCodegen().compile_program(program))
+    ir_text = str(_module(program))
 
     assert '%"Class.Point" = type {i64, i64}' in ir_text
 
@@ -1772,7 +1832,7 @@ def test_methods_lower_to_direct_calls_with_no_vtable():
         "    def doubled() -> Int { return self.x * 2 }\n}\n"
         "let p = Point { x: 4 }\nprintln(p.doubled())\n"
     )
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
 
     assert 'call i64 @"Point.doubled"' in ir_text
     assert "vtable" not in ir_text
@@ -1788,7 +1848,7 @@ def test_a_trait_default_is_compiled_once_per_conforming_class():
         "class B: Named {\n    n: Int\n    def label() -> String { return \"bee\" }\n}\n"
         "println(A { n: 1 }.label())\nprintln(B { n: 1 }.label())\n"
     )
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
 
     assert '@"A.label"' in ir_text
     assert '@"B.label"' in ir_text
@@ -1825,7 +1885,7 @@ def test_comparing_instances_with_a_container_field_fails_cleanly():
         "println(Bag { items: [1] } == Bag { items: [1] })\n"
     )
     with pytest.raises(LLVMCodegenError, match="field 'items' is a container"):
-        LLVMCodegen().compile_program(program)
+        _module(program)
 
 
 def test_a_constructor_returns_the_instance_it_initialized():
@@ -1855,8 +1915,8 @@ def test_a_bare_return_inside_a_constructor_still_hands_back_the_instance():
 
 def test_a_class_with_no_constructor_says_to_use_a_literal():
     program = parse("class Point {\n    x: Int\n}\nlet p = Point(1)\n")
-    with pytest.raises(LLVMCodegenError, match="has no constructor"):
-        LLVMCodegen().compile_program(program)
+    with pytest.raises(OmniTypeError, match="has no constructor"):
+        _module(program)
 
 
 def test_a_nested_class_declared_inside_a_function_is_hoisted():
@@ -1949,9 +2009,7 @@ def test_examples_05_and_17_compile_and_match_their_expected_output():
 # -- M26b: ARC (reference counting and deallocation) ---------------------
 
 
-def _live_objects(
-    source: str, via_ir: bool | None = None, path: "pathlib.Path | None" = None
-) -> int:
+def _live_objects(source: str, path: "pathlib.Path | None" = None) -> int:
     """Omni-managed objects still alive when the program exits.
 
     `omni.alloc` is the only place one is created and the dealloc arm of
@@ -1983,7 +2041,7 @@ def _live_objects(
 
     program = _parse(source, path)[0] if path is not None else parse(source)
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
-        f.write(compile_to_object(program, instrument=True, via_ir=via_ir))
+        f.write(compile_to_object(program, instrument=True))
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
@@ -2003,7 +2061,7 @@ def _live_objects(
         Path(binary_path).unlink(missing_ok=True)
 
 
-def _leaked_bytes(source: str, via_ir: bool | None = None) -> int:
+def _leaked_bytes(source: str) -> int:
     """Compiles `source`, links a real binary, and runs macOS's own
     `leaks` against it, returning the number of leaked bytes.
 
@@ -2011,11 +2069,7 @@ def _leaked_bytes(source: str, via_ir: bool | None = None) -> int:
     sees every allocation including libc's and including the raw
     `malloc`s Omni's runtime still makes for secondary buffers, while
     `_live_objects` sees only ARC-managed objects but runs on every
-    platform. A disagreement between them is information.
-
-    `via_ir` picks the lowering path, defaulting to whichever one
-    ordinary builds use, so a leak that exists in only one of them can be
-    pinned to it."""
+    platform. A disagreement between them is information."""
     import shutil
     import subprocess
     import tempfile
@@ -2025,7 +2079,7 @@ def _leaked_bytes(source: str, via_ir: bool | None = None) -> int:
         pytest.skip("`leaks` is only available on macOS")
 
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
-        f.write(compile_to_object(parse(source), via_ir=via_ir))
+        f.write(compile_to_object(parse(source)))
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
@@ -2048,7 +2102,7 @@ def test_managed_objects_are_allocated_through_the_arc_allocator():
         "let n = N { v: 1 }\nlet xs = [1]\nvar m: Map<Int, Int> = {}\n"
         "println(n.v + len(xs) + len(m))\n"
     )
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
 
     assert '%"omni.Header" = type {i64, void (i8*)*}' in ir_text
     assert '@"omni.alloc"' in ir_text
@@ -2065,7 +2119,7 @@ def test_scalars_are_never_retained_or_released():
     # every retain/release site on one predicate, so a program with no
     # heap objects should contain none of it at all.
     source = "let a = 1\nvar b = 2.5\nlet c = true\nb = 3.5\nprintln(a)\n"
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
 
     assert "omni.retain" not in ir_text
     assert "omni.release" not in ir_text
@@ -2073,7 +2127,7 @@ def test_scalars_are_never_retained_or_released():
 
 def test_a_class_of_scalars_shares_the_no_op_destructor():
     source = "class N {\n    v: Int\n}\nprintln(N { v: 1 }.v)\n"
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
 
     assert '@"omni.destroy.noop"' in ir_text
     assert '@"omni.class.destroy.N"' not in ir_text
@@ -2085,7 +2139,7 @@ def test_a_class_with_managed_fields_gets_a_real_destructor():
         "class Outer {\n    i: Inner\n    xs: Array<Int>\n}\n"
         "println(Outer { i: Inner { v: 1 }, xs: [2] }.i.v)\n"
     )
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
 
     assert '@"omni.class.destroy.Outer"' in ir_text
     # Inner holds only scalars, so it needs no destructor of its own.
@@ -2098,12 +2152,17 @@ def test_every_alloca_lives_in_the_entry_block():
     # stack grows until the process dies. A plain Int loop with a `let`
     # in its body segfaulted at two million iterations, with no classes
     # or containers involved at all.
-    source = "var i = 0\nwhile i < 3 {\n    let x = i * 2\n    i = i + 1\n}\nprintln(i)\n"
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    # The loop body prints a Float, which is what still needs an
+    # `alloca` at all now that locals are SSA values: `snprintf` formats
+    # into a stack buffer. Before D2d's cleanup this used `let x = i * 2`
+    # — an Int local, which the tree walk gave a stack slot and OmniIR
+    # does not, leaving the test asserting against an empty entry block.
+    source = "var i = 0\nwhile i < 3 {\n    println(1.5)\n    i = i + 1\n}\n"
+    ir_text = str(_module(source))
 
     body = ir_text[ir_text.index('define i32 @"main"') :]
     entry = body[body.index("entry:") : body.index("body:")]
-    assert "alloca" in entry
+    assert "alloca" in entry, entry
     assert "alloca" not in body[body.index("while.body:") :]
 
 
@@ -2267,7 +2326,7 @@ def test_instrumentation_is_off_by_default():
     # An ordinary build must carry none of it, so measurement can never
     # cost a real program anything.
     source = "class N {\n    v: Int\n}\nprintln(N { v: 1 }.v)\n"
-    ir_text = str(LLVMCodegen().compile_program(parse(source)))
+    ir_text = str(_module(source))
 
     assert "omni.stat" not in ir_text
     assert "omni-stats" not in ir_text
@@ -2275,7 +2334,7 @@ def test_instrumentation_is_off_by_default():
 
 def test_instrumentation_counts_allocations_retains_releases_and_bounds_checks():
     source = "class N {\n    v: Int\n}\nlet xs = [N { v: 1 }]\nprintln(xs[0].v)\n"
-    ir_text = str(LLVMCodegen(instrument=True).compile_program(parse(source)))
+    ir_text = str(_module(source, instrument=True))
 
     for name in ("alloc", "retain", "release", "boundscheck"):
         assert f'@"omni.stat.{name}"' in ir_text, name
@@ -2675,7 +2734,7 @@ def test_string_literal_globals_carry_an_arc_header():
     `strlen`/`strcmp`/`puts` in the backend keeps working on it
     unchanged. The global is no longer `constant`, because `release`
     writes to the count."""
-    module = str(LLVMCodegen().compile_program(parse('println("hi")')))
+    module = str(_module('println("hi")'))
     assert '%"omni.Header" = type {i64, void (i8*)*}' in module
     literal = [line for line in module.splitlines() if line.startswith('@".str.')]
     assert literal, module
@@ -2710,7 +2769,6 @@ def test_returning_out_of_a_for_loop_releases_the_iterable_on_both_paths():
     )
     assert _compiled_source_output(source) == "2000\n"
     assert _leaked_bytes(source) == 0
-    assert _leaked_bytes(source, via_ir=False) == 0
 
 
 # -- D2e: one cleanup stack ----------------------------------------------

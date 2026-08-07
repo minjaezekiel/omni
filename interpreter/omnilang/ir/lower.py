@@ -11,7 +11,7 @@ something the old backend did implicitly:
    what survived the trip to machine types — `Array<Int>` and
    `Array<Any>` look the same once both are a pointer. Here every
    expression's type is read from `TypedProgram`, the record the checker
-   already produced.
+   already produced. (`_static_type_of` was deleted in D2d's cleanup.)
 
 2. **Control flow becomes a real CFG.** `if`, `while`, `for`, `break`,
    `continue` and short-circuit `&&`/`||` all become blocks and branches,
@@ -72,6 +72,19 @@ BOOL = BoolType()
 STRING = StringType()
 
 PRINT_BUILTINS = ("print", "println")
+
+
+def _contains_any(type_: Type) -> bool:
+    """Whether `Any` appears anywhere in a type. `Any` is the checker's
+    "accepts everything" answer and has no machine representation, so a
+    slot typed with one — at any depth — cannot be lowered."""
+    if isinstance(type_, AnyType):
+        return True
+    if isinstance(type_, ArrayType):
+        return _contains_any(type_.element)
+    if isinstance(type_, MapType):
+        return _contains_any(type_.key) or _contains_any(type_.value)
+    return False
 
 #: Container free functions. Omni has no `arr.push(x)` method syntax —
 #: dot dispatch exists only for user-defined classes.
@@ -275,7 +288,32 @@ class ASTToIR:
     def method_symbol(class_name: str, method_name: str) -> str:
         return f"{class_name}.{method_name}"
 
+    @staticmethod
+    def _reject_unsupported_function_form(decl: ast.FunctionDecl) -> None:
+        """The two whole-function scope cuts, named at the declaration.
+
+        Both used to be reported here by the AST tree walk. Through
+        OmniIR they surfaced instead as whatever the body happened to
+        trip over first — an `async def` as "cannot use a Int value
+        where Task<Int> is expected", a generic as "doesn't support the
+        type T yet" — neither of which tells a developer that the
+        *feature* is what is unsupported. Restored in D2d's cleanup.
+        """
+        if decl.is_async:
+            raise LoweringError(
+                f"the native backend doesn't support 'async def' yet — '{decl.name}' "
+                f"needs the async runtime, which only 'omni run' has so far"
+            )
+        if decl.type_params:
+            raise LoweringError(
+                f"the native backend doesn't support generic functions yet — "
+                f"'{decl.name}' is generic over "
+                f"{', '.join(p.name for p in decl.type_params)}, and monomorphization "
+                f"isn't implemented"
+            )
+
     def _declare_function(self, decl: ast.FunctionDecl) -> Function:
+        self._reject_unsupported_function_form(decl)
         signature = self.typed.function_types.get(decl.name)
         if signature is None:
             raise LoweringError(
@@ -346,6 +384,7 @@ class ASTToIR:
         symbol = self.method_symbol(class_name, decl.name)
         if symbol in self.module.functions:
             return
+        self._reject_unsupported_function_form(decl)
         params = [Param(self_type, 0, "self")]
         for index, (p, param_type) in enumerate(zip(decl.params, param_types), start=1):
             params.append(Param(param_type, index, p.name))
@@ -711,6 +750,7 @@ class ASTToIR:
                 f"the native backend can't work out the type of '{stmt.name}' yet — "
                 f"add a type annotation"
             )
+        self._reject_untypable_declaration(stmt, declared)
         value = self._coerce(self._lower_expr(stmt.value, declared), declared)
 
         is_global = len(self._scopes) == 1 and self.function is not None and self.function.name == "main"
@@ -734,6 +774,49 @@ class ASTToIR:
         self._scopes[-1][stmt.name] = _Local(key, declared, isinstance(stmt, ast.VarStmt))
         if is_managed(declared):
             self._own_local(key)
+
+    def _reject_untypable_declaration(
+        self, stmt: ast.LetStmt | ast.VarStmt, declared: Type
+    ) -> None:
+        """`Any` has no machine representation, so a declaration whose
+        type contains one cannot be lowered. Reported *here*, naming the
+        expression that produced it, rather than left to `_llvm_type` —
+        which only ever sees the bare `Any` and can say nothing about
+        where it came from.
+
+        Restored in D2d's cleanup. The AST tree walk named each of these
+        cases; when OmniIR became the shipping path all three collapsed
+        into one "'Any' can't be lowered yet", which tells a developer
+        nothing they can act on.
+        """
+        if not _contains_any(declared):
+            return  # the annotation, or inference, already answered
+        if isinstance(stmt.value, ast.ArrayLiteral) and not stmt.value.elements:
+            raise LoweringError(
+                f"an empty array literal needs a type annotation to say what it holds — "
+                f"e.g. 'let {stmt.name}: Array<Int> = []'"
+            )
+        if isinstance(stmt.value, ast.MapLiteral) and not stmt.value.pairs:
+            raise LoweringError(
+                f"an empty map literal needs a type annotation to say what it holds — "
+                f"e.g. 'let {stmt.name}: Map<String, Int> = {{}}'"
+            )
+        if isinstance(stmt.value, ast.CallExpr):
+            callee = stmt.value.callee
+            name = callee.name if isinstance(callee, ast.Identifier) else "this call"
+            if self.function_types.get(name, (None, None))[1] is VOID or (
+                name in self.module.functions
+                and isinstance(self.module.functions[name].return_type, type(VOID))
+            ):
+                raise LoweringError(
+                    f"'{name}' is a void function — it returns no value, so it can't "
+                    f"initialize '{stmt.name}'"
+                )
+        if _contains_any(declared):
+            raise LoweringError(
+                f"the native backend can't work out a concrete type for '{stmt.name}' "
+                f"(inferred {declared}) — add a type annotation"
+            )
 
     def _lower_if(self, stmt: ast.IfStmt) -> None:
         assert self.builder is not None

@@ -88,8 +88,9 @@ class TypedProgram:
 
     Phase D, D2. Until now `check_program` returned `None`: every type it
     worked out was used once, to reject bad programs, and then discarded
-    — which is why `llvm_codegen._static_type_of` exists at all, a
-    partial re-derivation of work already done. Every optimisation in
+    — which is why `llvm_codegen._static_type_of` existed at all, a
+    partial re-derivation of work already done (deleted in D2d's
+    cleanup, along with the tree walk it served). Every optimisation in
     Phase D (RC elision, escape analysis, region inference) is a dataflow
     problem over *typed* code, so throwing the types away made all of
     them unreachable. This is the record that stops that.
@@ -613,6 +614,11 @@ class TypeChecker:
                 self._check_stmt(m.body, body_env, ret_type)
                 if m.name == "__init__":
                     self._check_init_definite_assignment(stmt, m)
+                else:
+                    # `__init__` returns the instance, not a declared
+                    # type, so the every-path rule doesn't apply to it —
+                    # definite assignment above is its equivalent.
+                    self._check_returns_on_every_path(m, ret_type)
             self._purity_boundary = None
             self._is_async_context = False
         self._current_class = None
@@ -725,6 +731,108 @@ class TypeChecker:
             and isinstance(expr.callee, ast.Identifier)
             and expr.callee.name in ("panic", "exit")
         )
+
+    # -- D2d: a value-returning function must return on every path --------
+    #
+    # A language rule, not a backend limitation, and that distinction is
+    # the whole point of where this lives. It used to be enforced in the
+    # AST tree walk alone (`llvm_codegen.compile_program`). When D2d made
+    # OmniIR the shipping path, the rule left with the tree walk and
+    # `def f(x: Int) -> Int { if x > 0 { return 1 } }` started compiling
+    # — to a fall-through marked `unreachable`, which is undefined
+    # behaviour LLVM is entitled to optimise around. Found by migrating
+    # this file's tests to the path that actually ships.
+    #
+    # Enforcing it here means `omni run` and `omni build` agree, and the
+    # interpreter never has to invent a nil for a function declared to
+    # return an Int. Rust, Java, Go and C# all reject the same program.
+    #
+    # Conservative in the same places, and for the same reason, as the
+    # `__init__` definite-assignment analysis above: a loop or a
+    # non-exhaustive `match` never counts as returning. `while true` is
+    # the one exception, because Java's own rule makes it one and code
+    # written as a `loop { ... return ... }` is otherwise unwritable.
+
+    def _check_returns_on_every_path(self, decl: ast.FunctionDecl, return_type: Type) -> None:
+        if isinstance(return_type, (NilType, AnyType)):
+            # No declared return type, or one that nil satisfies —
+            # falling off the end is the value.
+            return
+        if isinstance(return_type, TaskType) or decl.is_async:
+            return  # async lowering is a separate scope cut; see _check_FunctionDecl
+        self._current_stmt = decl
+        if self._falls_through(decl.body):
+            raise self._error(
+                f"function '{decl.name}' must return a value on every path (declared to "
+                f"return {return_type}, but at least one path falls through without a "
+                "'return')"
+            )
+
+    def _falls_through(self, node: ast.Stmt) -> bool:
+        """Whether control can reach whatever textually follows `node`.
+
+        False for a statement that always leaves — a `return`, a `panic`
+        or `exit`, an `if`/`else` whose arms both leave, a `while true`
+        with no `break`, or an exhaustive `match` whose arms all leave.
+        """
+        if isinstance(node, ast.Block):
+            return all(self._falls_through(inner) for inner in node.statements)
+
+        if isinstance(node, ast.ReturnStmt):
+            return False
+
+        if isinstance(node, ast.ExprStmt):
+            return not self._is_panic_or_exit_call(node.expr)
+
+        if isinstance(node, ast.IfStmt):
+            if node.else_block is None:
+                return True
+            return self._falls_through(node.then_block) or self._falls_through(node.else_block)
+
+        if isinstance(node, ast.WhileStmt):
+            # Only a loop that cannot finish normally counts, and then
+            # only if nothing breaks out of it. Any other loop may run
+            # zero times, so it always falls through.
+            return not (self._is_constant_true(node.condition) and not self._contains_break(node.body))
+
+        if isinstance(node, ast.MatchStmt):
+            if not self._match_is_exhaustive(node):
+                return True  # no arm may be taken, so control continues past it
+            return any(self._falls_through(arm.body) for arm in node.arms)
+
+        # `for` (may iterate zero times), `break`/`continue` (they leave
+        # the statement, but the enclosing loop is what decides), and
+        # every declaration or binding: control continues.
+        return True
+
+    def _match_is_exhaustive(self, node: ast.MatchStmt) -> bool:
+        """`_check_MatchStmt` has already run by the time this is asked,
+        and it *rejects* a `match` over an enum, Option or Result that
+        misses a variant and has no `else`. So an arm-less-of-`else`
+        match that got this far is exhaustive by construction — the one
+        exception being an `Any` subject, where nothing was proved."""
+        if any(isinstance(arm.pattern, ast.ElsePattern) for arm in node.arms):
+            return True
+        return not isinstance(self.expr_types.get(id(node.subject)), AnyType)
+
+    @staticmethod
+    def _is_constant_true(expr: ast.Expr) -> bool:
+        return isinstance(expr, ast.BoolLiteral) and expr.value is True
+
+    def _contains_break(self, node: ast.Stmt) -> bool:
+        """A `break` belonging to *this* loop — one nested inside an
+        inner loop or `match` leaves that construct, not this one."""
+        if isinstance(node, ast.BreakStmt):
+            return True
+        if isinstance(node, ast.Block):
+            return any(self._contains_break(inner) for inner in node.statements)
+        if isinstance(node, ast.IfStmt):
+            if self._contains_break(node.then_block):
+                return True
+            return node.else_block is not None and self._contains_break(node.else_block)
+        if isinstance(node, ast.MatchStmt):
+            return any(self._contains_break(arm.body) for arm in node.arms)
+        return False
 
     # -- enum registration (M13) ------------------------------------------
 
@@ -899,6 +1007,7 @@ class TypeChecker:
                 self._purity_boundary = body_env
             try:
                 self._check_stmt(stmt.body, body_env, plain_ret)
+                self._check_returns_on_every_path(stmt, plain_ret)
             finally:
                 self._current_expected_return = outer_expected_return
                 self._purity_boundary = outer_purity_boundary
