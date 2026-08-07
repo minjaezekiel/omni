@@ -59,7 +59,7 @@ from .core import (
     Value,
     VoidType,
 )
-from .opcodes import OPCODES, consumes_operand
+from .opcodes import OPCODES, branch_destination, consumes_operand
 
 
 class VerificationError(IRError):
@@ -342,28 +342,38 @@ def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[
                 owned.append(inst)
 
     for value in owned:
-        consumers: list[Inst] = []
+        consumers: list[_ConsumePoint] = []
         # Deduplicated by identity: an instruction that names the same
         # value in two operand positions appears twice in `uses`, and
         # counting it twice would report a double free that isn't one.
-        # What *does* matter is whether it *consumes* it twice.
+        # What *does* matter is whether it *consumes* it twice — and, for
+        # a branch, whether it does so twice *on the same edge*. Once per
+        # edge is not a double free: the program takes one of them.
         for use in dict.fromkeys(value.uses):
             if use.block is None or id(use.block) not in reachable:
                 continue
-            taken = sum(
-                1
-                for index, operand in enumerate(use.operands)
-                if operand is value and consumes_operand(use, index)
-            )
-            if taken == 0:
-                continue
-            if taken > 1:
+            here = 0
+            per_edge: dict[int, list] = {}
+            for index, operand in enumerate(use.operands):
+                if operand is not value or not consumes_operand(use, index):
+                    continue
+                destination = branch_destination(use, index)
+                if destination is None or destination.block is None:
+                    here += 1
+                else:
+                    entry = per_edge.setdefault(id(destination.block), [destination.block, 0])
+                    entry[1] += 1
+            if here > 1 or any(count > 1 for _, count in per_edge.values()):
                 raise _fail(
                     function,
                     f"{_describe(value)} is consumed twice by the same "
                     f"'{use.op}' in ^{use.block.label} — a double free",
                 )
-            consumers.append(use)
+            position = use.block.instructions.index(use)
+            if here:
+                consumers.append(_ConsumePoint(use, position, None))
+            for head, _ in per_edge.values():
+                consumers.append(_ConsumePoint(use, position, head))
 
         if not consumers:
             raise _fail(
@@ -373,12 +383,14 @@ def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[
             )
         for i, first in enumerate(consumers):
             for second in consumers[i + 1 :]:
-                if _definitely_before(idom, first, second):
+                if _consumed_again(value, first, second) or _consumed_again(
+                    value, second, first
+                ):
                     raise _fail(
                         function,
-                        f"{_describe(value)} is consumed by '{first.op}' in "
-                        f"^{first.block.label} and again by '{second.op}' in "
-                        f"^{second.block.label}, on the same path — a double free",
+                        f"{_describe(value)} is consumed by '{first.inst.op}' in "
+                        f"^{first.inst.block.label} and again by '{second.inst.op}' in "
+                        f"^{second.inst.block.label}, on the same path — a double free",
                     )
 
 
@@ -468,23 +480,93 @@ def _walk_until_consumed(
                 pending.append((successor, 0, False))
 
 
-def _definitely_before(idom: dict[int, Block], first: Inst, second: Inst) -> bool:
-    """Whether `first` always executes before `second` when `second`
-    executes at all.
+class _ConsumePoint:
+    """*Where* a value's +1 is taken over.
 
-    Two consuming uses in *different* arms of an `if` are correct — the
-    program takes one path or the other. Two in sequence, or one in a
-    block that dominates the other, are a double free.
+    Not always the block the consuming instruction sits in: an owned
+    value passed across a control edge is consumed **on that edge**.
+    `cond_br %c, ^body, ^after(%x)` gives `%x` away only when the false
+    edge is taken, and `^body` runs with `%x` still live. `head` is that
+    edge's destination, or None for an ordinary consume like `drop`.
     """
-    assert first.block is not None and second.block is not None
-    if first.block is second.block:
-        return True
-    # Either direction is a double free — the caller enumerates each pair
-    # once, so this has to catch `second` dominating `first` too rather
-    # than assuming the pair arrives in execution order.
-    return dominates(idom, first.block, second.block) or dominates(
-        idom, second.block, first.block
-    )
+
+    __slots__ = ("inst", "block", "index", "head")
+
+    def __init__(self, inst: Inst, index: int, head: "Block | None") -> None:
+        self.inst = inst
+        self.block = inst.block
+        self.index = index
+        self.head = head
+
+
+def _definition_position(value: Value) -> "tuple[Block | None, int]":
+    """`(block, index)` such that the value is created just *before*
+    instruction `index` — so re-reaching that point creates a new one.
+
+    A block argument is created by entering its block, which is index 0.
+    """
+    if isinstance(value, BlockArg):
+        return value.block, 0
+    if isinstance(value, Inst) and value.block is not None:
+        return value.block, value.block.instructions.index(value)
+    return None, 0
+
+
+def _consumed_again(definition: Value, first: _ConsumePoint, second: _ConsumePoint) -> bool:
+    """Whether `second` can consume the *same instance* the `first`
+    consume already took — which is a double free.
+
+    **Reachability, not dominance**, and the difference is the whole
+    reason this function exists. Dominance answers "does A always run
+    before B", which across a loop is true of things that never touch the
+    same value: an accumulator with a `break` passes the concatenated
+    string to `^while.cond` on the ordinary round and to `^while.after`
+    on the breaking one, and `^while.cond` dominates the break — but each
+    iteration produces a *fresh* string, so no instance is ever given
+    away twice. Dominance called it a double free and made a completely
+    ordinary program fail to compile, for `Array`, `Map` and class
+    instances alike, not only `String`.
+
+    The question that is actually being asked is: can control get from
+    one consume to the other **without creating the value again**? In SSA
+    a value has exactly one definition, so passing that definition means
+    everything after it belongs to a new instance. Walking forward and
+    cutting each path at the definition is the same shape as
+    `_check_cleanup_coverage`'s walk, which is not a coincidence — they
+    are two halves of one property.
+    """
+    def_block, def_index = _definition_position(definition)
+    if first.head is not None:
+        starts = [(first.head, 0)]
+    else:
+        starts = [(first.block, first.index + 1)]
+
+    seen: set[tuple[int, int]] = set()
+    work = list(starts)
+    while work:
+        block, start = work.pop()
+        if block is None:
+            continue
+        key = (id(block), start)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        # A path that runs the definition again is carrying a different
+        # instance from here on, so it stops being evidence.
+        cut = block is def_block and start <= def_index
+        last = def_index if cut else len(block.instructions)
+        for index in range(start, last):
+            if block.instructions[index] is second.inst and index == second.index:
+                return True
+        if cut:
+            continue
+        terminator = block.terminator
+        if terminator is None:
+            continue
+        for successor in terminator.successors():
+            work.append((successor, 0))
+    return False
 
 
 def _describe(value: Value) -> str:

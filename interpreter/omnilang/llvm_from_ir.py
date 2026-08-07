@@ -50,6 +50,7 @@ from .types import (
     MapType,
     SizedIntType,
     StringType,
+    TaskType,
     Type,
 )
 
@@ -152,6 +153,11 @@ class IRToLLVM(LLVMCodegen):
             return self.runtime.map_ptr_type(
                 self._llvm_type(type_.key), self._llvm_type(type_.value)
             )
+        if isinstance(type_, TaskType):
+            # M28c — `Task<T>` is one machine type regardless of `T`: the
+            # value lives in the coroutine's promise, not in the task, so
+            # a container of tasks needs no per-`T` monomorphization.
+            return self.runtime.task_type().as_pointer()
         if isinstance(type_, ClassTypeRef):
             struct = self._class_types.get(type_.name)
             if struct is None:

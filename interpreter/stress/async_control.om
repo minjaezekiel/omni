@@ -1,0 +1,99 @@
+// Stress 2 — async crossed with control flow and volume.
+// Targets: the ready queue's growth path (many live tasks at once),
+// awaiting the same task twice, early return past a pending task,
+// nested spawn depth, and spawning from inside nested loops.
+
+def fib(n: Int) -> Int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+async def slow_fib(n: Int) -> Int {
+    return fib(n)
+}
+
+async def depth3(n: Int) -> Int {
+    let inner = spawn slow_fib(n)
+    return await inner
+}
+
+async def depth2(n: Int) -> Int {
+    let inner = spawn depth3(n)
+    return await inner
+}
+
+async def deep(n: Int) -> Int {
+    let inner = spawn depth2(n)
+    return await inner
+}
+
+async def twice(n: Int) -> Int {
+    // The same task awaited twice: the second await must see it done
+    // and read the same value rather than suspending forever.
+    let t = spawn slow_fib(n)
+    let a = await t
+    let b = await t
+    return a + b
+}
+
+async def early(n: Int) -> Int {
+    let t = spawn slow_fib(n)
+    let v = await t
+    if v > 10 {
+        return v
+    }
+    return 0 - v
+}
+
+async def swarm(count: Int) -> Int {
+    // Every task is spawned before any is awaited, so `count` of them
+    // are live at once and the ready queue has to grow.
+    var i = 0
+    var total = 0
+    var handles: Array<Int> = []
+    while i < count {
+        push(handles, i)
+        i = i + 1
+    }
+    let t0 = spawn slow_fib(10)
+    let t1 = spawn slow_fib(11)
+    let t2 = spawn slow_fib(12)
+    let t3 = spawn slow_fib(13)
+    let t4 = spawn slow_fib(14)
+    let t5 = spawn slow_fib(15)
+    let t6 = spawn slow_fib(16)
+    let t7 = spawn slow_fib(17)
+    let t8 = spawn slow_fib(18)
+    let t9 = spawn slow_fib(19)
+    total = (await t9) + (await t8) + (await t7) + (await t6) + (await t5)
+    total = total + (await t4) + (await t3) + (await t2) + (await t1) + (await t0)
+    return total + len(handles)
+}
+
+async def nested_loops() -> Int {
+    var total = 0
+    var i = 0
+    while i < 4 {
+        var j = 0
+        while j < 3 {
+            let t = spawn slow_fib(i + j)
+            total = total + (await t)
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return total
+}
+
+async def all() -> String {
+    let d = await deep(12)
+    let t = await twice(9)
+    let e = await early(6)
+    let s = await swarm(40)
+    let n = await nested_loops()
+    return "deep=${d} twice=${t} early=${e} swarm=${s} nested=${n}"
+}
+
+println(all())

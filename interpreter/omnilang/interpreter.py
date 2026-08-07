@@ -603,9 +603,33 @@ class Interpreter:
         tg = _current_task_group.get()
         if tg is None:
             raise OmniRuntimeError("'spawn' can only be used inside an async function")
-        if not isinstance(expr.expr, ast.CallExpr):
+        call = expr.expr
+        if not isinstance(call, ast.CallExpr):
             raise OmniRuntimeError("'spawn' can only be used directly on a function call")
-        task = tg.create_task(self._eval(expr.expr, env))
+
+        # **The callee and its arguments are evaluated here, in the
+        # spawning task — not inside the child.**
+        #
+        # `create_task(self._eval(call, env))` looks equivalent and is
+        # not: `_eval` is itself a coroutine, so handing it over unawaited
+        # defers *everything* it would do, arguments included, until the
+        # child first runs. `spawn f(i)` inside a loop then read `i`
+        # after the loop had finished, and every task saw the same final
+        # value — the classic late-binding capture, giving 9 where 3 was
+        # meant.
+        #
+        # Evaluating at the spawn is also what every language with this
+        # construct specifies: Go says the function value and parameters
+        # "are evaluated as usual in the calling goroutine", and Python's
+        # own `create_task(f(i))` has already bound `i` by the time the
+        # coroutine object exists. The native backend does it this way
+        # too — `spawn` lowers to a call whose arguments are evaluated at
+        # the call site — which is how the divergence was found.
+        if isinstance(call.callee, ast.Identifier) and call.callee.name in self.classes:
+            raise OmniRuntimeError("'spawn' can only be used on a call to an async function")
+        callee = await self._eval(call.callee, env)
+        args = [await self._eval(arg, env) for arg in call.args]
+        task = tg.create_task(self._call(callee, args, call))
         return TaskValue(task)
 
     async def _eval_MemberExpr(self, expr: ast.MemberExpr, env: Environment) -> Any:

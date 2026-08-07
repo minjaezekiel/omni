@@ -1,0 +1,65 @@
+// Stress 1 — async over the container/class/string surface.
+// Tasks that build and return heap objects, held across suspensions,
+// stored in containers, and rendered into strings.
+
+class Record {
+    name: String
+    score: Int
+
+    def label() -> String {
+        return "${self.name}=${self.score}"
+    }
+}
+
+async def build(name: String, base: Int) -> Record {
+    var total = 0
+    var i = 0
+    while i < base {
+        total = total + i * i
+        i = i + 1
+    }
+    return Record { name: name, score: total }
+}
+
+async def scores(names: Array<String>) -> Array<Record> {
+    var pending: Array<Record> = []
+    var i = 0
+    // Spawn one task per name, then await them in order.
+    let a = spawn build(names[0], 4)
+    let b = spawn build(names[1], 5)
+    let c = spawn build(names[2], 6)
+    push(pending, await a)
+    push(pending, await b)
+    push(pending, await c)
+    return pending
+}
+
+async def summarize(rows: Array<Record>) -> String {
+    var out = ""
+    var i = 0
+    while i < len(rows) {
+        let row = rows[i]
+        out = out + row.label()
+        if i < len(rows) - 1 {
+            out = out + ", "
+        }
+        i = i + 1
+    }
+    return out
+}
+
+async def report(names: Array<String>) -> String {
+    let rows = await scores(names)
+    let text = await summarize(rows)
+    var index: Map<String, Int> = {}
+    var i = 0
+    while i < len(rows) {
+        let row = rows[i]
+        index[row.name] = row.score
+        i = i + 1
+    }
+    return "${text} | keys=${len(keys(index))}"
+}
+
+let names = ["alpha", "beta", "gamma"]
+println(report(names))

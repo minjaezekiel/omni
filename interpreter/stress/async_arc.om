@@ -1,0 +1,85 @@
+// Stress 3 — the case ADR #37 called out: managed values live *across* a
+// suspension. A coroutine frame outlives the stack frame that made it,
+// so anything held over an `await` moves into the frame, and its release
+// has to survive the round trip.
+
+class Node {
+    tag: String
+    weight: Int
+}
+
+async def make_tag(prefix: String, n: Int) -> String {
+    return "${prefix}-${n}"
+}
+
+async def make_node(prefix: String, n: Int) -> Node {
+    let t = spawn make_tag(prefix, n)
+    // `prefix` and `n` are live across the suspension, and the task
+    // returns a *managed* value through the promise.
+    let tag = await t
+    return Node { tag: tag, weight: n * 2 }
+}
+
+async def collect(count: Int) -> Array<Node> {
+    var out: Array<Node> = []
+    var i = 0
+    while i < count {
+        // A String built before the suspension and used after it.
+        let label = "row" + "${i}"
+        let t = spawn make_node(label, i)
+        let node = await t
+        push(out, node)
+        i = i + 1
+    }
+    return out
+}
+
+async def index(nodes: Array<Node>) -> Map<String, Int> {
+    var m: Map<String, Int> = {}
+    var i = 0
+    while i < len(nodes) {
+        let n = nodes[i]
+        m[n.tag] = n.weight
+        i = i + 1
+    }
+    return m
+}
+
+async def churn(rounds: Int) -> Int {
+    // Allocation churn across suspensions: every round builds and drops
+    // containers while a task is in flight.
+    var total = 0
+    var r = 0
+    while r < rounds {
+        var scratch: Array<Int> = []
+        var k = 0
+        while k < 20 {
+            push(scratch, k * r)
+            k = k + 1
+        }
+        let t = spawn make_tag("round", r)
+        let tag = await t
+        total = total + len(scratch) + len(tag)
+        r = r + 1
+    }
+    return total
+}
+
+async def report(count: Int, rounds: Int) -> String {
+    let nodes = await collect(count)
+    let m = await index(nodes)
+    let c = await churn(rounds)
+    var joined = ""
+    var i = 0
+    while i < len(nodes) {
+        let n = nodes[i]
+        joined = joined + n.tag
+        if i < len(nodes) - 1 {
+            joined = joined + "/"
+        }
+        i = i + 1
+    }
+    return "n=${len(nodes)} keys=${len(keys(m))} churn=${c} joined=${joined}"
+}
+
+println(report(6, 30))

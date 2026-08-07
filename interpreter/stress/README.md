@@ -18,11 +18,47 @@ leaks --atExit -- /tmp/dsa
 |---|---|
 | `dsa.om` | stack, queue, arena-backed linked list, bubble / merge / radix sort, binary and linear search, string building, 2000-element cross-check |
 | `dsa_graphs.om` | `Map`-backed string set, adjacency-list graph with BFS/DFS, binary min-heap, quicksort, and the degenerate inputs that break sorts — empty, single, presorted, reversed, all-equal, negative |
+| `async_pipeline.om` | M28 — tasks that build and return heap objects, held across suspensions, pushed into containers, indexed by a `Map`, and rendered through class methods and string interpolation |
+| `async_control.om` | M28 — the ready queue's growth path (ten tasks live at once), awaiting the same task twice, early return past a pending task, spawn nesting three deep, and spawning from inside nested loops |
+| `async_arc.om` | M28 — the case ADR #37 flagged: managed values live *across* a suspension. Strings built before an `await` and used after it, a task returning a class instance through the promise, and allocation churn while a task is in flight |
 
 ## What they found
 
-Six real bugs, in code that had already shipped and passed every test.
-Each now has a regression test in `../tests/test_llvm_codegen.py`.
+Nine real bugs, in code that had already shipped and passed every test.
+Each now has a regression test in `../tests/test_llvm_codegen.py` or
+`../tests/test_ir.py`.
+
+The three async programs found three more, and only one of them was in
+the async machinery — which is the argument for writing stress programs
+that use a new feature *alongside* everything else rather than on its
+own.
+
+**7. An ordinary loop with a `break` did not compile.** `var out = ""`
+accumulated in a `while` with an `if ... { break }` was rejected as a
+double free — and so was the same shape with an `Array`, a `Map` or a
+class instance. Two independent faults in one check, each masking the
+next. The verifier treated a `cond_br`'s edge argument as consumed on
+*every* path when it is consumed only on the edge that carries it; and
+it used dominance to order two consumes of a value that a loop redefines
+every iteration. Fixed by asking the question that was actually meant:
+can control get from one consume to the other **without creating the
+value again**? Nothing to do with async — the async program just
+happened to be the first thing written that used the shape.
+
+**8. `spawn f(i)` in a loop captured `i` late, in the interpreter.**
+Every task saw the loop's final value, so four spawns of `tag(i)`
+printed `t4t4t4t4` where `t0t1t2t3` was meant. `create_task(_eval(call))`
+handed over an unstarted coroutine, so the *arguments* were evaluated
+inside the child rather than at the spawn. The native backend was right
+— `spawn` lowers to a call, and a call evaluates its arguments — which
+is how the divergence surfaced. Now evaluated in the spawning task, as
+Go specifies for `go f(x)` and as Python's own `create_task(f(x))`
+already does.
+
+**9. `Array<Task<T>>` could not be lowered.** The natural way to write
+"spawn N tasks, then await them all". `Task<T>` is one machine type
+whatever `T` is — the value lives in the coroutine's promise, not in the
+task — so it needed one line, not monomorphization.
 
 1. **`for x in [literal]` freed the array after one iteration.** The
    iterable was a `+1` temporary owned by the enclosing *statement*, and

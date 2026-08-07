@@ -1532,3 +1532,52 @@
 
   `alloc == free` and `leaks --atExit` zero on every async program, no
   benchmark counter changes. 11 new tests, **911 passing**.
+
+- **Async stress testing — three programs, three bugs, two of them not
+  about async** (ADR #38). `stress/` gains `async_pipeline.om`,
+  `async_control.om` and `async_arc.om`: tasks that build and return
+  heap objects held across suspensions, the ready queue's growth path,
+  awaiting the same task twice, spawn nesting three deep, spawning from
+  inside nested loops, and allocation churn while a task is in flight.
+  All three byte-identical to `omni run`, `alloc == free`,
+  `leaks --atExit` zero.
+
+  **An ordinary loop with a `break` did not compile.**
+
+      var out = ""
+      while i < 5 { out = out + "x"
+          if i == 2 { break }
+          i = i + 1 }
+
+  was rejected as a double free — and so was the same shape with an
+  `Array`, a `Map` or a class instance, as an internal verifier error
+  rather than anything a developer could act on. Two independent faults
+  in one check, the first masking the second: a `cond_br`'s edge
+  argument was treated as consumed on *every* path when it is consumed
+  only on the edge that carries it, and dominance was used to order two
+  consumes of a value the loop redefines every iteration. Replaced with
+  the question actually meant — *can control get from one consume to the
+  other without creating the value again?* — which is the same forward
+  walk `_check_cleanup_coverage` already does, because coverage and
+  double-free are two halves of one property. The relaxation is pinned
+  from both sides: three new tests construct IR that must still be
+  rejected.
+
+  **`spawn f(i)` in a loop captured `i` late, in the interpreter.**
+  `create_task(_eval(call))` hands over an unstarted coroutine and
+  `_eval` is itself a coroutine, so the *arguments* were evaluated inside
+  the child — four spawns of `tag(i)` gave `t4t4t4t4`. The native
+  backend was right, because `spawn` lowers to a call and a call
+  evaluates its arguments: **the differential harness caught the
+  reference implementation rather than the compiler, for the first time
+  in this project.** Now evaluated in the spawning task, as Go specifies
+  for `go f(x)` and as `create_task(f(x))` already does.
+
+  **`Array<Task<T>>` could not be lowered** — the natural way to write
+  "spawn N tasks, then await them all". `Task<T>` is one machine type
+  whatever `T` is, since the value lives in the coroutine's promise
+  rather than in the task.
+
+  Nine bugs have now come from stress programs rather than from tests
+  written against a feature. **928 passing**, no benchmark counter
+  changes.

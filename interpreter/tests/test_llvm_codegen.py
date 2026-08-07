@@ -1055,6 +1055,117 @@ def test_example_08_compiles_natively_and_matches_its_expected_output():
     assert _compiled_source_output(source) == expected
 
 
+# -- Found by the async stress programs ----------------------------------
+#
+# Two of these three are not async bugs at all. They are bugs the async
+# programs were simply the first code to reach, which is the argument for
+# stress-testing a new feature *alongside* the language rather than on
+# its own.
+
+_BREAK_SHAPES = {
+    "string": (
+        'def f() -> String {\n'
+        '    var out = ""\n'
+        "    var i = 0\n"
+        '    while i < 5 {\n        out = out + "x"\n'
+        "        if i == 2 { break }\n        i = i + 1\n    }\n"
+        "    return out\n}\nprintln(f())\n",
+        "xxx\n",
+    ),
+    "array": (
+        "def evens(n: Int) -> Array<Int> {\n    var a: Array<Int> = []\n    var i = 0\n"
+        "    while i < n {\n        push(a, i * 2)\n        i = i + 1\n    }\n    return a\n}\n"
+        "def f() -> Int {\n    var cur: Array<Int> = []\n    var i = 0\n"
+        "    while i < 4 {\n        cur = evens(i)\n        if i == 2 { break }\n"
+        "        i = i + 1\n    }\n    return len(cur)\n}\nprintln(f())\n",
+        "2\n",
+    ),
+    "map": (
+        "def f() -> Int {\n    var m: Map<String, Int> = {}\n    var i = 0\n"
+        '    while i < 4 {\n        m = {"a": i}\n        if i == 2 { break }\n'
+        "        i = i + 1\n    }\n    return len(keys(m))\n}\nprintln(f())\n",
+        "1\n",
+    ),
+    "class instance": (
+        "class P { x: Int }\n"
+        "def f() -> Int {\n    var p = P { x: 0 }\n    var i = 0\n"
+        "    while i < 4 {\n        p = P { x: i }\n        if i == 2 { break }\n"
+        "        i = i + 1\n    }\n    return p.x\n}\nprintln(f())\n",
+        "2\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_BREAK_SHAPES))
+def test_a_managed_value_reassigned_in_a_loop_with_a_break_compiles(kind):
+    """**This did not compile at all**, for any of the four managed
+    types, and the message was an internal verifier error rather than
+    anything a developer could act on.
+
+    Two independent faults in one check, the first masking the second: a
+    `cond_br`'s edge argument was treated as consumed on *every* path
+    when it is consumed only on the edge that carries it, and dominance
+    was used to order two consumes of a value that the loop redefines
+    every iteration. See `tests/test_ir.py` for the verifier-level
+    versions.
+
+    An accumulator with an early exit is not an exotic program. It went
+    unnoticed because nothing in the suite or the examples had written
+    one — until an async stress program did.
+    """
+    source, expected = _BREAK_SHAPES[kind]
+    assert _compiled_source_output(source) == expected
+    assert _live_objects(source) == 0
+
+
+def test_spawn_evaluates_its_arguments_at_the_spawn():
+    """`spawn f(i)` inside a loop must capture `i` *now*, not when the
+    task first runs.
+
+    The native backend has always done this — `spawn` lowers to a call,
+    and a call evaluates its arguments — but `omni run` handed
+    `create_task` an unstarted coroutine, so every task read `i` after
+    the loop had finished and they all saw the same value. Go specifies
+    the eager rule for `go f(x)`, and Python's own `create_task(f(x))`
+    has already bound `x` by the time the coroutine object exists.
+
+    The native answer is the correct one here, so this pins the value
+    rather than merely pinning the two paths together.
+    """
+    source = (
+        'async def tag(n: Int) -> String { return "t${n}" }\n'
+        "async def f() -> String {\n"
+        '    var out = ""\n'
+        "    var i = 0\n"
+        "    var ts: Array<Task<String>> = []\n"
+        "    while i < 4 {\n        push(ts, spawn tag(i))\n        i = i + 1\n    }\n"
+        "    var j = 0\n"
+        "    while j < len(ts) {\n        out = out + (await ts[j])\n        j = j + 1\n    }\n"
+        "    return out\n}\n"
+        "println(f())\n"
+    )
+    assert _compiled_source_output(source) == "t0t1t2t3\n"
+    assert _live_objects(source) == 0
+
+
+def test_tasks_can_be_stored_in_a_container():
+    """`Array<Task<T>>` is the natural way to write "spawn N, then await
+    them all", and could not be lowered. `Task<T>` is one machine type
+    whatever `T` is — the value lives in the coroutine's promise, not in
+    the task — so a container of them needs no monomorphization."""
+    ir_text = str(
+        _module(
+            "async def n(v: Int) -> Int { return v }\n"
+            "async def f() -> Int {\n"
+            "    var ts: Array<Task<Int>> = []\n"
+            "    push(ts, spawn n(1))\n"
+            "    return await ts[0]\n}\n"
+            "println(f())\n"
+        )
+    )
+    assert '%"omni.Task"' in ir_text, ir_text
+
+
 def test_an_unawaited_task_stops_loudly_rather_than_silently_vanishing():
     """The one thing M28c does not do, made impossible to hit by
     accident.
@@ -3230,9 +3341,37 @@ def test_no_benchmark_leaves_a_managed_object_alive(name):
     assert _live_objects(source) == 0
 
 
-@pytest.mark.parametrize("name", ("dsa.om", "dsa_graphs.om"))
+_STRESS_PROGRAMS = (
+    "dsa.om",
+    "dsa_graphs.om",
+    "async_pipeline.om",
+    "async_control.om",
+    "async_arc.om",
+)
+
+
+@pytest.mark.parametrize("name", _STRESS_PROGRAMS)
 def test_no_stress_program_leaves_a_managed_object_alive(name):
     assert _live_objects((_STRESS / name).read_text()) == 0
+
+
+@pytest.mark.parametrize("name", _STRESS_PROGRAMS)
+def test_every_stress_program_matches_omni_run(name):
+    """The bar, on whole programs rather than snippets. Every bug the
+    stress programs have found needed a real program to reach the
+    combination that exposed it — nine now, across five programs."""
+    import subprocess
+    import sys as _sys
+
+    source = (_STRESS / name).read_text()
+    expected = subprocess.run(
+        [_sys.executable, "-m", "omnilang.cli", "run", str(_STRESS / name)],
+        capture_output=True,
+        text=True,
+        cwd=str(_REPO_ROOT / "interpreter"),
+    )
+    assert expected.returncode == 0, expected.stderr
+    assert _compiled_source_output(source) == expected.stdout
 
 
 def test_module_level_globals_are_torn_down_at_exit():

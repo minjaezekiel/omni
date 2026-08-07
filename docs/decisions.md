@@ -2492,6 +2492,112 @@ extended to treat a suspension as a path split rather than trusted to.
 
 ---
 
+## 38. Consumption on a control edge, and why dominance was the wrong tool
+
+**Context**: three stress programs were written to push M28's async
+against the rest of the language rather than at it. They found three
+bugs, and **two of them had nothing to do with async** — which is the
+argument for the exercise. The largest:
+
+```omni
+def f() -> String {
+    var out = ""
+    var i = 0
+    while i < 5 {
+        out = out + "x"
+        if i == 2 { break }
+        i = i + 1
+    }
+    return out
+}
+```
+
+**This did not compile.** Nor did the same shape with an `Array`, a
+`Map`, or a class instance. A string accumulator with an early exit is
+not an exotic program; it went unnoticed only because nothing in the
+suite or the examples had written one.
+
+Worse, it failed as `VerificationError`, whose own docstring says
+"always a compiler bug, never a user error" — so the message a developer
+saw was an internal assertion about `^while.cond`.
+
+**Two independent faults in one check, the first masking the second.**
+
+**Fault 1 — an edge argument was treated as consumed on every path.**
+`cond_br %c, ^body, ^after(%out)` gives `%out` away *only when the false
+edge is taken*; `^body` runs with it still live and must be free to drop
+it. The check asked "does the branch's block dominate the drop's block?",
+`^while.cond` dominates `^while.body`, and the answer came back "double
+free".
+
+The fix is to say where a consume actually happens. A value handed to an
+owned block parameter is consumed **on the edge** — not in the
+terminator's block, and not in the destination either, but between them.
+
+**Fault 2 — dominance cannot order two consumes of a loop-carried
+value.** With fault 1 fixed, the next pair fired: the concatenated
+string is passed to `^while.cond` on the ordinary round and to
+`^while.after` on the breaking one, and `^while.cond` dominates the
+break. Both branches do execute in one run of the program — but on
+*different iterations*, and each iteration produces a fresh string.
+Dominance answers "does A always run before B", which is simply not the
+question.
+
+**Decision**: replace dominance with **reachability that cuts at the
+definition**.
+
+> Two consumes are a double free when control can get from one to the
+> other **without creating the value again.**
+
+In SSA a value has exactly one definition, so passing that definition
+means everything after it belongs to a new instance. A forward walk that
+stops at the definition answers it exactly — and it is the same shape as
+`_check_cleanup_coverage`'s walk, which is not a coincidence: coverage
+asks whether every path *reaches* a consume, and this asks whether any
+path reaches a *second* one. They are two halves of one property, and
+they should have been written with one mechanism from the start.
+
+Dominance was not a wrong idea so much as an under-powered one. It is
+exact for straight-line and branching code, which is all this check had
+ever been given; it is silently wrong the moment a value is redefined on
+a back edge. The precision was never tested because no program in the
+project had the shape.
+
+**Why not just relax the check.** Deleting the report would have made
+all four programs compile, and that is the fix this project refuses. A
+verifier that accepts everything is worse than none: D2e's whole
+argument was that the compiler should refuse to emit a leak rather than
+leave it to `leaks --atExit` on macOS. So the relaxation is pinned from
+both sides — three tests in `tests/test_ir.py` construct IR that must
+still be *rejected*, including the loop-carried case where two consumes
+really are reachable from each other.
+
+**Two smaller findings, recorded because the pattern matters:**
+
+**`spawn f(i)` in a loop captured `i` late — in the interpreter.**
+`create_task(_eval(call))` hands over an unstarted coroutine, and `_eval`
+is itself a coroutine, so the *arguments* were evaluated inside the
+child. Four spawns of `tag(i)` produced `t4t4t4t4`. The native backend
+was right, because `spawn` lowers to a call and a call evaluates its
+arguments — **the differential harness caught the reference
+implementation, not the compiler**, which is the first time that has
+happened in this project. Fixed in `_eval_SpawnExpr`: Go specifies the
+eager rule for `go f(x)`, and Python's own `create_task(f(x))` has bound
+`x` before the coroutine object exists.
+
+**`Array<Task<T>>` could not be lowered** — the natural way to write
+"spawn N tasks, then await them all". One line: `Task<T>` is one machine
+type whatever `T` is, because the value lives in the coroutine's promise
+rather than in the task.
+
+**Consequences**: nine bugs have now come from stress programs rather
+than from tests written against a feature, and the three async ones
+confirm the reason — the bug lives in the *combination*. `stress/` gains
+`async_pipeline.om`, `async_control.om` and `async_arc.om`, all three
+gated on byte-identical output and zero live objects.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

@@ -376,6 +376,91 @@ def test_dropping_in_both_arms_of_a_branch_is_not_a_double_free():
     verify_function(fn)
 
 
+# -- The edge-consume model (found by async stress testing) ---------------
+#
+# An owned value passed across a control edge is consumed *on that edge*,
+# and a value defined inside a loop is a fresh instance every iteration.
+# Reasoning about either with dominance alone rejects correct programs;
+# reasoning about neither accepts double frees. These pin both sides.
+
+
+def test_passing_on_one_edge_and_dropping_on_the_other_is_not_a_double_free():
+    """`cond_br %c, ^body, ^after(%p)` gives `%p` away only on the false
+    edge. `^body` runs with it still live and must be free to drop it.
+
+    Dominance said otherwise — `^cond` dominates `^body`, so the branch's
+    consume looked like it always came first — and that made an ordinary
+    string accumulator with a `break` fail to compile."""
+    fn, b = _function(params=[Param(BOOL, 0, "c")], return_type=VOID)
+    point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
+    body, after = b.new_block("body"), b.new_block("after")
+    arg = after.add_arg(POINT, "carried")
+    b.cond_br(fn.params[0], body, after, else_args=(point,))
+    b.seal(body)
+    b.seal(after)
+
+    b.position_at(body)
+    b.emit("drop", (point,))
+    b.ret()
+
+    b.position_at(after)
+    b.emit("drop", (arg,))
+    b.ret()
+
+    verify_function(fn)
+
+
+def test_dropping_and_then_passing_the_same_value_on_is_still_a_double_free():
+    """The guard on the test above. Here the drop and the edge are on the
+    *same* path — the branch is unconditional — so the value really is
+    given away twice."""
+    fn, b = _function(return_type=VOID)
+    point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
+    after = b.new_block("after")
+    arg = after.add_arg(POINT, "carried")
+    b.emit("drop", (point,))
+    b.br(after, (point,))
+    b.seal(after)
+
+    b.position_at(after)
+    b.emit("drop", (arg,))
+    b.ret()
+
+    with pytest.raises(VerificationError, match="a double free"):
+        verify_function(fn)
+
+
+def test_two_consumes_reachable_from_each_other_in_a_loop_are_a_double_free():
+    """A loop does *not* make every pair of consumes innocent. The value
+    here is defined before the loop, so the drop inside it runs on every
+    iteration — the second one is a double free, and no redefinition sits
+    between them to make it a fresh instance."""
+    fn, b = _function(params=[Param(BOOL, 0, "c")], return_type=VOID)
+    point = b.emit("class_new", (), POINT, {"class": "Point"}, name="p")
+    header, body, after = b.new_block("header"), b.new_block("body"), b.new_block("after")
+    b.br(header)
+
+    b.position_at(header)
+    b.cond_br(fn.params[0], body, after)
+    b.seal(body)
+    b.seal(after)
+
+    b.position_at(body)
+    b.emit("drop", (point,))
+    b.br(header)
+    b.seal(header)
+
+    b.position_at(after)
+    # Consumed here too, so the value never *leaks* — every path
+    # consumes it. What it does on the path through the body is consume
+    # it twice, and that is the only fault in this function.
+    b.emit("drop", (point,))
+    b.ret()
+
+    with pytest.raises(VerificationError, match="a double free"):
+        verify_function(fn)
+
+
 # -- D2e: cleanup coverage on every path ---------------------------------
 #
 # "Has a consumer somewhere" and "is consumed on every path" are

@@ -1661,6 +1661,16 @@ is the mechanism Rust, Swift and C++20 all chose.
     using it for `await` would serialise the very tasks `spawn` exists
     to interleave.
 
+  **Stress-tested against the rest of the language, not at it** (ADR
+  #38). Three new programs in `stress/` found three bugs, and **two of
+  them were not async bugs**: an ordinary `while` loop with a `break`
+  and a managed accumulator did not compile at all — for `String`,
+  `Array`, `Map` and class instances alike — and `spawn f(i)` in a loop
+  captured `i` late *in the interpreter*, the first time the
+  differential harness has caught the reference implementation rather
+  than the compiler. `Array<Task<T>>` also gained lowering. All three
+  programs are now gated on byte-identical output and zero live objects.
+
   **The leak oracle earned its keep again.** `%omni.Task*` was not
   recognised by `is_managed`, so every release of a task emitted
   *nothing at all* — silent, invisible in the output, and invisible to
