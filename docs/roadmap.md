@@ -1538,6 +1538,78 @@ per-expression path, and an opt-in event log — every retain and release
 had been formatting a string nothing would read). Made cheaper, not
 optional. **880 tests passing.**
 
+### M28 — Native `async` / `spawn` / `await`
+
+See ADR #37. `spec/06-concurrency.md` closes with "Phase C: native
+scheduler (open risk) — deferred", and this roadmap has called it the
+highest-risk component of that phase since it was written. It has worked
+in `omni run` since M10; `examples/08_async_await.om` is one of the nine
+examples the native backend cannot compile at all.
+
+**The design: real stackless coroutines via `llvm.coro.*`, plus a
+single-threaded FIFO scheduler matching `asyncio`'s ready-queue order.**
+
+Not a deferred-run scheduler, which needs no coroutines and is
+observationally wrong — two async functions that each spawn a child and
+await it print in a different order than `omni run` does, because a task
+must *suspend* at its `await` and let a sibling reach its own suspension
+point before either resumes. Stackless rather than fibers because a
+frame is exactly as large as the state live across the suspension,
+resuming is an indirect call rather than hand-written assembly, and it
+is the mechanism Rust, Swift and C++20 all chose.
+
+- [x] **M28a — the compiler runs an LLVM pass pipeline.** It never has:
+  `compile_to_object` went from `parse_assembly` straight to
+  `emit_object`. Coroutines make this non-optional — the `llvm.coro.*`
+  calls we emit are placeholders that `CoroSplit` replaces, and an
+  object file emitted without it links to symbols that do not exist.
+
+  **At O0, deliberately.** Omni's own optimisations are Phase D and
+  operate on OmniIR, where types and ownership are still visible; LLVM's
+  operate on a form that has forgotten both. Turning LLVM's optimiser on
+  now would make every Phase D measurement read a number LLVM had
+  already moved. Verified: 893 tests pass, every benchmark counter
+  identical to the digit, every program still byte-identical to
+  `omni run`.
+
+  **The risk was retired with a binary, not an argument.** llvmlite
+  exposes no `add_coro_split_pass`, so whether it could lower coroutines
+  at all was the load-bearing unknown. A minimal switched-resume
+  coroutine was built, run through `PassBuilder`'s pipeline, emitted,
+  linked with `cc` and executed — it printed either side of its
+  suspension, zero `llvm.coro` intrinsics left in the module,
+  `task.resume` generated. Two findings worth keeping: the coroutine
+  passes are in the **O0** pipeline (so async imposes no optimisation
+  level on the rest of the language), and **`llvm.coro.end` returns
+  `void` in LLVM 22**, not the `i1` the documentation and every tutorial
+  show — the verifier says only "Intrinsic has incorrect return type!",
+  naming neither the expected type nor the argument.
+
+- [ ] **M28b — an `async def` becomes a coroutine.** `presplitcoroutine`,
+  `llvm.coro.id`/`size`/`begin`/`end`, the frame allocated through
+  `omni.alloc` so it is ARC-managed like everything else. No suspension
+  points yet: a coroutine that never suspends must behave exactly as the
+  ordinary function it replaces, which is the checkpoint.
+- [ ] **M28c — the task object, the scheduler, `spawn` and `await`.** A
+  FIFO ready queue with `asyncio`'s ordering; `spawn` allocates a task
+  and enqueues it; `await` suspends the current coroutine and registers
+  it as the awaited task's waiter. A direct call to an async function
+  from synchronous code (which `examples/08` does at top level) drives
+  the scheduler until that task completes.
+- [ ] **M28d — structured concurrency and panics.** Every `async def`
+  activation joins its own children before returning — the
+  `asyncio.TaskGroup` guarantee from ADR #7, which is what stops a task
+  outliving the scope that started it. A panic inside a task surfaces at
+  its parent's boundary with `omni run`'s exact stderr and exit status.
+
+**The ARC interaction is the part to watch.** A coroutine frame outlives
+the stack frame that created it, so any managed value live across a
+suspension is owned by the frame rather than by the cleanup stack that
+would otherwise release it at scope exit (ADR #33). D2e's verifier rule
+— every +1 released exactly once on every path — is what will catch
+getting this wrong, and it should be extended to treat a suspension as a
+path split rather than trusted to.
+
 ### D3 — Reference-count elision
 
 Ownership-passing with `dup`/`drop`, then elision by lifetime analysis,

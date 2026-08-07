@@ -2260,6 +2260,114 @@ pass; every example, benchmark and stress program is byte-identical to
 
 ---
 
+## 37. M28 — native `async`/`spawn`/`await`: LLVM coroutines, not a deferred-run scheduler
+
+**Context**: `spec/06-concurrency.md` closes with "Phase C: native
+scheduler (open risk) — deferred", and the roadmap calls it the
+highest-risk component of that phase. `async def`, `spawn` and `await`
+have worked in `omni run` since M10 on `asyncio.TaskGroup`; the native
+backend rejects them outright. `examples/08_async_await.om` is one of
+the nine examples that cannot be compiled at all.
+
+**The tempting design, and why it is wrong.** Omni has no I/O — no
+sleep, no sockets — so the only suspension point in the language is
+`await` on a spawned task. That invites a scheduler with no coroutines
+at all: keep a FIFO queue of unstarted tasks, and at each `await` drain
+it, running each task *to completion*. No stack switching, no frame
+allocation, no LLVM intrinsics.
+
+It is observationally wrong, and a four-line program shows it:
+
+```omni
+async def child(tag: String) { println(tag) }
+async def A() { let c = spawn child("a1")  println("A-mid")  await c  println("A-end") }
+async def B() { let c = spawn child("b1")  println("B-mid")  await c  println("B-end") }
+```
+
+Spawning `A` and `B` and awaiting both prints, under `asyncio`:
+
+    A-mid  B-mid  a1  b1  A-end  B-end
+
+and under drain-to-completion:
+
+    A-mid  a1  A-end  B-mid  b1  B-end
+
+Because `A` must *suspend* at its `await` and let `B` reach its own
+suspension point before either resumes. Run-to-completion cannot express
+that, and the project's bar is byte-identical output against `omni run`
+— not "close enough on the programs we tried". **A design that is
+observably different from the reference implementation is the temporary
+fix wearing a scheduler costume.**
+
+**Decision**: every `async def` lowers to a real **stackless coroutine**
+via LLVM's `llvm.coro.*` intrinsics, with a single-threaded FIFO
+scheduler matching `asyncio`'s ready-queue order.
+
+Stackless, not stackful (fibers with their own stacks and a
+`swapcontext`-style switch), for the reasons that make this the faster
+*and* the safer option — the only two grounds this project decides on:
+
+- **A frame is exactly as big as the live state across the suspension**,
+  heap-allocated once, sized by LLVM. A fiber pays a whole stack per
+  task whether it needs it or not, and either wastes it or risks
+  overflowing it.
+- **No assembly, no per-platform context switch, no guard pages.**
+  Resuming is an indirect call. This is portable by construction, which
+  matters for a language whose leak oracles were made portable in M27
+  precisely so CI could mean something off macOS.
+- **It is the design Rust, Swift and C++20 all landed on**, through the
+  same intrinsics. "As efficient as or more than Rust" is not served by
+  picking the mechanism Rust rejected.
+- **LLVM does the hard part.** `CoroSplit` computes the frame layout and
+  generates the resume function. We emit the suspension points.
+
+**De-risked with a binary, not with reasoning.** The open question was
+whether `llvmlite` can lower coroutines at all — it exposes no
+`add_coro_split_pass`, and an unlowered `llvm.coro.*` call links to a
+symbol that does not exist. A minimal switched-resume coroutine was
+written, run through `PassBuilder`'s module pipeline, emitted to an
+object file, linked with `cc` and executed: it printed before and after
+its suspension, exit status 0, with **zero `llvm.coro` intrinsics left
+in the module** and `task.resume` generated. The highest-risk component
+of Phase C is now a demonstrated capability.
+
+Two facts that cost time and are worth writing down:
+
+- The coroutine passes are in LLVM's **O0** pipeline, not only the
+  optimising ones — verified at `speed_level` 0 and 1 alike. Async does
+  not force an optimisation level on the rest of the language.
+- **`llvm.coro.end` returns `void` in LLVM 22**, not the `i1` every
+  tutorial and most of the LLVM documentation shows. The verifier's
+  message for getting this wrong ("Intrinsic has incorrect return
+  type!") names neither the expected type nor the argument, so it costs
+  a bisect to find. llvmlite 0.48 bundles LLVM 22.1.8.
+
+**M28a, landed here: the compiler runs an LLVM pass pipeline at all.**
+It never has — `compile_to_object` went from `parse_assembly` straight
+to `emit_object`. Coroutines make this non-optional, since the
+intrinsics we emit are placeholders that `CoroSplit` replaces.
+
+Deliberately at **O0**. Omni's own optimisations live in Phase D and
+operate on OmniIR, where types and ownership are still visible; LLVM's
+operate on a form that has forgotten both. Turning LLVM's optimiser on
+now would make every Phase D measurement read a number LLVM had already
+moved — the same class of mistake as D2d's benchmark harness measuring
+one compiler's static counts against another's dynamic ones (ADR #36).
+It goes up when there is a baseline to compare it against.
+
+Verified: 893 tests still pass, every benchmark counter identical to the
+digit, and every program still byte-identical to `omni run`.
+
+**Consequences**: the remaining work is M28b (an `async def` becomes a
+coroutine), M28c (the task object, the scheduler, `spawn` and `await`),
+and M28d (structured joins at scope exit and panic propagation across
+tasks). The ARC interaction is the part to watch: a coroutine frame
+outlives the stack frame that created it, so anything managed and live
+across a suspension is owned by the frame, and the cleanup stack
+(ADR #33) has to know it.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

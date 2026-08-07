@@ -1418,3 +1418,39 @@
   instructions, not one stack slot — rather than deleted. 13 new tests,
   suite **893 passing**; every example, benchmark and stress program
   byte-identical to `omni run`, `alloc == free`, `leaks --atExit` zero.
+
+- **M28a — the compiler runs an LLVM pass pipeline, because native
+  `async` needs one** (ADR #37). `compile_to_object` went from
+  `parse_assembly` straight to `emit_object` and had never run a single
+  LLVM pass. `async def` lowers to a real LLVM coroutine, and a
+  coroutine leaves this compiler half-built: the `llvm.coro.*` calls are
+  placeholders that LLVM's own `CoroSplit` turns into a resume function
+  and a heap frame. Without the pipeline the object file references
+  symbols that do not exist.
+
+  **At O0, deliberately.** Omni's optimisations are Phase D and operate
+  on OmniIR, where types and ownership are still visible; LLVM's operate
+  on a form that has forgotten both. Raising it now would make every
+  Phase D measurement read a number LLVM had already moved. Verified:
+  893 tests pass, every benchmark counter identical to the digit, every
+  program still byte-identical to `omni run`.
+
+  **The design decision this serves** is stackless coroutines rather
+  than a deferred-run scheduler. Omni has no I/O, so the only suspension
+  point is `await` on a spawned task — which invites a scheduler that
+  runs queued tasks to completion and needs no coroutines at all. It is
+  observationally wrong: two async functions that each spawn a child and
+  await it print in a different order than `omni run` does, because a
+  task must *suspend* and let a sibling reach its own suspension point
+  before either resumes.
+
+  **The risk was retired with a binary.** llvmlite exposes no
+  `add_coro_split_pass`, so whether it could lower coroutines at all was
+  the load-bearing unknown behind spec/06's "Phase C: native scheduler
+  (open risk)". A minimal switched-resume coroutine was built, run
+  through `PassBuilder`'s pipeline, emitted, linked and executed — it
+  printed either side of its suspension, with zero `llvm.coro`
+  intrinsics left and `task.resume` generated. The coroutine passes turn
+  out to be in the **O0** pipeline, so async imposes no optimisation
+  level on the rest of the language; and **`llvm.coro.end` returns
+  `void` in LLVM 22**, not the `i1` the documentation shows.

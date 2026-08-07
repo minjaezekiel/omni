@@ -1415,4 +1415,37 @@ def compile_to_object(
     # refuses to link ("Illegal text-relocations"), found by actually
     # linking and running a real binary during M19's setup, not assumed.
     target_machine = target.create_target_machine(reloc="pic", codemodel="small")
+    run_pass_pipeline(mod_ref, target_machine)
     return target_machine.emit_object(mod_ref)
+
+
+#: Optimisation level for the module pass pipeline. **0 on purpose.**
+#:
+#: Omni's own optimisations live in Phase D and operate on OmniIR, where
+#: types and ownership are still visible; LLVM's operate on a form that
+#: has forgotten both. Raising this would make every Phase D measurement
+#: read a number LLVM had already moved, which is exactly the mistake
+#: D2d's benchmark harness was making in the other direction — see
+#: ADR #36. It goes up once there is something to compare it against.
+_PIPELINE_SPEED_LEVEL = 0
+
+
+def run_pass_pipeline(mod_ref, target_machine) -> None:
+    """Runs LLVM's own module pipeline over a parsed module, in place.
+
+    **The pipeline exists for one reason: coroutines are not optional.**
+    `async def` lowers to an LLVM coroutine (M28, ADR #37), and a
+    coroutine is only half-built when it leaves this compiler — the
+    `llvm.coro.*` intrinsics are placeholders that LLVM's own
+    `CoroSplit` turns into a resume function and a heap frame. Emitting
+    an object file without running it produces calls to intrinsics that
+    do not exist.
+
+    O0's pipeline includes the coroutine passes (verified, not assumed:
+    at `speed_level` 0 and 1 alike, every `llvm.coro` intrinsic is gone
+    and `<fn>.resume` is defined), so this stays a near-no-op for
+    ordinary code while still being the one thing async needs.
+    """
+    pto = llvm_binding.create_pipeline_tuning_options(speed_level=_PIPELINE_SPEED_LEVEL)
+    pass_builder = llvm_binding.create_pass_builder(target_machine, pto)
+    pass_builder.getModulePassManager().run(mod_ref, pass_builder)
