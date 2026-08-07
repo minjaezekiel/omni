@@ -21,12 +21,13 @@ leaks --atExit -- /tmp/dsa
 | `async_pipeline.om` | M28 — tasks that build and return heap objects, held across suspensions, pushed into containers, indexed by a `Map`, and rendered through class methods and string interpolation |
 | `async_control.om` | M28 — the ready queue's growth path (ten tasks live at once), awaiting the same task twice, early return past a pending task, spawn nesting three deep, and spawning from inside nested loops |
 | `async_arc.om` | M28 — the case ADR #37 flagged: managed values live *across* a suspension. Strings built before an `await` and used after it, a task returning a class instance through the promise, and allocation churn while a task is in flight |
+| `nested_scan.om` | three levels of nesting, everywhere — every loop in it is the innermost of three, and every layer owns a heap value. `break` out of the middle loop, `continue` in the innermost, an early `return` past three live iterables, `?` propagating from the innermost body, `spawn`/`await` at the third level, `??`/`.?`, and the degenerate zero-trip nests |
 
 ## What they found
 
-Nine real bugs, in code that had already shipped and passed every test.
-Each now has a regression test in `../tests/test_llvm_codegen.py` or
-`../tests/test_ir.py`.
+Twelve real bugs, in code that had already shipped and passed every
+test. Each now has a regression test in `../tests/test_llvm_codegen.py`
+or `../tests/test_ir.py`.
 
 The three async programs found three more, and only one of them was in
 the async machinery — which is the argument for writing stress programs
@@ -116,3 +117,39 @@ had the early-`return`-out-of-a-`for` leak from finding (2) above.
 The pattern is worth naming. Each of these programs found bugs, the fix
 for those bugs found more, and none of it was reachable from a test
 written against a feature. That is what a whole program buys.
+
+## What `nested_scan.om` found
+
+Three more, in the shape that had never been written down: an ordinary
+loop nested inside another one. Full analysis in `../../docs/decisions.md`
+ADR #40.
+
+**10. A `break` in a nested loop did not compile** whenever the inner
+loop read a managed value from an enclosing scope — a class parameter in
+the inner bound, a `String` local in the inner body. Four lines of
+ordinary code, and the message was an internal verifier error about a
+reference that was never taken. `break` leaves the inner loop's step
+block unreachable, that block still branches to the header passing
+`undef` for every variable it has no definition of, and SSA construction
+compared `undef` against the one real value and concluded they
+disagreed. The surviving block argument is of managed type, therefore
+*owned*, therefore something the verifier demands a release for. `undef`
+is the absence of information, not a second value, and is now skipped in
+the triviality test exactly as the argument itself is.
+
+**11. `let s = f()?` leaked its String.** `?` handed the `Ok` payload
+back at +1 without registering it as a statement temporary, so the `let`
+could not claim it and took a second reference of its own. Nothing had
+caught it because every `?` in the suite and in `examples/06` returns
+`Result<Int, _>`, and an `Int` has no release to skip.
+
+**12. `??` and `.?` had never been lowered natively** — documented since
+M6b, working in `omni run`, rejected by `omni build`. Not a bug; a gap
+that only a program actually using them would surface. Both are two-arm
+matches on `Option`, so after ADR #39 they reuse the `switch` that
+already exists.
+
+Worth recording that the leak counter found none of these. The verifier
+did, by refusing to compile — and it could only refuse finding 11 once a
+`Result` with a *managed* payload existed to refuse. Two oracles, two
+disjoint classes of bug.

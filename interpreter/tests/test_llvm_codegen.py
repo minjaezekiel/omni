@@ -1176,6 +1176,149 @@ def test_sum_type_examples_compile_natively_and_match_their_expected_output(name
     assert _compiled_source_output(source) == expected
 
 
+# -- Found by stress/nested_scan.om (three levels of nesting) ------------
+#
+# Three findings, and only the third is about nesting as such. The other
+# two are ordinary shapes that nothing had happened to write down yet —
+# which is the same lesson the async programs taught, at a different
+# depth.
+
+
+_NESTED_BREAK_SHAPES = {
+    "parameter read in the inner bound": (
+        "class G { n: Int }\n"
+        "def f(g: G) -> Int {\n"
+        "    var hits = 0\n"
+        "    for row in 0..2 {\n"
+        "        for col in 0..g.n {\n"
+        "            hits += 1\n"
+        "            break\n"
+        "        }\n"
+        "    }\n"
+        "    return hits\n"
+        "}\n"
+        "println(f(G { n: 3 }))\n",
+        "2\n",
+    ),
+    "three levels": (
+        "class G { n: Int }\n"
+        "def f(g: G) -> Int {\n"
+        "    var hits = 0\n"
+        "    for a in 0..2 {\n"
+        "        for b in 0..2 {\n"
+        "            for c in 0..g.n {\n"
+        "                hits += 1\n"
+        "                break\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    return hits\n"
+        "}\n"
+        "println(f(G { n: 3 }))\n",
+        "4\n",
+    ),
+    "local string read in the inner body": (
+        "def f(n: Int) -> Int {\n"
+        "    var total = 0\n"
+        '    let label = "row"\n'
+        "    for row in 0..n {\n"
+        "        for col in 0..n {\n"
+        "            total += len(label)\n"
+        "            break\n"
+        "        }\n"
+        "    }\n"
+        "    return total\n"
+        "}\n"
+        "println(f(3))\n",
+        "9\n",
+    ),
+}
+
+
+@pytest.mark.parametrize("kind", sorted(_NESTED_BREAK_SHAPES))
+def test_a_break_in_a_nested_loop_over_a_managed_value_compiles(kind):
+    """**A `break` in a nested loop did not compile** whenever the inner
+    loop read a managed value from an enclosing scope. The message was an
+    internal verifier error about a value being "consumed on some paths
+    but leaks on this one" — for a reference that was never taken.
+
+    `break` leaves the inner loop's step block unreachable, and that
+    block still branches to the loop header passing `undef` for every
+    variable it has no definition of. SSA construction compared `undef`
+    against the one real incoming value, concluded the two disagreed, and
+    kept a block argument that carries exactly one value on every path
+    anyone can reach. A block argument of managed type is *owned*, so the
+    verifier then demanded a release for a `dup` nobody had emitted.
+
+    `undef` is the absence of information, not a second value, so it is
+    now skipped in the triviality test exactly as the argument itself is
+    — Braun et al.'s `tryRemoveTrivialPhi`, and what LLVM's own phi
+    simplification does. The two-level case is the minimum reproduction;
+    a single loop was fine, and so was a nest with no `break`.
+    """
+    source, expected = _NESTED_BREAK_SHAPES[kind]
+    assert _compiled_source_output(source) == expected
+    assert _live_objects(source) == 0
+
+
+def test_try_on_a_result_with_a_managed_payload_does_not_leak():
+    """`let s = f()?` leaked its String, and `Result<Int, _>` hid it.
+
+    `?` handed back the `Ok` payload at +1 without registering it as a
+    statement temporary, so the `let` could not claim it and emitted a
+    second `dup` of its own — two references taken, neither released. An
+    `Int` payload has no release to skip, which is why every existing
+    test and `examples/06_result_and_try.om` passed.
+    """
+    source = (
+        "def f(n: Int) -> Result<String, String> {\n"
+        '    if n < 0 { return Err("neg") }\n'
+        '    return Ok("v${n}")\n'
+        "}\n"
+        "def g(n: Int) -> Result<Int, String> {\n"
+        "    let s = f(n)?\n"
+        "    return Ok(len(s))\n"
+        "}\n"
+        "def h(n: Int) -> Result<Int, String> {\n"
+        "    return Ok(len(f(n)?))\n"  # payload borrowed, never bound
+        "}\n"
+        "println(g(3))\n"
+        "println(h(4))\n"
+        "println(g(-1))\n"
+    )
+    assert _compiled_source_output(source) == 'Ok(2)\nOk(2)\nErr("neg")\n'
+    assert _live_objects(source) == 0
+
+
+def test_nil_coalescing_and_optional_chaining_lower_natively():
+    """`??` and `.?` reached the native backend for the first time here.
+
+    Both are two-arm `match`es on `Option` once M29 made that a real
+    `switch`, so neither needed a representation of its own. The fallback
+    gets its own cleanup scope for the reason `&&`'s right operand does:
+    it runs on one path and not the other.
+    """
+    source = (
+        "class Box { label: String }\n"
+        "def pick(n: Int) -> String? {\n"
+        '    if n % 2 == 0 { return Some("even${n}") }\n'
+        "    return none\n"
+        "}\n"
+        "def boxed(n: Int) -> Box? {\n"
+        '    if n > 0 { return Some(Box { label: "b${n}" }) }\n'
+        "    return none\n"
+        "}\n"
+        'var out = ""\n'
+        "for i in 0..4 {\n"
+        '    out += pick(i) ?? ("odd" + "${i}")\n'
+        '    out += boxed(i - 2).?label ?? "-"\n'
+        "}\n"
+        "println(out)\n"
+    )
+    assert _compiled_source_output(source) == "even0-odd1-even2-odd3b1\n"
+    assert _live_objects(source) == 0
+
+
 # -- Found by the async stress programs ----------------------------------
 #
 # Two of these three are not async bugs at all. They are bugs the async
@@ -3470,6 +3613,7 @@ _STRESS_PROGRAMS = (
     "async_pipeline.om",
     "async_control.om",
     "async_arc.om",
+    "nested_scan.om",
 )
 
 
@@ -3514,3 +3658,65 @@ def test_module_level_globals_are_torn_down_at_exit():
     )
     assert _compiled_source_output(source) == "6\n"
     assert _live_objects(source) == 0
+
+
+# -- The native-example gate ---------------------------------------------
+#
+# Every `examples/*.om` either fails to compile with a diagnostic — a
+# declared scope cut, which is fine — or produces byte-identical output
+# to the `.expected` file `omni run` is already held to. There is no
+# third outcome, and the point of driving it off a glob rather than a
+# list is that a new example cannot be quietly omitted.
+#
+# This existed piecemeal before: five individual tests naming particular
+# examples, and a leak gate over eleven of them. Nothing checked the
+# other seven, and `13_weak_and_unowned_references.om` was one of the
+# seven — it compiled and printed the *opposite* of its own `.expected`,
+# because `weak` was dropped at lowering and the field retained its
+# target like any other. A wrong answer where every other gap in this
+# backend is a refusal to compile. See ADR #40.
+
+_EXAMPLES = sorted(p.name for p in (_REPO_ROOT / "examples").glob("*.om"))
+
+
+@pytest.mark.parametrize("name", _EXAMPLES)
+def test_every_example_either_is_a_declared_scope_cut_or_matches_expected(name):
+    path = _REPO_ROOT / "examples" / name
+    expected_path = _REPO_ROOT / "examples" / "expected" / name.replace(".om", ".expected")
+    if not expected_path.exists():
+        pytest.skip(f"{name} has no .expected file")
+
+    from omnilang.cli import _parse
+
+    try:
+        # Through `_parse`, so a program using `from "./x.om" import ...`
+        # resolves its imports relative to the real file.
+        object_bytes = compile_to_object(_parse(path.read_text(), path)[0])
+    except (LLVMCodegenError, OmniTypeError) as exc:
+        # A scope cut has to *say* it is one, in words a developer can
+        # act on. Silence is the failure mode this gate exists for.
+        assert str(exc).strip(), f"{name} failed with an empty diagnostic"
+        return
+
+    assert _run_object_bytes(object_bytes) == expected_path.read_text(), name
+
+
+def test_weak_and_unowned_fields_are_rejected_rather_than_silently_strong():
+    """The native backend dropped `weak`/`unowned` at lowering, so both
+    behaved as ordinary strong fields: the target stayed alive, and a
+    cycle through a `weak` field leaked. `examples/13` compiled and
+    printed `leaf's parent after root deallocates: root` against an
+    `.expected` that says `none`.
+
+    Loud until M30 implements it — a second count in the header, Rust's
+    `RcBox` layout, so a weak read is `refcount == 0 ? none :
+    Some(retain(p))`. A scope cut you can see is one you can plan
+    around; a wrong answer is not.
+    """
+    for source, kind in (
+        ("class N { name: String\n weak parent: N? }\nprintln(1)\n", "weak"),
+        ("class O { name: String }\nclass B { unowned o: O }\nprintln(1)\n", "unowned"),
+    ):
+        with pytest.raises(LLVMCodegenError) as excinfo:
+            compile_to_object(parse(source))
+        assert f"'{kind}' fields" in str(excinfo.value)

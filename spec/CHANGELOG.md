@@ -1623,3 +1623,59 @@
   **942 passing**, no benchmark counter changes. The remaining blocker
   for `10_generics_and_option_sugar.om` is generic functions —
   monomorphization, the last whole-declaration scope cut.
+
+- **M29b — stress-tested against three levels of nesting** (ADR #40).
+  `interpreter/stress/nested_scan.om`: every loop in it is the innermost
+  of three, every layer owns a heap value, and the exits (`break`,
+  `continue`, an early `return`, `?`, `await`) cross those layers. Three
+  findings, taking the running total to twelve bugs found by whole
+  programs.
+
+  **A `break` in a nested loop did not compile** whenever the inner loop
+  read a managed value from an enclosing scope — four lines of ordinary
+  code, rejected with an internal verifier error about a reference that
+  was never taken. `break` leaves the inner loop's step block
+  unreachable; that block still branches to the header passing `undef`
+  for every variable it has no definition of; SSA construction compared
+  `undef` against the one real incoming value and kept a block argument
+  that carries one value on every reachable path. A managed block
+  argument is *owned*, so the verifier then demanded a release. `undef`
+  is the absence of information, not a second value, and is now skipped
+  in the triviality test exactly as the argument itself is — Braun et
+  al.'s `tryRemoveTrivialPhi`, and what LLVM's phi simplification does.
+
+  **`let s = f()?` leaked its String.** `?` handed the `Ok` payload back
+  at +1 without registering it as a statement temporary, so the binding
+  took a second reference and neither was released. `Result<Int, _>` hid
+  it — an `Int` has no release to skip — which is why `examples/06` and
+  every existing test passed.
+
+  **`??` and `.?` now lower natively.** Documented since M6b and working
+  in `omni run`, but `omni build` rejected both. Each is a two-arm match
+  on `Option`, so after M29 they reuse the `switch` that already exists;
+  the `??` fallback gets its own cleanup scope, for the reason `&&`'s
+  right operand does.
+
+  **`weak` and `unowned` were silently strong in the native backend.**
+  Found by a sweep run alongside the stress program: compile every
+  example natively and diff it against the `.expected` file `omni run`
+  is already held to. `13_weak_and_unowned_references.om` compiled and
+  printed the opposite of its own expected output — the modifier was
+  dropped at lowering, so a `weak` field retained its target, the target
+  outlived its last strong reference, and a cycle through a `weak` field
+  leaked. Rejected loudly now, because every other gap in this backend
+  is a refusal to compile and a refusal is something a developer can
+  plan around. `docs/roadmap.md` M30 implements it properly: a second
+  count in the object header (Rust's `RcBox`), so a weak read is
+  `strong == 0 ? none : Some(retain(p))` — O(1), no side table, and
+  indistinguishable from the proactive nil-out spec/04 currently
+  describes, since Omni can observe a weak slot only by reading it.
+
+  **Every `examples/*.om` is now gated**: it either fails to compile
+  with a diagnostic or matches its `.expected` byte for byte, with no
+  third outcome, driven off a glob so a new example cannot be quietly
+  omitted.
+
+  **968 passing**, `alloc == free` on every stress and probe program
+  (including a 248,549-allocation triple nest), zero under macOS
+  `leaks`, byte-identical to `omni run`, no benchmark counter changes.

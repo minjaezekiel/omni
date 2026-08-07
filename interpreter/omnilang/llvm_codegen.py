@@ -412,9 +412,12 @@ same "fail clearly, not silently" standard `compiler/omnic/
 
 NOTE — reference *cycles* are not collected, exactly as spec/04
 describes: pure refcounting cannot reclaim them. `weak`/`unowned` are
-the answer and are Optional-typed, so they are blocked on `Option<T>`
-landing in this backend (M26c). Until then a cycle leaks — the same as
-the reference interpreter, which only ever detected them.
+the answer, and M29 landed the `Option<T>` they were blocked on. They
+are now **rejected at lowering** rather than silently compiled as strong
+fields, which is what they had been doing — see ADR #40, and
+docs/roadmap.md M30 for the design that removes the rejection. Until
+then a cycle leaks, the same as the reference interpreter, which only
+ever detected them.
 
 NOTE — `Int`'s width, a real, documented divergence from the reference
 interpreter: `spec/03-types-and-inference.md` (M17) is explicit that

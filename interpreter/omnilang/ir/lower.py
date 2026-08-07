@@ -257,6 +257,7 @@ class ASTToIR:
 
     def _declare_classes(self) -> None:
         for name, decl in self.class_decls.items():
+            self._reject_non_owning_fields(name, decl)
             resolved = self.typed.class_fields.get(name, {})
             # Order from the declaration, types from the checker: the
             # order is a layout decision (D9 will change it), the types
@@ -267,6 +268,32 @@ class ASTToIR:
                 if field.name in resolved
             )
             self.module.classes[name] = ClassLayout(name, fields, self._method_names(decl))
+
+    def _reject_non_owning_fields(self, name: str, decl: ast.ClassDecl) -> None:
+        """`weak`/`unowned` are not implemented in this backend, and the
+        failure has to be *loud*.
+
+        It was silent: the modifier was dropped at lowering, so a `weak`
+        field retained its target like any other, and
+        `examples/13_weak_and_unowned_references.om` compiled and printed
+        the opposite of what it says. Both of the things `weak` exists
+        for were wrong — the target stayed alive, and a cycle through a
+        `weak` field leaked — with no diagnostic anywhere.
+
+        Every other gap in this backend is a refusal to compile. This one
+        was a wrong answer, which is strictly worse: a scope cut you can
+        see is a scope cut you can plan around. See docs/roadmap.md M30
+        for the design that removes this — a second count in the header,
+        Rust's `RcBox` layout, so a weak read is `refcount == 0 ? none :
+        Some(retain(p))` rather than a side table or a proactive walk.
+        """
+        for field in decl.fields:
+            if field.weak or field.unowned:
+                kind = "weak" if field.weak else "unowned"
+                raise LoweringError(
+                    f"the native backend doesn't support '{kind}' fields yet — "
+                    f"'{name}.{field.name}' is {kind} (see docs/roadmap.md M30)"
+                )
 
     def _declare_enums(self) -> None:
         for name, decl in self.enum_decls.items():
@@ -974,14 +1001,132 @@ class ASTToIR:
         self.builder.ret(propagated)
 
         self.builder.position_at(ok_block)
-        return self._as_owned(
-            self.builder.emit(
-                "enum_payload",
-                (subject,),
-                subject.type.ok,
-                {"enum": name, "variant": "Ok", "index": 0},
+        # Registered as a statement temporary, unlike the `Err` payload
+        # above: this one is handed back to whatever contains the `?`,
+        # and if nothing claims it — `len(f()?)`, where the caller only
+        # borrows — the statement's end has to drop it. Without this,
+        # `let s = f()?` with a *managed* payload took two `dup`s and
+        # released neither; `Result<Int, _>` hid it, because an Int has
+        # no release to skip.
+        return self._own_temporary(
+            self._as_owned(
+                self.builder.emit(
+                    "enum_payload",
+                    (subject,),
+                    subject.type.ok,
+                    {"enum": name, "variant": "Ok", "index": 0},
+                )
             )
         )
+
+    def _lower_nil_coalesce(
+        self, expr: ast.NilCoalesceExpr, expected: Type | None
+    ) -> Value:
+        """`a ?? b` — the same `switch` a two-arm `match` would build.
+
+        The fallback gets a cleanup scope of its own for the reason
+        `&&`/`||`'s right operand does (D2e): it runs on one path and not
+        the other, so a `drop` left for the end of the statement would
+        sit in a block its definition does not dominate.
+        """
+        assert self.builder is not None
+        subject = self._lower_expr(expr.left)
+        found = self._enum_of(subject.type)
+        if found is None or not isinstance(subject.type, OptionType):
+            raise LoweringError(f"'??' expects an Option, got {subject.type}")
+        name, layout = found
+        result_type = self.typed.type_of(expr) or subject.type.some
+
+        some_block = self.builder.new_block("nc.some")
+        none_block = self.builder.new_block("nc.none")
+        join = self.builder.new_block("nc.join")
+        self.builder.switch(
+            self.builder.emit("enum_tag", (subject,), INT, {"enum": name}),
+            none_block,
+            ((layout.tag_of("Some"), some_block),),
+        )
+        self.builder.seal(some_block)
+        self.builder.seal(none_block)
+
+        self.builder.position_at(some_block)
+        payload = self.builder.emit(
+            "enum_payload",
+            (subject,),
+            subject.type.some,
+            {"enum": name, "variant": "Some", "index": 0},
+        )
+        self.builder.br(join, (self._as_owned(self._coerce(payload, result_type)),))
+
+        self.builder.position_at(none_block)
+        fallback_mark = self._mark()
+        fallback = self._as_owned(
+            self._coerce(self._lower_expr(expr.right, result_type), result_type)
+        )
+        self._end_temporaries(fallback_mark)
+        self.builder.br(join, (fallback,))
+
+        result = join.add_arg(result_type, "nc")
+        self.builder.seal(join)
+        self.builder.position_at(join)
+        return self._own_temporary(result)
+
+    def _lower_optional_chain(self, expr: ast.OptionalChainExpr) -> Value:
+        """`o.?field` — `Some(o.field)` when `o` is `Some`, `none` when it
+        isn't. An `Option` in and an `Option` out, so both arms build one."""
+        assert self.builder is not None
+        subject = self._lower_expr(expr.object)
+        found = self._enum_of(subject.type)
+        if found is None or not isinstance(subject.type, OptionType):
+            raise LoweringError(f"'.?' expects an Option, got {subject.type}")
+        name, layout = found
+        inner = subject.type.some
+        if not isinstance(inner, ClassTypeRef):
+            raise LoweringError(f"the native backend can't read '.{expr.name}' on a {inner} yet")
+        field_type = self.module.classes[inner.name].field_type(expr.name)
+        result_type = OptionType(field_type)
+        out_name, _ = self._enum_of(result_type)
+
+        some_block = self.builder.new_block("oc.some")
+        none_block = self.builder.new_block("oc.none")
+        join = self.builder.new_block("oc.join")
+        self.builder.switch(
+            self.builder.emit("enum_tag", (subject,), INT, {"enum": name}),
+            none_block,
+            ((layout.tag_of("Some"), some_block),),
+        )
+        self.builder.seal(some_block)
+        self.builder.seal(none_block)
+
+        self.builder.position_at(some_block)
+        boxed = self.builder.emit(
+            "enum_payload", (subject,), inner, {"enum": name, "variant": "Some", "index": 0}
+        )
+        field = self._as_owned(
+            self.builder.emit("field_load", (boxed,), field_type, {"field": expr.name})
+        )
+        self.builder.br(
+            join,
+            (
+                self.builder.emit(
+                    "enum_new", (field,), result_type, {"enum": out_name, "variant": "Some"}
+                ),
+            ),
+        )
+
+        self.builder.position_at(none_block)
+        self.builder.br(
+            join,
+            (
+                self.builder.emit(
+                    "enum_new", (), result_type, {"enum": out_name, "variant": "none"}
+                ),
+            ),
+        )
+
+        result = join.add_arg(result_type, "oc")
+        self.builder.seal(join)
+        self.builder.position_at(join)
+        return self._own_temporary(result)
 
     def _lower_match(self, stmt: ast.MatchStmt) -> None:
         """`match` becomes a `switch` on the discriminant.
@@ -1348,6 +1493,10 @@ class ASTToIR:
             return self._lower_call(expr, expected)
         if isinstance(expr, ast.TryExpr):
             return self._lower_try(expr)
+        if isinstance(expr, ast.NilCoalesceExpr):
+            return self._lower_nil_coalesce(expr, expected)
+        if isinstance(expr, ast.OptionalChainExpr):
+            return self._lower_optional_chain(expr)
         if isinstance(expr, ast.AwaitExpr):
             return self._lower_await(expr, expected)
         if isinstance(expr, ast.SpawnExpr):

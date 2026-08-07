@@ -2682,6 +2682,153 @@ milestone of its own and the last whole-declaration scope cut left.
 
 ---
 
+## 40. `undef` is not a value: what a three-level nest found
+
+**Context**: `stress/nested_scan.om` was written to put every loop in
+the program at the bottom of three, because the previous stress pass had
+established that the bugs live in shapes nobody had happened to write
+down rather than in features nobody had tested. Every layer of it owns a
+heap value — an enum per cell, a String per row, an Array per layer —
+and the exits (`break`, `continue`, an early `return`, `?`, `await`)
+cross those layers.
+
+Three findings. Only the third is about nesting.
+
+**Finding 1 (critical) — a `break` in a nested loop did not compile.**
+
+The reduction is four lines of ordinary code:
+
+```
+def f(g: G) -> Int {
+    var hits = 0
+    for row in 0..2 {
+        for col in 0..g.n {   // reads a managed value from outside
+            hits += 1
+            break
+        }
+    }
+    return hits
+}
+```
+
+The message was an internal verifier error — *"`argument 1 of ^for.cond
+: G` is still owned when `^for.after` returns"* — complaining about a
+reference that was never taken.
+
+`break` in the inner body means nothing reaches that loop's step block.
+The step block is still constructed, still branches to the header, and
+still has to pass a value for every loop-carried variable — so SSA
+construction asks it for a definition of `g`, finds a block with no
+predecessors, and hands back `undef`. `_try_remove_trivial_arg` then
+compared `undef` against `%g`, saw two distinct values, and kept the
+block argument. **A block argument of managed type is owned** (`core.py`
+says so, and must: a loop header's argument is the only thing keeping a
+loop-carried value alive across the back edge). So the verifier demanded
+a release for a `dup` nobody had emitted, on an argument that carries
+exactly one value on every path anyone can reach.
+
+**Decision: `undef` counts as agreement in the triviality test**, and is
+skipped exactly as the argument itself already is. It is the absence of
+information, not a second value. This is Braun et al.'s
+`tryRemoveTrivialPhi` — the paper's rule is that operands which are the
+phi itself carry nothing, and `undef` carries less — and it is what
+LLVM's own phi simplification does. One `isinstance` in `build.py`.
+
+Soundness rests on where `undef` can come from, and there are exactly
+two sites in the whole IR: a block with no predecessors, and an argument
+whose every incoming operand was already `undef`. The first is
+unreachable code (or the entry block reading a variable that was never
+written, which the type checker rejects before lowering). So an `undef`
+operand always arrives from a path that cannot execute, and folding it
+away cannot change what any reachable path computes.
+
+The wrong fix would have been to widen the verifier — to teach it that
+this particular owned argument does not need a release. That would have
+left the spurious argument in place, kept a `G` in a register around a
+loop that never uses it, and moved the rule from "SSA is minimal" to
+"the verifier knows about loops". The fix that holds is the one that
+stops constructing the argument.
+
+**Finding 2 (major) — `let s = f()?` leaked, and `Result<Int, _>` hid
+it.**
+
+`?` handed the `Ok` payload back at +1 without registering it as a
+statement temporary, so the `let` could not *claim* it and emitted a
+second `dup` of its own — two references taken, neither released. Every
+existing test and `examples/06_result_and_try.om` used
+`Result<Int, String>`, and an `Int` has no release to skip.
+
+Fixed where the other producers already do it: the payload is now
+`_own_temporary`'d, so a binding claims it and `len(f()?)` — which only
+borrows — drops it at the end of the statement.
+
+**Finding 3 (gap, not a bug) — `??` and `.?` had never been lowered.**
+Documented since M6b, working in the interpreter, rejected by
+`omni build` with *"doesn't support 'NilCoalesceExpr' yet"*. Both are
+two-arm matches on `Option`, so after ADR #39 they are the `switch` that
+already exists: `a ?? b` switches on the tag and joins, `o.?f` switches
+and builds an `Option` on both arms. The fallback gets a cleanup scope
+of its own, for the reason `&&`'s right operand does (ADR #33) — it runs
+on one path and not the other.
+
+**Finding 4 (high, and the one that matters most) — `weak` and
+`unowned` were silently strong in the native backend.**
+
+Found not by the stress program but by the sweep run alongside it:
+compile every example natively and diff it against the `.expected` file
+`omni run` is already held to. `13_weak_and_unowned_references.om`
+compiled fine and printed
+
+    leaf's parent after root deallocates: root
+
+against an `.expected` that says `none`. The modifier was dropped at
+lowering, so a `weak` field retained its target like any other field.
+**Both of the things `weak` exists for were wrong**: the target stayed
+alive past its last strong reference, and a cycle through a `weak` field
+leaked — with no diagnostic anywhere.
+
+`llvm_codegen.py` had recorded the gap ("blocked on `Option<T>` landing
+in this backend"), and M29 removed that blocker. But a recorded gap that
+compiles to a wrong answer is worse than no support at all: every other
+scope cut in this backend is a refusal to compile, and a refusal is
+something a developer can see and plan around.
+
+**Decision: reject `weak`/`unowned` fields at lowering, loudly, and
+implement them properly as M30.** Restoring the invariant is not the
+easy fix here — it is the one that makes the backend honest again, at
+the cost of `examples/13` moving from "compiles" to "declared scope cut"
+where it always belonged.
+
+The design M30 will use is Rust's `RcBox`, not the interpreter's:
+a second count in the object header, so a weak field bumps `weak` rather
+than `strong`, the destructor runs at `strong == 0`, the storage goes
+back at `strong == 0 && weak == 0`, and a weak *read* is
+`strong == 0 ? none : Some(retain(p))`. That is O(1) with no side table
+and no allocation. `spec/04` describes proactive nil-out at the moment
+of dealloc, walking a `(holder, field)` set — which is what the
+*interpreter* does, and is over-specification: Omni has no way to
+observe a weak slot except by reading it, so the two are
+indistinguishable, and the O(1) one is what a language claiming Rust's
+efficiency should ship. `unowned` shares the mechanism and panics where
+`weak` returns `none`.
+
+**What the oracles said.** `alloc == free` on every stress and probe
+program (`nested_scan` 1799/1799, a 248,549-allocation triple nest
+0 live), zero under macOS `leaks`, byte-identical to `omni run`, and no
+benchmark counter moved.
+
+Worth noting for once: the leak counter found none of these. The
+verifier found findings 1 and 2 by refusing to compile — and could only
+refuse the second once a `Result` with a *managed* payload existed. The
+example sweep found the fourth, and that sweep is now a test: **every
+`examples/*.om` either fails to compile with a diagnostic or matches its
+`.expected` byte for byte, with no third outcome**, driven off a glob so
+a new example cannot be quietly omitted. Five individual example tests
+and an eleven-entry leak gate existed before; nothing covered the other
+seven, and `13` was one of the seven.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

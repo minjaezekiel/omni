@@ -1,0 +1,257 @@
+// Stress 6 — three levels of nesting, everywhere.
+//
+// Every loop in this program is the innermost of three, and each layer
+// does something that owns a heap value: an enum built per cell, a
+// String interpolated per row, an Array grown per layer. The shapes that
+// have broken before all live at depth here — `break` out of the middle
+// loop while the inner one holds a temporary, `continue` past a pending
+// release, an early `return` that unwinds three iterables at once, `?`
+// propagating from the innermost body, and `spawn`/`await` inside the
+// third level so a coroutine frame captures two enclosing loop counters.
+
+trait Describe {
+    def describe() -> String { return "?" }
+}
+
+enum Cell {
+    Empty,
+    Wall,
+    Value(Int),
+    Tag(String),
+}
+
+class Grid: Describe {
+    name: String
+    layers: Int
+    rows: Int
+    cols: Int
+
+    def describe() -> String {
+        return "${self.name}[${self.layers}x${self.rows}x${self.cols}]"
+    }
+
+    def at(layer: Int, row: Int, col: Int) -> Cell {
+        let n = layer * 100 + row * 10 + col
+        if n % 11 == 0 {
+            return Wall
+        }
+        if n % 7 == 0 {
+            return Tag("t${n}")
+        }
+        if n % 3 == 0 {
+            return Empty
+        }
+        return Value(n)
+    }
+}
+
+// 1. The plain triple nest: `continue` in the innermost, `break` out of
+//    the middle one, and an enum temporary constructed every iteration.
+def scan_sum(g: Grid) -> Int {
+    var total = 0
+    for layer in 0..g.layers {
+        for row in 0..g.rows {
+            var run = 0
+            for col in 0..g.cols {
+                let c = g.at(layer, row, col)
+                match c {
+                    case Wall => continue
+                    case Empty => run += 1
+                    case Value(n) => run += n
+                    case Tag(s) => run += len(s)
+                }
+            }
+            if run > 400 {
+                // Leaves the middle loop with the inner loop's
+                // temporaries already released and this row's not.
+                total += 1000
+                break
+            }
+            total += run
+        }
+    }
+    return total
+}
+
+// 2. An early `return` three levels deep, past three live iterables and
+//    a String built in the middle layer.
+def find_tag(g: Grid, needle: String) -> String? {
+    for layer in 0..g.layers {
+        let prefix = "L${layer}"
+        for row in 0..g.rows {
+            let label = "${prefix}R${row}"
+            for col in 0..g.cols {
+                match g.at(layer, row, col) {
+                    case Tag(s) => {
+                        if s == needle {
+                            return Some("${label}C${col}=${s}")
+                        }
+                    }
+                    else => continue
+                }
+            }
+        }
+    }
+    return none
+}
+
+// 3. Three levels that each grow a container, and a Map keyed by a
+//    String built in the middle layer.
+def bucket(g: Grid) -> Map<String, Array<Int>> {
+    var out: Map<String, Array<Int>> = {}
+    for layer in 0..g.layers {
+        var rows: Array<Array<Int>> = []
+        for row in 0..g.rows {
+            var cells: Array<Int> = []
+            for col in 0..g.cols {
+                match g.at(layer, row, col) {
+                    case Value(n) => push(cells, n)
+                    else => push(cells, 0)
+                }
+            }
+            push(rows, cells)
+        }
+        var flat: Array<Int> = []
+        // A second triple nest over the containers the first one built —
+        // `for x in <array temporary>` at every level.
+        for cells in rows {
+            for n in cells {
+                for k in 0..2 {
+                    if n % 2 == k {
+                        push(flat, n + k)
+                    }
+                }
+            }
+        }
+        out["layer${layer}"] = flat
+    }
+    return out
+}
+
+// 4. `?` propagating out of the innermost body of a triple nest, so the
+//    early exit crosses three loop scopes at once.
+def checked(n: Int) -> Result<Int, String> {
+    if n > 250 {
+        return Err("cell ${n} out of range")
+    }
+    return Ok(n)
+}
+
+def scan_checked(g: Grid, limit: Int) -> Result<Int, String> {
+    var total = 0
+    for layer in 0..limit {
+        for row in 0..g.rows {
+            let tag = "L${layer}R${row}"
+            for col in 0..g.cols {
+                match g.at(layer, row, col) {
+                    case Value(n) => total += checked(n)?
+                    case Tag(s) => total += len(tag) - len(s)
+                    else => total += 1
+                }
+            }
+        }
+    }
+    return Ok(total)
+}
+
+// 5. `spawn`/`await` from the innermost level, so the coroutine frame
+//    captures both enclosing counters and returns a managed value.
+async def cell_weight(g: Grid, layer: Int, row: Int, col: Int) -> Int {
+    match g.at(layer, row, col) {
+        case Wall => return 0
+        case Empty => return 1
+        case Value(n) => return n % 13
+        case Tag(s) => return len(s)
+    }
+}
+
+async def row_report(g: Grid, layer: Int, row: Int) -> String {
+    var sum = 0
+    for col in 0..g.cols {
+        let t = spawn cell_weight(g, layer, row, col)
+        sum += await t
+    }
+    return "${layer}.${row}=${sum}"
+}
+
+async def scan_async(g: Grid) -> String {
+    var parts: Array<String> = []
+    for layer in 0..g.layers {
+        var pending: Array<Task<String>> = []
+        for row in 0..g.rows {
+            push(pending, spawn row_report(g, layer, row))
+        }
+        for i in 0..len(pending) {
+            push(parts, await pending[i])
+        }
+    }
+    var joined = ""
+    for i in 0..len(parts) {
+        joined += parts[i]
+        if i < len(parts) - 1 {
+            joined += " "
+        }
+    }
+    return joined
+}
+
+// 6. The degenerate shapes: a zero-trip innermost loop, a zero-trip
+//    middle loop, and a `break` on the very first innermost iteration.
+def degenerate(g: Grid) -> String {
+    var seen = 0
+    for layer in 0..g.layers {
+        for row in 0..0 {
+            for col in 0..g.cols {
+                seen += 1
+            }
+        }
+    }
+    var early = 0
+    for layer in 0..g.layers {
+        for row in 0..g.rows {
+            for col in 0..g.cols {
+                let c = g.at(layer, row, col)
+                early += 1
+                break
+            }
+        }
+    }
+    var empty_inner = 0
+    for layer in 0..g.layers {
+        for row in 0..g.rows {
+            for col in 0..0 {
+                empty_inner += 1
+            }
+        }
+    }
+    return "seen=${seen} early=${early} empty=${empty_inner}"
+}
+
+// `.?` and `??` together, both newly reachable from the native backend.
+def owner(g: Grid, layer: Int) -> Grid? {
+    if layer < g.layers {
+        return Some(g)
+    }
+    return none
+}
+
+let g = Grid { name: "grid", layers: 4, rows: 5, cols: 6 }
+
+println(g.describe())
+println(scan_sum(g))
+println(find_tag(g, "t14") ?? "not found")
+println(find_tag(g, "nope") ?? "not found")
+
+let buckets = bucket(g)
+var names = keys(buckets)
+for i in 0..len(names) {
+    println("${names[i]} -> ${len(buckets[names[i]])}")
+}
+
+println(scan_checked(g, 2))
+println(scan_checked(g, 4))
+
+println(scan_async(g))
+println(degenerate(g))
+println(owner(g, 1).?name ?? "-")
+println(owner(g, 9).?name ?? "-")

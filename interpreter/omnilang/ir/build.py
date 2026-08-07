@@ -209,6 +209,19 @@ class IRBuilder:
         al.'s `tryRemoveTrivialPhi`, and the reason this produces
         *minimal* SSA rather than a block argument for every variable in
         every block.
+
+        **`undef` counts as agreement too**, for the same reason the
+        argument itself does: it is the absence of information, not a
+        second value. It arrives from a predecessor the front end has
+        already made unreachable — a `break` leaves a loop's step block
+        with no way in, and that block still branches to the header with
+        `undef` for every variable it never got a definition of. Treating
+        that as a disagreement keeps an argument alive that carries one
+        real value on every path anyone can take, and if the variable's
+        type is managed the argument is *owned*, so the verifier then
+        demands a release for a reference that was never taken. An
+        ordinary `break` inside a nested loop did not compile before
+        this. LLVM's own phi simplification folds `undef` the same way.
         """
         block = arg.block
         if not _is_complete(arg):
@@ -222,7 +235,7 @@ class IRBuilder:
         same: Value | None = None
         for pred in block.preds:
             incoming = _branch_arg(pred, block, arg.index)
-            if incoming is arg or incoming is same:
+            if incoming is arg or incoming is same or isinstance(incoming, Undef):
                 continue
             if same is not None:
                 return arg

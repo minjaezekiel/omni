@@ -1738,6 +1738,69 @@ The first enum program to run natively reported `alloc=3 free=0`:
 `ResultType`, so no `drop` was ever emitted. Correct output, silent
 leak. **942 passing**, no benchmark counter changes.
 
+### M29b — Nested-loop stress pass (complete)
+
+See ADR #40. `interpreter/stress/nested_scan.om` — every loop in it is
+the innermost of three, every layer owns a heap value, and the exits
+cross those layers. Three findings; the running total from whole
+programs is now twelve.
+
+- [x] **A `break` in a nested loop did not compile** when the inner loop
+  read a managed value from an enclosing scope. `break` leaves the inner
+  step block unreachable, that block still passes `undef` to the loop
+  header, and SSA construction treated `undef` as a second value — so a
+  spurious *owned* block argument survived and the verifier demanded a
+  release for a reference nobody took. `undef` now counts as agreement
+  in the triviality test, which is Braun et al.'s rule and LLVM's.
+- [x] **`let s = f()?` leaked its String** — the `Ok` payload came back
+  at +1 unregistered, so the binding took a second reference. Hidden by
+  every existing `?` returning `Result<Int, _>`.
+- [x] **`??` and `.?` lower natively**, reusing M29's `switch`. A gap
+  since M6b, not a bug — and only a program that actually used them
+  would have surfaced it.
+- [x] **`weak`/`unowned` were silently strong natively** — the modifier
+  was dropped at lowering, so `examples/13` compiled and printed the
+  opposite of its own `.expected`, the target outlived its last strong
+  reference, and a cycle through a `weak` field leaked. Rejected loudly
+  now; M30 implements it.
+- [x] **Every `examples/*.om` is now gated**: it either fails to compile
+  with a diagnostic or matches its `.expected` byte for byte, with no
+  third outcome, driven off a glob so a new example cannot be quietly
+  omitted. Five individual example tests and an eleven-entry leak gate
+  existed before; nothing covered the other seven, and `13` was one.
+
+**Neither of the two real nesting bugs came from the leak counter.** The
+verifier caught both by refusing to compile, and could only catch the
+second once a `Result` with a managed payload existed. The example gate
+caught the third. **968 passing**, no benchmark counter changes.
+
+### M30 — `weak` and `unowned` natively
+
+Unblocked by M29 (`Option<T>` exists in this backend now) and made
+urgent by ADR #40: both modifiers are currently rejected at lowering,
+which is honest but is not support.
+
+- [ ] **A second count in the object header — Rust's `RcBox`, not a side
+  table.** `%omni.Header` becomes `{ i64 strong, i64 weak, destroy* }`.
+  A weak field bumps `weak`; the destructor runs at `strong == 0`; the
+  storage goes back at `strong == 0 && weak == 0`. O(1), no allocation,
+  no hash lookup on any path.
+- [ ] **A weak read is `strong == 0 ? none : Some(retain(p))`.**
+  `spec/04` describes proactive nil-out at the moment of dealloc,
+  walking a `(holder, field)` set — that is what the *interpreter* does,
+  and it is over-specification: Omni can observe a weak slot only by
+  reading it, so the two are indistinguishable. Ship the O(1) one and
+  amend spec/04 to state the guarantee (a weak read after the target
+  dies is `none`) rather than the mechanism.
+- [ ] **`unowned` shares the mechanism** and panics where `weak` returns
+  `none` — same header, same counts, different arm.
+- [ ] Measure the header growth. 16 -> 24 bytes on every object is not
+  free; if it shows up, pack `strong`/`weak` as two `i32`s, which is
+  what Swift does and what 2^31 references makes safe.
+- [ ] `examples/13_weak_and_unowned_references.om` compiles natively and
+  matches its `.expected`, and a two-class cycle through a `weak` field
+  reports `alloc == free`.
+
 ### D3 — Reference-count elision
 
 Ownership-passing with `dup`/`drop`, then elision by lifetime analysis,
