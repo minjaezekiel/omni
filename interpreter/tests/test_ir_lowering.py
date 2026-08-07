@@ -37,6 +37,7 @@ NATIVE_EXAMPLES = (
     "04_collections.om",
     "05_classes_and_traits.om",
     "07_compute_modifiers.om",
+    "08_async_await.om",  # M28c — `async def`, `spawn`, `await`
     "12_modules_export_import.om",
     "14_exit_and_panic_model.om",
     "17_encapsulation.om",

@@ -203,6 +203,23 @@ OPCODES: dict[str, OpcodeInfo] = {
         # Operand 0 is the callee; the rest are arguments, passed
         # borrowed. A callee that keeps an argument dups it itself.
         _op("call", arity=None, ownership="natural", effects=True, symbolic=(0,)),
+        # -- tasks (M28c) --------------------------------------------------------
+        # `spawn` has `call`'s operand shape — callee then arguments —
+        # because the difference is what happens to the handle, not how
+        # the arguments get there. Its result is a fresh `Task<T>`, so
+        # "natural" ownership gives it the +1 every other heap object
+        # gets, and dropping it destroys the coroutine.
+        _op("spawn", arity=None, ownership="natural", effects=True, symbolic=(0,)),
+        # `await` borrows the task (dropping it stays the caller's job)
+        # and produces the task's value at +1 when that value is managed.
+        #
+        # **It suspends**, which no other instruction does: control
+        # leaves the function here and comes back later, having run
+        # arbitrary other code in between. That is invisible in the
+        # operand shape and is the thing to remember when a Phase D
+        # analysis starts trusting that a straight-line block is
+        # straight-line.
+        _op("await", arity=1, ownership="natural", effects=True),
         _op("print", arity=None, effects=True, attrs=("newline",)),
         # -- terminators ---------------------------------------------------------
         # `targets` holds the blocks control may reach; the verifier and

@@ -1489,3 +1489,46 @@
   crossing the promise) and a void async function. `alloc == free`,
   `leaks --atExit` zero, no benchmark counter changes. 7 new tests,
   **900 passing**. `spawn` and the scheduler are M28c, and say so.
+
+- **M28c — `spawn`, `await`, and the task scheduler** (ADR #37).
+  `examples/08_async_await.om` compiles natively and matches its
+  expected output byte for byte — one of the nine examples the backend
+  could not compile at all, now eight.
+
+  **The design chosen in M28a is now the design that runs, and the
+  program it was chosen on is the test that proves it.** Natively:
+  `A-mid B-mid a1 b1 A-end B-end`, identical to `omni run`, and not the
+  `A-mid a1 A-end B-mid b1 B-end` that running each task to completion
+  produces — `A` parks at its `await` and lets `B` reach its own before
+  either child runs.
+
+  Every coroutine gained an **initial suspend**, because `create_task`
+  schedules rather than starts and `spawn f()` must hand back a task
+  that has not run an instruction of `f`. The promise became
+  `{ i8* waiter, T value }` with the waiter first, so the scheduler can
+  find who is waiting on a task from a bare handle without knowing what
+  it returns. `Task<T>` is `%omni.Task = { i8* handle }`, ARC-managed,
+  with a destructor that calls `llvm.coro.destroy` — a wrapper rather
+  than the bare handle, because a task is an ordinary Omni value with an
+  ordinary lifetime and because the handle being the frame pointer is an
+  ABI detail `llvm.coro.free` exists so a compiler need not depend on.
+  `await` suspends; only synchronous callers block, since blocking
+  inside an `async def` would serialise the tasks `spawn` exists to
+  interleave.
+
+  **The portable leak counter found a silent bug for the third
+  milestone running.** `%omni.Task*` was not recognised by `is_managed`,
+  so every release of a task emitted nothing at all — correct output,
+  nothing for `leaks` to see on a short-lived process, no complaint from
+  the type system. `alloc=7 free=1` caught it.
+
+  **What is not done, and what was done about that.** Structured
+  concurrency (ADR #7) joins every spawned task before its `async def`
+  returns; M28c has no join, so an unawaited task would never run and
+  the program would print something `omni run` does not. A wrong answer
+  that looks like a right one is the worst outcome available, so a task
+  dropped unfinished stops the program and names the missing milestone.
+  M28d deletes that check by making the situation unreachable.
+
+  `alloc == free` and `leaks --atExit` zero on every async program, no
+  benchmark counter changes. 11 new tests, **911 passing**.

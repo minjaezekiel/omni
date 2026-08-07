@@ -759,6 +759,21 @@ class LLVMCodegen:
             value_type == _I8_PTR
             or self._class_of(value_type) is not None
             or self._container_of_type(value_type) is not None
+            or self._is_task_type(value_type)
+        )
+
+    def _is_task_type(self, value_type: ir.Type) -> bool:
+        """`%omni.Task*` (M28c). Asked by name rather than by identity so
+        this stays a plain structural check like the two beside it.
+
+        Missing it is silent: `_emit_release` simply emits nothing, and
+        every spawned task and its coroutine frame leaks. That is how it
+        was found — `alloc=7 free=1` from the M27 counter, on the first
+        program that spawned anything."""
+        return (
+            isinstance(value_type, ir.PointerType)
+            and isinstance(value_type.pointee, ir.IdentifiedStructType)
+            and value_type.pointee.name == "omni.Task"
         )
 
     def _begin_function_body(self, fn: ir.Function) -> None:
@@ -778,9 +793,13 @@ class LLVMCodegen:
         self.builder = ir.IRBuilder(body_block)
 
     def _finish_function_body(self) -> None:
-        assert self._entry_builder is not None and self._body_block is not None
-        self._entry_builder.branch(self._body_block)
-        self._entry_builder = None
+        assert self._body_block is not None
+        if self._entry_builder is not None:
+            self._entry_builder.branch(self._body_block)
+            self._entry_builder = None
+        # A coroutine's entry block ends in the initial suspend's switch
+        # instead (M28c), and clears `_entry_builder` itself to say so —
+        # an LLVM block takes exactly one terminator.
         self._body_block = None
 
     def _alloca_bytes(self, size: int, name: str = "") -> ir.Value:

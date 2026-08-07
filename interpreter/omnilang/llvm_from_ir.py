@@ -73,6 +73,10 @@ _FLOAT_ARITH = {"fadd": "fadd", "fsub": "fsub", "fmul": "fmul", "fdiv": "fdiv"}
 _PROMISE_ALIGN = 8
 
 
+def _gep_field(builder: ir.IRBuilder, pointer: ir.Value, index: int) -> ir.Value:
+    return builder.gep(pointer, [ir.Constant(_I32, 0), ir.Constant(_I32, index)], inbounds=True)
+
+
 class _Coroutine:
     """The handful of values the body of an `async def` needs to reach:
     where to put its result, and where to jump when it has one."""
@@ -107,6 +111,10 @@ class IRToLLVM(LLVMCodegen):
         # M28b — set while an `async def` body is being emitted; see
         # `_begin_coroutine`.
         self._coroutine: _Coroutine | None = None
+        # M28c — the *last* LLVM block an OmniIR block lowered into. An
+        # `await` splits a block in two, so the predecessor a phi should
+        # name is no longer the block lowering started in.
+        self._block_tails: dict[int, ir.Block] = {}
 
     # -- entry point --------------------------------------------------------
 
@@ -239,6 +247,7 @@ class IRToLLVM(LLVMCodegen):
         self._values = {}
         self._blocks = {}
         self._phis = {}
+        self._block_tails = {}
 
         # The inherited two-block layout: an `entry` block holding
         # nothing but allocas, branching into the body. The runtime
@@ -288,6 +297,9 @@ class IRToLLVM(LLVMCodegen):
             self.builder.position_at_end(llvm_block)
             for inst in block.instructions:
                 self._emit(inst)
+            # `await` continues in a fresh block, so where this one ended
+            # is not where it began.
+            self._block_tails[id(block)] = self.builder.block
 
         visited = {id(block) for block in reachable}
         for block in function.blocks:
@@ -338,13 +350,29 @@ class IRToLLVM(LLVMCodegen):
     # one header per task and buys a coroutine that cannot leak
     # unnoticed.
 
+    def _promise_type(self, function: omniir.Function) -> ir.Type:
+        """`{ i8* waiter, T value }` — and the field order is the whole
+        design.
+
+        The scheduler has to find "who is waiting on this task" given
+        nothing but a coroutine handle, and it cannot know `T`. Putting
+        the waiter *first* makes it live at offset 0 from
+        `llvm.coro.promise`, so one type-independent helper serves every
+        coroutine in the program. The value follows at the same
+        alignment, which covers every type Omni can return: i64, double
+        and every pointer are all 8-aligned.
+        """
+        returns_value = not isinstance(function.return_type, omniir.VoidType)
+        value_type = self._llvm_type(function.return_type) if returns_value else _I8
+        return ir.LiteralStructType([_I8_PTR, value_type])
+
     def _begin_coroutine(self, function: omniir.Function, llvm_fn: ir.Function) -> "_Coroutine":
         assert self._entry_builder is not None
         entry = self._entry_builder
-        returns_value = not isinstance(function.return_type, omniir.VoidType)
-        promise_type = self._llvm_type(function.return_type) if returns_value else _I8
-        promise = entry.alloca(promise_type, name="promise")
+        promise = entry.alloca(self._promise_type(function), name="promise")
         promise.align = _PROMISE_ALIGN
+        # No one is waiting on a coroutine that has not been handed out.
+        entry.store(ir.Constant(_I8_PTR, None), _gep_field(entry, promise, 0))
         # `coro.id`'s promise argument is what makes `coro.promise` able
         # to find this alloca again from nothing but the handle: LLVM
         # gives it a known offset in the frame.
@@ -367,6 +395,27 @@ class IRToLLVM(LLVMCodegen):
         final_block = llvm_fn.append_basic_block("coro.final")
         cleanup_block = llvm_fn.append_basic_block("coro.cleanup")
         suspend_block = llvm_fn.append_basic_block("coro.suspend")
+        # **The initial suspend**, and `spawn` is why it exists. asyncio's
+        # `create_task` does not start the coroutine — it schedules it —
+        # so `spawn f()` has to produce a task that has not run a single
+        # instruction of `f`. An LLVM coroutine begins executing when its
+        # function is called, and suspending immediately is the only way
+        # to hand back a handle to something not yet started. C++20
+        # spells this `initial_suspend`.
+        #
+        # It costs a direct call one `coro.resume` to get going, which is
+        # exactly `await coro` in asyncio: entering the coroutine eagerly.
+        initial = entry.call(
+            self.runtime.coro("suspend"),
+            [self.runtime.token_none(), ir.Constant(_I1, 0)],
+            name="coro.initial",
+        )
+        switch = entry.switch(initial, suspend_block)
+        switch.add_case(ir.Constant(_I8, 0), self._body_block)
+        switch.add_case(ir.Constant(_I8, 1), cleanup_block)
+        # `_finish_function_body` would otherwise append the entry->body
+        # branch this switch has already made.
+        self._entry_builder = None
         return _Coroutine(
             coro_id=coro_id,
             handle=handle,
@@ -426,7 +475,8 @@ class IRToLLVM(LLVMCodegen):
                     # emitted here — this pass only wires up values that
                     # already exist, in blocks that are already finished.
                     self._phis[id(arg)].add_incoming(
-                        self._values[id(value)], self._blocks[id(block)]
+                        self._values[id(value)],
+                        self._block_tails.get(id(block), self._blocks[id(block)]),
                     )
 
     def _materialize_edge_arguments(self, inst: omniir.Inst) -> None:
@@ -760,25 +810,92 @@ class IRToLLVM(LLVMCodegen):
         and this becomes "resume until done, running other ready tasks in
         between".
         """
-        returns_value = not isinstance(function.return_type, omniir.VoidType)
-        promise = self.builder.call(
-            self.runtime.coro("promise"),
-            [handle, ir.Constant(_I32, _PROMISE_ALIGN), ir.Constant(_I1, 0)],
-            name="coro.promise",
-        )
-        value = None
-        if returns_value:
-            slot = self.builder.bitcast(
-                promise, self._llvm_type(function.return_type).as_pointer()
-            )
-            loaded = self.builder.load(slot, name="coro.result")
-            loaded.align = _PROMISE_ALIGN
-            value = loaded
+        # The initial suspend means the callee has not run yet. Entering
+        # it eagerly is what `await coro` does in asyncio, and what
+        # spec/06 describes for a directly called async function.
+        self.builder.call(self.runtime.coro("resume"), [handle])
+        # It may have suspended on a task of its own rather than
+        # finished, so the scheduler runs until it is done.
+        self.builder.call(self.runtime.await_blocking(), [handle])
+        value = self._read_promise(handle, function.return_type)
         # Destroying resumes the coroutine at its cleanup path, which
         # releases the frame. Done *after* the value is read: the promise
         # lives in the frame.
         self.builder.call(self.runtime.coro("destroy"), [handle])
         return value
+
+    def _read_promise(self, handle: ir.Value, return_type: Type) -> ir.Value | None:
+        if isinstance(return_type, omniir.VoidType):
+            return None
+        promise = self.builder.call(
+            self.runtime.coro("promise"),
+            [handle, ir.Constant(_I32, _PROMISE_ALIGN), ir.Constant(_I1, 0)],
+            name="coro.promise",
+        )
+        value_type = self._llvm_type(return_type)
+        struct_ptr = self.builder.bitcast(
+            promise, ir.LiteralStructType([_I8_PTR, value_type]).as_pointer()
+        )
+        loaded = self.builder.load(_gep_field(self.builder, struct_ptr, 1), name="coro.result")
+        loaded.align = _PROMISE_ALIGN
+        return loaded
+
+    # -- M28c: spawn and await ------------------------------------------
+
+    def _emit_spawn(self, inst: omniir.Inst) -> ir.Value:
+        """`spawn f(args)` — start nothing, schedule everything.
+
+        The call returns at `f`'s initial suspend, so the handle names a
+        coroutine that has not executed a single instruction. Wrapping it
+        in a `Task` and putting it on the ready queue is exactly what
+        `asyncio.create_task` does, in that order.
+        """
+        callee = inst.operands[0]
+        assert isinstance(callee, omniir.FuncRef)
+        target = self._functions_by_name[callee.func_name]
+        handle = self.builder.call(target, self._operands(inst)[1:], name="task.handle")
+        task = self.runtime.task_new(self.builder, handle)
+        self.builder.call(self.runtime.sched_enqueue(), [handle])
+        return task
+
+    def _emit_await(self, inst: omniir.Inst) -> ir.Value | None:
+        """`await t` — park in the task's waiter slot and yield.
+
+        **This is where a coroutine earns its name.** Blocking here
+        instead would serialise the very tasks `spawn` exists to
+        interleave, and would print in a different order than `omni run`
+        does; ADR #37 has the four-line program that shows it.
+
+        The block is split in two: everything after the `await` belongs
+        to a *resumption*, which LLVM reaches by an entirely different
+        route than the code before it.
+        """
+        assert self._coroutine is not None, "await outside a coroutine"
+        task = self._operands(inst)[0]
+        handle = self.runtime.task_handle(self.builder, task)
+
+        function = self.builder.function
+        suspend = function.append_basic_block("await.suspend")
+        ready = function.append_basic_block("await.ready")
+        already = self.builder.call(self.runtime.coro("done"), [handle], name="await.done")
+        self.builder.cbranch(already, ready, suspend)
+
+        # Not finished: record who to wake, then yield to the scheduler.
+        self.builder = ir.IRBuilder(suspend)
+        self.builder.store(
+            self._coroutine.handle, self.runtime.coro_waiter_slot(self.builder, handle)
+        )
+        state = self.builder.call(
+            self.runtime.coro("suspend"),
+            [self.runtime.token_none(), ir.Constant(_I1, 0)],
+            name="await.state",
+        )
+        switch = self.builder.switch(state, self._coroutine.suspend_block)
+        switch.add_case(ir.Constant(_I8, 0), ready)
+        switch.add_case(ir.Constant(_I8, 1), self._coroutine.cleanup_block)
+
+        self.builder = ir.IRBuilder(ready)
+        return self._read_promise(handle, inst.type)
 
     def _class_helper(self, symbol: str) -> ir.Function:
         """`Point.__eq__` — the structural comparison the lowering emits
@@ -837,7 +954,12 @@ class IRToLLVM(LLVMCodegen):
             # frame's promise and falls into the final suspend, where the
             # frame stays alive until the caller has read it out.
             if inst.operands:
-                self.builder.store(self._value(inst.operands[0]), self._coroutine.promise)
+                # Field 1 is the value; field 0 is the waiter the
+                # scheduler reads. See `_promise_type`.
+                self.builder.store(
+                    self._value(inst.operands[0]),
+                    _gep_field(self.builder, self._coroutine.promise, 1),
+                )
             self.builder.branch(self._coroutine.final_block)
             return
         if not inst.operands:

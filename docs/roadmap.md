@@ -1626,17 +1626,63 @@ is the mechanism Rust, Swift and C++20 all chose.
   `set.add` is the same set's unvalidated insert, preferred over
   widening `ir.FunctionAttributes._known`, which would mutate a
   third-party class for every llvmlite user in the process.
-- [ ] **M28c — the task object, the scheduler, `spawn` and `await`.** A
-  FIFO ready queue with `asyncio`'s ordering; `spawn` allocates a task
-  and enqueues it; `await` suspends the current coroutine and registers
-  it as the awaited task's waiter. A direct call to an async function
-  from synchronous code (which `examples/08` does at top level) drives
-  the scheduler until that task completes.
+- [x] **M28c — the task object, the scheduler, `spawn` and `await`
+  (complete).** `examples/08_async_await.om` compiles natively and
+  matches its expected output byte for byte — one of the nine examples
+  the backend could not compile *at all*, now eight.
+
+  **The proof this is a scheduler and not a queue drainer** is the
+  program from ADR #37, which prints
+
+      A-mid  B-mid  a1  b1  A-end  B-end
+
+  natively, exactly as `omni run` does, and *not* the
+  `A-mid a1 A-end B-mid b1 B-end` that running each task to completion
+  would give. `A` parks at its `await` and lets `B` reach its own before
+  either child runs.
+
+  - **The initial suspend** is what `spawn` needed: `asyncio`'s
+    `create_task` schedules rather than starts, so `spawn f()` must hand
+    back a task that has not run an instruction of `f`. A coroutine
+    begins executing when called, and suspending immediately is the only
+    way to produce that. C++20 spells it `initial_suspend`.
+  - **The promise became `{ i8* waiter, T value }`**, waiter first. The
+    scheduler has to find "who is waiting on this" from a bare handle
+    and cannot know `T`; at offset 0 one type-independent helper serves
+    every coroutine in the program.
+  - **`Task<T>` is `%omni.Task = { i8* handle }`**, ARC-managed, with a
+    destructor that calls `llvm.coro.destroy`. A wrapper rather than the
+    bare handle because a task is an ordinary Omni value with an
+    ordinary lifetime, and because the handle and the frame pointer
+    being the same address is an ABI detail `llvm.coro.free` exists so a
+    compiler need not depend on.
+  - **`await` suspends; only synchronous callers block.**
+    `omni.task.await_blocking` drives the queue for top-level code;
+    using it for `await` would serialise the very tasks `spawn` exists
+    to interleave.
+
+  **The leak oracle earned its keep again.** `%omni.Task*` was not
+  recognised by `is_managed`, so every release of a task emitted
+  *nothing at all* — silent, invisible in the output, and invisible to
+  `leaks` on a program that exits promptly. `alloc=7 free=1` found it.
+  Now `alloc == free` and `leaks --atExit` is zero on every async
+  program, with no benchmark counter changes. 11 new tests, **911
+  passing**.
+
 - [ ] **M28d — structured concurrency and panics.** Every `async def`
   activation joins its own children before returning — the
   `asyncio.TaskGroup` guarantee from ADR #7, which is what stops a task
   outliving the scope that started it. A panic inside a task surfaces at
   its parent's boundary with `omni run`'s exact stderr and exit status.
+
+  **Until then a dropped-unfinished task stops the program and says so**,
+  rather than silently never running and printing something `omni run`
+  does not. A wrong answer that looks like a right one is the worst
+  outcome available; the guardrail is deleted by making the situation
+  unreachable, not by removing the check. The join needs a per-activation
+  child list and an inline suspend loop at every function exit —
+  blocking there instead would reintroduce exactly the ordering
+  divergence M28c exists to avoid.
 
 **The ARC interaction is the part to watch.** A coroutine frame outlives
 the stack frame that created it, so any managed value live across a

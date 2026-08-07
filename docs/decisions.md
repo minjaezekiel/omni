@@ -2420,14 +2420,75 @@ will look arbitrary otherwise:
   mutate a third-party class for every llvmlite user in the process
   rather than just this module.
 
-**Consequences**: the remaining work is M28c (the task object, the
-scheduler, `spawn` and `await` on a spawned task) and M28d (structured
-joins at scope exit and panic propagation across tasks). The ARC
-interaction is the part to watch: a coroutine frame outlives the stack
-frame that created it, so anything managed and live across a suspension
-is owned by the frame, and the cleanup stack (ADR #33) has to know it.
-M28b does not exercise this — with no `spawn` nothing is live across a
-suspension yet — which is precisely why it was a separate milestone.
+**M28c, landed here: `spawn`, `await`, and the scheduler.** The design
+this ADR chose over a deferred-run scheduler is now the design that
+runs, and the program it was chosen on is the test that proves it:
+natively, `A-mid B-mid a1 b1 A-end B-end` — identical to `omni run`, and
+not the `A-mid a1 A-end B-mid b1 B-end` that running each task to
+completion produces. `examples/08_async_await.om` compiles natively and
+matches its expected output byte for byte.
+
+Four pieces, each forced by a specific fact about `asyncio`:
+
+- **An initial suspend on every coroutine.** `create_task` schedules
+  rather than starts, so `spawn f()` must hand back a task that has not
+  run a single instruction of `f`. An LLVM coroutine begins executing
+  when its function is called, and suspending immediately is the only
+  way to produce a handle to something not yet started (C++20's
+  `initial_suspend`). It costs a direct call one `coro.resume`, which is
+  precisely what `await coro` does: enter eagerly.
+- **The promise is `{ i8* waiter, T value }`, waiter first.** The
+  scheduler must find "who is waiting on this task" given nothing but a
+  handle, and it cannot know `T`. At offset 0 the waiter is reachable by
+  one type-independent helper for every coroutine in the program.
+- **`Task<T>` is a wrapper, `%omni.Task = { i8* handle }`**, ARC-managed
+  with a destructor that calls `llvm.coro.destroy`. Not the bare handle:
+  a task is an ordinary Omni value with an ordinary lifetime, its
+  reclamation has to run the coroutine's cleanup path rather than a
+  plain `free`, and treating the handle as the frame pointer would be
+  betting on an ABI detail that `llvm.coro.free` exists so a compiler
+  need not know. Sixteen bytes per task is the right price.
+- **`await` suspends; only synchronous callers block.**
+  `omni.task.await_blocking` drives the ready queue for top-level code.
+  Using it for `await` inside an `async def` would serialise the very
+  tasks `spawn` exists to interleave — the same divergence, arrived at
+  from the other direction.
+
+**The leak oracle earned its keep again, and in the way that matters
+most.** `%omni.Task*` was not recognised by `is_managed`, so
+`_emit_release` emitted *nothing at all* for every task. Silent: the
+output was correct, `leaks` on a short-lived process saw little, and
+nothing in the type system objected. M27's counter read `alloc=7
+free=1` on the first program that spawned anything. This is the third
+milestone in a row where the portable counter found something no other
+check could.
+
+**What M28c does not do, and what was done about that.** Structured
+concurrency (ADR #7) says an `async def` joins every task it spawned
+before returning. M28c has no join, so an unawaited task would simply
+never run and the program would print something `omni run` does not.
+Doing nothing about that was not an option: **a wrong answer that looks
+like a right one is the worst outcome available.** The task destructor
+now stops the program and names the missing milestone. M28d deletes the
+check by making the situation unreachable — not by removing it.
+
+The join is deliberately not bolted on here, because the cheap version
+is wrong in the way this ADR is about: block-driving the queue at scope
+exit would let the parent return the instant its children finish, where
+`asyncio` puts its resumption behind whatever else was queued. It needs
+a per-activation child list and an inline suspend loop at each exit.
+
+**Consequences**: M28d remains — structured joins at scope exit, and
+panic propagation across tasks. The ARC interaction is still the part to
+watch: a coroutine frame outlives the stack frame that created it, so
+anything managed and live across a suspension is owned by the frame.
+LLVM's CoroSplit handles the *storage* automatically, which is why
+M28c's tasks-held-across-`await` needed no work; what it does not handle
+is a coroutine destroyed mid-flight, whose cleanup path skips the drops
+the body would have run. Today the guardrail above makes that
+unreachable. M28d has to make it correct instead, and D2e's verifier
+rule — every +1 released exactly once on every path — should be
+extended to treat a suspension as a path split rather than trusted to.
 
 ---
 

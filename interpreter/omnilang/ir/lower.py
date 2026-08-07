@@ -1121,33 +1121,68 @@ class ASTToIR:
         if isinstance(expr, ast.AwaitExpr):
             return self._lower_await(expr, expected)
         if isinstance(expr, ast.SpawnExpr):
-            raise LoweringError(
-                "the native backend doesn't support 'spawn' yet — an `async def` is a "
-                "coroutine as of M28b, but the task scheduler that runs several of them "
-                "concurrently is M28c. `await` on a direct call already works."
-            )
+            return self._lower_spawn(expr)
         raise LoweringError(f"the native backend doesn't support '{type(expr).__name__}' yet")
 
     def _lower_await(self, expr: ast.AwaitExpr, expected: Type | None) -> Value:
-        """`await <direct call>` runs the call and hands back its value.
+        """Two shapes, and spec/06 draws the line between them.
 
-        Not a simplification — it is what `omni run` does. A tree-walker
-        has no mid-expression suspension, so a directly-called async
-        function has already run to completion by the time `await` sees
-        it, and spec/06 states the pass-through explicitly: *real
-        concurrency only comes from `spawn`*. Lowering it to anything
-        more elaborate would be lowering something the language does not
-        say.
+        `await <direct call>` runs the call and hands back its value: a
+        tree-walker has no mid-expression suspension, so a directly
+        called async function has already finished by the time `await`
+        sees it, and *real concurrency only comes from `spawn`*.
 
-        Awaiting a *spawned* task is the case that genuinely suspends,
-        and it arrives with `spawn` in M28c.
+        `await <task>` is the one that genuinely suspends. The awaiting
+        coroutine parks itself in the task's waiter slot and yields; the
+        scheduler resumes it once the task finishes.
         """
-        if not isinstance(expr.expr, ast.CallExpr):
+        assert self.builder is not None
+        if isinstance(expr.expr, ast.CallExpr):
+            # `await f()` / `await obj.m()` — spec/06's pass-through. The
+            # call itself already produces the value; a coroutine callee
+            # is driven to completion by `_emit_call`.
+            return self._lower_expr(expr.expr, expected)
+        task = self._lower_expr(expr.expr)
+        if not isinstance(task.type, TaskType):
             raise LoweringError(
-                "the native backend only supports 'await' on a call so far — awaiting a "
-                "spawned task needs the scheduler (M28c)"
+                f"'await' expects a task, got {task.type}"
             )
-        return self._lower_expr(expr.expr, expected)
+        if self.function is None or not self.function.is_coroutine:
+            raise LoweringError("'await' can only be used inside an async function")
+        result = self.builder.emit("await", (task,), task.type.inner)
+        return self._own_temporary(result) if is_managed(task.type.inner) else result
+
+    def _lower_spawn(self, expr: ast.SpawnExpr) -> Value:
+        """`spawn f(args)` — a task that has not run a single instruction
+        of `f` yet.
+
+        That is `asyncio.create_task`, which schedules rather than
+        starts, and it is why every coroutine carries an initial
+        suspend: the call returns at that suspend, and the handle goes
+        on the ready queue for the scheduler to pick up.
+        """
+        assert self.builder is not None
+        if self.function is None or not self.function.is_coroutine:
+            raise LoweringError("'spawn' can only be used inside an async function")
+        call = expr.expr
+        if not isinstance(call, ast.CallExpr) or not isinstance(call.callee, ast.Identifier):
+            raise LoweringError(
+                "the native backend only supports 'spawn' on a call to a named async "
+                "function so far"
+            )
+        symbol = call.callee.name
+        target = self.module.functions.get(symbol)
+        if target is None or not target.is_coroutine:
+            raise LoweringError(f"'spawn' expects a call to an async function, got '{symbol}'")
+        # Same operand shape as `call` — the difference is entirely in
+        # what happens to the handle it produces, so the argument
+        # lowering is shared rather than mirrored.
+        operands = self._call_operands(symbol, call.args)
+        return self._own_temporary(
+            self.builder.emit(
+                "spawn", tuple(operands), TaskType(target.return_type), origin=call
+            )
+        )
 
     def _lower_identifier(self, expr: ast.Identifier) -> Value:
         assert self.builder is not None
@@ -1545,8 +1580,7 @@ class ASTToIR:
             return self._lower_container_builtin(name, expr)
         raise LoweringError(f"the native backend doesn't support calling '{name}' yet")
 
-    def _lower_direct_call(self, symbol: str, args: tuple[ast.Expr, ...], expr: ast.CallExpr) -> Value:
-        assert self.builder is not None
+    def _call_operands(self, symbol: str, args: tuple[ast.Expr, ...]) -> list[Value]:
         param_types, return_type = self.function_types[symbol]
         if len(args) != len(param_types):
             raise LoweringError(
@@ -1555,6 +1589,12 @@ class ASTToIR:
         operands: list[Value] = [FuncRef(return_type, symbol)]
         for arg, param_type in zip(args, param_types):
             operands.append(self._coerce(self._lower_expr(arg, param_type), param_type))
+        return operands
+
+    def _lower_direct_call(self, symbol: str, args: tuple[ast.Expr, ...], expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        _, return_type = self.function_types[symbol]
+        operands = self._call_operands(symbol, args)
         # Arguments are passed +0; a managed *result* arrives at +1.
         return self._own_temporary(
             self.builder.emit("call", tuple(operands), return_type, origin=expr)

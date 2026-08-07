@@ -114,9 +114,13 @@ def is_managed(type_: Type) -> bool:
     that stays free of it, and does so through `Const` being trivial
     rather than through a special case here — see `Const.ownership`.
     """
-    from ..types import ArrayType, ClassTypeRef, MapType, StringType
+    from ..types import ArrayType, ClassTypeRef, MapType, StringType, TaskType
 
-    return isinstance(type_, (ClassTypeRef, ArrayType, MapType, StringType))
+    # `Task<T>` joined in M28c. A task is a heap object with a lifetime
+    # like any other: its destructor destroys the coroutine, so a spawned
+    # task that goes out of scope reclaims its frame through the same
+    # path a dropped Array reclaims its buffer.
+    return isinstance(type_, (ClassTypeRef, ArrayType, MapType, StringType, TaskType))
 
 
 def natural_ownership(type_: Type) -> Ownership:

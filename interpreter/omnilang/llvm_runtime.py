@@ -149,6 +149,9 @@ class RuntimeHelpers:
         self._header_type: ir.IdentifiedStructType | None = None
         # D1 (benchmarks) — dynamic counters, only when instrumenting.
         self._stat_globals: dict[str, ir.GlobalVariable] = {}
+        # M28c — the task scheduler's ready queue.
+        self._sched_globals: dict[str, ir.GlobalVariable] = {}
+        self._task_type: ir.IdentifiedStructType | None = None
 
     # -- infrastructure -------------------------------------------------
 
@@ -478,6 +481,282 @@ class RuntimeHelpers:
         return builder.bitcast(raw, ptr_type)
 
     # -- runtime failures ------------------------------------------------
+
+    # -- M28c: the task scheduler ----------------------------------------
+    #
+    # A single-threaded FIFO ready queue, which is what `asyncio`'s event
+    # loop is for a program with no I/O: `_ready` is a deque, each turn
+    # pops the callbacks queued when it started, and a task that finishes
+    # schedules whoever was awaiting it. Matching that ordering is not a
+    # stylistic choice — it is what makes a native binary's output
+    # byte-identical to `omni run`'s, which is this project's bar.
+    #
+    # The queue holds raw coroutine handles. "Who is waiting on this
+    # one" lives at offset 0 of every coroutine's promise (see
+    # `IRToLLVM._promise_type`), so the scheduler needs to know nothing
+    # about what any task returns.
+
+    def sched_global(self, name: str, type_: ir.Type, initializer) -> ir.GlobalVariable:
+        key = f"omni.sched.{name}"
+        variable = self._sched_globals.get(key)
+        if variable is None:
+            variable = ir.GlobalVariable(self.module, type_, name=key)
+            variable.linkage = "internal"
+            variable.initializer = initializer
+            self._sched_globals[key] = variable
+        return variable
+
+    def _queue_slots(self) -> ir.GlobalVariable:
+        return self.sched_global("slots", _I8_PTR.as_pointer(), ir.Constant(_I8_PTR.as_pointer(), None))
+
+    def _queue_head(self) -> ir.GlobalVariable:
+        return self.sched_global("head", _I64, ir.Constant(_I64, 0))
+
+    def _queue_tail(self) -> ir.GlobalVariable:
+        return self.sched_global("tail", _I64, ir.Constant(_I64, 0))
+
+    def _queue_cap(self) -> ir.GlobalVariable:
+        return self.sched_global("cap", _I64, ir.Constant(_I64, 0))
+
+    def sched_enqueue(self) -> ir.Function:
+        """`omni.sched.enqueue(handle)` — the ready queue's push.
+
+        A grow-only vector rather than a ring buffer: `head` only ever
+        moves forward, so the storage is bounded by the number of
+        *scheduling events* in the program rather than by the number of
+        tasks alive at once. Cheap, and it keeps the pop side to two
+        loads and a store. If that ever matters it becomes a ring, but
+        it should be made to matter by a benchmark first.
+        """
+
+        def build(fn, builder):
+            handle = fn.args[0]
+            handle.name = "handle"
+            tail = builder.load(self._queue_tail())
+            cap = builder.load(self._queue_cap())
+            grow = builder.append_basic_block("grow")
+            store = builder.append_basic_block("store")
+            builder.cbranch(builder.icmp_signed("<", tail, cap), store, grow)
+
+            builder.position_at_end(grow)
+            doubled = builder.mul(cap, ir.Constant(_I64, 2))
+            new_cap = builder.select(
+                builder.icmp_signed("==", cap, ir.Constant(_I64, 0)),
+                ir.Constant(_I64, 8),
+                doubled,
+            )
+            pointer_size = self._sizeof(builder, _I8_PTR)
+            resized = builder.call(
+                self.cg._realloc(),
+                [
+                    builder.bitcast(builder.load(self._queue_slots()), _I8_PTR),
+                    builder.mul(new_cap, pointer_size),
+                ],
+            )
+            builder.store(builder.bitcast(resized, _I8_PTR.as_pointer()), self._queue_slots())
+            builder.store(new_cap, self._queue_cap())
+            builder.branch(store)
+
+            builder.position_at_end(store)
+            slots = builder.load(self._queue_slots())
+            builder.store(handle, builder.gep(slots, [tail]))
+            builder.store(builder.add(tail, ir.Constant(_I64, 1)), self._queue_tail())
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.sched.enqueue", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def sched_step(self) -> ir.Function:
+        """`omni.sched.step() -> i1` — run one ready task, if there is
+        one. Returns whether it did.
+
+        Resuming a coroutine runs it to its next suspension or to its
+        end. If that end has been reached and something was waiting on
+        it, the waiter goes back on the queue — which is `asyncio`
+        scheduling a future's callbacks when it completes.
+        """
+
+        def build(fn, builder):
+            head = builder.load(self._queue_head())
+            tail = builder.load(self._queue_tail())
+            empty = builder.append_basic_block("empty")
+            run = builder.append_basic_block("run")
+            builder.cbranch(builder.icmp_signed("<", head, tail), run, empty)
+
+            builder.position_at_end(empty)
+            builder.ret(ir.Constant(_I1, 0))
+
+            builder.position_at_end(run)
+            slots = builder.load(self._queue_slots())
+            handle = builder.load(builder.gep(slots, [head]))
+            builder.store(builder.add(head, ir.Constant(_I64, 1)), self._queue_head())
+            builder.call(self.coro("resume"), [handle])
+
+            done = builder.append_basic_block("done")
+            finished = builder.call(self.coro("done"), [handle])
+            builder.cbranch(finished, done, self._ret_true_block(builder))
+
+            builder.position_at_end(done)
+            waiter = builder.load(self.coro_waiter_slot(builder, handle))
+            wake = builder.append_basic_block("wake")
+            builder.cbranch(
+                builder.icmp_unsigned("!=", waiter, ir.Constant(_I8_PTR, None)),
+                wake,
+                self._ret_true_block(builder),
+            )
+            builder.position_at_end(wake)
+            builder.call(self.sched_enqueue(), [waiter])
+            builder.branch(self._ret_true_block(builder))
+
+        return self._get_or_define("omni.sched.step", ir.FunctionType(_I1, []), build)
+
+    def _ret_true_block(self, builder: ir.IRBuilder) -> ir.Block:
+        """One shared `ret i1 true` for `sched_step`'s several ways of
+        having done some work."""
+        for block in builder.function.blocks:
+            if block.name == "ran":
+                return block
+        block = builder.function.append_basic_block("ran")
+        ir.IRBuilder(block).ret(ir.Constant(_I1, 1))
+        return block
+
+    def await_blocking(self) -> ir.Function:
+        """`omni.task.await_blocking(handle)` — drive the scheduler until
+        `handle` has finished.
+
+        The entry point for synchronous code: top-level statements and
+        any non-async caller. Inside an `async def` the caller suspends
+        instead, which is what makes sibling tasks interleave; blocking
+        here would serialise them and is why this is *not* what `await`
+        lowers to.
+
+        An empty queue with the task still unfinished is a real deadlock
+        — every task is waiting and nothing can make progress — so it
+        panics rather than spinning.
+        """
+
+        def build(fn, builder):
+            handle = fn.args[0]
+            handle.name = "handle"
+            check = builder.append_basic_block("check")
+            step = builder.append_basic_block("step")
+            stuck = builder.append_basic_block("stuck")
+            out = builder.append_basic_block("out")
+            builder.branch(check)
+
+            builder.position_at_end(check)
+            finished = builder.call(self.coro("done"), [handle])
+            builder.cbranch(finished, out, step)
+
+            builder.position_at_end(step)
+            progressed = builder.call(self.sched_step(), [])
+            builder.cbranch(progressed, check, stuck)
+
+            builder.position_at_end(stuck)
+            self.emit_panic(
+                builder,
+                self.cg._string_constant(
+                    "error: deadlock — every task is waiting and none can run"
+                ),
+            )
+
+            builder.position_at_end(out)
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.task.await_blocking", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def task_type(self) -> ir.IdentifiedStructType:
+        """`%omni.Task = { i8* handle }` — the machine form of `Task<T>`.
+
+        A wrapper rather than the bare coroutine handle, and the reason
+        is ownership. A `Task<T>` is an ordinary Omni value: bound to a
+        `let`, released at scope exit, counted by the same ARC as
+        everything else. Making it the handle itself would mean reference
+        counting a coroutine *frame*, whose header LLVM also uses, and
+        whose reclamation has to go through `llvm.coro.destroy` so the
+        cleanup path runs — not through a plain `free`.
+
+        It would also assume the handle and the frame pointer are the
+        same address. They are, in LLVM's switched-resume ABI, but
+        `llvm.coro.free` exists precisely so a compiler need not know
+        that, and depending on it would be a bet on an ABI detail to save
+        sixteen bytes per task.
+        """
+        if self._task_type is None:
+            self._task_type = self.module.context.get_identified_type("omni.Task")
+            self._task_type.set_body(_I8_PTR)
+        return self._task_type
+
+    def task_destroy(self) -> ir.Function:
+        """A `Task`'s destructor: destroying it destroys the coroutine.
+
+        Reached through the ordinary ARC path, so a spawned task that
+        goes out of scope reclaims its frame with no special case
+        anywhere — including one that never ran, which
+        `llvm.coro.destroy` handles from the initial suspend just as
+        well as from the final one.
+        """
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            task = builder.bitcast(payload, self.task_type().as_pointer())
+            handle = builder.load(self._field(builder, task, 0))
+
+            # **The M28d guardrail.** Structured concurrency (ADR #7)
+            # says an `async def` joins every task it spawned before it
+            # returns, so a task that is dropped unfinished should have
+            # been run first. M28c does not implement the join yet, and
+            # the wrong thing to do about that is nothing: the task
+            # would simply never run, and the program would print
+            # something `omni run` does not.
+            #
+            # A loud stop beats a quiet different answer. This module's
+            # standard is "fail clearly, not silently", and it applies to
+            # a missing feature exactly as it applies to a missing case.
+            # M28d deletes this check by making the situation
+            # unreachable.
+            unfinished = builder.append_basic_block("task.unfinished")
+            reclaim = builder.append_basic_block("task.reclaim")
+            builder.cbranch(builder.call(self.coro("done"), [handle]), reclaim, unfinished)
+
+            builder.position_at_end(unfinished)
+            self.emit_panic(
+                builder,
+                self.cg._string_constant(
+                    "error: a spawned task was dropped before it finished — joining "
+                    "unawaited tasks at scope exit is not implemented natively yet "
+                    "(await it, or use 'omni run')"
+                ),
+            )
+
+            builder.position_at_end(reclaim)
+            builder.call(self.coro("destroy"), [handle])
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.task.destroy", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def task_new(self, builder: ir.IRBuilder, handle: ir.Value) -> ir.Value:
+        task = self.heap_alloc(builder, self.task_type().as_pointer(), self.task_destroy())
+        builder.store(handle, self._field(builder, task, 0))
+        return task
+
+    def task_handle(self, builder: ir.IRBuilder, task: ir.Value) -> ir.Value:
+        return builder.load(self._field(builder, task, 0))
+
+    def coro_waiter_slot(self, builder: ir.IRBuilder, handle: ir.Value) -> ir.Value:
+        """Field 0 of `handle`'s promise — see `IRToLLVM._promise_type`.
+        Typed `i8**` and reached without knowing what the coroutine
+        returns, which is the entire point of putting it first."""
+        promise = builder.call(
+            self.coro("promise"), [handle, ir.Constant(_I32, 8), ir.Constant(_I1, 0)]
+        )
+        return builder.bitcast(promise, _I8_PTR.as_pointer())
 
     def panic(self) -> ir.Function:
         """`omni.panic(msg)` — writes `msg` and a newline to fd 2, then

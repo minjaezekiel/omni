@@ -931,14 +931,172 @@ def test_async_is_leak_free_under_macos_leaks():
     assert _leaked_bytes(_ASYNC_PROGRAM) == 0
 
 
-def test_spawn_says_which_milestone_it_is_waiting_for():
-    program = parse(
-        "async def f() -> Int { return 1 }\n"
-        "async def g() -> Int { let t = spawn f()\n    return await t }\n"
-        "println(g())"
+# -- M28c: spawn, await, and the scheduler -------------------------------
+
+_SPAWN_PROGRAM = (
+    "async def square(n: Int) -> Int { return n * n }\n"
+    "\n"
+    "async def sum_of_squares(a: Int, b: Int, c: Int) -> Int {\n"
+    "    let ta = spawn square(a)\n"
+    "    let tb = spawn square(b)\n"
+    "    let tc = spawn square(c)\n"
+    "    return (await ta) + (await tb) + (await tc)\n"
+    "}\n"
+    "\n"
+    "println(sum_of_squares(2, 3, 4))\n"
+)
+
+#: The program from ADR #37 — the one that decides whether this is a
+#: scheduler or a queue drainer. `A` and `B` each spawn a child and await
+#: it, so each must *suspend* and let the other reach its own suspension
+#: point before either resumes.
+_INTERLEAVING_PROGRAM = (
+    'async def child(tag: String) -> Int { println(tag)\n    return 1 }\n'
+    "\n"
+    "async def A() -> Int {\n"
+    '    let c = spawn child("a1")\n'
+    '    println("A-mid")\n'
+    "    let v = await c\n"
+    '    println("A-end")\n'
+    "    return v\n"
+    "}\n"
+    "\n"
+    "async def B() -> Int {\n"
+    '    let c = spawn child("b1")\n'
+    '    println("B-mid")\n'
+    "    let v = await c\n"
+    '    println("B-end")\n'
+    "    return v\n"
+    "}\n"
+    "\n"
+    "async def both() -> Int {\n"
+    "    let x = spawn A()\n"
+    "    let y = spawn B()\n"
+    "    return (await x) + (await y)\n"
+    "}\n"
+    "\n"
+    "println(both())\n"
+)
+
+
+def test_spawned_tasks_produce_the_right_answer():
+    assert _compiled_source_output(_SPAWN_PROGRAM) == "29\n"
+
+
+def test_tasks_interleave_the_way_omni_run_does():
+    """**The test this milestone exists to pass.**
+
+    Omni has no I/O, so the only suspension point is `await` on a
+    spawned task — which invites a scheduler that just drains a queue,
+    running each task to completion and needing no coroutines at all.
+    This program tells the two apart:
+
+        real suspension:      A-mid  B-mid  a1  b1  A-end  B-end
+        drain-to-completion:  A-mid  a1  A-end  B-mid  b1  B-end
+
+    `A` must park at its `await` and let `B` reach *its* await before
+    either child runs. Anything less is observably not `omni run`.
+    """
+    assert _compiled_source_output(_INTERLEAVING_PROGRAM) == (
+        "A-mid\nB-mid\na1\nb1\nA-end\nB-end\n2\n"
     )
-    with pytest.raises(LLVMCodegenError, match="doesn't support 'spawn' yet"):
-        _module(program)
+
+
+def test_spawn_schedules_without_starting():
+    """`asyncio.create_task` does not run the coroutine, it queues it —
+    which is the entire reason every coroutine carries an initial
+    suspend. The call returns at that suspend, and the handle goes on
+    the ready queue."""
+    ir_text = str(_module(_SPAWN_PROGRAM))
+
+    assert 'call i8 @"llvm.coro.suspend"(token none, i1 0)' in ir_text, ir_text
+    assert 'call void @"omni.sched.enqueue"' in ir_text
+
+
+def test_awaiting_a_task_suspends_rather_than_blocks():
+    """Blocking here would serialise the very tasks `spawn` exists to
+    interleave. The await path stores the awaiting coroutine's own handle
+    in the awaited task's waiter slot and yields; only *synchronous*
+    callers block."""
+    ir_text = str(_module(_SPAWN_PROGRAM))
+
+    assert "await.suspend" in ir_text, ir_text
+    assert "await.ready" in ir_text
+    # The blocking driver exists, but for the top-level call — not for
+    # `await` inside an async function.
+    assert 'call void @"omni.task.await_blocking"' in ir_text
+
+
+def test_a_spawned_task_and_its_frame_are_reclaimed():
+    """Found by this check, not by review: `%omni.Task*` was not
+    recognised by `is_managed`, so every release of a task was silently
+    emitted as nothing and the counter read `alloc=7 free=1`. A missing
+    release is invisible in the output and invisible in `leaks` on a
+    program that exits promptly — this is the oracle that sees it."""
+    assert _live_objects(_SPAWN_PROGRAM) == 0
+    assert _live_objects(_INTERLEAVING_PROGRAM) == 0
+
+
+def test_spawned_tasks_are_leak_free_under_macos_leaks():
+    assert _leaked_bytes(_SPAWN_PROGRAM) == 0
+    assert _leaked_bytes(_INTERLEAVING_PROGRAM) == 0
+
+
+def test_example_08_compiles_natively_and_matches_its_expected_output():
+    """`examples/08_async_await.om` was one of the nine examples the
+    native backend could not compile *at all*. It exercises the whole
+    milestone in the form a reader of the language actually meets it:
+    three `spawn`s joined by `await`, and an async method awaited
+    directly."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "examples" / "08_async_await.om").read_text()
+    expected = (root / "examples" / "expected" / "08_async_await.expected").read_text()
+
+    assert _compiled_source_output(source) == expected
+
+
+def test_an_unawaited_task_stops_loudly_rather_than_silently_vanishing():
+    """The one thing M28c does not do, made impossible to hit by
+    accident.
+
+    Structured concurrency (ADR #7) says an `async def` joins every task
+    it spawned before returning, so `omni run` prints the child's output
+    even with no `await`. M28c has no join yet — the task would simply
+    never run, and the program would print something `omni run` does
+    not. A wrong answer that looks like a right one is the worst
+    available outcome, so the task's destructor stops the program and
+    says which milestone is missing. M28d deletes this check by making
+    the situation unreachable.
+    """
+    source = (
+        'async def child(tag: String) -> Int { println(tag)\n    return 1 }\n'
+        "async def parent() -> Int {\n"
+        '    let t = spawn child("never awaited")\n'
+        '    println("parent done")\n'
+        "    return 0\n"
+        "}\n"
+        "println(parent())\n"
+    )
+    stdout, stderr, returncode = _compiled_source_streams(source)
+
+    assert returncode == 1
+    assert "not implemented natively yet" in stderr, stderr
+    # And it says what to do instead, rather than only what went wrong.
+    assert "await it, or use 'omni run'" in stderr, stderr
+
+
+def test_spawn_outside_an_async_function_is_rejected():
+    with pytest.raises(OmniTypeError, match="'spawn' can only be used inside an async function"):
+        _module("async def f() -> Int { return 1 }\nlet t = spawn f()")
+
+
+def test_spawn_needs_a_call_to_an_async_function():
+    with pytest.raises(OmniTypeError, match="'spawn' can only be used on a call to an async"):
+        _module(
+            "def plain() -> Int { return 1 }\n"
+            "async def g() -> Int { let t = spawn plain()\n    return await t }\n"
+            "println(g())"
+        )
 
 
 def test_generic_function_is_explicitly_unsupported():
@@ -3040,6 +3198,7 @@ _LEAK_GATE_EXAMPLES = (
     "04_collections.om",
     "05_classes_and_traits.om",
     "07_compute_modifiers.om",
+    "08_async_await.om",
     "12_modules_export_import.om",
     "17_encapsulation.om",
 )
