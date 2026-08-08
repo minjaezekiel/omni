@@ -61,9 +61,25 @@ class Lexer:
         self._advance()
         return True
 
+    def _line_text(self, line: int) -> str:
+        """The source line an error points at, or `""` when there isn't
+        one.
+
+        There isn't one more often than it looks. A source ending in a
+        newline has `splitlines()` one shorter than its last line
+        number, so an error reported at end-of-input — an unterminated
+        string, an unterminated interpolation — indexes past the end and
+        crashed with a raw `IndexError` instead of producing the
+        diagnostic it was in the middle of building. Five call sites had
+        their own copy of this expression and their own copy of the bug;
+        found by the corpus mutation fuzzer when M33's example joined
+        the corpus.
+        """
+        lines = self.source.splitlines()
+        return lines[line - 1] if 0 < line <= len(lines) else ""
+
     def _error(self, message: str) -> LexError:
-        line_text = self.source.splitlines()[self.line - 1] if self.source.splitlines() else ""
-        return LexError(message, self.line, self.column, line_text)
+        return LexError(message, self.line, self.column, self._line_text(self.line))
 
     def _skip_whitespace_and_comments(self) -> None:
         while not self._at_end():
@@ -172,7 +188,7 @@ class Lexer:
                 f"unexpected character {ch!r}",
                 start_line,
                 start_col,
-                self.source.splitlines()[start_line - 1] if self.source.splitlines() else "",
+                self._line_text(start_line),
             )
 
     def _scan_identifier(self, line: int, col: int) -> None:
@@ -226,7 +242,7 @@ class Lexer:
                     "unterminated string literal",
                     seg_line,
                     seg_col,
-                    self.source.splitlines()[seg_line - 1] if self.source.splitlines() else "",
+                    self._line_text(seg_line),
                 )
             if self._peek() == '"':
                 raw = self.source[seg_start:self.pos]
@@ -262,7 +278,7 @@ class Lexer:
             "unterminated string literal",
             seg_line,
             seg_col,
-            self.source.splitlines()[seg_line - 1] if self.source.splitlines() else "",
+            self._line_text(seg_line),
         )
 
     def _scan_interpolation_body(self) -> None:
@@ -279,7 +295,7 @@ class Lexer:
                     "unterminated string interpolation",
                     self.line,
                     self.column,
-                    self.source.splitlines()[self.line - 1] if self.source.splitlines() else "",
+                    self._line_text(self.line),
                 )
             ch = self._peek()
             if ch == "}":

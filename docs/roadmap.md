@@ -1822,18 +1822,20 @@ rediscovered:
    `in`, and interpolation.** No `split`, no `trim`, no case mapping, no
    `to_int`. No math functions either, and no `sort`/`reverse`. A text
    file cannot be processed in Omni today, which also blocks Phase E:
-   `omnic`'s own lexer needs most of M33.
+   `omnic`'s own lexer needs most of M33. *(M33 closed the String half —
+   17 functions, both runtimes. The math and `sort`/`reverse` half is
+   M34.)*
 
 The order below is deliberate. M31/M32 are small and close a
 correctness hole; M33/M34 are the largest user-visible gap; M35
 unblocks three separate things at once; M37 is built *on* M33 rather
 than beside it.
 
-**M31 and M32 are done** (ADR #42). The example gate's remaining cuts
-are `09` (`map` — M35), `10` (generics — M36), `13` (`weak` — M30),
-`15` (sized-int print — M38), `16` (`extern` — M38) and `18` (boxed
-`Any` — M38). Every other example compiles natively and matches its
-`.expected`.
+**M31, M32 and M33 are done** (ADR #42, ADR #43). The example gate's
+remaining cuts are `09` (`map` — M35), `10` (generics — M36), `13`
+(`weak` — M30), `15` (sized-int print — M38), `16` (`extern` — M38) and
+`18` (boxed `Any` — M38). Every other example compiles natively and
+matches its `.expected`.
 
 ### M31 — `panic` and `assert` natively ✅
 
@@ -1896,56 +1898,50 @@ payload read. **Complete** — see ADR #42.
   returns `none` for half its inputs. Byte-identical to `omni run`,
   `alloc == free`, zero macOS `leaks`.
 
-### M33 — The String library
+### M33 — The String library ✅
 
 The largest user-visible hole, and a Phase E prerequisite. Free
 functions, not dot-methods — spec/09 is explicit that `MemberExpr` is
 wired exclusively to user classes, and changing that is a language
-change, not a library one.
+change, not a library one. **Complete** — see ADR #43.
 
-Scope, chosen as the set a lexer and a text filter need:
+- [x] `split(s, sep) -> Array<String>`, `join(parts, sep) -> String`
+- [x] `trim(s)`, `trim_start(s)`, `trim_end(s)` — ASCII whitespace, a
+  fixed six-character set so the two runtimes cannot drift
+- [x] `upper(s)`, `lower(s)` — **ASCII only, and spec/09 says so.**
+- [x] `replace(s, from, to)`, `repeat(s, n)`
+- [x] `find(s, needle) -> Int?` — an `Option`, not `-1`. `starts_with`,
+  `ends_with` are their own `memcmp`, not `find(...) == Some(0)`: O(|p|)
+  rather than O(|s|), which a lexer testing keyword prefixes notices
+- [x] `substring(s, start, end)` — half-open, and **panics** out of
+  range rather than clamping the way Python would
+- [x] `chars(s) -> Array<String>` — length-1 Strings, one per byte
+- [x] `to_int(s) -> Int?`, `to_float(s) -> Float?`, `to_string(x)`.
+  Strict grammars, written out rather than delegated to `int()`/`strtod`,
+  both of which accept notations spec/09 does not
 
-- [ ] `split(s, sep) -> Array<String>`, `join(parts, sep) -> String`
-- [ ] `trim(s)`, `trim_start(s)`, `trim_end(s)`
-- [ ] `upper(s)`, `lower(s)` — **ASCII only, and say so.** Unicode case
-  mapping is locale-dependent and table-driven; committing to it here
-  means shipping a table. Full Unicode is its own milestone.
-- [ ] `replace(s, from, to)`, `repeat(s, n)`
-- [ ] `find(s, needle) -> Int?` — an `Option`, not `-1`. Omni has
-  `Option` and a sentinel would be a worse answer in a language whose
-  north star is safety. `starts_with`, `ends_with` on top of it.
-- [ ] `substring(s, start, end)` — half-open, `start` inclusive, `end`
-  exclusive, matching `0..n` ranges everywhere else in the language.
-  Out-of-range panics, like `arr[i]` does.
-- [ ] `chars(s) -> Array<String>` — length-1 Strings, because Omni has
-  no `Char` type and inventing one for this is not worth it.
-- [ ] `to_int(s) -> Int?`, `to_float(s) -> Float?`, `to_string(x)`.
-  `to_int` returns `Option`, for the same reason `find` does.
+Implementation, as built:
 
-Implementation notes:
-
-- [ ] Every one of these returns a **freshly allocated, ARC-managed**
-  String, allocated through `runtime.string_alloc`
-  (`llvm_runtime.py:438`) so it carries a header and is counted. The one
-  place this is easy to get wrong is `split`, which allocates an Array
-  *and* N Strings; the array's destructor must release the elements.
-- [ ] Write each as an LLVM-level runtime helper next to
-  `string_char_at` (`llvm_runtime.py:2127`), **not** as a call into
-  libc `strtok`/`strdup` — those allocate with `malloc` and produce
-  buffers with no Omni header, which is precisely the shape of the leak
-  M26b-2 fixed.
-- [ ] Interpreter side goes in `builtins.py`'s `BUILTINS` table
-  (`builtins.py:189`), typed in `infer.py`'s `_builtin_synth`. Both
-  runtimes land in the same milestone — a builtin that exists in only
-  one of them is how divergences start.
-- [ ] Strings are immutable, so every helper is pure and every result is
-  a candidate for D3's elision and D4's stack allocation. Do not add a
-  mutating `StringBuilder`; `+=` in a loop plus D3 is the answer, and
-  `benchmarks/word_frequency.om` is where to prove it.
-- [ ] UTF-8: Omni strings are byte arrays today. `len` counts bytes and
-  `s[i]` indexes bytes. **State this in spec/09 rather than quietly
-  changing it** — a Unicode-correct `len` is a separate milestone with
-  a real cost, and pretending otherwise is worse than documenting it.
+- [x] Every result is allocated through `runtime.string_alloc`, so it
+  carries an ARC header and is counted. `split` allocates its Array at
+  the exact final length and **stores** the pieces rather than pushing
+  them, so each one's `+1` becomes the array's with no retain/release
+  pair in between.
+- [x] LLVM-level runtime helpers next to `string_char_at`, **not** libc
+  `strtok`/`strdup`. libc still does the reading — `strlen`, `strstr`,
+  `memcpy`, `memcmp`, `strtod` — because reading allocates nothing.
+- [x] `builtins.py`'s `BUILTINS`, typed through one table in `infer.py`
+  rather than seventeen near-identical methods. Both runtimes in the
+  same milestone.
+- [x] Pure and deletable when unused — only the four that can panic
+  carry `effects`. That is what makes each a D3/D4 candidate.
+- [x] **UTF-8 stated, not implied.** `len` counts bytes and `s[i]`
+  indexes bytes — and the differential fuzzing found that `omni run` had
+  disagreed since M3, counting code points. spec/09 now says bytes and
+  the interpreter was corrected to match (`values.as_bytes`).
+- [x] `examples/19_string_library.om`, `stress/text_processing.om` (a
+  CSV filter and a tokenizer), 20 tests, and ~5,000 fuzzed calls diffed
+  against `omni run` with `alloc == free` throughout.
 
 ### M34 — Numeric and Array builtins
 

@@ -12,7 +12,16 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .errors import OmniRuntimeError
-from .values import ErrValue, NoneValue, OkValue, SomeValue, equals, stringify
+from .values import (
+    ErrValue,
+    NoneValue,
+    OkValue,
+    SomeValue,
+    as_bytes,
+    equals,
+    from_bytes,
+    stringify,
+)
 
 
 def _type_name(value: Any) -> str:
@@ -51,7 +60,13 @@ def _array_pop(arr: Any) -> Any:
 
 
 def _len(value: Any) -> int:
-    if isinstance(value, (list, dict, str)):
+    # A String's length is its length in **bytes** (spec/09), which is
+    # what the native backend's `strlen` has always returned. A Python
+    # `str` counts code points, so `len("Ω")` answered 1 here and 2 in a
+    # compiled binary until M33 measured it. See `values.as_bytes`.
+    if isinstance(value, str):
+        return len(as_bytes(value))
+    if isinstance(value, (list, dict)):
         return len(value)
     raise OmniRuntimeError(f"'len' expects an Array, Map, or String, got {_type_name(value)}")
 
@@ -88,6 +103,192 @@ def _map_remove(m: Any, key: Any) -> None:
             del m[k]
             break
     return None
+
+
+# -- M33: the String library ---------------------------------------------
+#
+# Every function here is pure and returns a fresh String. The native
+# backend implements each as an LLVM-level runtime helper rather than a
+# libc call that allocates (`strtok`/`strdup`), because a buffer without
+# an Omni header is exactly the leak M26b-2 closed — see
+# `llvm_runtime.py`'s `string_*` helpers and ADR #43.
+#
+# The semantics that both runtimes have to agree on are written out in
+# spec/09, not inferred from Python's own string methods. Three places
+# Python would have silently disagreed: `.strip()` strips Unicode
+# whitespace, `.upper()` is Unicode-aware, and `int()` accepts
+# underscores, surrounding whitespace and arbitrary precision. Each is
+# spelled out below instead of delegated.
+
+#: ASCII whitespace, fixed so the two runtimes cannot drift. Deliberately
+#: not `str.isspace()`, which is true for U+00A0 and a dozen others.
+_WHITESPACE = " \t\n\r\v\f"
+
+_INT_MIN = -(2**63)
+_INT_MAX = 2**63 - 1
+
+
+def _check_string(name: str, value: Any, what: str = "a String") -> str:
+    if not isinstance(value, str):
+        raise OmniRuntimeError(f"'{name}' expects {what}, got {_type_name(value)}")
+    return value
+
+
+def _split(s: Any, sep: Any) -> list[str]:
+    text = _check_string("split", s)
+    separator = _check_string("split", sep, "a String separator")
+    if separator == "":
+        raise OmniRuntimeError("'split' needs a non-empty separator")
+    return text.split(separator)
+
+
+def _join(parts: Any, sep: Any) -> str:
+    if not isinstance(parts, list):
+        raise OmniRuntimeError(f"'join' expects an Array of Strings, got {_type_name(parts)}")
+    separator = _check_string("join", sep, "a String separator")
+    for part in parts:
+        _check_string("join", part, "an Array of Strings")
+    return separator.join(parts)
+
+
+def _trim(s: Any) -> str:
+    return _check_string("trim", s).strip(_WHITESPACE)
+
+
+def _trim_start(s: Any) -> str:
+    return _check_string("trim_start", s).lstrip(_WHITESPACE)
+
+
+def _trim_end(s: Any) -> str:
+    return _check_string("trim_end", s).rstrip(_WHITESPACE)
+
+
+#: ASCII-only case mapping, as a translation table. `str.upper()` would
+#: map `ß` to `SS` and `ı` per locale — a table this milestone
+#: deliberately does not ship (spec/09).
+_TO_UPPER = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_TO_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _upper(s: Any) -> str:
+    return _check_string("upper", s).translate(_TO_UPPER)
+
+
+def _lower(s: Any) -> str:
+    return _check_string("lower", s).translate(_TO_LOWER)
+
+
+def _replace(s: Any, old: Any, new: Any) -> str:
+    text = _check_string("replace", s)
+    target = _check_string("replace", old, "String arguments")
+    replacement = _check_string("replace", new, "String arguments")
+    if target == "":
+        raise OmniRuntimeError("'replace' needs a non-empty string to replace")
+    return text.replace(target, replacement)
+
+
+def _repeat(s: Any, count: Any) -> str:
+    text = _check_string("repeat", s)
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise OmniRuntimeError(f"'repeat' expects an Int count, got {_type_name(count)}")
+    if count < 0:
+        raise OmniRuntimeError(f"'repeat' expects a non-negative count, got {count}")
+    return text * count
+
+
+def _find(s: Any, needle: Any) -> Any:
+    text = _check_string("find", s)
+    target = _check_string("find", needle, "a String needle")
+    # A **byte** offset, so the answer is one `substring` can act on.
+    index = as_bytes(text).find(as_bytes(target))
+    # An Option, never -1: a sentinel that indexes the string when it is
+    # not checked is the wrong answer in a language with Option.
+    return NoneValue() if index < 0 else SomeValue(index)
+
+
+def _starts_with(s: Any, prefix: Any) -> bool:
+    return _check_string("starts_with", s).startswith(
+        _check_string("starts_with", prefix, "a String prefix")
+    )
+
+
+def _ends_with(s: Any, suffix: Any) -> bool:
+    return _check_string("ends_with", s).endswith(
+        _check_string("ends_with", suffix, "a String suffix")
+    )
+
+
+def _substring(s: Any, start: Any, end: Any) -> str:
+    text = _check_string("substring", s)
+    for name, value in (("start", start), ("end", end)):
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise OmniRuntimeError(
+                f"'substring' expects an Int {name}, got {_type_name(value)}"
+            )
+    # Half-open and bounds-checked, exactly like `arr[i]`: a substring
+    # request that is out of range is a bug, not a value to clamp.
+    # Python would silently clamp and hand back a shorter string.
+    raw = as_bytes(text)
+    if start < 0 or end < start or end > len(raw):
+        raise OmniRuntimeError(
+            f"substring {start}..{end} out of range for String of length {len(raw)}"
+        )
+    return from_bytes(raw[start:end])
+
+
+def _chars(s: Any) -> list[str]:
+    # One length-1 String per **byte**, so a multi-byte character comes
+    # back as its individual bytes — what the native backend does, and
+    # what spec/09 documents.
+    raw = as_bytes(_check_string("chars", s))
+    return [from_bytes(raw[i : i + 1]) for i in range(len(raw))]
+
+
+def _to_int(s: Any) -> Any:
+    text = _check_string("to_int", s)
+    digits = text[1:] if text[:1] in ("+", "-") else text
+    if not digits or not all("0" <= c <= "9" for c in digits):
+        return NoneValue()
+    value = int(text)
+    # Out of range is `none`, not a wrapped value — Python's ints are
+    # arbitrary precision, so this is the only place the check can live.
+    if value < _INT_MIN or value > _INT_MAX:
+        return NoneValue()
+    return SomeValue(value)
+
+
+def _is_float_literal(text: str) -> bool:
+    """The grammar spec/09 documents: sign, digits, at most one `.`, and
+    an optional exponent. Written out rather than delegated to `float()`
+    or `strtod`, both of which also accept `inf`, `nan` and hex floats —
+    text the two runtimes would then have to agree about by accident."""
+    body = text[1:] if text[:1] in ("+", "-") else text
+    mantissa, exponent = body, ""
+    for marker in ("e", "E"):
+        if marker in body:
+            mantissa, _, exponent = body.partition(marker)
+            break
+    whole, dot, fraction = mantissa.partition(".")
+    if not (whole + fraction) or not all("0" <= c <= "9" for c in whole + fraction):
+        return False
+    if dot and not mantissa.count(".") == 1:
+        return False
+    if "e" in body or "E" in body:
+        digits = exponent[1:] if exponent[:1] in ("+", "-") else exponent
+        if not digits or not all("0" <= c <= "9" for c in digits):
+            return False
+    return True
+
+
+def _to_float(s: Any) -> Any:
+    text = _check_string("to_float", s)
+    if not _is_float_literal(text):
+        return NoneValue()
+    return SomeValue(float(text))
+
+
+def _to_string(value: Any) -> str:
+    return stringify(value)
 
 
 def _assert(cond: Any, msg: Any) -> None:
@@ -213,4 +414,22 @@ BUILTINS: dict[str, tuple[int, Callable[..., Any]]] = {
     "unwrap_err": (1, _unwrap_err),
     "read_file": (1, _read_file),
     "write_file": (2, _write_file),
+    # M33 — the String library.
+    "split": (2, _split),
+    "join": (2, _join),
+    "trim": (1, _trim),
+    "trim_start": (1, _trim_start),
+    "trim_end": (1, _trim_end),
+    "upper": (1, _upper),
+    "lower": (1, _lower),
+    "replace": (3, _replace),
+    "repeat": (2, _repeat),
+    "find": (2, _find),
+    "starts_with": (2, _starts_with),
+    "ends_with": (2, _ends_with),
+    "substring": (3, _substring),
+    "chars": (1, _chars),
+    "to_int": (1, _to_int),
+    "to_float": (1, _to_float),
+    "to_string": (1, _to_string),
 }

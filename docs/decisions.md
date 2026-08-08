@@ -3009,6 +3009,104 @@ moved.
 
 ---
 
+## 43. M33 — the String library, and the byte-length divergence it found
+
+**Status**: accepted, implemented.
+
+**Context**: the audit (ADR #41) found the `String` surface to be `len`,
+`s[i]`, `+`, the six comparisons, `in`, and interpolation. No `split`, no
+`trim`, no case mapping, no `to_int`. A text file could not be processed
+in Omni at all, which is also what blocked Phase E — `omnic`'s own lexer
+needs most of this.
+
+Seventeen functions, in both runtimes, in one milestone. The decisions
+that were not obvious:
+
+**1 — semantics are written in spec/09, not inherited from Python.**
+This is the load-bearing one. The reference implementation is a Python
+function, and delegating to Python's own string methods would have made
+Python's choices into Omni's by accident in at least four places:
+`.strip()` strips Unicode whitespace (U+00A0 and a dozen others),
+`.upper()` maps `ß` to `SS`, `int()` accepts underscores and surrounding
+whitespace and has no range at all, and `float()` accepts `inf` and
+`nan`. Each is spelled out instead — a fixed six-character whitespace
+set, an ASCII translation table, an explicit digit grammar with a
+64-bit range check. The native helpers implement the same written
+rules rather than reverse-engineering the Python.
+
+**2 — every buffer comes from `string_alloc`, never from libc.** No
+`strdup`, no `strtok`. A libc-allocated buffer has no Omni header, so
+nothing can release it and the leak counter cannot see it — the exact
+shape of the leak M26b-2 spent a milestone closing. libc still does the
+*reading* (`strlen`, `strstr`, `memcpy`, `memcmp`, `strtod`), because
+reading allocates nothing.
+
+**3 — `find` and `to_int` return `Option`, and the runtime does not know
+that.** The helpers answer in machine terms — a byte offset or `-1`, a
+"does this parse?" — and `ir/lower.py` builds the `Option` around them,
+where M29's `Option.Int` layout already exists. That keeps `find` a
+`strstr` and a subtraction instead of an allocation, and keeps the
+runtime ignorant of enum layouts.
+
+`to_int` is split into `str_is_int` and `str_to_int` for the same
+reason, and there the split does real work: every `Int` is a legitimate
+result, so there is no value left over to mean failure, and an in-band
+sentinel would have been a lie. The lowering branches on the test and
+only parses on the arm where parsing means something.
+
+**4 — only the four that can panic carry `effects`.** `trim`, `upper`,
+`find`, `join`, `chars` and the rest are pure and deletable when unused,
+which is what makes them candidates for D3's elision and D4's stack
+allocation. `split`, `replace`, `repeat` and `substring` can fail, and
+deleting a diagnostic is deleting observable behaviour.
+
+**5 — `substring` is bounds-checked, not clamping.** `"hello"[2:99]` in
+Python is `"llo"`. Here it panics, like `arr[i]` does. An out-of-range
+slice that quietly returns something shorter is how an off-by-one
+survives to production.
+
+### What the differential fuzzing found
+
+The milestone was verified by generating ~5,000 calls across the whole
+surface and diffing `omni run` against the compiled binary. It found two
+things, and neither was in the new code.
+
+**`len("Ω")` was 1 under `omni run` and 2 in a compiled binary — since
+M3.** An Omni String is a byte array: the native backend's is an `i8*`
+and `len` is `strlen`. The interpreter carried a Python `str`, which
+counts code points. Nothing in the suite had ever used a non-ASCII
+string, so `len`, `s[i]` and now `find`, `substring` and `chars` had all
+silently disagreed for eleven milestones.
+
+The spec had to say one of the two things, and ADR #41 had already
+chosen: **bytes**, written down rather than quietly changed, because a
+Unicode-correct `len` is a separate milestone with a real cost and
+moving to it later would change what every existing program means. Go
+makes the same call and documents it the same way. So the interpreter is
+what changed: `values.as_bytes`/`from_bytes`, with `surrogateescape` so
+the round trip is total — `chars` can cut a multi-byte character in half,
+because bytes are what the backend has, and the halves have to survive a
+Python `str` and reach stdout as the same bytes.
+
+**A user-defined function did not shadow a same-named builtin in the
+type checker.** `interpreter.py` resolves a callee through the
+environment, where the program's own globals sit in front of the
+builtins, and `ir/lower.py` checks `self.module.functions` before any
+builtin table. The checker consulted its builtin table first, so a
+builtin name was unshadowable during inference alone. Latent since M11
+and harmless while the table held `push`/`keys`/`unwrap`; immediately
+visible when M33 added `find`, `replace`, `join` and `chars` to it. A
+test had recorded it as a known gap rather than hiding it, which is why
+it took one line to find and one line to fix.
+
+**Consequences**: 17 builtins in both runtimes, `examples/19_string_
+library.om`, `stress/text_processing.om` (a CSV filter and a tokenizer —
+the shape Phase E needs), and 20 tests. `alloc == free` across ~32,000
+allocations of fuzzed input; zero macOS `leaks`; no benchmark counter
+moved. Phase E's lexer is now writable in Omni.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

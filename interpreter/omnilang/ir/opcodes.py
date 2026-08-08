@@ -232,6 +232,47 @@ OPCODES: dict[str, OpcodeInfo] = {
         # Bounds-checked, so it can panic.
         _op("str_index", arity=2, ownership="natural", effects=True),
         _op("to_str", arity=1, ownership="natural"),
+        # -- the String library (M33) ----------------------------------------
+        #
+        # Every one of these is pure: a String is immutable, so a result
+        # depends on nothing but its operands and an unused one is dead
+        # code. `effects=True` appears on exactly the four that can
+        # **panic** — deleting those would delete a diagnostic, which is
+        # observable behaviour — and nowhere else. That distinction is
+        # what lets a `trim` or an `upper` hoisted out of a loop by a
+        # later pass simply disappear when nothing reads it.
+        #
+        # One opcode per operation, matching `str_concat`/`str_len`
+        # above, except where a single runtime helper covers a family:
+        # `str_trim` carries which end(s) to cut and `str_case` carries
+        # the direction, because three and two names respectively would
+        # be three and two spellings of one loop.
+        _op("str_split", arity=2, ownership="natural", effects=True),
+        _op("str_join", arity=2, ownership="natural"),
+        _op("str_trim", arity=1, ownership="natural", attrs=("side",)),
+        _op("str_case", arity=1, ownership="natural", attrs=("case",)),
+        _op("str_replace", arity=3, ownership="natural", effects=True),
+        _op("str_repeat", arity=2, ownership="natural", effects=True),
+        # The byte offset of the first occurrence, or **-1**. The
+        # sentinel never reaches a program: `ir/lower.py` turns it into
+        # the `Option` spec/09 promises, in the one place that knows the
+        # enum layout. Keeping it out of the runtime means the helper is
+        # a `strstr` and a pointer subtraction rather than an allocation.
+        _op("str_find", arity=2, ownership="natural"),
+        _op("str_starts_with", arity=2, ownership="natural"),
+        _op("str_ends_with", arity=2, ownership="natural"),
+        # Bounds-checked like `str_index`, so it can panic.
+        _op("str_substring", arity=3, ownership="natural", effects=True),
+        _op("str_chars", arity=1, ownership="natural"),
+        # Parsing is split into "does it parse?" and "what is it?" so
+        # that neither needs a sentinel and neither allocates. The
+        # lowering branches on the first and only evaluates the second on
+        # the path where it is meaningful, so a string that fails to
+        # parse is scanned exactly once.
+        _op("str_is_int", arity=1, ownership="natural"),
+        _op("str_to_int", arity=1, ownership="natural"),
+        _op("str_is_float", arity=1, ownership="natural"),
+        _op("str_to_float", arity=1, ownership="natural"),
         # -- calls -------------------------------------------------------------
         # Operand 0 is the callee; the rest are arguments, passed
         # borrowed. A callee that keeps an argument dups it itself.

@@ -115,6 +115,42 @@ OPTION_BUILTINS = {
     "unwrap_err": 1,
 }
 
+#: The String library (M33), as name -> (opcode, attrs). Only the
+#: functions whose result *is* the opcode's result live here; `find`,
+#: `to_int` and `to_float` build an `Option` around theirs and are
+#: handled separately, and `to_string` is the `to_str` the interpolation
+#: path has always used.
+#: name -> (opcode, attrs, parameter types, result type). The types are
+#: written out rather than read back from the checker so that this table
+#: and spec/09's are one diff apart; `_lower_expr` gets the expected
+#: type for each argument, which is what coerces an `Int` literal into
+#: `repeat`'s count without a special case.
+STRING_BUILTINS = {
+    "split": ("str_split", None, (STRING, STRING), ArrayType(STRING)),
+    "join": ("str_join", None, (ArrayType(STRING), STRING), STRING),
+    "trim": ("str_trim", {"side": "both"}, (STRING,), STRING),
+    "trim_start": ("str_trim", {"side": "start"}, (STRING,), STRING),
+    "trim_end": ("str_trim", {"side": "end"}, (STRING,), STRING),
+    "upper": ("str_case", {"case": "upper"}, (STRING,), STRING),
+    "lower": ("str_case", {"case": "lower"}, (STRING,), STRING),
+    "replace": ("str_replace", None, (STRING, STRING, STRING), STRING),
+    "repeat": ("str_repeat", None, (STRING, INT), STRING),
+    "starts_with": ("str_starts_with", None, (STRING, STRING), BOOL),
+    "ends_with": ("str_ends_with", None, (STRING, STRING), BOOL),
+    "substring": ("str_substring", None, (STRING, INT, INT), STRING),
+    "chars": ("str_chars", None, (STRING,), ArrayType(STRING)),
+}
+
+#: The three that hand back an `Option`, as name -> (test opcode, read
+#: opcode, parameter types, payload type). `find`'s "test" is a compare
+#: against its own -1 sentinel rather than a separate instruction, which
+#: is why its test entry is None.
+OPTION_STRING_BUILTINS = {
+    "find": (None, "str_find", (STRING, STRING), INT),
+    "to_int": ("str_is_int", "str_to_int", (STRING,), INT),
+    "to_float": ("str_is_float", "str_to_float", (STRING,), FLOAT),
+}
+
 #: The four predicates, as (does it want an Option?, which variant).
 #: `is_none` asks about `none` rather than negating `is_some` because
 #: both spellings are one `icmp` and the positive one reads as what it
@@ -2037,6 +2073,12 @@ class ASTToIR:
             return self._lower_panic_builtin(name, expr)
         if name in OPTION_BUILTINS:
             return self._lower_option_builtin(name, expr)
+        if name == "to_string":
+            return self._lower_to_string(expr)
+        if name in STRING_BUILTINS:
+            return self._lower_string_builtin(name, expr)
+        if name in OPTION_STRING_BUILTINS:
+            return self._lower_option_string_builtin(name, expr)
         if name in CONTAINER_BUILTINS:
             return self._lower_container_builtin(name, expr)
         raise LoweringError(f"the native backend doesn't support calling '{name}' yet")
@@ -2339,6 +2381,115 @@ class ASTToIR:
         if name in ("is_some", "is_none"):
             return "an Option value"
         return "a Result value"
+
+    # -- M33: the String library ---------------------------------------------
+
+    def _string_operands(
+        self, name: str, expr: ast.CallExpr, params: tuple[Type, ...]
+    ) -> tuple[Value, ...]:
+        if len(expr.args) != len(params):
+            raise LoweringError(
+                f"'{name}' expects {len(params)} argument(s), got {len(expr.args)}"
+            )
+        return tuple(
+            self._coerce(self._lower_expr(arg, param), param)
+            for arg, param in zip(expr.args, params)
+        )
+
+    def _lower_string_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """The thirteen whose result is the instruction's result.
+
+        Operands are passed **borrowed**, like every other call in this
+        backend: a String is immutable, so a helper that reads one has no
+        reason to hold a reference to it. The result is a fresh +1 when
+        it is managed, and `_own_temporary` is what makes the statement
+        that produced it responsible for it — `len(split(s, ","))`
+        allocates an Array nothing names, and the end of the statement is
+        where it goes back.
+        """
+        assert self.builder is not None
+        op, attrs, params, result = STRING_BUILTINS[name]
+        operands = self._string_operands(name, expr, params)
+        produced = self.builder.emit(op, operands, result, attrs, origin=expr)
+        return self._own_temporary(produced) if is_managed(result) else produced
+
+    def _lower_to_string(self, expr: ast.CallExpr) -> Value:
+        """`to_string(x)` is `to_str`, the instruction `"${x}"` already
+        lowers to. One renderer, so a value cannot print two ways
+        depending on how it was asked."""
+        assert self.builder is not None
+        if len(expr.args) != 1:
+            raise LoweringError(f"'to_string' expects 1 argument, got {len(expr.args)}")
+        value = self._lower_expr(expr.args[0])
+        if isinstance(value.type, StringType):
+            # Already a String: `to_string(s) == s`, and returning it
+            # borrowed keeps that a no-op rather than a copy.
+            return value
+        return self._own_temporary(self.builder.emit("to_str", (value,), STRING))
+
+    def _lower_option_string_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`find`, `to_int`, `to_float` — the three that answer with an
+        `Option`.
+
+        The runtime helper never builds one. It answers the question in
+        the machine's own terms — a byte offset or a `-1`, a "does this
+        parse?" — and the `Option` is constructed here, where the enum
+        layout is already known and where `_enum_of` can reuse M29's
+        `Option.Int` rather than teaching the runtime a second
+        representation of the same type.
+
+        The read runs only on the arm where it means something. For
+        `to_int` that is the point: a string that does not parse is
+        scanned once, by the test, and never parsed at all.
+        """
+        assert self.builder is not None
+        test_op, read_op, params, payload = OPTION_STRING_BUILTINS[name]
+        operands = self._string_operands(name, expr, params)
+        result_type = OptionType(payload)
+        enum_name, _ = self._enum_of(result_type)
+
+        if test_op is None:
+            # `find`: the answer and the test are the same instruction.
+            found = self.builder.emit(read_op, operands, payload)
+            condition = self.builder.emit(
+                "icmp", (found, Const(INT, -1)), BOOL, {"pred": "!="}
+            )
+        else:
+            found = None
+            condition = self.builder.emit(test_op, operands, BOOL)
+
+        some_block = self.builder.new_block(f"{name}.some")
+        none_block = self.builder.new_block(f"{name}.none")
+        join = self.builder.new_block(f"{name}.join")
+        self.builder.cond_br(condition, some_block, none_block)
+        self.builder.seal(some_block)
+        self.builder.seal(none_block)
+
+        self.builder.position_at(some_block)
+        value = found if found is not None else self.builder.emit(read_op, operands, payload)
+        self.builder.br(
+            join,
+            (
+                self.builder.emit(
+                    "enum_new", (value,), result_type, {"enum": enum_name, "variant": "Some"}
+                ),
+            ),
+        )
+
+        self.builder.position_at(none_block)
+        self.builder.br(
+            join,
+            (
+                self.builder.emit(
+                    "enum_new", (), result_type, {"enum": enum_name, "variant": "none"}
+                ),
+            ),
+        )
+
+        result = join.add_arg(result_type, name)
+        self.builder.seal(join)
+        self.builder.position_at(join)
+        return self._own_temporary(result)
 
     def _lower_container_builtin(self, name: str, expr: ast.CallExpr) -> Value:
         assert self.builder is not None

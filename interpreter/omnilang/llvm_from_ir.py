@@ -1024,6 +1024,63 @@ class IRToLLVM(LLVMCodegen):
     def _emit_to_str(self, inst: omniir.Inst) -> ir.Value:
         return self._stringify_value(self._operands(inst)[0])
 
+    # The String library (M33). Each of these is one call to a helper in
+    # `llvm_runtime.py` — the work lives there because it is real code
+    # with loops and bounds checks, and because putting it behind a
+    # named function means one definition per module however many times
+    # a program calls it.
+
+    def _emit_str_split(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_split(), self._operands(inst))
+
+    def _emit_str_join(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_join(), self._operands(inst))
+
+    def _emit_str_trim(self, inst: omniir.Inst) -> ir.Value:
+        helper = self.runtime.string_trim(inst.attrs["side"])
+        return self.builder.call(helper, self._operands(inst))
+
+    def _emit_str_case(self, inst: omniir.Inst) -> ir.Value:
+        helper = self.runtime.string_case(inst.attrs["case"] == "upper")
+        return self.builder.call(helper, self._operands(inst))
+
+    def _emit_str_replace(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_replace(), self._operands(inst))
+
+    def _emit_str_repeat(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_repeat(), self._operands(inst))
+
+    def _emit_str_find(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_find(), self._operands(inst))
+
+    def _emit_str_starts_with(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(
+            self.runtime.string_has_affix(at_end=False), self._operands(inst)
+        )
+
+    def _emit_str_ends_with(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(
+            self.runtime.string_has_affix(at_end=True), self._operands(inst)
+        )
+
+    def _emit_str_substring(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_substring(), self._operands(inst))
+
+    def _emit_str_chars(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_chars(), self._operands(inst))
+
+    def _emit_str_is_int(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_is_int(), self._operands(inst))
+
+    def _emit_str_to_int(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_to_int(), self._operands(inst))
+
+    def _emit_str_is_float(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_is_float(), self._operands(inst))
+
+    def _emit_str_to_float(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.string_to_float(), self._operands(inst))
+
     # calls -------------------------------------------------------------------------------------------
 
     def _emit_call(self, inst: omniir.Inst) -> ir.Value | None:

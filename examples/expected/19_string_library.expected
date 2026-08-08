@@ -1,0 +1,22 @@
+fields: 3
+  [Aria]
+  [34]
+  [Dar es Salaam]
+one -> two -> three
+SHOUT
+whisper
+a to b to c
+========================
+world
+["a", "b", "c"]
+[padded]
+found 'brown' at byte 10
+no 'cat' in sight
+starts with 'the': true
+ends with 'fox': true
+not a number: [thirty]
+total: 70
+half: 3.0
+to_string works on anything: [1, 2]true
+len("café") == 5
+ASCII prefix: caf

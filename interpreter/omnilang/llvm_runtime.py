@@ -2192,3 +2192,1007 @@ class RuntimeHelpers:
         return self._get_or_define(
             "omni.string.char_at", ir.FunctionType(_I8_PTR, [_I8_PTR, _I64]), build
         )
+
+    # -- loop shapes, for the helpers below --------------------------------
+    #
+    # These exist because M33 added seventeen helpers and most of them
+    # are one of two loops. Written once, they are also written once to
+    # get wrong: the `&&` in `_scan_while` short-circuits, which is the
+    # difference between `trim` on an all-whitespace string and reading
+    # one byte past the end of it.
+
+    @staticmethod
+    def _alloca(builder: ir.IRBuilder, ty: ir.Type, name: str) -> ir.Value:
+        """A stack slot for a helper's own cursor. Never inside a loop —
+        an `alloca` that runs per iteration grows the frame without
+        bound — and always dead by the time the helper returns, so no
+        ARC bookkeeping applies to it."""
+        return builder.alloca(ty, name=name)
+
+    @staticmethod
+    def _count_loop(fn, builder: ir.IRBuilder, label: str, cursor, limit, body) -> None:
+        """`while *cursor < limit { body }`, with `body` responsible for
+        advancing the cursor. `body` may create blocks of its own; the
+        builder is wherever it left off when the back edge is emitted."""
+        cond_block = fn.append_basic_block(f"{label}.cond")
+        body_block = fn.append_basic_block(f"{label}.body")
+        done_block = fn.append_basic_block(f"{label}.done")
+        builder.branch(cond_block)
+
+        builder.position_at_end(cond_block)
+        builder.cbranch(
+            builder.icmp_signed("<", builder.load(cursor), limit), body_block, done_block
+        )
+
+        builder.position_at_end(body_block)
+        body(builder)
+        builder.branch(cond_block)
+
+        builder.position_at_end(done_block)
+
+    @staticmethod
+    def _scan_while(fn, builder: ir.IRBuilder, label: str, guard, predicate, step) -> None:
+        """`while guard() && predicate() { step() }`, **short-circuiting**.
+
+        The two are separate blocks rather than one `and_`, because
+        `predicate` dereferences the position `guard` is checking. Fused
+        into a single condition, `trim("   ")` would read the byte after
+        the last one it consumed.
+        """
+        cond_block = fn.append_basic_block(f"{label}.cond")
+        test_block = fn.append_basic_block(f"{label}.test")
+        body_block = fn.append_basic_block(f"{label}.body")
+        done_block = fn.append_basic_block(f"{label}.done")
+        builder.branch(cond_block)
+
+        builder.position_at_end(cond_block)
+        builder.cbranch(guard(builder), test_block, done_block)
+
+        builder.position_at_end(test_block)
+        builder.cbranch(predicate(builder), body_block, done_block)
+
+        builder.position_at_end(body_block)
+        step(builder)
+        builder.branch(cond_block)
+
+        builder.position_at_end(done_block)
+
+    # -- The String library (M33) ------------------------------------------
+    #
+    # Seventeen functions, and one rule they all obey: **every buffer
+    # they produce comes from `string_alloc`**. Not `strdup`, not
+    # `strtok`, not a bare `malloc`. A libc-allocated buffer has no Omni
+    # header, so nothing can release it and nothing counts it — the
+    # precise shape of the leak M26b-2 spent a milestone closing. libc
+    # still does the *reading* (`strlen`, `strstr`, `memcpy`, `memcmp`),
+    # because reading allocates nothing.
+    #
+    # Second rule: arguments are borrowed and results are +1, the
+    # convention every other producer in this backend already follows.
+    # Strings are immutable, so none of these helpers can observe a
+    # caller's argument changing underneath it and none needs to retain.
+
+    def string_copy(self, builder: ir.IRBuilder, source: ir.Value, length: ir.Value) -> ir.Value:
+        """`length` bytes from `source` as a fresh, NUL-terminated,
+        ARC-managed String at +1.
+
+        The primitive under `substring`, `trim`, `split` and `chars`:
+        each of them is a pair of offsets plus this. Written once so the
+        NUL and the `+1` byte in the allocation cannot be got wrong in
+        four places.
+        """
+        buffer = self.string_alloc(builder, builder.add(length, ir.Constant(_I64, 1)))
+        builder.call(self.cg._memcpy(), [buffer, source, length])
+        builder.store(ir.Constant(_I8, 0), builder.gep(buffer, [length], inbounds=True))
+        return buffer
+
+    def _empty_string(self, builder: ir.IRBuilder) -> ir.Value:
+        """A fresh, owned `""`.
+
+        Allocated rather than shared with the module's string constants,
+        because callers release what these helpers hand back and an
+        immortal literal handed out here would make one code path's
+        ownership differ from the others'. One byte.
+        """
+        buffer = self.string_alloc(builder, ir.Constant(_I64, 1))
+        builder.store(ir.Constant(_I8, 0), builder.gep(buffer, [ir.Constant(_I64, 0)], inbounds=True))
+        return buffer
+
+    @staticmethod
+    def _is_ascii_whitespace(builder: ir.IRBuilder, char: ir.Value) -> ir.Value:
+        """The six characters spec/09 names, and no others.
+
+        Deliberately not `isspace()`: that is locale-dependent, and a
+        locale that considers one more byte to be whitespace would make
+        `trim` mean something different from what the reference
+        interpreter does.
+        """
+        result = None
+        for code in (0x20, 0x09, 0x0A, 0x0D, 0x0B, 0x0C):
+            here = builder.icmp_unsigned("==", char, ir.Constant(_I8, code))
+            result = here if result is None else builder.or_(result, here)
+        return result
+
+    def string_trim(self, side: str) -> ir.Function:
+        """`trim`/`trim_start`/`trim_end` — one helper per side, all
+        three from one builder, because the difference is which of two
+        scans runs."""
+        cut_start = side in ("both", "start")
+        cut_end = side in ("both", "end")
+
+        def build(fn, builder):
+            text = fn.args[0]
+            text.name = "text"
+            length = builder.call(self.cg._strlen(), [text])
+            begin = self._alloca(builder, _I64, "begin")
+            finish = self._alloca(builder, _I64, "finish")
+            builder.store(ir.Constant(_I64, 0), begin)
+            builder.store(length, finish)
+
+            if cut_start:
+                self._scan_while(
+                    fn,
+                    builder,
+                    "trim.front",
+                    lambda b: b.icmp_signed("<", b.load(begin), b.load(finish)),
+                    lambda b: self._is_ascii_whitespace(
+                        b, b.load(b.gep(text, [b.load(begin)], inbounds=True))
+                    ),
+                    lambda b: b.store(b.add(b.load(begin), ir.Constant(_I64, 1)), begin),
+                )
+            if cut_end:
+                self._scan_while(
+                    fn,
+                    builder,
+                    "trim.back",
+                    lambda b: b.icmp_signed("<", b.load(begin), b.load(finish)),
+                    lambda b: self._is_ascii_whitespace(
+                        b,
+                        b.load(
+                            b.gep(
+                                text,
+                                [b.sub(b.load(finish), ir.Constant(_I64, 1))],
+                                inbounds=True,
+                            )
+                        ),
+                    ),
+                    lambda b: b.store(b.sub(b.load(finish), ir.Constant(_I64, 1)), finish),
+                )
+
+            start = builder.load(begin)
+            builder.ret(
+                self.string_copy(
+                    builder,
+                    builder.gep(text, [start], inbounds=True),
+                    builder.sub(builder.load(finish), start),
+                )
+            )
+
+        return self._get_or_define(
+            f"omni.string.trim.{side}", ir.FunctionType(_I8_PTR, [_I8_PTR]), build
+        )
+
+    def string_case(self, to_upper: bool) -> ir.Function:
+        """`upper`/`lower`, **ASCII only** — bytes outside `a`–`z` /
+        `A`–`Z` pass through untouched.
+
+        A table-free mapping, which is the whole reason spec/09 commits
+        to ASCII: a Unicode-correct version is a table plus a locale
+        model plus a one-to-many expansion (`ß` -> `SS`), and shipping a
+        wrong half of that would be worse than documenting the limit.
+        """
+        low, high = ("a", "z") if to_upper else ("A", "Z")
+        delta = -32 if to_upper else 32
+
+        def build(fn, builder):
+            text = fn.args[0]
+            text.name = "text"
+            length = builder.call(self.cg._strlen(), [text])
+            buffer = self.string_alloc(builder, builder.add(length, ir.Constant(_I64, 1)))
+            index = self._alloca(builder, _I64, "i")
+            builder.store(ir.Constant(_I64, 0), index)
+
+            def body(b):
+                position = b.load(index)
+                char = b.load(b.gep(text, [position], inbounds=True))
+                in_range = b.and_(
+                    b.icmp_unsigned(">=", char, ir.Constant(_I8, ord(low))),
+                    b.icmp_unsigned("<=", char, ir.Constant(_I8, ord(high))),
+                )
+                shifted = b.add(char, ir.Constant(_I8, delta))
+                b.store(
+                    b.select(in_range, shifted, char),
+                    b.gep(buffer, [position], inbounds=True),
+                )
+                b.store(b.add(position, ir.Constant(_I64, 1)), index)
+
+            self._count_loop(fn, builder, "case", index, length, body)
+            builder.store(
+                ir.Constant(_I8, 0), builder.gep(buffer, [length], inbounds=True)
+            )
+            builder.ret(buffer)
+
+        return self._get_or_define(
+            f"omni.string.{'upper' if to_upper else 'lower'}",
+            ir.FunctionType(_I8_PTR, [_I8_PTR]),
+            build,
+        )
+
+    def string_find(self) -> ir.Function:
+        """The byte offset of the first occurrence, or **-1**.
+
+        The sentinel stops here: `ir/lower.py` turns it into the `Option`
+        spec/09 promises. Keeping the runtime in machine terms is what
+        makes this a `strstr` and a pointer subtraction rather than an
+        allocation, and it means the helper knows nothing about enum
+        layouts.
+        """
+
+        def build(fn, builder):
+            text, needle = fn.args
+            text.name, needle.name = "text", "needle"
+            hit = builder.call(self.cg._strstr(), [text, needle])
+            missing = fn.append_basic_block("find.missing")
+            found = fn.append_basic_block("find.found")
+            builder.cbranch(self._is_null(builder, hit), missing, found)
+
+            builder.position_at_end(missing)
+            builder.ret(ir.Constant(_I64, -1))
+
+            builder.position_at_end(found)
+            builder.ret(
+                builder.sub(
+                    builder.ptrtoint(hit, _I64), builder.ptrtoint(text, _I64)
+                )
+            )
+
+        return self._get_or_define(
+            "omni.string.find", ir.FunctionType(_I64, [_I8_PTR, _I8_PTR]), build
+        )
+
+    def string_has_affix(self, at_end: bool) -> ir.Function:
+        """`starts_with`/`ends_with` — a length check and one `memcmp`.
+
+        Not `find(s, p) == Some(0)`: that is O(len(s)) where this is
+        O(len(p)), and the difference matters to a lexer testing a dozen
+        keyword prefixes per token.
+        """
+
+        def build(fn, builder):
+            text, affix = fn.args
+            text.name, affix.name = "text", "affix"
+            text_length = builder.call(self.cg._strlen(), [text])
+            affix_length = builder.call(self.cg._strlen(), [affix])
+
+            too_short = fn.append_basic_block("affix.too_short")
+            compare = fn.append_basic_block("affix.compare")
+            builder.cbranch(
+                builder.icmp_signed(">", affix_length, text_length), too_short, compare
+            )
+
+            builder.position_at_end(too_short)
+            builder.ret(ir.Constant(_I1, 0))
+
+            builder.position_at_end(compare)
+            offset = (
+                builder.sub(text_length, affix_length) if at_end else ir.Constant(_I64, 0)
+            )
+            same = builder.call(
+                self.cg._memcmp(),
+                [builder.gep(text, [offset], inbounds=True), affix, affix_length],
+            )
+            builder.ret(builder.icmp_signed("==", same, ir.Constant(_I32, 0)))
+
+        return self._get_or_define(
+            f"omni.string.{'ends_with' if at_end else 'starts_with'}",
+            ir.FunctionType(_I1, [_I8_PTR, _I8_PTR]),
+            build,
+        )
+
+    def string_substring(self) -> ir.Function:
+        """`substring(s, start, end)` — half-open and bounds-checked,
+        with `interpreter.py`'s own wording on the failure."""
+
+        def build(fn, builder):
+            text, start, end = fn.args
+            text.name, start.name, end.name = "text", "start", "end"
+            length = builder.call(self.cg._strlen(), [text])
+            bad = builder.or_(
+                builder.icmp_signed("<", start, ir.Constant(_I64, 0)),
+                builder.or_(
+                    builder.icmp_signed("<", end, start),
+                    builder.icmp_signed(">", end, length),
+                ),
+            )
+
+            fail_block = fn.append_basic_block("substring.bad")
+            ok_block = fn.append_basic_block("substring.ok")
+            builder.cbranch(bad, fail_block, ok_block)
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    "error: substring ",
+                    self.cg._stringify_int(start),
+                    "..",
+                    self.cg._stringify_int(end),
+                    " out of range for String of length ",
+                    self.cg._stringify_int(length),
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            builder.ret(
+                self.string_copy(
+                    builder,
+                    builder.gep(text, [start], inbounds=True),
+                    builder.sub(end, start),
+                )
+            )
+
+        return self._get_or_define(
+            "omni.string.substring", ir.FunctionType(_I8_PTR, [_I8_PTR, _I64, _I64]), build
+        )
+
+    def string_repeat(self) -> ir.Function:
+        """`repeat(s, n)` — one allocation of the final size, then `n`
+        copies. A negative count panics rather than quietly meaning
+        zero: Rust's `str::repeat` takes an unsigned count, and a
+        runtime refusal is the closest a signed `Int` can get to that."""
+
+        def build(fn, builder):
+            text, count = fn.args
+            text.name, count.name = "text", "count"
+
+            fail_block = fn.append_basic_block("repeat.negative")
+            ok_block = fn.append_basic_block("repeat.ok")
+            builder.cbranch(
+                builder.icmp_signed("<", count, ir.Constant(_I64, 0)), fail_block, ok_block
+            )
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    "error: 'repeat' expects a non-negative count, got ",
+                    self.cg._stringify_int(count),
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            length = builder.call(self.cg._strlen(), [text])
+            total = builder.mul(length, count)
+            buffer = self.string_alloc(builder, builder.add(total, ir.Constant(_I64, 1)))
+            index = self._alloca(builder, _I64, "i")
+            builder.store(ir.Constant(_I64, 0), index)
+
+            def body(b):
+                position = b.load(index)
+                b.call(
+                    self.cg._memcpy(),
+                    [
+                        b.gep(buffer, [b.mul(position, length)], inbounds=True),
+                        text,
+                        length,
+                    ],
+                )
+                b.store(b.add(position, ir.Constant(_I64, 1)), index)
+
+            self._count_loop(fn, builder, "repeat", index, count, body)
+            builder.store(ir.Constant(_I8, 0), builder.gep(buffer, [total], inbounds=True))
+            builder.ret(buffer)
+
+        return self._get_or_define(
+            "omni.string.repeat", ir.FunctionType(_I8_PTR, [_I8_PTR, _I64]), build
+        )
+
+    def string_count(self) -> ir.Function:
+        """How many non-overlapping occurrences of `needle` are in
+        `text`. Shared by `split` and `replace`, both of which need the
+        count before they can size their single allocation — which is
+        what keeps each of them one allocation rather than a growing
+        buffer that reallocates."""
+
+        def build(fn, builder):
+            text, needle = fn.args
+            text.name, needle.name = "text", "needle"
+            needle_length = builder.call(self.cg._strlen(), [needle])
+            cursor = self._alloca(builder, _I8_PTR, "cursor")
+            total = self._alloca(builder, _I64, "total")
+            builder.store(text, cursor)
+            builder.store(ir.Constant(_I64, 0), total)
+
+            head = fn.append_basic_block("count.head")
+            body = fn.append_basic_block("count.body")
+            done = fn.append_basic_block("count.done")
+            builder.branch(head)
+
+            builder.position_at_end(head)
+            hit = builder.call(self.cg._strstr(), [builder.load(cursor), needle])
+            builder.cbranch(self._is_null(builder, hit), done, body)
+
+            builder.position_at_end(body)
+            builder.store(builder.add(builder.load(total), ir.Constant(_I64, 1)), total)
+            builder.store(builder.gep(hit, [needle_length], inbounds=True), cursor)
+            builder.branch(head)
+
+            builder.position_at_end(done)
+            builder.ret(builder.load(total))
+
+        return self._get_or_define(
+            "omni.string.count", ir.FunctionType(_I64, [_I8_PTR, _I8_PTR]), build
+        )
+
+    def string_replace(self) -> ir.Function:
+        """`replace(s, from, to)` — every occurrence, left to right,
+        non-overlapping, in one allocation of the exact final size."""
+
+        def build(fn, builder):
+            text, target, replacement = fn.args
+            text.name, target.name, replacement.name = "text", "target", "replacement"
+            target_length = builder.call(self.cg._strlen(), [target])
+
+            fail_block = fn.append_basic_block("replace.empty")
+            ok_block = fn.append_basic_block("replace.ok")
+            builder.cbranch(
+                builder.icmp_signed("==", target_length, ir.Constant(_I64, 0)),
+                fail_block,
+                ok_block,
+            )
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg._string_constant(
+                    "error: 'replace' needs a non-empty string to replace"
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            length = builder.call(self.cg._strlen(), [text])
+            replacement_length = builder.call(self.cg._strlen(), [replacement])
+            occurrences = builder.call(self.string_count(), [text, target])
+            total = builder.add(
+                length,
+                builder.mul(
+                    occurrences, builder.sub(replacement_length, target_length)
+                ),
+            )
+            buffer = self.string_alloc(builder, builder.add(total, ir.Constant(_I64, 1)))
+
+            read = self._alloca(builder, _I8_PTR, "read")
+            write = self._alloca(builder, _I8_PTR, "write")
+            builder.store(text, read)
+            builder.store(buffer, write)
+
+            head = fn.append_basic_block("replace.head")
+            copy = fn.append_basic_block("replace.copy")
+            tail = fn.append_basic_block("replace.tail")
+            builder.branch(head)
+
+            builder.position_at_end(head)
+            hit = builder.call(self.cg._strstr(), [builder.load(read), target])
+            builder.cbranch(self._is_null(builder, hit), tail, copy)
+
+            builder.position_at_end(copy)
+            # The run before the match, then the replacement in its place.
+            run = builder.sub(
+                builder.ptrtoint(hit, _I64), builder.ptrtoint(builder.load(read), _I64)
+            )
+            builder.call(
+                self.cg._memcpy(), [builder.load(write), builder.load(read), run]
+            )
+            after_run = builder.gep(builder.load(write), [run], inbounds=True)
+            builder.call(
+                self.cg._memcpy(), [after_run, replacement, replacement_length]
+            )
+            builder.store(
+                builder.gep(after_run, [replacement_length], inbounds=True), write
+            )
+            builder.store(builder.gep(hit, [target_length], inbounds=True), read)
+            builder.branch(head)
+
+            builder.position_at_end(tail)
+            remaining = builder.sub(
+                builder.add(builder.ptrtoint(text, _I64), length),
+                builder.ptrtoint(builder.load(read), _I64),
+            )
+            builder.call(
+                self.cg._memcpy(), [builder.load(write), builder.load(read), remaining]
+            )
+            builder.store(ir.Constant(_I8, 0), builder.gep(buffer, [total], inbounds=True))
+            builder.ret(buffer)
+
+        return self._get_or_define(
+            "omni.string.replace",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I8_PTR]),
+            build,
+        )
+
+    def string_split(self) -> ir.Function:
+        """`split(s, sep)` — an `Array<String>` of every piece, including
+        the empty ones.
+
+        Two passes: count the separators, then allocate the array at its
+        exact final length and fill it. The pieces are stored **directly**
+        rather than pushed, so each one's `+1` from `string_copy` becomes
+        the array's own reference with no retain/release pair in between
+        — the same move an array literal makes.
+        """
+        array_ptr = self.array_ptr_type(_I8_PTR)
+
+        def build(fn, builder):
+            text, separator = fn.args
+            text.name, separator.name = "text", "separator"
+            separator_length = builder.call(self.cg._strlen(), [separator])
+
+            fail_block = fn.append_basic_block("split.empty")
+            ok_block = fn.append_basic_block("split.ok")
+            builder.cbranch(
+                builder.icmp_signed("==", separator_length, ir.Constant(_I64, 0)),
+                fail_block,
+                ok_block,
+            )
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg._string_constant("error: 'split' needs a non-empty separator"),
+            )
+
+            builder.position_at_end(ok_block)
+            pieces = builder.add(
+                builder.call(self.string_count(), [text, separator]),
+                ir.Constant(_I64, 1),
+            )
+            array = builder.call(self.array_new(_I8_PTR), [pieces])
+            data = self.array_data(builder, array)
+
+            read = self._alloca(builder, _I8_PTR, "read")
+            slot = self._alloca(builder, _I64, "slot")
+            builder.store(text, read)
+            builder.store(ir.Constant(_I64, 0), slot)
+
+            head = fn.append_basic_block("split.head")
+            piece = fn.append_basic_block("split.piece")
+            tail = fn.append_basic_block("split.tail")
+            builder.branch(head)
+
+            builder.position_at_end(head)
+            hit = builder.call(self.cg._strstr(), [builder.load(read), separator])
+            builder.cbranch(self._is_null(builder, hit), tail, piece)
+
+            builder.position_at_end(piece)
+            run = builder.sub(
+                builder.ptrtoint(hit, _I64), builder.ptrtoint(builder.load(read), _I64)
+            )
+            builder.store(
+                self.string_copy(builder, builder.load(read), run),
+                builder.gep(data, [builder.load(slot)], inbounds=True),
+            )
+            builder.store(builder.add(builder.load(slot), ir.Constant(_I64, 1)), slot)
+            builder.store(builder.gep(hit, [separator_length], inbounds=True), read)
+            builder.branch(head)
+
+            builder.position_at_end(tail)
+            rest = builder.load(read)
+            builder.store(
+                self.string_copy(builder, rest, builder.call(self.cg._strlen(), [rest])),
+                builder.gep(data, [builder.load(slot)], inbounds=True),
+            )
+            builder.ret(array)
+
+        return self._get_or_define(
+            "omni.string.split", ir.FunctionType(array_ptr, [_I8_PTR, _I8_PTR]), build
+        )
+
+    def string_chars(self) -> ir.Function:
+        """`chars(s)` — one length-1 String per **byte**.
+
+        Bytes, not characters, and spec/09 says so: an Omni String is a
+        byte array, so a multi-byte UTF-8 character comes back as its
+        individual bytes. Pretending otherwise would need a second string
+        representation, which is its own milestone.
+        """
+        array_ptr = self.array_ptr_type(_I8_PTR)
+
+        def build(fn, builder):
+            text = fn.args[0]
+            text.name = "text"
+            length = builder.call(self.cg._strlen(), [text])
+            array = builder.call(self.array_new(_I8_PTR), [length])
+            data = self.array_data(builder, array)
+            index = self._alloca(builder, _I64, "i")
+            builder.store(ir.Constant(_I64, 0), index)
+
+            def body(b):
+                position = b.load(index)
+                b.store(
+                    self.string_copy(
+                        b, b.gep(text, [position], inbounds=True), ir.Constant(_I64, 1)
+                    ),
+                    b.gep(data, [position], inbounds=True),
+                )
+                b.store(b.add(position, ir.Constant(_I64, 1)), index)
+
+            self._count_loop(fn, builder, "chars", index, length, body)
+            builder.ret(array)
+
+        return self._get_or_define(
+            "omni.string.chars", ir.FunctionType(array_ptr, [_I8_PTR]), build
+        )
+
+    def string_join(self) -> ir.Function:
+        """`join(parts, sep)` — total the lengths, allocate once, copy.
+
+        The separator goes *between* pieces, so an empty array is `""`
+        and a one-element array is that element: `n - 1` separators, not
+        `n`, which is the off-by-one this shape exists to make obvious.
+        """
+        array_ptr = self.array_ptr_type(_I8_PTR)
+
+        def build(fn, builder):
+            parts, separator = fn.args
+            parts.name, separator.name = "parts", "separator"
+            count = self.array_len(builder, parts)
+            data = self.array_data(builder, parts)
+
+            empty_block = fn.append_basic_block("join.empty")
+            ok_block = fn.append_basic_block("join.ok")
+            builder.cbranch(
+                builder.icmp_signed("==", count, ir.Constant(_I64, 0)), empty_block, ok_block
+            )
+
+            builder.position_at_end(empty_block)
+            builder.ret(self._empty_string(builder))
+
+            builder.position_at_end(ok_block)
+            separator_length = builder.call(self.cg._strlen(), [separator])
+            total = self._alloca(builder, _I64, "total")
+            index = self._alloca(builder, _I64, "i")
+            builder.store(
+                builder.mul(
+                    builder.sub(count, ir.Constant(_I64, 1)), separator_length
+                ),
+                total,
+            )
+            builder.store(ir.Constant(_I64, 0), index)
+
+            def measure(b):
+                position = b.load(index)
+                element = b.load(b.gep(data, [position], inbounds=True))
+                b.store(
+                    b.add(b.load(total), b.call(self.cg._strlen(), [element])), total
+                )
+                b.store(b.add(position, ir.Constant(_I64, 1)), index)
+
+            self._count_loop(fn, builder, "join.measure", index, count, measure)
+
+            size = builder.load(total)
+            buffer = self.string_alloc(builder, builder.add(size, ir.Constant(_I64, 1)))
+            write = self._alloca(builder, _I8_PTR, "write")
+            builder.store(buffer, write)
+            builder.store(ir.Constant(_I64, 0), index)
+
+            def copy(b):
+                position = b.load(index)
+                first = fn.append_basic_block("join.first")
+                separated = fn.append_basic_block("join.separated")
+                b.cbranch(
+                    b.icmp_signed("==", position, ir.Constant(_I64, 0)), first, separated
+                )
+
+                b.position_at_end(separated)
+                b.call(self.cg._memcpy(), [b.load(write), separator, separator_length])
+                b.store(b.gep(b.load(write), [separator_length], inbounds=True), write)
+                b.branch(first)
+
+                b.position_at_end(first)
+                element = b.load(b.gep(data, [position], inbounds=True))
+                element_length = b.call(self.cg._strlen(), [element])
+                b.call(self.cg._memcpy(), [b.load(write), element, element_length])
+                b.store(b.gep(b.load(write), [element_length], inbounds=True), write)
+                b.store(b.add(position, ir.Constant(_I64, 1)), index)
+
+            self._count_loop(fn, builder, "join.copy", index, count, copy)
+            builder.store(ir.Constant(_I8, 0), builder.gep(buffer, [size], inbounds=True))
+            builder.ret(buffer)
+
+        return self._get_or_define(
+            "omni.string.join", ir.FunctionType(_I8_PTR, [array_ptr, _I8_PTR]), build
+        )
+
+    # -- parsing (M33) -----------------------------------------------------
+    #
+    # Split into "does it parse?" and "what is it?", so that neither
+    # needs an in-band sentinel — every `Int` is a legitimate result of
+    # `to_int`, so there is no value left over to mean failure. The
+    # lowering branches on the first and calls the second only on the
+    # arm where it means something, so a string that does not parse is
+    # scanned exactly once.
+    #
+    # The grammar is written out here rather than delegated to `strtol`
+    # and `strtod`, and that is the whole point: `strtod` accepts
+    # `"inf"`, `"nan"` and `"0x1p3"`, `strtol` accepts a leading `0x` and
+    # surrounding whitespace, and both stop early rather than rejecting
+    # trailing junk. spec/09 promises a strict grammar, and a promise two
+    # implementations keep by accident is not one.
+
+    def string_is_int(self) -> ir.Function:
+        """An optional `+`/`-`, then one or more ASCII digits, then the
+        end of the string — and a value that fits in `Int`.
+
+        The range check is part of *parsing*, not a separate concern: a
+        64-bit accumulator that wraps would make `to_int` answer
+        confidently and wrongly, which is worse than `none`. Accumulated
+        **negatively**, because `-9223372036854775808` has no positive
+        counterpart to overflow through.
+        """
+
+        def build(fn, builder):
+            text = fn.args[0]
+            text.name = "text"
+            cursor = self._alloca(builder, _I64, "i")
+            accumulator = self._alloca(builder, _I64, "acc")
+            ok = self._alloca(builder, _I1, "ok")
+            builder.store(ir.Constant(_I64, 0), accumulator)
+            builder.store(ir.Constant(_I1, 1), ok)
+
+            first = builder.load(builder.gep(text, [ir.Constant(_I64, 0)], inbounds=True))
+            negative = builder.icmp_unsigned("==", first, ir.Constant(_I8, ord("-")))
+            signed = builder.or_(
+                negative, builder.icmp_unsigned("==", first, ir.Constant(_I8, ord("+")))
+            )
+            builder.store(
+                builder.select(signed, ir.Constant(_I64, 1), ir.Constant(_I64, 0)), cursor
+            )
+
+            length = builder.call(self.cg._strlen(), [text])
+            digits = builder.sub(length, builder.load(cursor))
+            empty_block = fn.append_basic_block("int.empty")
+            scan_block = fn.append_basic_block("int.scan")
+            builder.cbranch(
+                builder.icmp_signed("<=", digits, ir.Constant(_I64, 0)),
+                empty_block,
+                scan_block,
+            )
+
+            builder.position_at_end(empty_block)
+            builder.ret(ir.Constant(_I1, 0))
+
+            builder.position_at_end(scan_block)
+
+            def body(b):
+                position = b.load(cursor)
+                char = b.load(b.gep(text, [position], inbounds=True))
+                is_digit = b.and_(
+                    b.icmp_unsigned(">=", char, ir.Constant(_I8, ord("0"))),
+                    b.icmp_unsigned("<=", char, ir.Constant(_I8, ord("9"))),
+                )
+                digit = b.zext(b.sub(char, ir.Constant(_I8, ord("0"))), _I64)
+                # acc = acc * 10 - digit, with both steps checked. The
+                # multiply is guarded against the lowest representable
+                # value rather than performed and inspected, because
+                # signed overflow in LLVM is undefined, not wrapping.
+                current = b.load(accumulator)
+                limit = ir.Constant(_I64, -922337203685477580)  # INT64_MIN / 10
+                room = b.icmp_signed(">=", current, limit)
+                scaled = b.mul(b.select(room, current, ir.Constant(_I64, 0)), ir.Constant(_I64, 10))
+                fits = b.icmp_signed(">=", scaled, b.add(ir.Constant(_I64, -9223372036854775808), digit))
+                b.store(b.sub(scaled, digit), accumulator)
+                b.store(
+                    b.and_(b.load(ok), b.and_(is_digit, b.and_(room, fits))), ok
+                )
+                b.store(b.add(position, ir.Constant(_I64, 1)), cursor)
+
+            self._count_loop(fn, builder, "int.digits", cursor, length, body)
+
+            # A positive result is the negated accumulator, so
+            # `"9223372036854775808"` — one past the maximum — has to be
+            # rejected here rather than at the end of the loop.
+            positive_fits = builder.or_(
+                negative,
+                builder.icmp_signed(
+                    "!=", builder.load(accumulator), ir.Constant(_I64, -9223372036854775808)
+                ),
+            )
+            builder.ret(builder.and_(builder.load(ok), positive_fits))
+
+        return self._get_or_define(
+            "omni.string.is_int", ir.FunctionType(_I1, [_I8_PTR]), build
+        )
+
+    def string_to_int(self) -> ir.Function:
+        """The value of a string `string_is_int` has already accepted.
+
+        Called only on that arm, so it needs no validation and no
+        failure answer — which is exactly why the pair exists.
+        """
+
+        def build(fn, builder):
+            text = fn.args[0]
+            text.name = "text"
+            cursor = self._alloca(builder, _I64, "i")
+            accumulator = self._alloca(builder, _I64, "acc")
+            builder.store(ir.Constant(_I64, 0), accumulator)
+
+            first = builder.load(builder.gep(text, [ir.Constant(_I64, 0)], inbounds=True))
+            negative = builder.icmp_unsigned("==", first, ir.Constant(_I8, ord("-")))
+            signed = builder.or_(
+                negative, builder.icmp_unsigned("==", first, ir.Constant(_I8, ord("+")))
+            )
+            builder.store(
+                builder.select(signed, ir.Constant(_I64, 1), ir.Constant(_I64, 0)), cursor
+            )
+            length = builder.call(self.cg._strlen(), [text])
+
+            def body(b):
+                position = b.load(cursor)
+                char = b.load(b.gep(text, [position], inbounds=True))
+                digit = b.zext(b.sub(char, ir.Constant(_I8, ord("0"))), _I64)
+                b.store(
+                    b.sub(b.mul(b.load(accumulator), ir.Constant(_I64, 10)), digit),
+                    accumulator,
+                )
+                b.store(b.add(position, ir.Constant(_I64, 1)), cursor)
+
+            self._count_loop(fn, builder, "toint.digits", cursor, length, body)
+            value = builder.load(accumulator)
+            builder.ret(builder.select(negative, value, builder.neg(value)))
+
+        return self._get_or_define(
+            "omni.string.to_int", ir.FunctionType(_I64, [_I8_PTR]), build
+        )
+
+    def string_is_float(self) -> ir.Function:
+        """An optional sign, digits with at most one `.`, and an optional
+        `e`/`E` exponent with its own optional sign — the grammar spec/09
+        documents, and nothing else.
+
+        A single left-to-right pass with a small state machine, rather
+        than a call to `strtod` followed by a check of where it stopped:
+        `strtod` accepts three notations this grammar does not, and
+        "reject whatever strtod accepted that we did not mean" is a
+        harder thing to keep in step with the reference interpreter than
+        the grammar itself.
+        """
+
+        def build(fn, builder):
+            text = fn.args[0]
+            text.name = "text"
+            length = builder.call(self.cg._strlen(), [text])
+            cursor = self._alloca(builder, _I64, "i")
+            mantissa_digits = self._alloca(builder, _I64, "mantissa")
+            exponent_digits = self._alloca(builder, _I64, "exponent")
+            seen_dot = self._alloca(builder, _I1, "dot")
+            seen_e = self._alloca(builder, _I1, "e")
+            ok = self._alloca(builder, _I1, "ok")
+            for slot, value in (
+                (mantissa_digits, ir.Constant(_I64, 0)),
+                (exponent_digits, ir.Constant(_I64, 0)),
+                (seen_dot, ir.Constant(_I1, 0)),
+                (seen_e, ir.Constant(_I1, 0)),
+                (ok, ir.Constant(_I1, 1)),
+            ):
+                builder.store(value, slot)
+
+            first = builder.load(builder.gep(text, [ir.Constant(_I64, 0)], inbounds=True))
+            signed = builder.or_(
+                builder.icmp_unsigned("==", first, ir.Constant(_I8, ord("-"))),
+                builder.icmp_unsigned("==", first, ir.Constant(_I8, ord("+"))),
+            )
+            builder.store(
+                builder.select(signed, ir.Constant(_I64, 1), ir.Constant(_I64, 0)), cursor
+            )
+
+            def body(b):
+                position = b.load(cursor)
+                char = b.load(b.gep(text, [position], inbounds=True))
+                in_exponent = b.load(seen_e)
+
+                is_digit = b.and_(
+                    b.icmp_unsigned(">=", char, ir.Constant(_I8, ord("0"))),
+                    b.icmp_unsigned("<=", char, ir.Constant(_I8, ord("9"))),
+                )
+                is_dot = b.icmp_unsigned("==", char, ir.Constant(_I8, ord(".")))
+                is_e = b.or_(
+                    b.icmp_unsigned("==", char, ir.Constant(_I8, ord("e"))),
+                    b.icmp_unsigned("==", char, ir.Constant(_I8, ord("E"))),
+                )
+                is_sign = b.or_(
+                    b.icmp_unsigned("==", char, ir.Constant(_I8, ord("-"))),
+                    b.icmp_unsigned("==", char, ir.Constant(_I8, ord("+"))),
+                )
+
+                # A digit counts toward whichever part is being read.
+                b.store(
+                    b.select(
+                        b.and_(is_digit, b.not_(in_exponent)),
+                        b.add(b.load(mantissa_digits), ir.Constant(_I64, 1)),
+                        b.load(mantissa_digits),
+                    ),
+                    mantissa_digits,
+                )
+                b.store(
+                    b.select(
+                        b.and_(is_digit, in_exponent),
+                        b.add(b.load(exponent_digits), ir.Constant(_I64, 1)),
+                        b.load(exponent_digits),
+                    ),
+                    exponent_digits,
+                )
+
+                # A `.` is legal once, and only before any `e`.
+                dot_ok = b.and_(is_dot, b.and_(b.not_(b.load(seen_dot)), b.not_(in_exponent)))
+                b.store(b.or_(b.load(seen_dot), is_dot), seen_dot)
+                # An `e` is legal once, and only after at least one
+                # mantissa digit.
+                e_ok = b.and_(
+                    is_e,
+                    b.and_(
+                        b.not_(in_exponent),
+                        b.icmp_signed(">", b.load(mantissa_digits), ir.Constant(_I64, 0)),
+                    ),
+                )
+                # A sign is legal only immediately after the `e`.
+                sign_ok = b.and_(
+                    is_sign,
+                    b.and_(
+                        in_exponent,
+                        b.icmp_signed("==", b.load(exponent_digits), ir.Constant(_I64, 0)),
+                    ),
+                )
+                sign_ok = b.and_(
+                    sign_ok,
+                    b.icmp_unsigned(
+                        "==",
+                        b.load(b.gep(text, [b.sub(position, ir.Constant(_I64, 1))], inbounds=True)),
+                        ir.Constant(_I8, ord("e")),
+                    ),
+                )
+                b.store(b.or_(b.load(seen_e), is_e), seen_e)
+
+                allowed = b.or_(is_digit, b.or_(dot_ok, b.or_(e_ok, sign_ok)))
+                b.store(b.and_(b.load(ok), allowed), ok)
+                b.store(b.add(position, ir.Constant(_I64, 1)), cursor)
+
+            self._count_loop(fn, builder, "float.scan", cursor, length, body)
+
+            # At least one mantissa digit, and — if an exponent was
+            # started — at least one exponent digit.
+            has_mantissa = builder.icmp_signed(
+                ">", builder.load(mantissa_digits), ir.Constant(_I64, 0)
+            )
+            exponent_ok = builder.or_(
+                builder.not_(builder.load(seen_e)),
+                builder.icmp_signed(">", builder.load(exponent_digits), ir.Constant(_I64, 0)),
+            )
+            builder.ret(
+                builder.and_(builder.load(ok), builder.and_(has_mantissa, exponent_ok))
+            )
+
+        return self._get_or_define(
+            "omni.string.is_float", ir.FunctionType(_I1, [_I8_PTR]), build
+        )
+
+    def string_to_float(self) -> ir.Function:
+        """The value of a string `string_is_float` has already accepted.
+
+        `strtod` does the conversion, and only the conversion: the
+        grammar was checked one instruction ago, so every notation
+        `strtod` accepts beyond it is already unreachable. Correct
+        rounding of a decimal literal to the nearest double is a hard
+        problem with a right answer in libc, and reimplementing it here
+        would be a way to be subtly wrong for no gain.
+        """
+
+        def build(fn, builder):
+            text = fn.args[0]
+            text.name = "text"
+            end = self._alloca(builder, _I8_PTR, "end")
+            builder.ret(builder.call(self.cg._strtod(), [text, end]))
+
+        return self._get_or_define(
+            "omni.string.to_float", ir.FunctionType(_F64, [_I8_PTR]), build
+        )

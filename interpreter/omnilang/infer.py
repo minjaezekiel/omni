@@ -47,6 +47,35 @@ _SIZED_INT_NAMES: dict[str, tuple[int, bool]] = {
     "UInt64": (64, False),
 }
 
+#: M33 — the String library, as (parameter types, return type).
+#:
+#: A table rather than seventeen `_synth_builtin_*` methods, because the
+#: signatures differ only in shape and reading them off one list is how
+#: they stay in step with spec/09's table and `builtins.BUILTINS`. The
+#: parameter entries are spelled as constructors so each call gets fresh
+#: type objects; `None` means "any type" and appears only for
+#: `to_string`.
+_STRING_BUILTIN_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
+    "split": ((StringType, StringType), lambda: ArrayType(StringType())),
+    "join": ((lambda: ArrayType(StringType()), StringType), StringType),
+    "trim": ((StringType,), StringType),
+    "trim_start": ((StringType,), StringType),
+    "trim_end": ((StringType,), StringType),
+    "upper": ((StringType,), StringType),
+    "lower": ((StringType,), StringType),
+    "replace": ((StringType, StringType, StringType), StringType),
+    "repeat": ((StringType, IntType), StringType),
+    # `Option`, never `-1` — see spec/09.
+    "find": ((StringType, StringType), lambda: OptionType(IntType())),
+    "starts_with": ((StringType, StringType), BoolType),
+    "ends_with": ((StringType, StringType), BoolType),
+    "substring": ((StringType, IntType, IntType), StringType),
+    "chars": ((StringType,), lambda: ArrayType(StringType())),
+    "to_int": ((StringType,), lambda: OptionType(IntType())),
+    "to_float": ((StringType,), lambda: OptionType(FloatType())),
+    "to_string": ((None,), StringType),
+}
+
 
 class TypeEnv:
     __slots__ = ("parent", "vars")
@@ -267,6 +296,12 @@ class TypeChecker:
             "reduce": self._synth_builtin_reduce,
             "read_file": self._synth_builtin_read_file,
             "write_file": self._synth_builtin_write_file,
+            # M33 — the String library. Each is checked by the shared
+            # `_synth_string_builtin` below rather than by seventeen
+            # near-identical methods: their signatures differ only in
+            # how many Strings they take and what they hand back, and a
+            # table is one place to read them off.
+            **{name: self._synth_string_builtin for name in _STRING_BUILTIN_SIGNATURES},
         }
 
     # -- entry point --------------------------------------------------------
@@ -1798,6 +1833,27 @@ class TypeChecker:
         if len(expr.args) != n:
             raise self._error(f"'{name}' expects {n} argument(s), got {len(expr.args)}")
 
+    def _synth_string_builtin(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """M33 — every String-library builtin, off one table.
+
+        `AnyType` is accepted wherever a concrete type is expected, the
+        same latitude every other builtin here gives it: it is the
+        checker's "I could not work this out" answer, and rejecting it
+        would turn an inference gap into a spurious type error.
+        """
+        name = expr.callee.name  # type: ignore[union-attr]
+        params, result = _STRING_BUILTIN_SIGNATURES[name]
+        self._require_arity(expr, name, len(params))
+        for position, (arg, expected) in enumerate(zip(expr.args, params)):
+            actual = self._synth(arg, env)
+            if expected is None or isinstance(actual, AnyType):
+                continue
+            wanted = expected()
+            if not assignable(actual, wanted):
+                where = "" if len(params) == 1 else f" for argument {position + 1}"
+                raise self._error(f"'{name}' expects a {wanted}{where}, got {actual}")
+        return result()
+
     def _synth_builtin_push(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "push", 2)
         arr_t = self._synth(expr.args[0], env)
@@ -2063,9 +2119,22 @@ class TypeChecker:
             raise self._error("compute(pure) function cannot call 'exit' — that halts the whole program")
 
         if isinstance(expr.callee, ast.Identifier):
-            handler = self._builtin_synth.get(expr.callee.name)
-            if handler is not None:
-                return handler(expr, env)
+            # A user binding of the same name **wins**. `def find(n: Int)`
+            # is an ordinary function that happens to collide with a
+            # stdlib name, and both other layers already treat it that
+            # way: `interpreter.py` resolves the callee through the
+            # environment, where the program's own globals sit in front
+            # of the builtins, and `ir/lower.py`'s `_lower_call` checks
+            # `self.module.functions` before any builtin table.
+            #
+            # This checker did not, so a builtin name was unshadowable
+            # here alone — latent since M11 and harmless while the table
+            # held `push`/`keys`/`unwrap`, and immediately visible when
+            # M33 added `find`, `replace`, `join` and `chars` to it.
+            if env.lookup(expr.callee.name) is None:
+                handler = self._builtin_synth.get(expr.callee.name)
+                if handler is not None:
+                    return handler(expr, env)
 
         callee_type = self._synth(expr.callee, env)
 

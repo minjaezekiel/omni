@@ -221,6 +221,38 @@ def test_unterminated_interpolation_raises_lex_error():
         tokenize('"hello ${name"')
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Each of these reaches end-of-input *after* a trailing newline,
+        # so the error's line number is one past the last line
+        # `splitlines()` reports.
+        'let x = "hello ${name\n',
+        'let x = "unterminated\n',
+        'println("a ${b\n\n',
+        "/* unterminated\n",
+        "\n",
+    ],
+)
+def test_an_error_at_end_of_input_still_produces_a_diagnostic(source):
+    """A raw `IndexError` is not a diagnostic.
+
+    Five call sites each built their error's source line with
+    `splitlines()[line - 1]`, guarded only against an *empty* source. A
+    file ending in a newline has one fewer entry than its last line
+    number, so an error reported at end-of-input crashed while
+    constructing the message it was about to raise. `_line_text` is the
+    one place that now clamps. Found by the corpus mutation fuzzer
+    (`test_fuzz.py`) when M33's example joined the corpus.
+    """
+    try:
+        tokenize(source)
+    except LexError as exc:
+        # Whatever it says, it is a LexError with a real message — which
+        # is the property the fuzzer checks for every mutant.
+        assert str(exc).strip()
+
+
 def test_question_token():
     assert token_types("foo()?") == [
         TokenType.IDENT, TokenType.LPAREN, TokenType.RPAREN, TokenType.QUESTION, TokenType.EOF,

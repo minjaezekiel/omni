@@ -601,6 +601,14 @@ class LLVMCodegen:
         self._strcat_fn: ir.Function | None = None
         self._strcmp_fn: ir.Function | None = None
         self._strstr_fn: ir.Function | None = None
+        # M33 (the String library) externs. Every one of these is a
+        # *reader*: none allocates and none mutates its argument, which
+        # is the line the milestone draws — `strtok` and `strdup` are
+        # deliberately absent, because a buffer allocated by libc has no
+        # Omni header and is exactly the leak M26b-2 closed. Allocation
+        # goes through `runtime.string_alloc`, always.
+        self._memcpy_fn: ir.Function | None = None
+        self._memcmp_fn: ir.Function | None = None
         self._string_constants: dict[str, ir.GlobalVariable] = {}
         self._string_counter = 0
         self.builder: ir.IRBuilder | None = None
@@ -1219,6 +1227,27 @@ class LLVMCodegen:
             strcmp_ty = ir.FunctionType(_I32, [_I8_PTR, _I8_PTR])
             self._strcmp_fn = ir.Function(self.module, strcmp_ty, name="strcmp")
         return self._strcmp_fn
+
+    def _memcpy(self) -> ir.Function:
+        # libc `memcpy`, not the `llvm.memcpy` intrinsic: the intrinsic's
+        # signature is spelled differently across LLVM's opaque-pointer
+        # transition, and this backend already links libc for `strlen`
+        # and friends. Every use here copies within a freshly allocated
+        # buffer, so the regions never overlap.
+        if self._memcpy_fn is None:
+            memcpy_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I64])
+            self._memcpy_fn = ir.Function(self.module, memcpy_ty, name="memcpy")
+        return self._memcpy_fn
+
+    def _memcmp(self) -> ir.Function:
+        # Backs `starts_with`/`ends_with`. Not `strncmp`: an Omni String
+        # is a byte array that may legitimately be compared over a length
+        # the caller computed, and `memcmp` says exactly that without
+        # also stopping at a NUL.
+        if self._memcmp_fn is None:
+            memcmp_ty = ir.FunctionType(_I32, [_I8_PTR, _I8_PTR, _I64])
+            self._memcmp_fn = ir.Function(self.module, memcmp_ty, name="memcmp")
+        return self._memcmp_fn
 
     def _print_int(self, value: ir.Value) -> ir.Value:
         assert self.builder is not None

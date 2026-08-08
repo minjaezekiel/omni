@@ -1,0 +1,80 @@
+// M33 — the String library. Free functions, not dot-methods: Omni has
+// no `s.trim()` syntax, because `receiver.method()` is wired exclusively
+// to user-defined classes (see spec/05). So it is `trim(s)`, the same
+// way it is already `push(arr, x)` and `len(m)`.
+//
+// Strings are immutable. Every function here returns a fresh String and
+// none of them touches its argument, which is what lets `s += piece` in
+// a loop be the answer instead of a mutable StringBuilder.
+
+let LINE = "  Aria , 34 , Dar es Salaam  "
+
+// -- cutting up ----------------------------------------------------------
+
+let fields = split(trim(LINE), ",")
+println("fields: ${len(fields)}")
+for field in fields {
+    println("  [${trim(field)}]")
+}
+println(join(["one", "two", "three"], " -> "))
+
+// -- reshaping -----------------------------------------------------------
+
+println(upper("shout"))
+println(lower("WHISPER"))
+println(replace("a-b-c", "-", " to "))
+println(repeat("=", 24))
+println(substring("hello world", 6, 11))   // half-open: 6 up to, not including, 11
+println(to_string(chars("abc")))
+
+// `trim` removes ASCII whitespace; `upper`/`lower` map ASCII letters
+// only. Both are deliberate: Unicode case mapping is locale-dependent
+// and table-driven, and that table is a milestone of its own.
+println("[" + trim("\t  padded  \n") + "]")
+
+// -- searching -----------------------------------------------------------
+//
+// `find` answers with an `Option`, never with -1. A sentinel is a value
+// that indexes the string when a caller forgets to check it, and Omni
+// already has the type that means "there may be nothing here".
+
+let title = "the quick brown fox"
+let where = find(title, "brown")
+if is_some(where) {
+    println("found 'brown' at byte ${unwrap(where)}")
+}
+if is_none(find(title, "cat")) {
+    println("no 'cat' in sight")
+}
+println("starts with 'the': ${starts_with(title, "the")}")
+println("ends with 'fox': ${ends_with(title, "fox")}")
+
+// -- parsing -------------------------------------------------------------
+//
+// `to_int` and `to_float` are strict — no surrounding whitespace, no
+// `0x`, no `inf`, and a value outside Int's range is `none` rather than
+// a wrapped number. An Option again, for the same reason `find` is one.
+
+var total = 0
+for raw in split("10, 20, thirty, 40", ",") {
+    let parsed = to_int(trim(raw))
+    if is_some(parsed) {
+        total += unwrap(parsed)
+    } else {
+        println("not a number: [${trim(raw)}]")
+    }
+}
+println("total: ${total}")
+println("half: ${unwrap(to_float("1.5")) * 2.0}")
+println("to_string works on anything: ${to_string([1, 2]) + to_string(true)}")
+
+// -- strings are byte arrays ---------------------------------------------
+//
+// `len` counts bytes, `s[i]` indexes bytes, and `find` returns a byte
+// offset. Source is UTF-8, so a multi-byte character takes up more than
+// one index. spec/09 states this rather than pretending otherwise: a
+// Unicode-correct `len` is a separate milestone, and changing it
+// quietly later would change what every existing program means.
+
+println("len(\"café\") == ${len("café")}")     // 5 bytes, 4 characters
+println("ASCII prefix: ${substring("café", 0, 3)}")

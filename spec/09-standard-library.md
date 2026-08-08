@@ -70,6 +70,76 @@ and expressions); a plain string with no `${` is completely unaffected
 | `filter(arr, fn)` | `(Array<T>, (T) -> Bool) -> Array<T>` | |
 | `reduce(arr, fn, init)` | `(Array<T>, (U, T) -> U, U) -> U` | |
 
+## `String` (M33)
+
+Strings are **immutable**. Every function here returns a fresh String
+(or Array of them) and never modifies its argument, which is what makes
+each result a candidate for D3's reference-count elision and D4's stack
+allocation. There is deliberately no `StringBuilder`: `s += piece` in a
+loop plus those two passes is the answer, not a second string type with
+a second lifetime story (`docs/decisions.md` ADR #41).
+
+| Function | Signature | Notes |
+|---|---|---|
+| `split(s, sep)` | `(String, String) -> Array<String>` | every piece, including empty ones: `split("a,,b", ",") == ["a", "", "b"]`. `split("", sep) == [""]`. An **empty `sep` panics** |
+| `join(parts, sep)` | `(Array<String>, String) -> String` | `join([], sep) == ""` |
+| `trim(s)` | `(String) -> String` | removes ASCII whitespace from both ends |
+| `trim_start(s)` | `(String) -> String` | leading only |
+| `trim_end(s)` | `(String) -> String` | trailing only |
+| `upper(s)` | `(String) -> String` | **ASCII only** — see below |
+| `lower(s)` | `(String) -> String` | **ASCII only** |
+| `replace(s, from, to)` | `(String, String, String) -> String` | every occurrence, left to right, non-overlapping. An **empty `from` panics** |
+| `repeat(s, n)` | `(String, Int) -> String` | `n == 0` gives `""`; a **negative `n` panics** |
+| `find(s, needle)` | `(String, String) -> Int?` | byte index of the first occurrence, or `none`. `find(s, "") == Some(0)` |
+| `starts_with(s, prefix)` | `(String, String) -> Bool` | `starts_with(s, "")` is `true` |
+| `ends_with(s, suffix)` | `(String, String) -> Bool` | |
+| `substring(s, start, end)` | `(String, Int, Int) -> String` | half-open: `start` inclusive, `end` exclusive. **Panics** unless `0 <= start <= end <= len(s)` |
+| `chars(s)` | `(String) -> Array<String>` | length-1 Strings; `chars("") == []` |
+| `to_int(s)` | `(String) -> Int?` | strict; `none` on anything else |
+| `to_float(s)` | `(String) -> Float?` | strict; `none` on anything else |
+| `to_string(x)` | `(Any) -> String` | any value's display form — identical to `"${x}"` |
+
+**Whitespace** means the six ASCII characters ` `, `\t`, `\n`, `\r`,
+`\v`, `\f` — a fixed set, so the two runtimes cannot disagree about it.
+
+**`upper`/`lower` are ASCII-only**, and that is a commitment, not an
+oversight. Unicode case mapping is locale-dependent (Turkish dotless
+ı), not one-to-one (`ß` uppercases to two characters) and table-driven,
+so committing to it here means shipping a table and a locale model.
+Full Unicode case mapping is its own milestone; bytes outside
+`a`–`z`/`A`–`Z` pass through unchanged.
+
+**`find` and `to_int` return `Option`, never a sentinel.** `-1` for "not
+found" is a value that indexes a string when a caller forgets to check
+it, and Omni already has the type that says "there may be nothing here".
+A language whose north star is safety does not ship the sentinel
+(ADR #41).
+
+**`to_int`/`to_float` are strict.** `to_int` accepts an optional `+`
+or `-` and then one or more ASCII digits, and **nothing else** — no
+surrounding whitespace, no underscores, no `0x`, and a value outside
+`Int`'s range gives `none` rather than wrapping. `to_float` accepts an
+optional sign, digits with at most one `.`, and an optional `e`/`E`
+exponent with an optional sign — so `"inf"`, `"nan"` and `"0x1p3"` are
+all `none`, even though a C `strtod` would accept them. Rust's
+`str::parse` is strict for the same reason: a parse that silently
+accepts more than it documents is a parse two implementations will
+disagree about.
+
+### Strings are byte-indexed (stated, not implied)
+
+`len(s)` counts **bytes**, `s[i]` indexes **bytes**, `find` returns a
+**byte** offset, and `substring`/`chars` cut on byte boundaries. Source
+files are UTF-8, so a multi-byte character occupies more than one index
+and `chars` will split it into its individual bytes.
+
+This is written down rather than quietly changed because programs index
+strings: a Unicode-correct `len` is a separate milestone with a real
+cost (either O(n) length or a second representation), and moving to it
+later would silently change what every existing program means. Go makes
+the same choice and documents it the same way. Until that milestone, a
+program that needs character counts should not use `len`.
+
 ## `Map<K,V>`
 
 | Function | Signature | Notes |

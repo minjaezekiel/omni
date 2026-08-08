@@ -1743,3 +1743,34 @@
   from `interpreter.py` to `values.py` (`stringify`/`repr_value`, beside
   `equals`) so `builtins.py` could reach it instead of falling back to a
   Python f-string.
+- M33: **the String library** — `split`, `join`, `trim`/`trim_start`/
+  `trim_end`, `upper`, `lower`, `replace`, `repeat`, `find`,
+  `starts_with`, `ends_with`, `substring`, `chars`, `to_int`,
+  `to_float`, `to_string`. Seventeen functions, both runtimes, in one
+  milestone. Text processing is now possible in Omni, which is also what
+  unblocks Phase E: `omnic`'s own lexer needed most of this. See
+  `../docs/decisions.md` ADR #43 and the new table in
+  09-standard-library.md.
+
+  Semantics are **written down here rather than inherited from Python**.
+  `trim` cuts a fixed six-character ASCII whitespace set, not Python's
+  Unicode `.strip()`; `upper`/`lower` map ASCII letters only, and say so;
+  `to_int`/`to_float` accept a documented grammar and nothing else, so
+  `"inf"`, `"0x10"`, `" 1"` and an out-of-range value are all `none`.
+  `find` and `to_int` answer with `Option`, never a sentinel.
+  `substring` is half-open and **panics** out of range rather than
+  clamping.
+
+  **Strings are byte-indexed, and 09-standard-library.md now states it.**
+  `len` counts bytes, `s[i]` indexes bytes, `find` returns a byte offset,
+  and `substring`/`chars` cut on byte boundaries. This was already true
+  of compiled programs and had never been true of `omni run`: the
+  interpreter carried a Python `str` and counted code points, so
+  `len("Ω")` was 1 under one runtime and 2 under the other, and had been
+  since M3. Found by differential fuzzing across the new surface;
+  the interpreter was corrected to match the spec and the backend.
+
+  A user-defined function now **shadows a same-named builtin during
+  inference**, as it already did in the interpreter and the native
+  lowering. `def find(n: Int)` was a type error until M33 added `find` to
+  the builtin table and made the long-recorded gap unignorable.

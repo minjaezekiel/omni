@@ -131,6 +131,33 @@ class BoundMethod:
         return len(self.decl.params)
 
 
+def as_bytes(text: str) -> bytes:
+    """An Omni String's actual contents.
+
+    Omni strings are **byte arrays** (spec/09): `len` counts bytes, `s[i]`
+    indexes bytes, and `find` returns a byte offset. The native backend
+    gets that for free — a String there is an `i8*` — while this
+    interpreter carries one as a Python `str`, which counts *code
+    points*. So `len("Ω")` was 1 under `omni run` and 2 in a compiled
+    binary, and had been since M3: nothing in the suite used a non-ASCII
+    string until M33's differential fuzzing did.
+
+    Every counting or indexing operation therefore goes through here.
+    `surrogateescape` is what makes the round trip total: `chars` and
+    `substring` can cut a multi-byte character in half — the native
+    backend does exactly that, because bytes are what it has — and the
+    resulting slice is not valid UTF-8. Encoded back, it is the same
+    bytes it came from.
+    """
+    return text.encode("utf-8", "surrogateescape")
+
+
+def from_bytes(raw: bytes) -> str:
+    """The inverse of `as_bytes`, including for slices that are not
+    valid UTF-8."""
+    return raw.decode("utf-8", "surrogateescape")
+
+
 def stringify(value: Any) -> str:
     """A value as Omni displays it — what `print`, string interpolation
     and a panic's message all render through.

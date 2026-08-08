@@ -1,0 +1,201 @@
+// M33 — the String library, used the way the milestone exists to be
+// used: as a text filter and as a lexer.
+//
+// The point of writing it this way rather than as a list of calls is
+// that a real pipeline composes them — `split` feeding `trim` feeding
+// `to_int` feeding arithmetic — and composition is where a wrong
+// length, an off-by-one offset or a leaked buffer actually shows up.
+// The two things this program is held to are the two that matter:
+// byte-identical output to `omni run`, and `alloc == free`.
+//
+// It also does the thing spec/09 warns about, deliberately: it indexes
+// and slices a non-ASCII string. Omni strings are byte arrays, so
+// `len("Ω")` is 2 and `chars` hands back the individual bytes. Both
+// runtimes agreed on that only after M33 measured it — the interpreter
+// carried a Python `str` and counted code points.
+
+// -- 1. A CSV-ish filter -------------------------------------------------
+
+let RECORDS = "  name , age , city \nAria, 34 ,Dar es Salaam\n Kofi ,29, Accra\nZuri,41,Nairobi\n\nMalik, 7 ,Cairo"
+
+def parse_row(row: String) -> Array<String> {
+    var out: Array<String> = []
+    for cell in split(row, ",") {
+        push(out, trim(cell))
+    }
+    return out
+}
+
+println("-- rows --")
+var header: Array<String> = []
+var adults = 0
+var total_age = 0
+var cities: Array<String> = []
+
+for row in split(RECORDS, "\n") {
+    let cells = parse_row(row)
+    if len(cells) != 3 {
+        println("skipping malformed row: [${trim(row)}]")
+        continue
+    }
+    if len(header) == 0 {
+        header = cells
+        println("header: " + join(header, " | "))
+        continue
+    }
+    let age = to_int(cells[1])
+    if is_none(age) {
+        println("skipping unparseable age: [${cells[1]}]")
+        continue
+    }
+    if unwrap(age) >= 18 {
+        adults += 1
+        total_age += unwrap(age)
+    }
+    push(cities, cells[2])
+    println("${upper(cells[0])} (${cells[1]}) from ${cells[2]}")
+}
+
+println("adults: ${adults}, mean age: ${total_age / adults}")
+println("cities: " + join(cities, "; "))
+
+// -- 2. A tokenizer, which is what Phase E needs -------------------------
+//
+// Byte-at-a-time scanning through `substring`, `starts_with` and
+// `find` — the exact shape `omnic`'s own lexer will take.
+
+def is_digit(c: String) -> Bool {
+    return c >= "0" && c <= "9"
+}
+
+def is_alpha(c: String) -> Bool {
+    return (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_"
+}
+
+def tokenize(source: String) -> Array<String> {
+    var tokens: Array<String> = []
+    var i = 0
+    let n = len(source)
+    while i < n {
+        let c = source[i]
+        if c == " " || c == "\t" {
+            i += 1
+            continue
+        }
+        if is_digit(c) {
+            var j = i
+            while j < n && is_digit(source[j]) {
+                j += 1
+            }
+            push(tokens, "NUM(" + substring(source, i, j) + ")")
+            i = j
+            continue
+        }
+        if is_alpha(c) {
+            var j = i
+            while j < n && (is_alpha(source[j]) || is_digit(source[j])) {
+                j += 1
+            }
+            let word = substring(source, i, j)
+            if word == "let" || word == "def" || word == "return" {
+                push(tokens, "KW(" + word + ")")
+            } else {
+                push(tokens, "ID(" + word + ")")
+            }
+            i = j
+            continue
+        }
+        if starts_with(substring(source, i, n), "==") {
+            push(tokens, "OP(==)")
+            i += 2
+            continue
+        }
+        push(tokens, "OP(" + c + ")")
+        i += 1
+    }
+    return tokens
+}
+
+println("-- tokens --")
+let program = "def add2(x) { let y1 = x + 42 return y1 == 44 }"
+let tokens = tokenize(program)
+println("count: ${len(tokens)}")
+println(join(tokens, " "))
+
+// -- 3. Search and rewrite -----------------------------------------------
+
+println("-- search and rewrite --")
+let doc = "the quick brown fox jumps over the lazy dog, the end"
+println(to_string(find(doc, "fox")))
+println(to_string(find(doc, "cat")))
+println(to_string(find(doc, "the")))
+println(replace(doc, "the", "THE"))
+println(replace(doc, "the ", ""))
+println(replace(doc, " ", "_"))
+
+var occurrences = 0
+var cursor = 0
+while cursor < len(doc) {
+    let hit = find(substring(doc, cursor, len(doc)), "the")
+    if is_none(hit) {
+        cursor = len(doc)
+    } else {
+        occurrences += 1
+        cursor = cursor + unwrap(hit) + 3
+    }
+}
+println("occurrences of 'the': ${occurrences}")
+
+// -- 4. Building text in a loop ------------------------------------------
+//
+// The answer to "why is there no StringBuilder" (ADR #41): `+=` in a
+// loop, every intermediate reclaimed by the statement that made it.
+
+println("-- building --")
+var table = ""
+var row = 1
+while row <= 5 {
+    var line = ""
+    var col = 1
+    while col <= 5 {
+        line = line + repeat(" ", 4 - len(to_string(row * col))) + to_string(row * col)
+        col += 1
+    }
+    table = table + trim_end(line) + "\n"
+    row += 1
+}
+println(trim_end(table))
+println(repeat("=", 20))
+println(lower(repeat("AbC", 4)))
+
+// -- 5. Parsing numbers, including the ones that must fail ---------------
+
+println("-- parsing --")
+for raw in ["42", "-42", "+0", "007", "9223372036854775807", "9223372036854775808",
+            "", " 1", "1 ", "1.0", "x", "-"] {
+    println("to_int([${raw}]) = ${to_string(to_int(raw))}")
+}
+for raw in ["1.5", "-2.5", "1e3", "0.125", "5", ".5", "5.", "inf", "nan", "1e", "1.2.3", ""] {
+    println("to_float([${raw}]) = ${to_string(to_float(raw))}")
+}
+
+var sum = 0.0
+for raw in split("1.5, 2.25, -0.75, 4", ",") {
+    let value = to_float(trim(raw))
+    assert(is_some(value), "every field parses: [${raw}]")
+    sum = sum + unwrap(value)
+}
+println("sum: ${sum}")
+
+// -- 6. Bytes, not characters --------------------------------------------
+
+println("-- bytes, not characters --")
+let unicode = "naïve café Ω"
+println("len: ${len(unicode)}")
+println("chars: ${len(chars(unicode))}")
+println("find é: ${to_string(find(unicode, "é"))}")
+println("ascii head: [${substring(unicode, 0, 2)}]")
+println("upper (ascii only): ${upper(unicode)}")
+println("starts_with na: ${starts_with(unicode, "na")}")
+
+println("done")

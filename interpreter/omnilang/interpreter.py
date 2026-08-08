@@ -23,7 +23,9 @@ from .values import (
     SomeValue,
     TaskValue,
     UndefinedVariable,
+    as_bytes,
     equals,
+    from_bytes,
     repr_value,
     stringify,
 )
@@ -53,6 +55,29 @@ _COMPARISON_OPS = {
 _current_task_group: "contextvars.ContextVar[asyncio.TaskGroup | None]" = contextvars.ContextVar(
     "_current_task_group", default=None
 )
+
+
+def _write_raw_line(line: str) -> None:
+    """`print(line)` for a line Python's text layer cannot encode.
+
+    Only reachable for a String holding bytes that are not valid UTF-8,
+    which `chars`/`substring`/`s[i]` can produce because an Omni String
+    is a byte array. Goes through the underlying binary buffer when
+    there is one, flushing either side so it cannot arrive out of order
+    with ordinary `print`s; a captured stream without a `.buffer` (a
+    test harness, mainly) gets the replacement-character rendering,
+    which is what such a stream can represent.
+    """
+    import sys
+
+    stream = sys.stdout
+    raw = getattr(stream, "buffer", None)
+    if raw is None:
+        stream.write(line.encode("utf-8", "surrogateescape").decode("utf-8", "replace") + "\n")
+        return
+    stream.flush()
+    raw.write(line.encode("utf-8", "surrogateescape") + b"\n")
+    raw.flush()
 
 
 class _Return(Exception):
@@ -129,7 +154,20 @@ class Interpreter:
 
     def _install_builtins(self, program_args: list[str]) -> None:
         def _print(*args: Any) -> None:
-            print(" ".join(stringify(a) for a in args))
+            line = " ".join(stringify(a) for a in args)
+            try:
+                print(line)
+            except UnicodeEncodeError:
+                # A String holding bytes that are not valid UTF-8.
+                # Omni strings are byte arrays (spec/09), so `chars` and
+                # `substring` can legitimately cut a multi-byte character
+                # in half — the native backend does exactly that and
+                # writes the halves — and `values.as_bytes` carries them
+                # as surrogate escapes, which Python's text layer refuses
+                # to encode. Written as raw bytes instead, so `omni run`
+                # and a compiled binary put the same bytes on stdout.
+                # Flushed on both sides so the two layers stay ordered.
+                _write_raw_line(line)
 
         self.globals.define("print", NativeFunction("print", -1, _print), mutable=False)
         self.globals.define("println", NativeFunction("println", -1, _print), mutable=False)
@@ -1141,14 +1179,19 @@ def _read_index(container: Any, index: Any) -> Any:
                 return v
         raise OmniRuntimeError(f"key {repr_value(index)} not found in Map")
     if isinstance(container, str):
-        # Character access only (read-only, no s[i] = "x", no slicing) —
-        # a length-1 String, since Omni has no separate Char type. Added
+        # Byte access only (read-only, no s[i] = "x", no slicing) — a
+        # length-1 String, since Omni has no separate Char type. Added
         # as Phase B prerequisite infrastructure: a lexer needs this.
+        #
+        # **Bytes**, not code points, because that is what spec/09 says a
+        # String is and what the native backend has always done. See
+        # `values.as_bytes`.
         if not isinstance(index, int) or isinstance(index, bool):
             raise OmniRuntimeError(f"String index must be an Int, got {_type_name(index)}")
-        if index < 0 or index >= len(container):
-            raise OmniRuntimeError(f"index {index} out of range for String of length {len(container)}")
-        return container[index]
+        raw = as_bytes(container)
+        if index < 0 or index >= len(raw):
+            raise OmniRuntimeError(f"index {index} out of range for String of length {len(raw)}")
+        return from_bytes(raw[index : index + 1])
     raise OmniRuntimeError(f"{_type_name(container)} is not indexable")
 
 

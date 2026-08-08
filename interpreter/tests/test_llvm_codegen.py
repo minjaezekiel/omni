@@ -2200,27 +2200,44 @@ def test_a_top_level_array_is_promoted_to_a_global_a_function_can_reach():
     assert _compiled_source_output(source) == "6\n"
 
 
-def test_shadowing_a_container_builtin_is_rejected_by_the_type_checker():
-    """`def len(x: Int)` does not compile, and never did — but until D2
-    this test claimed otherwise.
+def test_a_user_defined_function_shadows_a_same_named_builtin():
+    """`def len(x: Int)` compiles and wins — closed in M33.
 
-    The backend prefers a user-defined function over a same-named
-    builtin, and still does. What this test actually exercised was
-    `compile_to_object(parse(source))`, which used to skip the type
-    checker; the checker rejects the *call* `len(21)` because its
-    builtin signature wins during inference. So `omni run` and `omni
-    build` both refuse this program today, exactly as they did before —
-    the only thing that changed is that the backend now goes through the
-    checker too and therefore agrees with them.
+    This test used to assert the opposite, and said so: the backend has
+    always preferred a user-defined function over a same-named builtin,
+    and so has the interpreter's environment lookup, but the *type
+    checker* consulted its builtin table before the environment, so a
+    builtin name was unshadowable during inference alone. It was
+    recorded here as a known front-end gap rather than hidden.
 
-    The real gap (a user-defined function not shadowing a builtin
-    *during inference*) is a front-end one and is unchanged; it is
-    recorded here rather than hidden behind a test that passed only by
-    taking a path no user can take.
+    M33 is what made it worth fixing rather than recording: adding
+    `find`, `replace`, `join`, `chars` and `repeat` to that table turned
+    a curiosity about `def len` into a collision with ordinary function
+    names. The checker now looks the name up first, which is what the
+    other two layers already did.
     """
-    source = "def len(x: Int) -> Int { return x * 2 }\nprintln(len(21))\n"
-    with pytest.raises(OmniTypeError, match="'len' expects an Array, Map, or String"):
-        _compiled_source_output(source)
+    source = (
+        "def len(x: Int) -> Int { return x * 2 }\n"
+        "def find(n: Int) -> Int? {\n"
+        "    if n > 0 { return Some(n) }\n"
+        "    return none\n"
+        "}\n"
+        "println(len(21))\n"
+        "println(unwrap(find(5)))\n"
+        "println(is_none(find(-1)))\n"
+    )
+    assert _compiled_source_output(source) == "42\n5\ntrue\n"
+
+    # And the shadow covers the whole module, so `len` on an Array is
+    # now a type error rather than quietly reaching the builtin. That is
+    # the same rule Python applies to a module-level `def len`, and the
+    # alternative — a name that means one thing for some argument types
+    # and another for the rest — is worse than either.
+    with pytest.raises(OmniTypeError, match="'len' argument 1 expects Int"):
+        _module(parse(source + "println(len([1, 2, 3]))\n"))
+
+    # A builtin nobody shadowed is untouched.
+    assert _compiled_source_output('println(len("abcd"))\n') == "4\n"
 
 
 # -- M25c: Map<K, V> as a real insertion-ordered hash table --------------
@@ -3655,6 +3672,7 @@ _STRESS_PROGRAMS = (
     "async_arc.om",
     "nested_scan.om",
     "failure_model.om",
+    "text_processing.om",
 )
 
 
@@ -3894,6 +3912,223 @@ def test_the_leak_gate_refuses_to_read_a_panic_as_a_clean_exit():
     failed has not been tested."""
     with pytest.raises(AssertionError, match="abandons"):
         _live_objects('panic("unexpected")\n')
+
+
+# -- M33: the String library ---------------------------------------------
+#
+# Every case here is checked against `omni run` rather than against a
+# literal I typed, because the milestone's actual deliverable is that
+# the two runtimes agree — a expected-string I wrote by hand would only
+# prove the native backend matches my belief about it.
+
+_STRING_CASES = {
+    "split and join": (
+        'let parts = split("a,,b,c", ",")\n'
+        "println(to_string(parts))\n"
+        'println(join(parts, "-"))\n'
+        'println(to_string(split("", ",")))\n'
+        'println(to_string(split("abc", "abc")))\n'
+        'println(join([], "-") + "|")\n'
+        'println(join(["solo"], "-"))\n'
+    ),
+    "trimming": (
+        'println("[" + trim("  \\t hi \\n ") + "]")\n'
+        'println("[" + trim_start("  hi  ") + "]")\n'
+        'println("[" + trim_end("  hi  ") + "]")\n'
+        # All-whitespace and empty: the two the short-circuit in
+        # `_scan_while` exists for.
+        'println("[" + trim("     ") + "]")\n'
+        'println("[" + trim("") + "]")\n'
+    ),
+    "case mapping is ascii only": (
+        'println(upper("aBc xYz 123 _!"))\n'
+        'println(lower("aBc xYz 123 _!"))\n'
+        'println(upper("naïve"))\n'
+    ),
+    "replace and repeat": (
+        'println(replace("a-b-c", "-", "==>"))\n'
+        'println(replace("aaa", "aa", "b"))\n'
+        'println(replace("abc", "z", "y"))\n'
+        'println(replace("aaa", "a", ""))\n'
+        'println(repeat("ab", 3) + "|" + repeat("ab", 0) + "|" + repeat("", 5) + "|")\n'
+    ),
+    "find and affixes": (
+        'println(to_string(find("hello world", "o")))\n'
+        'println(to_string(find("hello", "zzz")))\n'
+        'println(to_string(find("hello", "")))\n'
+        'println(to_string(find("", "x")))\n'
+        'println(to_string(starts_with("hello", "he")))\n'
+        'println(to_string(starts_with("he", "hello")))\n'
+        'println(to_string(ends_with("hello", "lo")))\n'
+        'println(to_string(starts_with("", "")) + to_string(ends_with("x", "")))\n'
+    ),
+    "substring and chars": (
+        'println("[" + substring("hello", 0, 5) + "]")\n'
+        'println("[" + substring("hello", 1, 3) + "]")\n'
+        'println("[" + substring("hello", 2, 2) + "]")\n'
+        'println("[" + substring("hello", 5, 5) + "]")\n'
+        'println(to_string(chars("abc")))\n'
+        'println(to_string(len(chars(""))))\n'
+    ),
+    "parsing": (
+        'println(to_string(to_int("42")) + to_string(to_int("-42")) + to_string(to_int("+7")))\n'
+        'println(to_string(to_int("9223372036854775807")))\n'
+        'println(to_string(to_int("-9223372036854775808")))\n'
+        'println(to_string(to_int("9223372036854775808")))\n'
+        'println(to_string(to_int("")) + to_string(to_int("-")) + to_string(to_int("1x")))\n'
+        'println(to_string(to_float("1.5")) + to_string(to_float("-2")))\n'
+        'println(to_string(to_float("1e3")) + to_string(to_float(".5")))\n'
+        'println(to_string(to_float("inf")) + to_string(to_float("0x10")))\n'
+    ),
+    "to_string": (
+        'println(to_string(42) + "|" + to_string(true) + "|" + to_string(1.5))\n'
+        'println(to_string([1, 2]) + "|" + to_string("already"))\n'
+        # A bare `none` synthesizes as `Option<Any>`, which has no
+        # machine representation — the existing `Any` scope cut (M38),
+        # not a `to_string` limitation. Annotated, it lowers.
+        "let empty: Int? = none\n"
+        'println(to_string(Some(3)) + "|" + to_string(empty))\n'
+    ),
+}
+
+
+@pytest.mark.parametrize("label", sorted(_STRING_CASES))
+def test_every_string_builtin_matches_omni_run(label):
+    source = _STRING_CASES[label]
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0, label
+    assert _compiled_source_output(source) == expected, label
+
+
+_STRING_PANICS = {
+    "split with an empty separator": 'println(to_string(split("abc", "")))\n',
+    "replace with an empty target": 'println(replace("abc", "", "x"))\n',
+    "a negative repeat count": 'println(repeat("ab", -1))\n',
+    "substring past the end": 'println(substring("hello", 2, 99))\n',
+    "substring from a negative start": 'println(substring("hello", -1, 2))\n',
+    "substring with end before start": 'println(substring("hello", 4, 2))\n',
+}
+
+
+@pytest.mark.parametrize("label", sorted(_STRING_PANICS))
+def test_every_string_builtin_panic_matches_omni_run(label):
+    """The failure paths, held to stderr and exit status like M31's.
+
+    `substring` is bounds-checked rather than clamping, which is the one
+    place Python's own semantics would have been the easy answer and the
+    wrong one: `"hello"[2:99]` is `"llo"`, and an out-of-range slice that
+    quietly returns something shorter is how an off-by-one survives to
+    production.
+    """
+    stdout, stderr, returncode = _assert_matches_omni_run(_STRING_PANICS[label])
+    assert returncode == 1, label
+    assert stderr.startswith("error: "), stderr
+
+
+def test_strings_are_byte_indexed_in_both_runtimes():
+    """`len("Ω")` is 2, and was 1 under `omni run` until M33.
+
+    A String is a byte array (spec/09) — the native backend's is an
+    `i8*` and `len` is `strlen` — but the interpreter carried a Python
+    `str`, which counts code points. Nothing in the suite used a
+    non-ASCII string, so `omni run` and `omni build` had disagreed since
+    M3 about `len`, `s[i]`, `find` and now `substring`/`chars`, and the
+    differential fuzzing this milestone was verified with is what found
+    it. `values.as_bytes` is the fix.
+    """
+    source = (
+        'println(len("Ω"))\n'
+        'println(len("naïve"))\n'
+        'println(to_string(find("naïve", "v")))\n'
+        'println(to_string(len(chars("Ω"))))\n'
+        'println("[" + substring("naïve", 0, 2) + "]")\n'
+    )
+    assert _compiled_source_output(source) == "2\n6\nSome(4)\n2\n[na]\n"
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "2\n6\nSome(4)\n2\n[na]\n"
+
+
+def test_cutting_a_multi_byte_character_in_half_writes_the_same_bytes():
+    """The tail of byte indexing, and the reason `as_bytes` uses
+    `surrogateescape`.
+
+    `chars("Ω")` is two length-1 Strings holding `0xCE` and `0xA9`, and
+    neither is valid UTF-8 on its own. The native backend writes them
+    because bytes are all it has; the interpreter has to carry them
+    through a Python `str` and put the same bytes on stdout, or the two
+    runtimes disagree on a program that is perfectly legal.
+    """
+    import subprocess
+    import sys as _sys
+    import tempfile
+    from pathlib import Path
+
+    source = 'for c in chars("Ω") {\n    println(c)\n}\n'
+    with tempfile.NamedTemporaryFile(suffix=".om", mode="w", delete=False) as f:
+        f.write(source)
+        program_path = f.name
+    try:
+        # Captured as *bytes*: the whole point is output that is not
+        # decodable as text.
+        interpreted = subprocess.run(
+            [_sys.executable, "-m", "omnilang.cli", "run", program_path],
+            capture_output=True,
+            cwd=str(_REPO_ROOT / "interpreter"),
+        )
+    finally:
+        Path(program_path).unlink(missing_ok=True)
+
+    assert interpreted.returncode == 0, interpreted.stderr
+    assert interpreted.stdout == b"\xce\n\xa9\n"
+
+
+def test_string_results_are_managed_and_do_not_leak():
+    """Every result is allocated through `runtime.string_alloc`, so it
+    carries an ARC header and is counted.
+
+    The alternative the milestone rejected was `strdup`/`strtok`: a
+    libc-allocated buffer has no header, nothing can release it, and the
+    leak counter cannot see it — precisely the shape M26b-2 closed. The
+    loop is what makes this bite: each iteration builds and abandons
+    several Strings and an Array of them.
+    """
+    source = (
+        "var i = 0\n"
+        'var seen = 0\n'
+        "while i < 50 {\n"
+        '    let text = "  alpha,beta,${i},gamma  "\n'
+        '    let fields = split(trim(text), ",")\n'
+        "    seen = seen + len(fields) + len(upper(text)) + len(chars(text))\n"
+        '    seen = seen + len(replace(text, "a", "AA")) + len(repeat("x", 3))\n'
+        '    seen = seen + len(join(fields, "|")) + len(substring(text, 2, 7))\n'
+        "    i += 1\n"
+        "}\n"
+        "println(seen)\n"
+    )
+    assert _live_objects(source) == 0
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert _compiled_source_output(source) == expected
+
+
+def test_a_string_helper_nothing_reads_is_dead_code():
+    """`trim`, `upper` and friends carry no `effects`, so an unused
+    result may simply be deleted — the property that makes them
+    candidates for D3's elision and D4's stack allocation.
+
+    Only the four that can **panic** are marked with effects, because
+    deleting one of those would delete a diagnostic, and a diagnostic is
+    observable behaviour. This is what that distinction buys, checked at
+    the IR level where it is decided.
+    """
+    from omnilang.ir.opcodes import OPCODES
+
+    pure = ("str_trim", "str_case", "str_join", "str_find", "str_chars")
+    for op in pure:
+        assert not OPCODES[op].effects, f"{op} should be deletable when unused"
+    for op in ("str_split", "str_replace", "str_repeat", "str_substring"):
+        assert OPCODES[op].effects, f"{op} can panic and must not be deleted"
 
 
 # -- The native-example gate ---------------------------------------------
