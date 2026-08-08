@@ -5,6 +5,22 @@ A general-purpose, compiled programming language: easier than Rust
 static typing), composition over inheritance, and plain-English compiler
 errors.
 
+Omni programs run two ways, and both are held to the same output:
+`omni run` walks the AST in a Python-hosted reference interpreter, and
+`omni build` compiles through **OmniIR** to native machine code via
+LLVM. Every example and every stress program in this repository is
+diffed byte-for-byte between them.
+
+```
+def greet(name: String) -> String {
+    return "hello, ${trim(lower(name))}"
+}
+
+for line in split("  Aria , Kofi ,Zuri  ", ",") {
+    println(greet(line))
+}
+```
+
 ## The principle
 
 Rust's bargain is *prove it, or be rejected*. Python's is *never prove
@@ -27,60 +43,105 @@ See [spec/12-performance-and-concurrency-model.md](./spec/12-performance-and-con
 for how this is being carried out, and
 [docs/decisions.md](./docs/decisions.md) ADR #30 for why.
 
-**Phase A (v0.1) is complete**, plus user-defined generics (M6b) and the
-full **Phase A2 language-completeness pass** (see
-[docs/roadmap.md](./docs/roadmap.md)) — enums/pattern matching (M13),
-`export`/`from...import` modules (M14), `weak`/`unowned` reference fields
-(M15), a locked-in panic model plus `exit(code)` (M16), sized integer
-types (M17), and `extern` FFI declarations (M18): a Python-hosted
-tree-walking reference interpreter covering the whole language design —
-static types with inference, user-defined generics (`def f<T>(...)`,
-`class Box<T>`, `<T: Trait>` bounds), classes/traits (composition, no
-inheritance), user-defined `enum`s with a compiler-enforced-exhaustive
-`match` statement, `export`ed declarations selectively importable via
-`from "./file.om" import name`, non-owning `weak`/`unowned` class fields
-for breaking reference cycles on purpose, `Int8`–`UInt64` sized integer
-types, `extern def ... from "lib"` foreign function declarations
-(parse/validate only — no linking until Phase C), `Result<T,E>`/
-`Option<T>` (plus `T?`/`.?`/`??` sugar and `match` support), ARC memory
-management with cycle detection (always tracked as of M15, not just
-under `--trace-arc`), `compute(gpu|pure|unsafe)` intent modifiers,
-structured `async`/`await`/`spawn` concurrency, and a standard library
-breadth pass (`Array`/`Map` operations, string interpolation,
-`assert`/`panic`/`exit`). See:
+## Where the project is
 
-- [docs/decisions.md](./docs/decisions.md) — locked design decisions
-- [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
-- [spec/](./spec/) — language specification, grown per milestone
-- [interpreter/](./interpreter/) — the `omnilang` reference interpreter (`omni` CLI)
-- [compiler/](./compiler/) — `omnic`, the self-hosted compiler (Phase B, in progress)
-- [examples/](./examples/) — `.om` example programs, paired with expected output
+| Phase | What it is | Status |
+|---|---|---|
+| **A / A2** | Python-hosted reference interpreter, covering the whole language design | complete |
+| **B** | `omnic`, an Omni compiler written in Omni, transpiling to Python | complete |
+| **C** | LLVM native backend — `omni build` produces a real binary | complete through M33 |
+| **D** | Efficiency, memory safety, concurrency safety | D1–D2e complete; D3–D11 designed |
+| **E** | `omnic` gains the native backend; Python leaves the shipping toolchain | after Phase D |
 
-**Phase B (self-hosting) has resumed**: `omnic` (written in Omni itself)
-has a complete lexer and parser, verified against the Python reference —
-see [spec/10-self-hosting.md](./spec/10-self-hosting.md), which also
-documents several real interpreter/language gaps this surfaced and
-fixed. It was deliberately paused there through Phase A2 so the
-self-hosted type checker (`types.om`, next) gets written once against
-the language's now-settled grammar, not early and retrofitted six
-milestones later. Phase C (LLVM native backend) is outlined in the
-roadmap but not yet started.
+**What compiles to a native binary today**: static types with inference,
+functions and recursion, classes/traits/methods with real encapsulation,
+`enum`s with exhaustive `match`, `Option`/`Result` with `?`/`.?`/`??`,
+`Array`/`Map`/`String` as real values, `for`/`while`/`break`/`continue`,
+modules, `async`/`spawn`/`await` on LLVM coroutines, `exit`, the panic
+and `assert` failure model, and the String library.
+
+**What still refuses to compile**: closures and `map`/`filter`/`reduce`
+(M35), generics (M36 — generic code runs under `omni run`, but
+monomorphization isn't implemented), `weak`/`unowned` fields (M30),
+`extern` FFI linking, printing sized integers, and boxed `Any` (M38).
+Each is a compile error, not a wrong answer at runtime — a deliberate
+rule: **a gap is a refusal to compile.** Most name the milestone that
+covers them. See [docs/roadmap.md](./docs/roadmap.md)'s M30–M38.
+
+## Memory
+
+ARC, inferred — no borrow checker and no `Rc<RefCell<T>>` in user code.
+Ownership is explicit in **OmniIR** as `dup`/`drop` instructions rather
+than buried in the backend, which is what lets a verifier check it and
+what makes reference-count elision (D3) a pass rather than a rewrite.
+
+Three independent leak oracles run in CI, and they catch disjoint
+classes of bug:
+
+- the **IR verifier** refuses to compile a function where a `+1`
+  reference is not consumed on *every* path out of its definition;
+- a runtime **`alloc - free` counter**, which needs no external tool and
+  so works on every platform;
+- macOS **`leaks --atExit`**, which also sees allocations Omni's own
+  runtime makes below the IR.
+
+Every example and stress program reports `alloc == free` and zero leaks.
 
 ## Quickstart
 
 ```
 cd interpreter
 pip install -e .
-omni run ../examples/01_hello.om
-omni run ../examples/10_generics_and_option_sugar.om
+
+omni run ../examples/01_hello.om          # type-check, then interpret
+omni build ../examples/01_hello.om -o hi  # type-check, then compile
+./hi
+```
+
+Nineteen example programs live in [examples/](./examples/), each paired
+with its expected output in `examples/expected/`. A good tour:
+
+```
+omni run ../examples/05_classes_and_traits.om
+omni run ../examples/06_result_and_try.om
+omni run ../examples/08_async_await.om
 omni run ../examples/11_enums_and_pattern_matching.om
-omni run ../examples/12_modules_export_import.om
-omni run ../examples/13_weak_and_unowned_references.om
-omni run ../examples/14_exit_and_panic_model.om
-omni run ../examples/15_sized_integers.om
-omni run ../examples/16_ffi_extern_declarations.om
+omni run ../examples/19_string_library.om
 ```
 
 Also available: `omni check file.om` (type-check without running),
 `omni tokens file.om` / `omni ast file.om` (debug dumps), and
 `omni run --trace-arc file.om` (print simulated retain/release events).
+
+## How this repository is built
+
+Every milestone lands with tests, a spec change, and a written-down
+decision. Nothing ships on the strength of an argument alone:
+
+- **Differential testing is the method.** The interpreter is a permanent
+  oracle, not a bootstrap stage to retire (ADR #1). It has found nearly
+  every real bug here, including all eight leaks and the fact that
+  `len("Ω")` had answered differently in the two runtimes since M3.
+- **Stress programs and fuzzing, not just unit tests.** Eight whole
+  programs in [interpreter/stress/](./interpreter/stress/), written the
+  way someone would actually write them, because a real program reaches
+  combinations a focused test never does — twelve bugs so far, all in
+  code that had already shipped and passed everything. Differential
+  fuzzing across a new surface, and mutation fuzzing over the example
+  corpus, have each found more.
+- **Benchmarks with committed baselines** —
+  [interpreter/benchmarks/](./interpreter/benchmarks/) records wall
+  time, peak RSS, allocations, RC operations *per allocation*, bounds
+  checks executed, and emitted call sites, so "this is faster" is a
+  measurement rather than a claim.
+
+## Layout
+
+- [docs/decisions.md](./docs/decisions.md) — 43 architecture decision
+  records: what was chosen, what was rejected, and what it cost
+- [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
+- [spec/](./spec/) — the language specification, grown per milestone
+- [interpreter/](./interpreter/) — the `omnilang` reference interpreter,
+  the OmniIR pipeline, and the LLVM backend (`omni` CLI)
+- [compiler/](./compiler/) — `omnic`, the self-hosted compiler
+- [examples/](./examples/) — example programs with expected output
