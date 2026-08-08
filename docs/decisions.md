@@ -2829,6 +2829,90 @@ seven, and `13` was one of the seven.
 
 ---
 
+## 41. The completeness audit, and the eight decisions it forced
+
+**Context**: an audit on 2026-08-08 measured what a developer can
+actually write in Omni today by compiling and running it, not by reading
+these documents. It found three things worth recording, and settled
+eight design questions that M31–M38 (`docs/roadmap.md`) would otherwise
+each have had to reopen.
+
+**What the audit found.** Compound assignment (`+=` `-=` `*=` `/=` `%=`)
+is complete on every target — locals, fields, `arr[i]`, `map[k]`, for
+`Int`/`Float`/`String`, in both runtimes. Against that: **12 of the 20
+stdlib builtins do not lower natively**, `panic` and `assert` among
+them, so a compiled Omni program has no way to fail deliberately. And
+the whole `String` surface is `len`, `s[i]`, `+`, six comparisons, `in`
+and interpolation — no `split`, no `trim`, no `to_int`, no math
+functions, no `sort`. A text file cannot be processed in Omni today,
+which is also what blocks Phase E: `omnic`'s own lexer needs most of it.
+
+The decisions, each recorded because the cheap answer and the durable
+one differ:
+
+**1 — `assert` lowers to control flow, not to a library call.** A
+`cond_br` to a panic block. As a function it would be opaque to every
+D-phase pass; as a branch, D9 can hoist it and the taken path costs
+nothing.
+
+**2 — `find` and `to_int` return `Option`, not a sentinel.** `-1` for
+"not found" is a C convention Omni has no reason to inherit: it has
+`Option`, the checker enforces it, and a language whose north star is
+safety should not ship an API whose failure mode is an out-of-range
+index.
+
+**3 — String helpers are LLVM-level runtime code, not libc calls.**
+`strtok`/`strdup` allocate with `malloc` and hand back buffers with no
+Omni header — exactly the shape of the leak M26b-2 spent a milestone
+fixing. Every result allocates through `runtime.string_alloc`.
+
+**4 — Strings stay byte-indexed, and spec/09 will say so.** `len` counts
+bytes and `s[i]` indexes bytes. A Unicode-correct `len` is a real
+milestone with a real cost; documenting the current guarantee is honest,
+and quietly changing it later would break every program that indexes a
+string. Case mapping is ASCII-only for the same reason — full Unicode
+means shipping a table.
+
+**5 — No `StringBuilder`.** Strings are immutable, so every helper is
+pure and every result is a candidate for D3's elision and D4's stack
+allocation. A mutable builder would be a second string type with a
+second lifetime story, to work around a cost the optimizer is supposed
+to remove. `benchmarks/word_frequency.om` is where `+=` in a loop has to
+prove itself.
+
+**6 — A function value is a closure pair `{ code, env }`, from the
+start.** A bare function pointer works only for top-level functions —
+which is precisely today's limitation — and widening it later would
+change the calling convention of every higher-order function in the
+language. Capture is by value at creation time, the rule ADR #37 already
+settled for `spawn` after a late-capture bug.
+
+**7 — Generics monomorphize; they do not erase.** The interpreter
+erases. The native backend must not, or every generic call pays a boxing
+cost and Omni loses the claim in its own slogan. The machinery exists in
+miniature already — M29 builds `Option.Int` per instantiation, M26a
+monomorphizes trait defaults into classes — so this generalizes one
+mechanism rather than adding a third.
+
+**8 — Regex is a Thompson NFA, never a backtracker.** PCRE-style
+backtracking is exponential on patterns a user can write by accident
+(`(a+)+b`), and ReDoS is a security bug, not a performance quirk. Go's
+`regexp` and Rust's `regex` both refuse backtracking; for a language
+claiming to be safer than C++, it is not a choice. The cost is honest
+and stated up front: **no backreferences, no lookaround**, because
+neither is expressible in a finite automaton. The engine gets written in
+Omni once M33 and M35 land — both runtimes for free, and a real proof
+that the language carries real work.
+
+**Consequences**: M31–M38 in `docs/roadmap.md`, ordered so that each
+unblocks the next — M31 before M32 because `unwrap` panics, M33 before
+M37 because a regex engine written before `split` exists would duplicate
+it, M36 before M38's boxed `Any` because generics may remove most of the
+demand for `Any` altogether. The completeness bar is that the "declared
+scope cut" branch of the example gate has nothing left to take.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

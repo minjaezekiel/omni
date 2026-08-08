@@ -1679,3 +1679,36 @@
   **968 passing**, `alloc == free` on every stress and probe program
   (including a 248,549-allocation triple nest), zero under macOS
   `leaks`, byte-identical to `omni run`, no benchmark counter changes.
+
+- **Completeness audit (2026-08-08)** — what a developer can actually
+  write today, measured by compiling and running it. Recorded as ADR #41
+  and as milestones M31–M38 in `../docs/roadmap.md`; no behaviour
+  changed by the audit itself.
+
+  Compound assignment (`+=` `-=` `*=` `/=` `%=`) is complete on locals,
+  fields, `arr[i]` and `map[k]`, for `Int`/`Float`/`String`, in both
+  runtimes.
+
+  **12 of the 20 stdlib builtins do not lower natively** — `panic`,
+  `assert`, `is_some`, `is_none`, `unwrap`, `is_ok`, `is_err`,
+  `unwrap_err`, `read_file`, `write_file`, `map`, `filter`, `reduce`,
+  `args`. `panic`/`assert` among them means a compiled program has no
+  way to fail deliberately (M31, M32).
+
+  **The `String` surface is `len`, `s[i]`, `+`, the six comparisons,
+  `in`, and interpolation** — no `split`, `trim`, case mapping,
+  `replace`, `find`, `substring`, or `to_int`; no math builtins; no
+  `sort`/`reverse`; and no closures, so `map`/`filter`/`reduce` accept
+  only named functions. Text processing is not possible in Omni today,
+  which is also what blocks Phase E — `omnic`'s own lexer needs most of
+  M33. Regex does not exist in any form.
+
+  Eight design questions settled ahead of the work (ADR #41): `assert`
+  lowers to control flow rather than a call; `find`/`to_int` return
+  `Option` rather than a sentinel; String helpers are runtime code
+  rather than libc calls that allocate outside the ARC header; strings
+  stay byte-indexed and spec/09 will say so; no `StringBuilder`, because
+  immutability plus D3/D4 is the answer; a function value is a closure
+  pair from the start rather than a bare pointer; generics monomorphize
+  rather than erase; and regex is a Thompson NFA, never a backtracker —
+  with no backreferences or lookaround, stated up front.

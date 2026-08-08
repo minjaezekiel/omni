@@ -1801,6 +1801,263 @@ which is honest but is not support.
   matches its `.expected`, and a two-class cycle through a `weak` field
   reports `alloc == free`.
 
+## Language completeness (M31–M38)
+
+An audit run on 2026-08-08 measured what a developer can actually write
+today, by compiling and running it rather than by reading these
+documents. Three things it found, recorded here so they are not
+rediscovered:
+
+1. **`+=` `-=` `*=` `/=` `%=` are complete** — lexer through native
+   backend, on locals, fields, `arr[i]` and `map[k]`, for `Int`,
+   `Float` and `String`. Nothing to do; noted because it was asked.
+2. **12 of the 20 stdlib builtins do not lower natively.** Only
+   `push`/`pop`/`len`/`has`/`keys`/`values`/`remove`/`print`/`println`/
+   `exit` reach a binary. `panic` and `assert` among the missing is the
+   sharp end: compiled programs currently have no failure model at all.
+3. **The `String` surface is `len`, `s[i]`, `+`, the six comparisons,
+   `in`, and interpolation.** No `split`, no `trim`, no case mapping, no
+   `to_int`. No math functions either, and no `sort`/`reverse`. A text
+   file cannot be processed in Omni today, which also blocks Phase E:
+   `omnic`'s own lexer needs most of M33.
+
+The order below is deliberate. M31/M32 are small and close a
+correctness hole; M33/M34 are the largest user-visible gap; M35
+unblocks three separate things at once; M37 is built *on* M33 rather
+than beside it.
+
+### M31 — `panic` and `assert` natively
+
+The failure model exists in the interpreter and in the runtime's own
+bounds checks, and nowhere in between. `omni build` rejects both
+builtins outright, so a compiled program cannot fail deliberately.
+
+- [ ] `runtime.emit_panic(builder, message)` already exists
+  (`llvm_runtime.py:791`) and is what `array_get`'s bounds check calls.
+  Wire `panic(msg)` to it in `_lower_call` (`ir/lower.py`), taking the
+  message as an already-stringified `i8*`.
+- [ ] `assert(cond, msg)` is a `cond_br` to a block that calls the same
+  helper and an empty continuation. Not a library function — lowering it
+  as control flow is what lets D-phase passes see the branch and hoist
+  the check, and what makes a failed assert cost nothing on the taken
+  path.
+- [ ] Add `panic`/`assert` to a new `PANIC_BUILTINS` alongside
+  `CONTAINER_BUILTINS` (`ir/lower.py:97`) so the dispatch stays one
+  table lookup.
+- [ ] The exit status and stderr text must match `omni run` byte for
+  byte — `examples/14_exit_and_panic_model.om` and
+  `examples/errors/` are the oracles. `emit_panic` writes via POSIX
+  `write`, so Windows needs `_write` (already tracked).
+- [ ] A panic inside a function holding managed values **does not**
+  unwind — spec/07 says panics are unconditional. Say so in the ADR;
+  the leak counter will report the live objects and that is correct
+  behaviour, not a leak. Give `_live_objects` a way to distinguish the
+  two so the gate does not have to skip panicking programs.
+
+### M32 — `Option`/`Result` inspection builtins natively
+
+`is_some` `is_none` `unwrap` `is_ok` `is_err` `unwrap_err`. Six of the
+twelve missing builtins, and after M29 each is a tag compare or a
+payload read — the `switch` and `enum_payload` opcodes already exist.
+
+- [ ] `is_some(o)` / `is_ok(r)` are `enum_tag(o) == tag_of(variant)`.
+  No branch, no allocation.
+- [ ] `unwrap(v)` is a `switch`: the good arm is `enum_payload` at +1,
+  the bad arm calls M31's panic helper with the same message
+  `builtins.py:_unwrap` produces. **M31 is therefore a hard
+  prerequisite**, which is why it is first.
+- [ ] `unwrap` is polymorphic over `Option` and `Result` in the
+  interpreter (spec/09 is explicit). Keep that: dispatch on the argument
+  type in `_lower_call`, not on two different names.
+- [ ] The payload comes back at +1 and must be `_own_temporary`'d — the
+  exact bug ADR #40 finding 2 was. Add a managed-payload case to the
+  tests, not just `Option<Int>`.
+
+### M33 — The String library
+
+The largest user-visible hole, and a Phase E prerequisite. Free
+functions, not dot-methods — spec/09 is explicit that `MemberExpr` is
+wired exclusively to user classes, and changing that is a language
+change, not a library one.
+
+Scope, chosen as the set a lexer and a text filter need:
+
+- [ ] `split(s, sep) -> Array<String>`, `join(parts, sep) -> String`
+- [ ] `trim(s)`, `trim_start(s)`, `trim_end(s)`
+- [ ] `upper(s)`, `lower(s)` — **ASCII only, and say so.** Unicode case
+  mapping is locale-dependent and table-driven; committing to it here
+  means shipping a table. Full Unicode is its own milestone.
+- [ ] `replace(s, from, to)`, `repeat(s, n)`
+- [ ] `find(s, needle) -> Int?` — an `Option`, not `-1`. Omni has
+  `Option` and a sentinel would be a worse answer in a language whose
+  north star is safety. `starts_with`, `ends_with` on top of it.
+- [ ] `substring(s, start, end)` — half-open, `start` inclusive, `end`
+  exclusive, matching `0..n` ranges everywhere else in the language.
+  Out-of-range panics, like `arr[i]` does.
+- [ ] `chars(s) -> Array<String>` — length-1 Strings, because Omni has
+  no `Char` type and inventing one for this is not worth it.
+- [ ] `to_int(s) -> Int?`, `to_float(s) -> Float?`, `to_string(x)`.
+  `to_int` returns `Option`, for the same reason `find` does.
+
+Implementation notes:
+
+- [ ] Every one of these returns a **freshly allocated, ARC-managed**
+  String, allocated through `runtime.string_alloc`
+  (`llvm_runtime.py:438`) so it carries a header and is counted. The one
+  place this is easy to get wrong is `split`, which allocates an Array
+  *and* N Strings; the array's destructor must release the elements.
+- [ ] Write each as an LLVM-level runtime helper next to
+  `string_char_at` (`llvm_runtime.py:2127`), **not** as a call into
+  libc `strtok`/`strdup` — those allocate with `malloc` and produce
+  buffers with no Omni header, which is precisely the shape of the leak
+  M26b-2 fixed.
+- [ ] Interpreter side goes in `builtins.py`'s `BUILTINS` table
+  (`builtins.py:189`), typed in `infer.py`'s `_builtin_synth`. Both
+  runtimes land in the same milestone — a builtin that exists in only
+  one of them is how divergences start.
+- [ ] Strings are immutable, so every helper is pure and every result is
+  a candidate for D3's elision and D4's stack allocation. Do not add a
+  mutating `StringBuilder`; `+=` in a loop plus D3 is the answer, and
+  `benchmarks/word_frequency.om` is where to prove it.
+- [ ] UTF-8: Omni strings are byte arrays today. `len` counts bytes and
+  `s[i]` indexes bytes. **State this in spec/09 rather than quietly
+  changing it** — a Unicode-correct `len` is a separate milestone with
+  a real cost, and pretending otherwise is worse than documenting it.
+
+### M34 — Numeric and Array builtins
+
+- [ ] `abs`, `min`, `max` on `Int` and `Float`; `sqrt`, `floor`, `ceil`,
+  `round`, `pow` on `Float`. All of these are single LLVM intrinsics
+  (`llvm.fabs`, `llvm.sqrt`, `llvm.floor`, `llvm.pow`) or two
+  instructions — no libm call, no allocation.
+- [ ] `min`/`max` on `Int` lower to `icmp` + `select`, which is
+  branchless and is what makes them worth having as builtins rather than
+  as Omni source.
+- [ ] `sort(arr)` and `reverse(arr)` — in place, mutating, matching
+  `push`/`remove`. `sort` needs a comparison, so on `Array<Int>`,
+  `Array<Float>` and `Array<String>` it uses the built-in ordering; an
+  arbitrary comparator waits for **M35** (function values).
+- [ ] `sort` must be a real O(n log n) sort in the runtime, not a bubble
+  sort — `stress/dsa.om` already implements several in Omni and is the
+  cross-check. Introsort (quicksort with a heapsort fallback at depth
+  `2*log n`) is the choice: it is what libstdc++ and Rust's
+  `sort_unstable` ship, and it has no worst case a user can trigger.
+
+### M35 — Closures and function values
+
+Unblocks three things at once: `map`/`filter`/`reduce` natively,
+`examples/09_stdlib_breadth.om`, and `sort` with a comparator.
+
+- [ ] A function value is a **closure pair** — `{ i8* code, i8* env }`
+  — not a bare function pointer. A bare pointer works only for top-level
+  functions, which is exactly today's limitation, and widening it later
+  would change the calling convention of every higher-order function.
+  Pick the representation that does not need revisiting.
+- [ ] The environment is an ARC-managed heap object holding the captured
+  values, allocated by `omni.alloc` with a destructor that releases
+  them. A closure capturing nothing gets a null env and no allocation.
+- [ ] Capture is **by value, at closure-creation time** — the same rule
+  M28's `spawn` settled on (ADR #37, bug 8), and for the same reason: a
+  loop variable captured late is a bug factory. Captured `var`s are
+  copied, not shared; a closure that needs to mutate an outer variable
+  is a design smell Omni does not need to support in v1.
+- [ ] Syntax: `def (x: Int) -> Int { return x * 2 }` as an expression,
+  reusing the existing `FunctionDecl` parser with an optional name. No
+  new arrow form — one way to write a function.
+- [ ] Type side: `FunctionType` already exists in `types.py`. The
+  checker mostly needs the expression form; the inference rule is
+  bidirectional from the expected parameter type, so
+  `map(xs, def (x) => ...)` can omit the annotation.
+- [ ] `compute(pure)` (spec/08) already reasons about captured outer
+  variables. Check that rule still holds once closures are first-class,
+  and extend D10's effect system to closures at the same time.
+- [ ] Interpreter and native backend in the same milestone, as always.
+
+### M36 — Generic functions: monomorphization
+
+The last whole-declaration scope cut, and the only remaining blocker for
+`examples/10_generics_and_option_sugar.om`.
+
+- [ ] **Monomorphize, do not erase.** The interpreter erases; the native
+  backend must not, or every generic call pays a boxing cost and Omni
+  loses the claim in its own slogan. One specialization per distinct
+  concrete instantiation, keyed on the substituted type tuple.
+- [ ] The mechanism already exists in miniature: M29 builds
+  `Option.Int`/`Result.Int.String` on demand per instantiation
+  (`_builtin_enum` in `ir/lower.py`), and M26a monomorphizes trait
+  defaults into classes. Generalize that, do not build a third one.
+- [ ] Collect instantiations from **call sites**, transitively — a
+  generic function calling another generic function instantiates it too.
+  Worklist to a fixed point; a bound on depth to reject infinite
+  instantiation (`f<T>` calling `f<Array<T>>`) with a real diagnostic
+  rather than a hang.
+- [ ] Generic *classes* (`class Box<T>`) come with the same pass. Fields
+  are already typed per instantiation by the checker.
+- [ ] Emit specializations with internal linkage and let LLVM's inliner
+  see them; measure the code-size cost on `benchmarks/` before and
+  after, because monomorphization's real risk is binary size, not speed.
+
+### M37 — Regex
+
+Deliberately last of the library work: it is built *on* M33's String
+functions, and a regex engine written before `split`/`find` exist would
+duplicate them.
+
+- [ ] **A DFA/NFA simulation with linear time guarantees — Thompson
+  construction, not backtracking.** Perl/PCRE-style backtracking has
+  exponential blowup on inputs a user can accidentally write
+  (`(a+)+b`), and ReDoS is a security bug, not a performance quirk. Go's
+  `regexp` and Rust's `regex` both refuse backtracking for this reason,
+  and Omni's north star makes that the only defensible choice.
+- [ ] Consequence, stated up front: **no backreferences and no lookaround**,
+  because neither is expressible in a finite automaton. Document the
+  omission in the spec rather than leaving it to be discovered.
+- [ ] Surface: `regex_match(pattern, s) -> Bool`,
+  `regex_find(pattern, s) -> Option<String>`,
+  `regex_find_all(pattern, s) -> Array<String>`,
+  `regex_replace(pattern, s, to) -> String`,
+  `regex_split(pattern, s) -> Array<String>`.
+- [ ] **Compile the pattern once.** A `Regex` value produced by
+  `regex(pattern) -> Result<Regex, String>` — an invalid pattern is a
+  `Result`, not a panic — so a regex used in a loop is not re-parsed per
+  iteration. The convenience forms above take a pattern String and cache
+  on it; the explicit form is what a hot loop uses.
+- [ ] Implement the engine **in Omni itself** once M33 and M35 land.
+  That is Phase E's whole thesis, it gets the engine both runtimes for
+  free, and a regex engine is a good-sized proof that the language can
+  carry real work.
+- [ ] Syntax stays out of it — no `/pattern/` literal. Patterns are
+  Strings, which keeps the lexer unchanged and the escaping rules
+  already-known.
+
+### M38 — The remaining native scope cuts
+
+The tail, each independently small, tracked so none is forgotten:
+
+- [ ] **Sized-integer printing** (`examples/15_sized_integers.om`) —
+  `print`/`println` handle `String`/`Int`/`Bool`/`Float`/`Array`/`Map`
+  and nothing else. Sized ints need a width-aware `_stringify_int`.
+- [ ] **`extern` declarations** (`examples/16_ffi_extern_declarations.om`)
+  — `ExternFunctionDecl` is parsed and checked but not lowered. It is a
+  declaration with no body and a C calling convention; the work is in
+  the type mapping (spec/11) and in refusing anything that cannot be
+  passed safely, not in codegen.
+- [ ] **A boxed dynamic value for `Any`**
+  (`examples/18_container_literal_inference.om`) — `Map<String, Any>`
+  has no machine representation. A tagged box `{ i64 tag, i64 payload }`
+  with the same ARC header as everything else. This is the one item here
+  with real design content, and it should be settled *after* M36:
+  generics may remove most of the demand for `Any`.
+- [ ] **`read_file`/`write_file` natively** — needed by Phase E's own
+  driver, and the reason they exist at all (spec/10).
+- [ ] **`args` natively** — `main`'s `argc`/`argv`, an `Array<String>`
+  built once at startup and released at teardown.
+
+When M31–M38 are done, every `examples/*.om` compiles natively and the
+"declared scope cut" branch of the example gate
+(`tests/test_llvm_codegen.py`) should have nothing left to take. That is
+the completeness bar for this phase.
+
 ### D3 — Reference-count elision
 
 Ownership-passing with `dup`/`drop`, then elision by lifetime analysis,
