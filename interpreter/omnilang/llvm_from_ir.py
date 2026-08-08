@@ -1224,8 +1224,12 @@ class IRToLLVM(LLVMCodegen):
         self.builder.call(self._exit(), [self.builder.trunc(code, _I32)])
         self.builder.unreachable()
 
-    def _emit_panic(self, inst: omniir.Inst) -> None:  # pragma: no cover - not yet emitted
-        raise LLVMCodegenError("the native backend doesn't support 'panic' yet")
+    def _emit_panic(self, inst: omniir.Inst) -> None:
+        """The message arrives already built — the lowering folds it out
+        of `to_str`/`str_concat`, so the wording lives next to the
+        interpreter's rather than in two backends. All that is left here
+        is to write it and stop the process."""
+        self.runtime.emit_panic(self.builder, self._value(inst.operands[0]))
 
     def _emit_unreachable(self, inst: omniir.Inst) -> None:
         self.builder.unreachable()

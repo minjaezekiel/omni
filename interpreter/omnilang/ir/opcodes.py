@@ -276,7 +276,14 @@ OPCODES: dict[str, OpcodeInfo] = {
         # as `ret` does — which is what lets the verifier insist every
         # block ends in a terminator without special-casing them.
         _op("exit", arity=1, terminator=True, effects=True),
-        _op("panic", arity=1, terminator=True, effects=True),
+        # Consumes its message for the same reason `ret` consumes its
+        # value: the +1 goes in and does not come back, so nothing
+        # downstream owes a `drop` for it. Saying so here rather than
+        # leaving the message unclaimed is what keeps the ownership check
+        # honest — a message built by `str_concat` is a real allocation,
+        # and a rule that ignored it would have to ignore every other
+        # operand of a terminator too.
+        _op("panic", arity=1, terminator=True, effects=True, consumes=(0,)),
         _op("unreachable", arity=0, terminator=True),
     )
 }

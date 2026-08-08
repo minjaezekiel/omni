@@ -24,6 +24,8 @@ from .values import (
     TaskValue,
     UndefinedVariable,
     equals,
+    repr_value,
+    stringify,
 )
 
 #: Bound once at import so `_eval`'s per-expression pre-filter is a bare
@@ -127,7 +129,7 @@ class Interpreter:
 
     def _install_builtins(self, program_args: list[str]) -> None:
         def _print(*args: Any) -> None:
-            print(" ".join(_stringify(a) for a in args))
+            print(" ".join(stringify(a) for a in args))
 
         self.globals.define("print", NativeFunction("print", -1, _print), mutable=False)
         self.globals.define("println", NativeFunction("println", -1, _print), mutable=False)
@@ -454,7 +456,7 @@ class Interpreter:
         pieces: list[str] = []
         for part in expr.parts:
             value = await self._eval(part, env)
-            pieces.append(value if isinstance(part, ast.StringLiteral) else _stringify(value))
+            pieces.append(value if isinstance(part, ast.StringLiteral) else stringify(value))
         return "".join(pieces)
 
     async def _eval_BoolLiteral(self, expr: ast.BoolLiteral, env: Environment) -> Any:
@@ -757,8 +759,41 @@ class Interpreter:
             return await self._construct_instance(expr, env)
 
         callee = await self._eval(expr.callee, env)
+        if isinstance(callee, NativeFunction) and callee.name == "assert":
+            return await self._eval_assert(expr, env)
         args = [await self._eval(arg, env) for arg in expr.args]
         return await self._call(callee, args, expr)
+
+    async def _eval_assert(self, expr: ast.CallExpr, env: Environment) -> Any:
+        """`assert(cond, msg)` evaluates `msg` **only when the assertion
+        fails** (M31, ADR #42).
+
+        The one builtin that is not an ordinary call in either
+        implementation. `assert(i < n, "index ${i} out of ${n}")` in a
+        loop would otherwise build a string on every iteration that
+        passes, which makes the check too expensive to leave in — the
+        opposite of what an assertion is for. Rust's `assert!`, C's
+        `assert` and Java's `assert` are all lazy in the message for the
+        same reason.
+
+        Matched by `ir/lower.py`'s `_lower_assert`, which evaluates the
+        message inside the failing block. Reached only when `assert` is
+        the builtin: a user-defined `assert` shadows it and is called
+        normally, because the check above is on the resolved callee, not
+        on the name.
+        """
+        if len(expr.args) != 2:
+            raise OmniRuntimeError(f"'assert' expects 2 argument(s), got {len(expr.args)}")
+        condition = await self._eval(expr.args[0], env)
+        if not isinstance(condition, bool):
+            raise OmniRuntimeError(
+                f"'assert' expects a Bool condition, got {_type_name(condition)}"
+            )
+        if not condition:
+            raise OmniRuntimeError(
+                f"assertion failed: {stringify(await self._eval(expr.args[1], env))}"
+            )
+        return None
 
     async def _construct_instance(self, expr: ast.CallExpr, env: Environment) -> Any:
         """`Player(args)` -> runs `__init__`, mirroring exactly how an
@@ -1085,42 +1120,6 @@ def _type_name(value: Any) -> str:
     return type(value).__name__
 
 
-def _stringify(value: Any) -> str:
-    if isinstance(value, bool):
-        return "true" if value else "false"
-    if value is None:
-        return "nil"
-    if isinstance(value, str):
-        return value
-    if isinstance(value, list):
-        return "[" + ", ".join(_repr(v) for v in value) + "]"
-    if isinstance(value, dict):
-        return "{" + ", ".join(f"{_repr(k)}: {_repr(v)}" for k, v in value.items()) + "}"
-    if isinstance(value, ClassInstance):
-        fields = ", ".join(f"{k}: {_repr(v)}" for k, v in value.fields.items())
-        return f"{value.class_name} {{ {fields} }}"
-    if isinstance(value, EnumInstance):
-        if not value.values:
-            return value.variant_name
-        return f"{value.variant_name}(" + ", ".join(_repr(v) for v in value.values) + ")"
-    if isinstance(value, OkValue):
-        return f"Ok({_repr(value.value)})"
-    if isinstance(value, ErrValue):
-        return f"Err({_repr(value.error)})"
-    if isinstance(value, SomeValue):
-        return f"Some({_repr(value.value)})"
-    if isinstance(value, NoneValue):
-        return "none"
-    return str(value)
-
-
-def _repr(value: Any) -> str:
-    """Like _stringify, but quotes strings — used for nested container display."""
-    if isinstance(value, str):
-        return f'"{value}"'
-    return _stringify(value)
-
-
 def _iterate(value: Any):
     if isinstance(value, (list, range)):
         return value
@@ -1140,7 +1139,7 @@ def _read_index(container: Any, index: Any) -> Any:
         for k, v in container.items():
             if equals(index, k):
                 return v
-        raise OmniRuntimeError(f"key {_repr(index)} not found in Map")
+        raise OmniRuntimeError(f"key {repr_value(index)} not found in Map")
     if isinstance(container, str):
         # Character access only (read-only, no s[i] = "x", no slicing) —
         # a length-1 String, since Omni has no separate Char type. Added

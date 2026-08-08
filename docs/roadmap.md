@@ -1815,6 +1815,9 @@ rediscovered:
    `push`/`pop`/`len`/`has`/`keys`/`values`/`remove`/`print`/`println`/
    `exit` reach a binary. `panic` and `assert` among the missing is the
    sharp end: compiled programs currently have no failure model at all.
+   *(M31/M32 closed eight of the twelve — the failure model and all six
+   `Option`/`Result` accessors. The four left are `map`/`filter`/`reduce`,
+   which wait on M35's closures, and `read_file`/`write_file`, in M38.)*
 3. **The `String` surface is `len`, `s[i]`, `+`, the six comparisons,
    `in`, and interpolation.** No `split`, no `trim`, no case mapping, no
    `to_int`. No math functions either, and no `sort`/`reverse`. A text
@@ -1826,52 +1829,72 @@ correctness hole; M33/M34 are the largest user-visible gap; M35
 unblocks three separate things at once; M37 is built *on* M33 rather
 than beside it.
 
-### M31 — `panic` and `assert` natively
+**M31 and M32 are done** (ADR #42). The example gate's remaining cuts
+are `09` (`map` — M35), `10` (generics — M36), `13` (`weak` — M30),
+`15` (sized-int print — M38), `16` (`extern` — M38) and `18` (boxed
+`Any` — M38). Every other example compiles natively and matches its
+`.expected`.
 
-The failure model exists in the interpreter and in the runtime's own
-bounds checks, and nowhere in between. `omni build` rejects both
-builtins outright, so a compiled program cannot fail deliberately.
+### M31 — `panic` and `assert` natively ✅
 
-- [ ] `runtime.emit_panic(builder, message)` already exists
-  (`llvm_runtime.py:791`) and is what `array_get`'s bounds check calls.
-  Wire `panic(msg)` to it in `_lower_call` (`ir/lower.py`), taking the
-  message as an already-stringified `i8*`.
-- [ ] `assert(cond, msg)` is a `cond_br` to a block that calls the same
-  helper and an empty continuation. Not a library function — lowering it
-  as control flow is what lets D-phase passes see the branch and hoist
-  the check, and what makes a failed assert cost nothing on the taken
-  path.
-- [ ] Add `panic`/`assert` to a new `PANIC_BUILTINS` alongside
-  `CONTAINER_BUILTINS` (`ir/lower.py:97`) so the dispatch stays one
-  table lookup.
-- [ ] The exit status and stderr text must match `omni run` byte for
-  byte — `examples/14_exit_and_panic_model.om` and
-  `examples/errors/` are the oracles. `emit_panic` writes via POSIX
-  `write`, so Windows needs `_write` (already tracked).
-- [ ] A panic inside a function holding managed values **does not**
-  unwind — spec/07 says panics are unconditional. Say so in the ADR;
-  the leak counter will report the live objects and that is correct
-  behaviour, not a leak. Give `_live_objects` a way to distinguish the
-  two so the gate does not have to skip panicking programs.
+The failure model existed in the interpreter and in the runtime's own
+bounds checks, and nowhere in between. `omni build` rejected both
+builtins outright, so a compiled program could not fail deliberately.
+**Complete** — see ADR #42.
 
-### M32 — `Option`/`Result` inspection builtins natively
+- [x] `panic(msg)` is the `panic` **terminator**, not a call. The
+  message is folded in `ir/lower.py` out of `to_str`/`str_concat` — the
+  same two instructions interpolation uses — so the wording lives next
+  to the interpreter's rather than in a second backend, and
+  `_emit_panic` in `llvm_from_ir.py` is two lines.
+- [x] `assert(cond, msg)` is a `cond_br` into `assert.fail`/`assert.ok`.
+  Lowering it as control flow is what lets D-phase passes see the branch
+  and delete a redundant check, and what makes a passing assert cost one
+  compare and one not-taken branch.
+- [x] **The message is evaluated only in the failing block**, and
+  `Interpreter._eval_assert` does the same. Measured: 1000 passing
+  asserts with an interpolated message allocate **nothing**. A language
+  rule, so it is in spec/09, not just in two implementations.
+- [x] `PANIC_BUILTINS` alongside `CONTAINER_BUILTINS` (`ir/lower.py`),
+  so the dispatch is still one table lookup.
+- [x] stdout, stderr *and* exit status match `omni run` byte for byte,
+  over nine failure paths. Getting there needed one renderer:
+  `_stringify`/`_repr` moved from `interpreter.py` to `values.py` as
+  `stringify`/`repr_value`, because `builtins._panic` had been using a
+  Python f-string and printing `True` where the backend printed `true`.
+- [x] A panic **does not** unwind — now normative in spec/07. The leak
+  counter reports the abandoned objects, which is correct behaviour;
+  `omni.panic` emits the counters with a **`panicked`** flag so
+  `_live_objects(..., expect_panic=True)` can read the number as
+  abandonment instead of the gate having to skip the program. The
+  panic's own message is released first, so the count is the program's
+  own.
+- `emit_panic` writes via POSIX `write`, so Windows still needs `_write`
+  (tracked with the rest of the Windows port).
+
+### M32 — `Option`/`Result` inspection builtins natively ✅
 
 `is_some` `is_none` `unwrap` `is_ok` `is_err` `unwrap_err`. Six of the
 twelve missing builtins, and after M29 each is a tag compare or a
-payload read — the `switch` and `enum_payload` opcodes already exist.
+payload read. **Complete** — see ADR #42.
 
-- [ ] `is_some(o)` / `is_ok(r)` are `enum_tag(o) == tag_of(variant)`.
-  No branch, no allocation.
-- [ ] `unwrap(v)` is a `switch`: the good arm is `enum_payload` at +1,
-  the bad arm calls M31's panic helper with the same message
-  `builtins.py:_unwrap` produces. **M31 is therefore a hard
-  prerequisite**, which is why it is first.
-- [ ] `unwrap` is polymorphic over `Option` and `Result` in the
-  interpreter (spec/09 is explicit). Keep that: dispatch on the argument
-  type in `_lower_call`, not on two different names.
-- [ ] The payload comes back at +1 and must be `_own_temporary`'d — the
-  exact bug ADR #40 finding 2 was. Add a managed-payload case to the
-  tests, not just `Option<Int>`.
+- [x] `is_some` / `is_none` / `is_ok` / `is_err` are one `icmp` against
+  the constant the enum layout already knows. No branch, no call, no
+  allocation.
+- [x] `unwrap(v)` is a `switch`: the good arm is `enum_payload` at +1,
+  the bad arm panics with the wording `builtins.py` produces for the
+  same failure. M31 was the prerequisite, which is why it was first.
+- [x] `unwrap` is one lowering dispatched on the argument's type, over
+  both `Option` and `Result` — one function in spec/09, one function
+  here.
+- [x] The payload is `_as_owned` + `_own_temporary`'d — the exact bug
+  ADR #40 finding 2 was. Covered with `String`, `Array<String>` and a
+  class instance, not just `Option<Int>`.
+- [x] `stress/failure_model.om` exercises the surface on a whole
+  program: `assert` inside three levels of nesting, `unwrap` into a
+  container, `?` alongside `unwrap`, and `is_some` on a function that
+  returns `none` for half its inputs. Byte-identical to `omni run`,
+  `alloc == free`, zero macOS `leaks`.
 
 ### M33 — The String library
 

@@ -1,0 +1,174 @@
+// M31/M32 — the failure model and Option/Result inspection, used the
+// way a real program uses them: `assert` guarding every loop body,
+// `is_some`/`is_ok` deciding control flow, and `unwrap` pulling managed
+// payloads (Strings, Arrays, class instances) out of both wrappers.
+//
+// Deliberately does *not* panic: this program is held to the same two
+// gates as every other stress program — byte-identical to `omni run`,
+// and `alloc == free` at exit. A panicking program can satisfy neither
+// by construction, so the failing paths are covered by the dedicated
+// tests in ../tests/test_llvm_codegen.py instead.
+//
+// The interesting cases here are the ones a focused test would not
+// reach: an `unwrap` whose payload is managed and whose result is then
+// pushed into a container (the shape ADR #40 finding 2 was), an
+// `assert` inside three levels of nesting with an interpolated message
+// that must never be built, and `is_some` on the result of a function
+// that returns `none` for half its inputs.
+
+class Record {
+    key: String
+    weight: Int
+}
+
+def lookup(table: Map<String, Int>, key: String) -> Int? {
+    if has(table, key) {
+        return Some(table[key])
+    }
+    return none
+}
+
+def parse_weight(raw: String) -> Result<Int, String> {
+    if len(raw) == 0 {
+        return Err("empty field")
+    }
+    if raw == "?" {
+        return Err("unknown weight for '${raw}'")
+    }
+    return Ok(len(raw) * 3)
+}
+
+def build(keys: Array<String>) -> Array<Record> {
+    var out: Array<Record> = []
+    for key in keys {
+        // The message interpolates, so a build that evaluated it
+        // eagerly would allocate one String per iteration on the
+        // passing path. It never fires, and the leak oracle's `alloc`
+        // count is what proves the string was never built.
+        assert(len(out) <= len(keys), "kept more records than keys: ${len(out)}")
+        let parsed = parse_weight(key)
+        if is_ok(parsed) {
+            push(out, Record { key: key, weight: unwrap(parsed) })
+        } else {
+            println("  skipped: ${unwrap_err(parsed)}")
+        }
+    }
+    return out
+}
+
+// -- 1. Option, over a Map, with a managed key ---------------------------
+
+var table: Map<String, Int> = {}
+table["alpha"] = 1
+table["beta"] = 2
+table["gamma"] = 3
+
+println("-- option over a map --")
+for probe in ["alpha", "delta", "gamma", "epsilon"] {
+    let found = lookup(table, probe)
+    if is_some(found) {
+        println("${probe} -> ${unwrap(found)}")
+    } else {
+        assert(is_none(found), "is_some and is_none disagreed on ${probe}")
+        println("${probe} -> missing")
+    }
+}
+
+// -- 2. Result, with a managed payload on both sides ---------------------
+
+println("-- result with managed payloads --")
+let records = build(["ab", "", "?", "cdef", "g"])
+for r in records {
+    println("${r.key} weighs ${r.weight}")
+}
+assert(len(records) == 3, "expected 3 records, got ${len(records)}")
+
+// -- 3. unwrap into a container, three levels deep -----------------------
+//
+// Every layer holds a managed value, and the innermost `unwrap` hands
+// back a String that is immediately pushed — so the payload's +1 has to
+// survive the enum it came out of being dropped at the end of the
+// statement.
+
+def rows(n: Int) -> Array<Array<String>> {
+    var grid: Array<Array<String>> = []
+    var i = 0
+    while i < n {
+        var row: Array<String> = []
+        var j = 0
+        while j < n {
+            var cell: String? = none
+            var k = 0
+            while k < 3 {
+                if (i + j + k) % 3 == 0 {
+                    cell = Some("r${i}c${j}p${k}")
+                }
+                assert(k < 3, "loop counter escaped: ${k}")
+                k += 1
+            }
+            if is_some(cell) {
+                push(row, unwrap(cell))
+            }
+            j += 1
+        }
+        push(grid, row)
+        i += 1
+    }
+    return grid
+}
+
+println("-- unwrap into a container, three deep --")
+let grid = rows(4)
+var total = 0
+for row in grid {
+    total += len(row)
+}
+println("cells kept: ${total}")
+for row in grid {
+    var line = ""
+    for cell in row {
+        line = line + cell + " "
+    }
+    println(line)
+}
+
+// -- 4. Option carried across a function boundary and back ---------------
+
+def widest(records: Array<Record>) -> Record? {
+    var best: Record? = none
+    for r in records {
+        if is_none(best) {
+            best = Some(r)
+        } else if r.weight > unwrap(best).weight {
+            best = Some(r)
+        }
+    }
+    return best
+}
+
+println("-- widest --")
+let heaviest = widest(records)
+assert(is_some(heaviest), "a non-empty array must have a widest record")
+println("widest: ${unwrap(heaviest).key} at ${unwrap(heaviest).weight}")
+println("widest of nothing is some? ${is_some(widest([]))}")
+
+// -- 5. `?` and `unwrap` on the same Result ------------------------------
+
+def total_weight(raws: Array<String>) -> Result<Int, String> {
+    var sum = 0
+    for raw in raws {
+        sum += parse_weight(raw)?
+    }
+    return Ok(sum)
+}
+
+println("-- ? alongside unwrap --")
+let good = total_weight(["ab", "cde"])
+assert(is_ok(good), "both fields parse")
+println("total: ${unwrap(good)}")
+
+let bad = total_weight(["ab", "?"])
+assert(is_err(bad), "the second field must fail")
+println("failed with: ${unwrap_err(bad)}")
+
+println("done")

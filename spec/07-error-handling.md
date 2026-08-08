@@ -130,3 +130,31 @@ handle. Two more mechanisms exist for the cases that aren't that:
   inside an async task — the same unwrapping `_unwrap_exception_group`
   already did for ordinary runtime errors) and uses `code` as the
   process's real exit code.
+
+### A panic does not unwind (M31)
+
+Normatively: **a panic ends the process without running any pending
+release.** The managed values the panicking function — and every caller
+above it — was holding are abandoned, not freed.
+
+That is a decision, not an omission, and it follows from `panic` being
+uncatchable. Unwinding exists so that a *recoverable* failure can leave
+the program in a consistent state; nothing downstream of a panic can be
+trusted to recover, so the work would have no observer. Running
+destructors on the way out would also mean running user code in a
+process whose invariants have just been declared broken — the state
+Rust's own `panic = "abort"` and Go's `panic` without `recover` both
+choose to leave alone.
+
+The consequence is visible and has to be, because Omni ships a leak
+oracle: a panicking program's `alloc - free` is a real count of live
+objects, and macOS `leaks` reports the same ones. Neither is a leak. The
+instrumented runtime therefore reports its counters from the panic path
+too, with `panicked=1`, so the two readings can be told apart — see
+`llvm_runtime.py`'s `STAT_NAMES` and ADR #42.
+
+Native `panic` and `assert` write to stderr and exit `1`, matching what
+`omni run` prints for the same program byte for byte. Their wording is
+built in `ir/lower.py`, from the same `to_str`/`str_concat` string
+interpolation uses, so there is one place for it to be written and one
+place for it to drift from.

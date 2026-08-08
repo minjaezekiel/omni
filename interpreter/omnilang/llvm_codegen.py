@@ -653,7 +653,12 @@ class LLVMCodegen:
         """Prints the instrumentation counters to stderr just before
         `main` returns. Only emitted when instrumenting; a program that
         calls `exit()` bypasses it, which is fine — the benchmark
-        programs don't."""
+        programs don't.
+
+        Also emitted from `omni.panic`, which is *not* fine to skip: a
+        panic abandons what the program was holding, so its live count is
+        a real number that the leak gate has to be able to read rather
+        than a program it has to exclude. See `runtime.STAT_NAMES`."""
         if not self.instrument:
             return
         assert self.builder is not None

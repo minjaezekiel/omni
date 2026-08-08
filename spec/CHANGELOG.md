@@ -1712,3 +1712,34 @@
   pair from the start rather than a bare pointer; generics monomorphize
   rather than erase; and regex is a Thompson NFA, never a backtracker —
   with no backreferences or lookaround, stated up front.
+- M31/M32: **a failure model in compiled programs, and native
+  `Option`/`Result` inspection.** `panic`, `assert`, `is_some`,
+  `is_none`, `is_ok`, `is_err`, `unwrap` and `unwrap_err` all lower to
+  a binary — eight of the twelve builtins the audit above found
+  missing. See `../docs/decisions.md` ADR #42.
+
+  `panic` is a **terminator** and `assert` is a **`cond_br`**, not
+  calls. A passing assert costs one compare and one not-taken branch;
+  measured, 1000 passing asserts with an interpolated message allocate
+  nothing at all.
+
+  **`assert`'s message is now evaluated only when the assertion fails**,
+  in both runtimes — a language rule, recorded in
+  09-standard-library.md. An ordinary call would build the string on
+  every passing iteration, which is what makes assertions too expensive
+  to leave in. A `msg` expression with side effects therefore runs only
+  on failure, as in Rust, C and Java.
+
+  **A panic does not unwind**, now normative in 07-error-handling.md:
+  the managed values a panicking program held are abandoned, not
+  released, because nothing downstream of an uncatchable failure can be
+  trusted to run. The instrumented runtime reports its counters from the
+  panic path with a `panicked` flag, so the leak gate can read the live
+  count as abandonment rather than excluding panicking programs.
+
+  Failure wording is now identical across the two runtimes over stdout,
+  stderr *and* exit status. `panic(true)` printed `True` under
+  `omni run` and `true` natively until the interpreter's renderer moved
+  from `interpreter.py` to `values.py` (`stringify`/`repr_value`, beside
+  `equals`) so `builtins.py` could reach it instead of falling back to a
+  Python f-string.

@@ -390,7 +390,15 @@ class RuntimeHelpers:
     #: run proved nothing about memory at all. This counter is also
     #: *more precise* than `leaks`: it counts Omni's own objects and is
     #: blind to libc's allocations, so there is no noise to interpret.
-    STAT_NAMES = ("alloc", "free", "retain", "release", "boundscheck")
+    #:
+    #: `panicked` is not a metric either — it is the flag that keeps the
+    #: oracle honest about the one case where a nonzero count is *not* a
+    #: leak. A panic abandons whatever the program was holding, by
+    #: design, so `alloc - free` at that point is a real number of live
+    #: objects and reporting it as a bug would be wrong. Recording that
+    #: the report came from a panic lets the gate say which of the two it
+    #: is, instead of skipping panicking programs entirely (M31).
+    STAT_NAMES = ("alloc", "free", "retain", "release", "boundscheck", "panicked")
 
     def stat_global(self, name: str) -> ir.GlobalVariable:
         counter = self._stat_globals.get(name)
@@ -784,6 +792,24 @@ class RuntimeHelpers:
                 builder.call(self.cg._write(), [stderr_fd, message, length])
                 newline = self.cg._string_constant("\n")
                 builder.call(self.cg._write(), [stderr_fd, newline, ir.Constant(_I64, 1)])
+                # The message arrives at +1 and dies here — every caller
+                # folds it out of `str_concat`/`build_message`, and the
+                # one exception (a bare literal, from a panic whose
+                # wording has no runtime part) has an immortal count, so
+                # releasing it is a no-op by construction. Without this
+                # the panic's own message counted as an abandoned object
+                # and every panicking program's live count started at
+                # one, which is compiler-made noise in a number that is
+                # only worth reporting if it is the program's own.
+                self.emit_release(builder, message)
+                # A panic does not unwind (spec/07), so whatever this
+                # function was holding is abandoned. The counters go out
+                # anyway, with `panicked` set: without them the leak
+                # oracle sees no report at all and a panicking program
+                # has to be excluded from the gate, which is how a real
+                # leak in one would go unnoticed. See STAT_NAMES.
+                self.bump_stat(builder, "panicked")
+                self.cg._emit_stat_report()
                 builder.call(self.cg._exit(), [ir.Constant(_I32, 1)])
                 builder.unreachable()
         return self._panic_fn

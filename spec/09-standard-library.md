@@ -163,7 +163,16 @@ spec/10-self-hosting.md for why `omnic`'s own driver code needed this).
 
 - `print(...)` / `println(...)` — variadic, any argument types (M3).
 - `assert(cond: Bool, msg: String) -> nil` — runtime error (with `msg`)
-  if `cond` is `false`.
+  if `cond` is `false`. **`msg` is evaluated only when the assertion
+  fails.** This is the one builtin that is not an ordinary call: an
+  ordinary call evaluates its arguments first, so
+  `assert(i < n, "index ${i} of ${n}")` in a loop would build a string
+  on every iteration that passes, and an assertion nobody can afford to
+  leave in is not an assertion. Both implementations short-circuit it —
+  the interpreter in `Interpreter._eval_assert`, the native backend as a
+  branch into a block that builds the message — so a `msg` expression
+  with side effects runs only on failure. Rust's `assert!`, C's `assert`
+  and Java's `assert` all behave the same way. **M31**, ADR #42.
 - `panic(msg: String) -> nil` — unconditional, uncatchable runtime error
   (there is no `try`/`catch` in Omni — see
   [07-error-handling.md](./07-error-handling.md)). Statically typed as

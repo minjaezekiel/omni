@@ -2913,6 +2913,102 @@ scope cut" branch of the example gate has nothing left to take.
 
 ---
 
+## 42. M31/M32 — a failure model that is control flow, not a library
+
+**Status**: accepted, implemented.
+
+**Context**: `omni build` rejected `panic` and `assert` outright, so a
+compiled Omni program could not fail deliberately at all. The failure
+model existed in the interpreter and in the runtime's own bounds checks
+and nowhere in between — the sharpest of the twelve gaps the completeness
+audit (ADR #41) found. `unwrap` was blocked behind it, because `unwrap`
+panics.
+
+Five decisions, and in each the cheap answer and the durable one differ.
+
+**1 — `assert` is a `cond_br`; `panic` is a terminator.** Neither is
+lowered as a call. Two things follow, and both are the reason.
+
+A call is opaque: no later pass can look through it, so a `compute(pure)`
+function's asserts would pin every value they mention and D9 could never
+prove a check redundant. A branch is visible, hoistable and deletable. And
+`panic` as a terminator is what lets `verify.py` know that nothing after
+it runs — the coverage walk already stopped at `panic`, before anything
+emitted one.
+
+The measured price of a passing assert is now *nothing*: the M31 test
+runs `assert(i >= 0, "bad ${i}")` a thousand times and the instrumented
+build reports **zero allocations**.
+
+**2 — the message is evaluated only on failure, in both
+implementations.** That number is only zero because of this. An ordinary
+call evaluates its arguments first, so an interpolated assert message
+costs a `to_str` and a `str_concat` per passing iteration — which is
+exactly how an assertion becomes something you strip before shipping,
+and a language whose north star is "as safe as Rust" cannot afford
+assertions people delete.
+
+So `assert` is a special form: `ir/lower.py` builds the message inside
+the failing block, and `Interpreter._eval_assert` intercepts the call
+before evaluating argument two. Rust's `assert!`, C's `assert` and Java's
+`assert` are all lazy in the message; this is the well-trodden answer,
+not a novelty. It is a **language rule**, so it is written into spec/09
+rather than left as an implementation detail two backends could diverge
+on. The visible consequence, stated there: a message expression with
+side effects runs only when the assertion fails.
+
+**3 — a panic does not unwind, and the leak oracle learns to say so.**
+spec/07 already made panics uncatchable; M31 makes the corollary
+normative. Nothing is released on the way out.
+
+That collides with something this project actually has and most don't: a
+leak oracle that gates every program. A panicking program's `alloc -
+free` is nonzero *correctly*, and macOS `leaks` agrees with it. The easy
+answer is to exclude panicking programs from the gate, and an excluded
+program is precisely where a real leak would hide. So `omni.panic`
+reports the counters before exiting, with a **`panicked` flag**, and
+`_live_objects(source, expect_panic=True)` reads the number as
+abandonment. Without the flag it raises — and there is a test that the
+flag *fires*, because a check that has never failed has not been tested.
+
+The panic's own message is released before the report. It is +1 by
+construction and it would otherwise make every panicking program's live
+count start at one — compiler-made noise in a number that is only worth
+reporting if it is the program's own. The same release now also covers
+the bounds-check and empty-`pop` messages the runtime has been building
+since M25.
+
+**4 — one renderer, in `values.py`.** `panic(msg)` accepts any value.
+`builtins._panic` used a Python f-string, which prints `True` where
+every other part of the language — interpolation, `print`, and the
+backend's `to_str` — prints `true`. So `omni run` and `omni build`
+disagreed on the text of a failure, which is the one thing M31 has to
+keep identical. `_stringify`/`_repr` moved out of `interpreter.py` into
+`values.py` as `stringify`/`repr_value`, next to `equals`, which is
+there for exactly this reason: builtins.py is imported *by*
+interpreter.py, so the reverse import is impossible and the private copy
+was the only thing available.
+
+**5 — `unwrap` is one lowering over `Option` and `Result`, and the
+messages are built in the lowering.** spec/09 makes `unwrap` polymorphic
+and the interpreter implements it once; dispatching on the argument's
+type here keeps that a single fact. The wording is folded out of
+`to_str`/`str_concat` in `ir/lower.py` rather than assembled in
+`llvm_from_ir.py`, so a message exists in one place and the backend's
+`_emit_panic` is two lines. `is_some`/`is_none`/`is_ok`/`is_err` are one
+`icmp` against a constant the enum layout already knows — no branch, no
+call, no allocation — which is only true because M29 refused to give
+`Option` a second representation.
+
+**Consequences**: `panic`, `assert`, `is_some`, `is_none`, `is_ok`,
+`is_err`, `unwrap` and `unwrap_err` all lower natively; eight of the
+twelve missing builtins from ADR #41 are done. `stress/failure_model.om`
+covers the surface on a whole program, and nine failure paths are held
+to `omni run`'s stdout, stderr *and* exit status. No benchmark counter
+moved.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

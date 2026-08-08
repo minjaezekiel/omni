@@ -12,7 +12,7 @@ from __future__ import annotations
 from typing import Any, Callable
 
 from .errors import OmniRuntimeError
-from .values import ErrValue, NoneValue, OkValue, SomeValue, equals
+from .values import ErrValue, NoneValue, OkValue, SomeValue, equals, stringify
 
 
 def _type_name(value: Any) -> str:
@@ -91,15 +91,25 @@ def _map_remove(m: Any, key: Any) -> None:
 
 
 def _assert(cond: Any, msg: Any) -> None:
+    # Reached only when `assert` is called as a value (it never is
+    # today). The path a program takes is `Interpreter._eval_assert`,
+    # which evaluates `msg` only when the assertion fails — see its
+    # docstring and ADR #42. Kept here, with matching wording, so the
+    # builtin is still a complete function rather than a stub that lies
+    # about what `assert` does.
     if not isinstance(cond, bool):
         raise OmniRuntimeError(f"'assert' expects a Bool condition, got {_type_name(cond)}")
     if not cond:
-        raise OmniRuntimeError(f"assertion failed: {msg}")
+        raise OmniRuntimeError(f"assertion failed: {stringify(msg)}")
     return None
 
 
 def _panic(msg: Any) -> None:
-    raise OmniRuntimeError(f"panic: {msg}")
+    # `stringify`, not an f-string: the native backend renders the same
+    # message with `to_str`, and a Python f-string prints `True` where
+    # both of those print `true`. M31 requires the two to agree byte for
+    # byte, and the only way to guarantee that is one renderer.
+    raise OmniRuntimeError(f"panic: {stringify(msg)}")
 
 
 def _is_some(opt: Any) -> bool:
@@ -132,9 +142,7 @@ def _unwrap(v: Any) -> Any:
 
 
 def _stringify_err(e: Any) -> str:
-    if isinstance(e, str):
-        return e
-    return str(e)
+    return stringify(e)
 
 
 def _is_ok(r: Any) -> bool:

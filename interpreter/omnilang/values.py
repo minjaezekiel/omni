@@ -131,6 +131,55 @@ class BoundMethod:
         return len(self.decl.params)
 
 
+def stringify(value: Any) -> str:
+    """A value as Omni displays it — what `print`, string interpolation
+    and a panic's message all render through.
+
+    Lives here for the reason `equals` does, and it became load-bearing
+    in M31: `panic(msg)` and `assert(cond, msg)` accept any value, and
+    while this function was private to interpreter.py, builtins.py had no
+    way to reach it and fell back to a Python f-string. That prints
+    `True` where every other part of the language prints `true`, and the
+    native backend's `to_str` prints `true` — so the two implementations
+    disagreed on the text of a failure, which is exactly the thing M31
+    has to keep byte-identical.
+    """
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return "nil"
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return "[" + ", ".join(repr_value(v) for v in value) + "]"
+    if isinstance(value, dict):
+        return "{" + ", ".join(f"{repr_value(k)}: {repr_value(v)}" for k, v in value.items()) + "}"
+    if isinstance(value, ClassInstance):
+        fields = ", ".join(f"{k}: {repr_value(v)}" for k, v in value.fields.items())
+        return f"{value.class_name} {{ {fields} }}"
+    if isinstance(value, EnumInstance):
+        if not value.values:
+            return value.variant_name
+        return f"{value.variant_name}(" + ", ".join(repr_value(v) for v in value.values) + ")"
+    if isinstance(value, OkValue):
+        return f"Ok({repr_value(value.value)})"
+    if isinstance(value, ErrValue):
+        return f"Err({repr_value(value.error)})"
+    if isinstance(value, SomeValue):
+        return f"Some({repr_value(value.value)})"
+    if isinstance(value, NoneValue):
+        return "none"
+    return str(value)
+
+
+def repr_value(value: Any) -> str:
+    """Like `stringify`, but quotes strings — used for nested container
+    display (`[1, "two"]`, not `[1, two]`)."""
+    if isinstance(value, str):
+        return f'"{value}"'
+    return stringify(value)
+
+
 def equals(left: Any, right: Any) -> bool:
     """Structural equality used throughout the interpreter and builtins
     (`==`, Array/Map membership, `has()`) — not raw Python `==`, which

@@ -21,6 +21,7 @@ leaks --atExit -- /tmp/dsa
 | `async_pipeline.om` | M28 — tasks that build and return heap objects, held across suspensions, pushed into containers, indexed by a `Map`, and rendered through class methods and string interpolation |
 | `async_control.om` | M28 — the ready queue's growth path (ten tasks live at once), awaiting the same task twice, early return past a pending task, spawn nesting three deep, and spawning from inside nested loops |
 | `async_arc.om` | M28 — the case ADR #37 flagged: managed values live *across* a suspension. Strings built before an `await` and used after it, a task returning a class instance through the promise, and allocation churn while a task is in flight |
+| `failure_model.om` | M31/M32 — `assert` guarding every loop body (including three levels deep, with an interpolated message that must never be built), `is_some`/`is_ok` deciding control flow, and `unwrap`/`unwrap_err` pulling managed payloads — Strings, Arrays and class instances — out of both wrappers, then pushing them into containers. Deliberately does not panic: the failing paths cannot satisfy this directory's two gates, so they are covered by dedicated tests instead |
 | `nested_scan.om` | three levels of nesting, everywhere — every loop in it is the innermost of three, and every layer owns a heap value. `break` out of the middle loop, `continue` in the innermost, an early `return` past three live iterables, `?` propagating from the innermost body, `spawn`/`await` at the third level, `??`/`.?`, and the degenerate zero-trip nests |
 
 ## What they found

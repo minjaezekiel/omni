@@ -96,6 +96,36 @@ def _contains_any(type_: Type) -> bool:
 #: dot dispatch exists only for user-defined classes.
 CONTAINER_BUILTINS = {"len": 1, "push": 2, "pop": 1, "has": 2, "keys": 1, "values": 1, "remove": 2}
 
+#: The failure model (M31). Neither is lowered as a call: `panic` *is* a
+#: terminator, and `assert` *is* a branch. That is what lets the verifier
+#: see that nothing after a panic runs, and what makes a passing assert
+#: cost one compare and one not-taken branch — the price Rust and C++
+#: pay, and the reason the message is built in the failing block only.
+PANIC_BUILTINS = {"panic": 1, "assert": 2}
+
+#: `Option`/`Result` inspection (M32). After M29 each of these is a tag
+#: compare or a payload read against an enum that already exists, so
+#: none of them allocates and none of them calls.
+OPTION_BUILTINS = {
+    "is_some": 1,
+    "is_none": 1,
+    "is_ok": 1,
+    "is_err": 1,
+    "unwrap": 1,
+    "unwrap_err": 1,
+}
+
+#: The four predicates, as (does it want an Option?, which variant).
+#: `is_none` asks about `none` rather than negating `is_some` because
+#: both spellings are one `icmp` and the positive one reads as what it
+#: is; `Option` has exactly two variants, so they agree by construction.
+_TAG_TESTS = {
+    "is_some": (True, "Some"),
+    "is_none": (True, "none"),
+    "is_ok": (False, "Ok"),
+    "is_err": (False, "Err"),
+}
+
 ARITH_OPS = {"+": "iadd", "-": "isub", "*": "imul", "/": "idiv", "%": "imod"}
 FLOAT_ARITH_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv"}
 ORDER_OPS = frozenset({"<", ">", "<=", ">="})
@@ -2003,6 +2033,10 @@ class ASTToIR:
             return self._lower_direct_call(name, expr.args, expr)
         if name == "exit":
             return self._lower_exit(expr)
+        if name in PANIC_BUILTINS:
+            return self._lower_panic_builtin(name, expr)
+        if name in OPTION_BUILTINS:
+            return self._lower_option_builtin(name, expr)
         if name in CONTAINER_BUILTINS:
             return self._lower_container_builtin(name, expr)
         raise LoweringError(f"the native backend doesn't support calling '{name}' yet")
@@ -2102,6 +2136,209 @@ class ASTToIR:
             raise LoweringError("'exit' expects an Int status code")
         self.builder.emit("exit", (code,))
         return Const(VOID, None)
+
+    # -- M31: the failure model ----------------------------------------------
+
+    def _panic_message(self, prefix: str, value: Value | None = None) -> Value:
+        """One String carrying a panic's wording, at +1.
+
+        Built out of `to_str`/`str_concat` — the same two instructions
+        string interpolation uses — rather than in the backend, so the
+        text a native binary prints and the text `omni run` prints are
+        decided in exactly one place. Every panic message in this file is
+        a literal prefix plus at most one rendered value, which is all
+        `interpreter.py` ever produces for these.
+        """
+        assert self.builder is not None
+        text: Value = Const(STRING, prefix)
+        if value is None:
+            return text
+        piece = value
+        if not isinstance(piece.type, StringType):
+            piece = self._own_temporary(self.builder.emit("to_str", (piece,), STRING))
+        return self._own_temporary(
+            self.builder.emit("str_concat", (text, piece), STRING)
+        )
+
+    def _panic_with(self, mark: int, message: Value) -> None:
+        """Terminate the current block with a `panic` carrying `message`.
+
+        The `panic` consumes the message, so it is claimed first; every
+        other temporary built above `mark` — the operand that was
+        rendered, the `to_str` of it, the pieces a `+` folded together —
+        is dropped here, before the terminator. Abandoning them would
+        cost nothing at runtime (the process is about to end) but it
+        would put compiler-made noise into `alloc - free`, and the leak
+        oracle is only worth having if the number it reports is the
+        program's own.
+        """
+        assert self.builder is not None
+        self._claim(message)
+        self._end_temporaries(mark)
+        self.builder.emit("panic", (message,))
+
+    def _lower_panic_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        arity = PANIC_BUILTINS[name]
+        if len(expr.args) != arity:
+            raise LoweringError(f"'{name}' expects {arity} argument(s), got {len(expr.args)}")
+        if name == "panic":
+            return self._lower_panic(expr)
+        return self._lower_assert(expr)
+
+    def _lower_panic(self, expr: ast.CallExpr) -> Value:
+        """`panic(msg)` — a terminator, not a call.
+
+        Nothing after it runs and nothing is unwound: spec/07 makes a
+        panic unconditional and unrecoverable, so the managed values a
+        panicking function was holding are abandoned rather than
+        released. That is deliberate. Releasing them would mean running
+        destructors on the way out of a process nobody is going to
+        observe, and it is why `verify.py` stops its coverage walk at a
+        `panic` instead of reporting one leak per live value.
+        """
+        assert self.builder is not None
+        mark = self._mark()
+        self._panic_with(
+            mark, self._panic_message("error: panic: ", self._lower_expr(expr.args[0]))
+        )
+        return Const(VOID, None)
+
+    def _lower_assert(self, expr: ast.CallExpr) -> Value:
+        """`assert(cond, msg)` — a `cond_br`, not a call.
+
+        Two consequences, and both are the reason it is lowered here
+        rather than as a library function. A passing assert costs one
+        compare and one branch that is never taken, so an assert in a hot
+        loop is affordable; and the branch is *visible*, so a later
+        D-phase pass can prove a condition redundant and delete it, which
+        it could never do through an opaque call.
+
+        The message is evaluated **only in the failing block**, which is
+        what makes `assert(i < n, "index ${i} out of range")` free on the
+        passing path instead of allocating a string per call.
+        `interpreter.py` evaluates it lazily too — one rule, both
+        implementations (ADR #42).
+        """
+        assert self.builder is not None
+        condition = self._lower_expr(expr.args[0])
+        if not isinstance(condition.type, BoolType):
+            raise LoweringError(f"'assert' expects a Bool condition, got {condition.type}")
+
+        fail_block = self.builder.new_block("assert.fail")
+        ok_block = self.builder.new_block("assert.ok")
+        self.builder.cond_br(condition, ok_block, fail_block)
+        self.builder.seal(fail_block)
+        self.builder.seal(ok_block)
+
+        self.builder.position_at(fail_block)
+        # Its own temporary scope, for the reason `??`'s fallback has
+        # one: this region runs on one path and not the other, so a drop
+        # left for the end of the statement would sit in a block the
+        # message's definition does not dominate.
+        mark = self._mark()
+        self._panic_with(
+            mark,
+            self._panic_message("error: assertion failed: ", self._lower_expr(expr.args[1])),
+        )
+
+        self.builder.position_at(ok_block)
+        return Const(VOID, None)
+
+    # -- M32: Option/Result inspection ---------------------------------------
+
+    def _lower_option_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`is_some` `is_none` `is_ok` `is_err` `unwrap` `unwrap_err`.
+
+        `unwrap` is one lowering over both `Option` and `Result`, not two
+        similarly-named ones, because it is one function in spec/09 and
+        in the interpreter: dispatch is on the argument's type, so a
+        rename or a third wrapper type changes one table here.
+        """
+        assert self.builder is not None
+        if len(expr.args) != 1:
+            raise LoweringError(f"'{name}' expects 1 argument, got {len(expr.args)}")
+        subject = self._lower_expr(expr.args[0])
+        found = self._enum_of(subject.type)
+        is_option = isinstance(subject.type, OptionType)
+        if found is None or not isinstance(subject.type, (OptionType, ResultType)):
+            raise LoweringError(f"'{name}' expects {self._wants(name)}, got {subject.type}")
+        enum_name, layout = found
+
+        if name in _TAG_TESTS:
+            wants_option, variant = _TAG_TESTS[name]
+            if wants_option != is_option:
+                raise LoweringError(f"'{name}' expects {self._wants(name)}, got {subject.type}")
+            tag = self.builder.emit("enum_tag", (subject,), INT, {"enum": enum_name})
+            # No branch and no allocation: the whole predicate is the
+            # discriminant compared against a constant the layout knows.
+            return self.builder.emit(
+                "icmp", (tag, Const(INT, layout.tag_of(variant))), BOOL, {"pred": "=="}
+            )
+
+        if name == "unwrap":
+            variant = "Some" if is_option else "Ok"
+            payload_type = subject.type.some if is_option else subject.type.ok
+        else:
+            if is_option:
+                raise LoweringError(f"'unwrap_err' expects a Result value, got {subject.type}")
+            variant = "Err"
+            payload_type = subject.type.err
+
+        good_block = self.builder.new_block(f"{name}.ok")
+        bad_block = self.builder.new_block(f"{name}.bad")
+        self.builder.switch(
+            self.builder.emit("enum_tag", (subject,), INT, {"enum": enum_name}),
+            bad_block,
+            ((layout.tag_of(variant), good_block),),
+        )
+        self.builder.seal(good_block)
+        self.builder.seal(bad_block)
+
+        self.builder.position_at(bad_block)
+        mark = self._mark()
+        self._panic_with(mark, self._unwrap_message(name, subject, enum_name))
+
+        self.builder.position_at(good_block)
+        # `enum_payload` is borrowed, and this hands the value out to
+        # whatever contains the call, so it is retained and registered
+        # with the statement — the exact pair `?` got wrong (ADR #40
+        # finding 2), where `Result<Int, _>` hid it because an Int has no
+        # release to skip.
+        return self._own_temporary(
+            self._as_owned(
+                self.builder.emit(
+                    "enum_payload",
+                    (subject,),
+                    payload_type,
+                    {"enum": enum_name, "variant": variant, "index": 0},
+                )
+            )
+        )
+
+    def _unwrap_message(self, name: str, subject: Value, enum_name: str) -> Value:
+        """The wording `builtins.py` produces for the same failure, built
+        in the block that is about to panic."""
+        assert self.builder is not None
+        if name == "unwrap_err":
+            return self._panic_message("error: called 'unwrap_err' on an 'Ok' value")
+        if isinstance(subject.type, OptionType):
+            return self._panic_message("error: called 'unwrap' on a 'none' value")
+        error = self.builder.emit(
+            "enum_payload",
+            (subject,),
+            subject.type.err,
+            {"enum": enum_name, "variant": "Err", "index": 0},
+        )
+        return self._panic_message("error: called 'unwrap' on an Err value: ", error)
+
+    @staticmethod
+    def _wants(name: str) -> str:
+        if name == "unwrap":
+            return "an Option or Result value"
+        if name in ("is_some", "is_none"):
+            return "an Option value"
+        return "a Result value"
 
     def _lower_container_builtin(self, name: str, expr: ast.CallExpr) -> Value:
         assert self.builder is not None

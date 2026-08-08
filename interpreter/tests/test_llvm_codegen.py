@@ -2666,7 +2666,19 @@ def test_examples_05_and_17_compile_and_match_their_expected_output():
 # -- M26b: ARC (reference counting and deallocation) ---------------------
 
 
-def _live_objects(source: str, path: "pathlib.Path | None" = None) -> int:
+def _allocations(source: str) -> int:
+    """How many ARC-managed objects the program allocated, in total.
+
+    `_live_objects` answers "did anything leak?"; this answers "was
+    anything built at all?", which is the only way to prove a *negative*
+    about work the compiler was supposed to skip — an assertion message
+    that is never constructed leaves no other trace. Used by M31's lazy
+    -message check.
+    """
+    return _stat_counters(source)["alloc"]
+
+
+def _live_objects(source: str, path: "pathlib.Path | None" = None, *, expect_panic: bool = False) -> int:
     """Omni-managed objects still alive when the program exits.
 
     `omni.alloc` is the only place one is created and the dealloc arm of
@@ -2687,9 +2699,34 @@ def _live_objects(source: str, path: "pathlib.Path | None" = None) -> int:
     Requires the program to reach the end of `main`: `exit()` bypasses
     both the global teardown and the report, by design.
 
+    A **panic** is the one case where a nonzero count is not a leak.
+    Panics do not unwind (spec/07), so whatever the program was holding
+    is abandoned deliberately; `omni.panic` reports the counters anyway,
+    with `panicked=1`, so the two can be told apart. Pass
+    `expect_panic=True` to read the number as abandonment. Without it a
+    panicking program fails loudly here rather than being excluded from
+    the gate — an excluded program is exactly where a real leak would
+    hide.
+
     `path` is needed only by a program using `from "./x.om" import ...`,
     which resolves its imports relative to a real file.
     """
+    counters = _stat_counters(source, path)
+    panicked = bool(counters.get("panicked", 0))
+    if panicked and not expect_panic:
+        raise AssertionError(
+            "this program panicked, and a panic abandons what it was holding "
+            "rather than leaking it — pass expect_panic=True to read the count "
+            "as abandonment, or fix the program so it exits normally"
+        )
+    if expect_panic and not panicked:
+        raise AssertionError("expected this program to panic, and it did not")
+    return counters["alloc"] - counters["free"]
+
+
+def _stat_counters(source: str, path: "pathlib.Path | None" = None) -> dict[str, int]:
+    """The instrumented build's counters, as a dict — the one place that
+    compiles, links, runs and parses the `[omni-stats]` line."""
     import subprocess
     import tempfile
     from pathlib import Path
@@ -2709,10 +2746,13 @@ def _live_objects(source: str, path: "pathlib.Path | None" = None) -> int:
         run = subprocess.run([binary_path], capture_output=True, text=True)
         reports = [l for l in run.stderr.splitlines() if l.startswith("[omni-stats]")]
         assert reports, f"no instrumentation report; stderr was {run.stderr!r}"
-        counters = dict(
-            entry.split("=") for entry in reports[-1].removeprefix("[omni-stats] ").split()
-        )
-        return int(counters["alloc"]) - int(counters["free"])
+        return {
+            name: int(value)
+            for name, _, value in (
+                entry.partition("=")
+                for entry in reports[-1].removeprefix("[omni-stats] ").split()
+            )
+        }
     finally:
         Path(object_path).unlink(missing_ok=True)
         Path(binary_path).unlink(missing_ok=True)
@@ -3614,6 +3654,7 @@ _STRESS_PROGRAMS = (
     "async_control.om",
     "async_arc.om",
     "nested_scan.om",
+    "failure_model.om",
 )
 
 
@@ -3658,6 +3699,201 @@ def test_module_level_globals_are_torn_down_at_exit():
     )
     assert _compiled_source_output(source) == "6\n"
     assert _live_objects(source) == 0
+
+
+# -- M31/M32: the failure model, and Option/Result inspection ------------
+
+
+def _interpreted_streams(source: str):
+    """`omni run` on the same source: (stdout, stderr, returncode).
+
+    The oracle for every panic path. A panic's whole observable
+    behaviour is its stderr and its exit status, so a test that compared
+    stdout alone would pass on a binary that panicked with the wrong
+    message, or did not panic at all.
+    """
+    import subprocess
+    import sys as _sys
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.NamedTemporaryFile(suffix=".om", mode="w", delete=False) as f:
+        f.write(source)
+        program_path = f.name
+    try:
+        run = subprocess.run(
+            [_sys.executable, "-m", "omnilang.cli", "run", program_path],
+            capture_output=True,
+            text=True,
+            cwd=str(_REPO_ROOT / "interpreter"),
+        )
+        return run.stdout, run.stderr, run.returncode
+    finally:
+        Path(program_path).unlink(missing_ok=True)
+
+
+def _assert_matches_omni_run(source: str) -> tuple[str, str, int]:
+    native = _compiled_source_streams(source)
+    interpreted = _interpreted_streams(source)
+    assert native == interpreted, f"native {native!r} != omni run {interpreted!r}"
+    return native
+
+
+_PANICKING_PROGRAMS = {
+    "a bare panic": 'println("before")\npanic("boom")\n',
+    "an interpolated panic": 'panic("n=${40 + 2}")\n',
+    # A non-String argument: `panic(true)` printed `True` under `omni run`
+    # (a Python f-string leaking through) and `true` natively, until M31
+    # routed both through one renderer. See values.stringify.
+    "a panic on a Bool": "panic(1 == 1)\n",
+    "a panic on a container": 'panic([1, 2, 3])\n',
+    "a failing assert": 'assert(2 + 2 == 5, "arithmetic broke")\n',
+    "a failing assert with an interpolated message": (
+        "var n = 7\nassert(n < 5, \"n too big: ${n}\")\n"
+    ),
+    "unwrap on none": "let o: Int? = none\nprintln(unwrap(o))\n",
+    "unwrap on Err": 'let r: Result<Int, String> = Err("disk on fire")\nprintln(unwrap(r))\n',
+    "unwrap_err on Ok": "let r: Result<Int, String> = Ok(7)\nprintln(unwrap_err(r))\n",
+}
+
+
+@pytest.mark.parametrize("label", sorted(_PANICKING_PROGRAMS))
+def test_every_failure_path_matches_omni_run_exactly(label):
+    """stdout, stderr *and* exit status, byte for byte.
+
+    Before M31 a compiled program could not fail deliberately at all:
+    `panic` and `assert` were rejected outright, so the failure model
+    existed in the interpreter and in the runtime's own bounds checks
+    and nowhere in between. The wording is built in `ir/lower.py` out of
+    `to_str`/`str_concat` — the same two instructions interpolation uses
+    — precisely so there is one place it can drift from, not two.
+    """
+    stdout, stderr, returncode = _assert_matches_omni_run(_PANICKING_PROGRAMS[label])
+    assert returncode == 1, label
+    assert stderr.startswith("error: "), stderr
+
+
+def test_a_passing_assert_never_builds_its_message():
+    """The measurement behind ADR #42, not an assertion about the source.
+
+    `assert(i >= 0, "bad ${i}")` runs 1000 times and every one of them
+    passes. An `assert` lowered as an ordinary call would evaluate its
+    arguments first and allocate a String per iteration — which is what
+    makes assertions too expensive to leave in a release build, and the
+    reason Rust's `assert!`, C's `assert` and Java's `assert` are all
+    lazy in the message. Here the message lives in the failing block, so
+    the program allocates **nothing at all**.
+    """
+    source = (
+        "var i = 0\n"
+        'while i < 1000 {\n    assert(i >= 0, "bad ${i}")\n    i += 1\n}\n'
+        'println("ok")\n'
+    )
+    assert _compiled_source_output(source) == "ok\n"
+    assert _allocations(source) == 0
+
+
+def test_a_passing_assert_is_a_branch_and_not_a_call():
+    """The second half of ADR #42: visible control flow.
+
+    A `call` is opaque — no later pass can prove the condition redundant
+    and delete it. A `cond_br` can be hoisted, folded, or removed by
+    D9, and on the passing path it costs one compare and one branch that
+    is never taken.
+    """
+    ir_text = str(_module(parse('assert(1 < 2, "unreachable")\nprintln("ok")\n')))
+
+    assert "assert.fail" in ir_text and "assert.ok" in ir_text
+    assert "@\"omni.assert\"" not in ir_text
+
+
+def test_option_and_result_predicates_are_one_compare():
+    """`is_some`/`is_none`/`is_ok`/`is_err` read the discriminant and
+    compare it against a constant. No branch, no call, no allocation —
+    which is only true because M29 made `Option` and `Result` ordinary
+    enums rather than a second representation with its own accessors."""
+    source = (
+        "let o = Some(1)\n"
+        "println(is_some(o))\n"
+        "println(is_none(o))\n"
+        "let r: Result<Int, String> = Ok(2)\n"
+        "println(is_ok(r))\n"
+        "println(is_err(r))\n"
+    )
+    assert _compiled_source_output(source) == "true\nfalse\ntrue\nfalse\n"
+    ir_text = str(_module(parse(source)))
+    assert "is_some.ok" not in ir_text, "a predicate must not branch"
+
+
+def test_unwrap_on_a_managed_payload_does_not_leak():
+    """The exact shape ADR #40 finding 2 was, moved to `unwrap`.
+
+    `enum_payload` is borrowed, so the payload has to be retained and
+    registered with the statement before it is handed out. `Option<Int>`
+    hides the bug — an Int has no release to skip — so every case here
+    carries a String, an Array or a class instance.
+    """
+    source = (
+        "class Box {\n    items: Array<String>\n}\n"
+        'let s: String? = Some("payload")\n'
+        'let a: Array<String>? = Some(["x", "y"])\n'
+        "let b: Result<Box, String> = Ok(Box { items: [\"z\"] })\n"
+        "println(unwrap(s))\n"
+        "println(len(unwrap(a)))\n"
+        "println(len(unwrap(b).items))\n"
+        # Unclaimed: nothing takes the payload, so the statement's end
+        # has to drop it.
+        "println(len(unwrap(a)) + len(unwrap(b).items))\n"
+    )
+    assert _compiled_source_output(source) == "payload\n2\n1\n3\n"
+    assert _live_objects(source) == 0
+
+
+def test_unwrap_is_one_lowering_over_both_option_and_result():
+    """`unwrap` is polymorphic in spec/09 and in the interpreter, so it
+    is one lowering dispatched on the argument's type here too — not two
+    that happen to share a name and can drift apart."""
+    source = (
+        "let o: Int? = Some(3)\n"
+        "let r: Result<Int, String> = Ok(4)\n"
+        "println(unwrap(o) + unwrap(r))\n"
+    )
+    assert _compiled_source_output(source) == "7\n"
+    with pytest.raises(OmniTypeError, match="'unwrap_err' expects a Result"):
+        _module(parse("let o: Int? = Some(3)\nprintln(unwrap_err(o))\n"))
+
+
+def test_a_panic_abandons_what_it_was_holding_and_says_so():
+    """A panic does not unwind (spec/07), so the managed values the
+    program was holding are abandoned rather than released. That is
+    correct behaviour, and the leak oracle has to be able to say so:
+    without the `panicked` flag a panicking program either reports a
+    nonzero count that reads as a leak, or gets excluded from the gate —
+    and an excluded program is where a real leak would hide.
+
+    Both oracles agree here: `alloc - free` counts the abandoned objects
+    and macOS `leaks` reports the same ones as leaked, which is exactly
+    what a process that stopped without unwinding looks like.
+    """
+    source = (
+        "class Node {\n    label: String\n}\n"
+        'let held = Node { label: "kept" }\n'
+        'let words = ["a", "b"]\n'
+        'panic("stopping with ${len(words)} words")\n'
+    )
+    abandoned = _live_objects(source, expect_panic=True)
+    assert abandoned > 0, "the program was holding objects when it panicked"
+
+    # And the ordinary reading of the same counter is still available:
+    # a program that panics but held nothing abandons nothing.
+    assert _live_objects('panic("nothing held")\n', expect_panic=True) == 0
+
+
+def test_the_leak_gate_refuses_to_read_a_panic_as_a_clean_exit():
+    """The flag has to *fire*, not merely exist. A check that has never
+    failed has not been tested."""
+    with pytest.raises(AssertionError, match="abandons"):
+        _live_objects('panic("unexpected")\n')
 
 
 # -- The native-example gate ---------------------------------------------
