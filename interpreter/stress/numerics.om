@@ -1,0 +1,186 @@
+// M34 — numbers and Array ordering, used the way a program actually
+// uses them: statistics over parsed input, geometry, and sorting the
+// results.
+//
+// The two gates every stress program is held to apply here as well —
+// byte-identical to `omni run`, and `alloc == free` — and for this
+// milestone the first one is doing most of the work. Python's numeric
+// tower disagrees with every compiled language at four points, and each
+// of them is exercised below: `round` breaks ties to even, `math.sqrt`
+// of a negative raises, `%` floors instead of truncating, and `/` by
+// zero raises instead of following IEEE 754.
+//
+// `stress/dsa.om` already implements bubble, merge and radix sort in
+// Omni; this program cross-checks the runtime's introsort against the
+// same shapes those were written to handle.
+
+let SAMPLES = "12, 7, 41, 3, 41, -8, 0, 19, 7, 33, -2, 25"
+
+// -- 1. Statistics over parsed input --------------------------------------
+
+def parse_all(raw: String) -> Array<Int> {
+    var out: Array<Int> = []
+    for field in split(raw, ",") {
+        let value = to_int(trim(field))
+        assert(is_some(value), "every sample parses: [${field}]")
+        push(out, unwrap(value))
+    }
+    return out
+}
+
+var samples = parse_all(SAMPLES)
+println("-- statistics --")
+println("count: ${len(samples)}")
+
+var lowest = samples[0]
+var highest = samples[0]
+var total = 0
+for s in samples {
+    lowest = min(lowest, s)
+    highest = max(highest, s)
+    total += s
+}
+println("min: ${lowest}, max: ${highest}, sum: ${total}")
+println("spread: ${abs(highest - lowest)}")
+
+// `Int` widens to `Float` in arithmetic, so multiplying by 1.0 is how
+// a count becomes a divisor — Omni has no narrowing or widening
+// *function*, deliberately (spec/03).
+let mean_value = (total * 1.0) / (len(samples) * 1.0)
+println("mean: ${mean_value}")
+
+// Population standard deviation — sqrt over a sum of squares, which is
+// where `pow` and `sqrt` earn their place.
+var variance = 0.0
+for s in samples {
+    variance = variance + pow(s * 1.0 - mean_value, 2.0)
+}
+variance = variance / (len(samples) * 1.0)
+println("variance: ${variance}")
+println("stddev: ${sqrt(variance)}")
+
+// -- 2. Rounding, and where Python would disagree --------------------------
+
+println("-- rounding --")
+for f in [2.5, -2.5, 3.5, -3.5, 2.4, -2.4, 0.5, -0.5, 0.0] {
+    println("${f}: floor=${floor(f)} ceil=${ceil(f)} round=${round(f)}")
+}
+
+// Truncating remainder: the sign follows the *dividend*, as Int `%`
+// already does. Python's `%` floors and answers the opposite sign.
+println("-- remainder --")
+for pair in [[-7.0, 2.0], [7.0, -2.0], [7.5, 2.0], [-7.5, -2.0]] {
+    println("${pair[0]} % ${pair[1]} = ${pair[0] % pair[1]}")
+}
+println("-7 % 2 = ${-7 % 2}")
+println("7 % -2 = ${7 % -2}")
+
+// -- 3. IEEE 754, which both runtimes now follow ---------------------------
+
+println("-- ieee --")
+let zero = 0.0
+let nan = zero / zero
+let inf = 1.0 / zero
+println("nan: ${nan}, inf: ${inf}, -inf: ${-1.0 / zero}")
+println("sqrt(-1) = ${sqrt(-1.0)}")
+println("nan == nan: ${nan == nan}")
+// No comparison against nan is true, so `a < b ? a : b` keeps `b`.
+println("min(nan, 1.0) = ${min(nan, 1.0)}, min(1.0, nan) = ${min(1.0, nan)}")
+println("max(nan, 1.0) = ${max(nan, 1.0)}, max(1.0, nan) = ${max(1.0, nan)}")
+println("inf - inf = ${inf - inf}")
+println("pow(0.0, -1.0) = ${pow(zero, -1.0)}")
+
+// -- 4. Sorting, over the shapes that break a naive quicksort -------------
+
+def is_sorted(xs: Array<Int>) -> Bool {
+    var i = 1
+    while i < len(xs) {
+        if xs[i - 1] > xs[i] {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+def build(kind: String, n: Int) -> Array<Int> {
+    var out: Array<Int> = []
+    var i = 0
+    while i < n {
+        if kind == "sorted" {
+            push(out, i)
+        } else if kind == "reversed" {
+            push(out, n - i)
+        } else if kind == "equal" {
+            push(out, 7)
+        } else if kind == "organ" {
+            push(out, min(i, n - i))
+        } else {
+            // A cheap deterministic scramble — the same one in both
+            // runtimes, so the input is identical too.
+            push(out, (i * 1103515245 + 12345) % 1000)
+        }
+        i += 1
+    }
+    return out
+}
+
+println("-- sorting --")
+for kind in ["sorted", "reversed", "equal", "organ", "scrambled"] {
+    for n in [0, 1, 2, 16, 17, 200] {
+        var xs = build(kind, n)
+        sort(xs)
+        assert(is_sorted(xs), "${kind}/${n} came back sorted")
+        assert(len(xs) == n, "${kind}/${n} kept every element")
+        reverse(xs)
+        if n > 1 {
+            assert(xs[0] >= xs[len(xs) - 1], "${kind}/${n} reversed")
+        }
+    }
+    println("${kind}: ok")
+}
+
+var shown = build("scrambled", 12)
+sort(shown)
+println("sorted sample: ${shown}")
+reverse(shown)
+println("reversed: ${shown}")
+
+// -- 5. Sorting Strings and Floats ----------------------------------------
+
+println("-- other orderings --")
+var words = ["pear", "Apple", "fig", "apple", "", "banana", "fig"]
+sort(words)
+println(words)
+reverse(words)
+println(words)
+
+var measures = [2.5, -1.0, 0.0, 10.25, -0.0, 2.5, inf, -inf]
+sort(measures)
+println(measures)
+
+// nan sorts last under totalOrder, and -0.0 before 0.0 — the two things
+// `<` cannot decide. See spec/09.
+var tricky = [1.0, nan, -0.0, 0.0, -1.0]
+sort(tricky)
+println(tricky)
+
+// -- 6. Sorting inside a loop, with managed elements ----------------------
+//
+// `reverse` is a permutation and `sort` moves handles within a buffer it
+// does not own, so neither should touch a reference count. The leak
+// counter is what says so.
+
+var log: Array<String> = []
+var round_number = 0
+while round_number < 30 {
+    push(log, "entry-${(round_number * 7) % 30}")
+    sort(log)
+    reverse(log)
+    round_number += 1
+}
+sort(log)
+println("log entries: ${len(log)}")
+println("first: ${log[0]}, last: ${log[len(log) - 1]}")
+
+println("done")

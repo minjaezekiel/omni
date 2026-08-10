@@ -1774,3 +1774,41 @@
   inference**, as it already did in the interpreter and the native
   lowering. `def find(n: Int)` was a type error until M33 added `find` to
   the builtin table and made the long-recorded gap unignorable.
+- M34: **numbers and Array ordering** — `abs`, `min`, `max`, `sqrt`,
+  `pow`, `floor`, `ceil`, `round`, `sort`, `reverse`, plus `%` on
+  `Float`, which had been a native scope cut. See `../docs/decisions.md`
+  ADR #44 and the two new tables in 09-standard-library.md.
+
+  `min`/`max` are the definition `a < b ? a : b` — one compare and one
+  select — rather than an intrinsic, so `nan` lands the same way in both
+  runtimes. `floor`/`ceil`/`round` return **`Int`**, because `Float`
+  never narrows implicitly and Omni has no conversion function; the
+  narrowing is checked, since `fptosi` out of range is poison. `round`
+  breaks ties away from zero (C, Rust), not to even (Python).
+
+  `sort` is **introsort** — no input makes it quadratic — and on `Float`
+  it uses a *total* order, so the sorted array is a function of its
+  input rather than of the algorithm. Every `nan` sorts last regardless
+  of sign: IEEE 754 leaves the sign of a produced `nan` unspecified, and
+  LLVM's constant folder and x86 genuinely disagree about it.
+
+  **Arithmetic edge cases are now specified**, in a new section of
+  09-standard-library.md, because the two runtimes had never agreed:
+
+  - **`Int` division or modulo by zero crashed a compiled program with
+    SIGFPE** — signal 8, no message — where `omni run` printed
+    `error: division by zero in '/'` and exited 1. `INT_MIN / -1` too.
+    Both are undefined behaviour in LLVM; both now panic in both
+    runtimes.
+  - **`Float` division by zero** raised in the interpreter (following
+    Python) and produced `inf`/`nan` natively (following IEEE 754, like
+    every other language with floating point). The interpreter now
+    follows the standard.
+  - **`%` on `Float`** floored under `omni run` and truncates natively.
+    It truncates in both now — the sign follows the dividend, the rule
+    Int `%` has documented since M4.
+  - **`pow`** raised in Python where libm returns `inf` or `nan`.
+
+  `Int` **overflow** remains divergent — it wraps natively and is
+  unbounded under `omni run` — and is deferred to **M39** as a language
+  decision rather than settled inside a milestone about `sqrt`.

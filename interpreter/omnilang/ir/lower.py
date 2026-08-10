@@ -151,6 +151,14 @@ OPTION_STRING_BUILTINS = {
     "to_float": ("str_is_float", "str_to_float", (STRING,), FLOAT),
 }
 
+#: The numeric library (M34). `abs`/`min`/`max` are polymorphic over
+#: `Int` and `Float` and so carry no fixed types here; the rest take
+#: Floats and are listed with what they hand back.
+NUMERIC_BUILTINS = {"abs", "min", "max", "sqrt", "pow", "floor", "ceil", "round"}
+
+#: `sort`/`reverse` mutate in place and return nil, like `push`.
+ARRAY_ORDER_BUILTINS = {"sort": "array_sort", "reverse": "array_reverse"}
+
 #: The four predicates, as (does it want an Option?, which variant).
 #: `is_none` asks about `none` rather than negating `is_some` because
 #: both spellings are one `icmp` and the positive one reads as what it
@@ -163,7 +171,11 @@ _TAG_TESTS = {
 }
 
 ARITH_OPS = {"+": "iadd", "-": "isub", "*": "imul", "/": "idiv", "%": "imod"}
-FLOAT_ARITH_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv"}
+#: `%` on Floats is `frem`, which truncates like C's `fmod` — the
+#: remainder takes the sign of the *dividend*, matching the rule Int
+#: `%` already follows. Added in M34; before that it was a native
+#: scope cut while `omni run` computed it.
+FLOAT_ARITH_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "%": "frem"}
 ORDER_OPS = frozenset({"<", ">", "<=", ">="})
 EQ_OPS = frozenset({"==", "!="})
 
@@ -2079,6 +2091,10 @@ class ASTToIR:
             return self._lower_string_builtin(name, expr)
         if name in OPTION_STRING_BUILTINS:
             return self._lower_option_string_builtin(name, expr)
+        if name in NUMERIC_BUILTINS:
+            return self._lower_numeric_builtin(name, expr)
+        if name in ARRAY_ORDER_BUILTINS:
+            return self._lower_array_order_builtin(name, expr)
         if name in CONTAINER_BUILTINS:
             return self._lower_container_builtin(name, expr)
         raise LoweringError(f"the native backend doesn't support calling '{name}' yet")
@@ -2381,6 +2397,87 @@ class ASTToIR:
         if name in ("is_some", "is_none"):
             return "an Option value"
         return "a Result value"
+
+    # -- M34: numbers and Array ordering --------------------------------------
+
+    def _lower_numeric_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`abs` `min` `max` `sqrt` `pow` `floor` `ceil` `round`.
+
+        None of these calls anything and none allocates. `min`/`max` are
+        a compare and a `select` — branchless, and the definition
+        spec/09 gives rather than `llvm.minnum`, which has its own `nan`
+        rule and would make the two runtimes disagree about
+        `min(nan, 1.0)`.
+        """
+        assert self.builder is not None
+        arity = 2 if name in ("min", "max", "pow") else 1
+        if len(expr.args) != arity:
+            raise LoweringError(f"'{name}' expects {arity} argument(s), got {len(expr.args)}")
+
+        if name in ("min", "max"):
+            left = self._lower_expr(expr.args[0])
+            right = self._lower_expr(expr.args[1])
+            # Mixed operands widen the way `+` does, so one of the two
+            # may need a `sitofp` before the compare.
+            floating = isinstance(left.type, FloatType) or isinstance(right.type, FloatType)
+            result_type = FLOAT if floating else INT
+            left = self._coerce(left, result_type)
+            right = self._coerce(right, result_type)
+            predicate = "<" if name == "min" else ">"
+            condition = self.builder.emit(
+                "fcmp" if floating else "icmp", (left, right), BOOL, {"pred": predicate}
+            )
+            return self.builder.emit("select", (condition, left, right), result_type)
+
+        if name == "abs":
+            value = self._lower_expr(expr.args[0])
+            if isinstance(value.type, FloatType):
+                return self.builder.emit("fabs", (value,), FLOAT)
+            if not self._is_int(value.type):
+                raise LoweringError(f"'abs' expects an Int or Float, got {value.type}")
+            return self.builder.emit("iabs", (value,), INT)
+
+        operands = tuple(
+            self._coerce(self._lower_expr(arg, FLOAT), FLOAT) for arg in expr.args
+        )
+        if name == "sqrt":
+            return self.builder.emit("fsqrt", operands, FLOAT)
+        if name == "pow":
+            return self.builder.emit("fpow", operands, FLOAT)
+        # floor/ceil/round: round the Float, then narrow to Int with the
+        # range check that keeps `fptosi` from producing poison.
+        return self.builder.emit("f_to_int", operands, INT, {"mode": name})
+
+    def _lower_array_order_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`sort(arr)` and `reverse(arr)` — in place, like `push`."""
+        assert self.builder is not None
+        if len(expr.args) != 1:
+            raise LoweringError(f"'{name}' expects 1 argument, got {len(expr.args)}")
+        array = self._lower_expr(expr.args[0])
+        if not isinstance(array.type, ArrayType):
+            raise LoweringError(f"'{name}' expects an Array, got {array.type}")
+
+        if name == "reverse":
+            self.builder.emit("array_reverse", (array,))
+            return Const(VOID, None)
+
+        element = array.type.element
+        if self._is_int(element):
+            order = "int"
+        elif isinstance(element, FloatType):
+            # Not `<`: totalOrder, so an array containing `nan` or
+            # `-0.0` has a single correct sorted form and the two
+            # runtimes cannot both be right and different. See spec/09.
+            order = "float"
+        elif isinstance(element, StringType):
+            order = "string"
+        else:
+            raise LoweringError(
+                f"'sort' has no built-in ordering for {element} — sorting by a "
+                f"comparator needs function values (see docs/roadmap.md M35)"
+            )
+        self.builder.emit("array_sort", (array,), VOID, {"order": order})
+        return Const(VOID, None)
 
     # -- M33: the String library ---------------------------------------------
 

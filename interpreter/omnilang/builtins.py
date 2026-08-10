@@ -9,6 +9,8 @@ Registered as (arity, fn) pairs in BUILTINS; see spec/09-standard-library.md.
 
 from __future__ import annotations
 
+import math
+import struct
 from typing import Any, Callable
 
 from .errors import OmniRuntimeError
@@ -105,6 +107,249 @@ def _map_remove(m: Any, key: Any) -> None:
     return None
 
 
+#: `Int` is 64 bits wide, which the reference interpreter has to be told:
+#: a Python `int` has no range of its own.
+_INT_MIN = -(2**63)
+_INT_MAX = 2**63 - 1
+
+
+# -- M34: numbers and Array ordering -------------------------------------
+#
+# Every one of these is defined by what spec/09 says, not by the Python
+# function with the same name — and here that matters more than it did
+# for the String library, because Python's numeric tower disagrees with
+# every compiled language at three separate points: `round` breaks ties
+# to even, `math.sqrt(-1)` raises where IEEE says `nan`, and `math.floor`
+# has no range at all where an `Int` has 64 bits.
+
+
+def _check_number(name: str, value: Any, what: str = "a number") -> Any:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise OmniRuntimeError(f"'{name}' expects {what}, got {_type_name(value)}")
+    return value
+
+
+def _check_float(name: str, value: Any) -> float:
+    return float(_check_number(name, value, "an Int or Float"))
+
+
+def _abs(x: Any) -> Any:
+    _check_number("abs", x, "an Int or Float")
+    if isinstance(x, float):
+        return abs(x)
+    if x == _INT_MIN:
+        # No positive counterpart in 64 bits. C's `llabs` calls this
+        # undefined and Rust's `i64::abs` panics; a wrapped negative
+        # result would be the one answer that is silently wrong.
+        raise OmniRuntimeError("'abs' overflows: there is no positive Int for -9223372036854775808")
+    return abs(x)
+
+
+def _min(a: Any, b: Any) -> Any:
+    _check_number("min", a, "Int or Float arguments")
+    _check_number("min", b, "Int or Float arguments")
+    # Exactly `a < b ? a : b` — one compare and one select, and the
+    # definition rather than an intrinsic, so `nan` lands the same way in
+    # both runtimes (no comparison against `nan` is true, so `b` wins).
+    return _widen(a, b, a if a < b else b)
+
+
+def _max(a: Any, b: Any) -> Any:
+    _check_number("max", a, "Int or Float arguments")
+    _check_number("max", b, "Int or Float arguments")
+    return _widen(a, b, a if a > b else b)
+
+
+def _widen(a: Any, b: Any, chosen: Any) -> Any:
+    """`min`/`max` mix Int and Float the way `+` does: the Int widens and
+    the result is a Float, whichever operand was selected."""
+    if isinstance(a, float) or isinstance(b, float):
+        return float(chosen)
+    return chosen
+
+
+def _sqrt(x: Any) -> float:
+    value = _check_float("sqrt", x)
+    # `nan`, not an exception: IEEE 754 says so, the native backend's
+    # `llvm.sqrt` does so, and `math.sqrt(-1)` raising is Python's own
+    # departure from the standard.
+    if value < 0.0:
+        return float("nan")
+    return math.sqrt(value)
+
+
+def _odd_integer(y: float) -> bool:
+    return math.isfinite(y) and y == int(y) and int(y) % 2 != 0
+
+
+def _pow(base: Any, exponent: Any) -> float:
+    """`pow`, with C99's answers in the three places Python raises.
+
+    The native backend calls `llvm.pow.f64`, which is libm's `pow` and
+    follows C99 — it returns a value for every input. Python's
+    `math.pow` raises for `pow(0, negative)`, for a negative base with a
+    non-integer exponent, and on overflow. Those three are translated
+    back here rather than allowed to become a runtime error `omni build`
+    would never produce.
+    """
+    x = _check_float("pow", base)
+    y = _check_float("pow", exponent)
+    try:
+        return math.pow(x, y)
+    except ValueError:
+        if x == 0.0:
+            # pow(±0, y<0) is ±inf when y is an odd integer, else +inf.
+            return math.copysign(math.inf, x) if _odd_integer(y) else math.inf
+        # A negative base raised to a non-integer power has no real
+        # answer, and C99 says `nan`.
+        return math.nan
+    except OverflowError:
+        # The magnitude overflowed; the sign is negative only for a
+        # negative base with an odd integer exponent.
+        return -math.inf if (x < 0.0 and _odd_integer(y)) else math.inf
+
+
+def float_remainder(left: float, right: float) -> float:
+    """`%` on Floats, with C99's answers throughout.
+
+    LLVM's `frem` is C's `fmod`: it truncates, so the remainder takes
+    the sign of the *dividend*, and it returns a value for every input.
+    Python's `math.fmod` raises for a non-finite dividend and for a zero
+    divisor, and Python's own `%` operator floors instead of truncating
+    — `-7.0 % 2.0` is `1.0` there and `-1.0` here. Both differences are
+    resolved in this one function so the two runtimes cannot drift.
+    """
+    if math.isnan(left) or math.isnan(right) or math.isinf(left) or right == 0.0:
+        return math.nan
+    if math.isinf(right):
+        return left
+    return math.fmod(left, right)
+
+
+#: The largest and smallest Float that `fptosi` can turn into an Int.
+#: `2**63` itself is representable as a Float and is one past the top.
+_INT_MAX_AS_FLOAT = 9223372036854775808.0
+
+
+def _to_int_checked(name: str, value: float) -> int:
+    """A Float that has already been rounded, narrowed to an Int.
+
+    Out of range panics rather than producing the poison LLVM's `fptosi`
+    would — including `nan` and the infinities, which no comparison
+    admits and which therefore fall through the range test on their own.
+
+    `value` stays a **Float** all the way to the message. Python's
+    `math.floor` hands back an arbitrary-precision `int`, and rendering
+    that would report `999999999999999879147136483328` where the native
+    backend — which only ever had the double — reports `1e+30`.
+    """
+    if not (-_INT_MAX_AS_FLOAT <= value < _INT_MAX_AS_FLOAT):
+        raise OmniRuntimeError(f"'{name}' result {stringify(value)} does not fit in an Int")
+    return int(value)
+
+
+def _rounded(name: str, x: Any, to_integer) -> int:
+    value = _check_float(name, x)
+    if not math.isfinite(value):
+        return _to_int_checked(name, value)
+    return _to_int_checked(name, float(to_integer(value)))
+
+
+def _floor(x: Any) -> int:
+    return _rounded("floor", x, math.floor)
+
+
+def _ceil(x: Any) -> int:
+    return _rounded("ceil", x, math.ceil)
+
+
+def _round(x: Any) -> int:
+    # Ties **away from zero**, matching C's `round`, Rust's `f64::round`
+    # and `llvm.round`. Python's built-in `round` breaks ties to even —
+    # `round(2.5)` is 2 there — so it cannot be used.
+    return _rounded(
+        "round", x, lambda v: math.floor(v + 0.5) if v >= 0 else math.ceil(v - 0.5)
+    )
+
+
+def _float_total_order_key(value: float) -> int:
+    """IEEE 754 totalOrder, as a signed key — with every `nan` folded to
+    one maximal value.
+
+    `<` is not a total order on Float: it says nothing about `nan` and
+    calls `-0.0` and `0.0` equal. An array containing either therefore
+    has no single correct sorted form under `<`, and two implementations
+    could disagree while both being right. totalOrder settles both, and
+    agrees with `<` everywhere `<` has an answer. The transform is
+    Rust's `f64::total_cmp`: reinterpret the bits, then flip the sign bit
+    for positives and every other bit for negatives, turning
+    sign-magnitude into two's complement.
+
+    **The `nan` case is deliberately *not* totalOrder's.** totalOrder
+    reads a `nan`'s sign bit, and IEEE 754 leaves the sign of a `nan`
+    produced by an invalid operation **unspecified**: `0.0 / 0.0` is a
+    *negative* `nan` when x86 computes it and a *positive* one when
+    LLVM's constant folder does, so the same backend sorted the same
+    array two ways depending on whether the expression was folded. That
+    was found by `stress/numerics.om`. Every `nan` therefore gets one
+    key, above every number including `inf`, so all of them compare
+    equal to each other and sort last.
+    """
+    if math.isnan(value):
+        return _INT_MAX
+    bits = int.from_bytes(struct.pack(">d", value), "big", signed=True)
+    return bits ^ ((bits >> 63) & 0x7FFFFFFFFFFFFFFF)
+
+
+def _sort_key(values: list[Any], name: str):
+    """The ordering `sort` uses for this Array's element type."""
+    if not values:
+        return lambda v: v
+    first = values[0]
+    if isinstance(first, bool):
+        raise OmniRuntimeError(f"'{name}' has no built-in ordering for Bool values")
+    if isinstance(first, float):
+        return _float_total_order_key
+    if isinstance(first, int):
+        return lambda v: v
+    if isinstance(first, str):
+        # Byte order, because an Omni String is a byte array. UTF-8 is
+        # designed so that byte order and code-point order agree, so this
+        # only differs from Python's own `str` comparison for the
+        # not-valid-UTF-8 slices `chars` can produce.
+        return as_bytes
+    raise OmniRuntimeError(
+        f"'{name}' has no built-in ordering for {_type_name(first)} values — "
+        f"sorting by a comparator needs function values (see docs/roadmap.md M35)"
+    )
+
+
+def _sort(arr: Any) -> None:
+    if not isinstance(arr, list):
+        raise OmniRuntimeError(f"'sort' expects an Array, got {_type_name(arr)}")
+    key = _sort_key(arr, "sort")
+    for value in arr:
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise OmniRuntimeError(
+                f"'sort' has no built-in ordering for {_type_name(value)} values — "
+                f"sorting by a comparator needs function values (see docs/roadmap.md M35)"
+            )
+    # The order is *total* (see `_float_total_order_key`), so the sorted
+    # array is a function of its input and any correct sort agrees with
+    # the native introsort element for element. That is what makes the
+    # differential test a check on the specification rather than on two
+    # copies of one algorithm staying in step.
+    arr.sort(key=key)
+    return None
+
+
+def _reverse(arr: Any) -> None:
+    if not isinstance(arr, list):
+        raise OmniRuntimeError(f"'reverse' expects an Array, got {_type_name(arr)}")
+    arr.reverse()
+    return None
+
+
 # -- M33: the String library ---------------------------------------------
 #
 # Every function here is pure and returns a fresh String. The native
@@ -123,9 +368,6 @@ def _map_remove(m: Any, key: Any) -> None:
 #: ASCII whitespace, fixed so the two runtimes cannot drift. Deliberately
 #: not `str.isspace()`, which is true for U+00A0 and a dozen others.
 _WHITESPACE = " \t\n\r\v\f"
-
-_INT_MIN = -(2**63)
-_INT_MAX = 2**63 - 1
 
 
 def _check_string(name: str, value: Any, what: str = "a String") -> str:
@@ -432,4 +674,15 @@ BUILTINS: dict[str, tuple[int, Callable[..., Any]]] = {
     "to_int": (1, _to_int),
     "to_float": (1, _to_float),
     "to_string": (1, _to_string),
+    # M34 — numbers and Array ordering.
+    "abs": (1, _abs),
+    "min": (2, _min),
+    "max": (2, _max),
+    "sqrt": (1, _sqrt),
+    "pow": (2, _pow),
+    "floor": (1, _floor),
+    "ceil": (1, _ceil),
+    "round": (1, _round),
+    "sort": (1, _sort),
+    "reverse": (1, _reverse),
 }

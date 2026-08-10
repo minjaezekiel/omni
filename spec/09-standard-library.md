@@ -69,6 +69,41 @@ and expressions); a plain string with no `${` is completely unaffected
 | `map(arr, fn)` | `(Array<T>, (T) -> U) -> Array<U>` | |
 | `filter(arr, fn)` | `(Array<T>, (T) -> Bool) -> Array<T>` | |
 | `reduce(arr, fn, init)` | `(Array<T>, (U, T) -> U, U) -> U` | |
+| `sort(arr)` | `(Array<Int \| Float \| String>) -> nil` | **in place**, ascending. **M34** |
+| `reverse(arr)` | `(Array<T>) -> nil` | **in place**, any element type. **M34** |
+
+`sort` and `reverse` mutate, like `push` and `remove`, and return `nil`.
+Sorting by an arbitrary comparator waits for **M35** (function values);
+until then `sort` uses the built-in ordering of the element type.
+
+**`sort` is a real O(n log n) sort** — introsort, quicksort with a
+heapsort fallback once recursion passes `2·log₂ n`, which is what
+libstdc++ and Rust's `sort_unstable` ship. It has no worst case a user
+can trigger by choosing an input, which a plain quicksort does.
+
+**On `Float`, `sort` uses IEEE 754 totalOrder**, not `<`, with one
+deliberate departure. The two agree everywhere `<` gives an answer;
+totalOrder additionally decides the cases `<` cannot, placing `-0.0`
+before `0.0`. This is Rust's `f64::total_cmp`, and it is what makes a
+sorted array a *function of its input*: with `<` alone, an array
+containing `nan` has no correct order, so two implementations could
+disagree while both being right.
+
+**Every `nan` sorts last, and they are all equal to each other** —
+including negative ones, which totalOrder would place *first*. IEEE 754
+leaves the sign of a `nan` produced by an invalid operation
+**unspecified**, and it really does vary: `0.0 / 0.0` is a negative
+`nan` when x86 computes it and a positive one when LLVM's constant
+folder does, so ordering by that bit made the same backend sort the same
+array two ways depending on whether the expression got folded. Sorting
+must not depend on a bit the standard does not pin down.
+
+Sorting is the only place `nan` and `-0.0` are ordered at all; `<` and
+`==` are unchanged, and `nan == nan` is still `false`.
+
+`sort` on an `Array` of classes, enums or `Bool` is a compile error —
+there is no built-in ordering to use, and M35 is what will let one be
+supplied.
 
 ## `String` (M33)
 
@@ -139,6 +174,62 @@ cost (either O(n) length or a second representation), and moving to it
 later would silently change what every existing program means. Go makes
 the same choice and documents it the same way. Until that milestone, a
 program that needs character counts should not use `len`.
+
+## Numbers (M34)
+
+| Function | Signature | Notes |
+|---|---|---|
+| `abs(x)` | `(Int) -> Int` / `(Float) -> Float` | **panics** on `abs(INT_MIN)`, which has no positive counterpart |
+| `min(a, b)` | `(Int, Int) -> Int` / `(Float, Float) -> Float` | defined as `a < b ? a : b` — see below |
+| `max(a, b)` | `(Int, Int) -> Int` / `(Float, Float) -> Float` | defined as `a > b ? a : b` |
+| `sqrt(x)` | `(Float) -> Float` | `sqrt` of a negative is `nan`, not an error |
+| `pow(x, y)` | `(Float, Float) -> Float` | |
+| `floor(x)` | `(Float) -> Int` | **panics** if the result is not representable as an `Int` |
+| `ceil(x)` | `(Float) -> Int` | |
+| `round(x)` | `(Float) -> Int` | ties away from zero: `round(2.5) == 3`, `round(-2.5) == -3` |
+
+`min`/`max` mix `Int` and `Float` the same way `+` does — the `Int`
+widens, and the result is `Float`.
+
+**`min` and `max` are exactly `a < b ? a : b` and `a > b ? a : b`.** That
+is one compare and one select, branchless, which is what makes them
+worth being builtins rather than Omni source. It also fixes their answer
+for `nan`, which no comparison is true of: `min(nan, 1.0)` is `1.0` and
+`min(1.0, nan)` is `nan`. Both runtimes implement the definition, not an
+intrinsic with its own `nan` rule, so they agree.
+
+**`round` breaks ties away from zero**, matching C's `round`, Rust's
+`f64::round` and LLVM's `llvm.round` — *not* Python's `round`, which
+breaks ties to even (`round(2.5) == 2` there).
+
+**`floor`/`ceil`/`round` return `Int`**, not `Float`. `Float` never
+narrows to `Int` implicitly in Omni
+([03-types-and-inference.md](./03-types-and-inference.md)) and there is
+no conversion function, so returning a `Float` would leave the result
+unusable as an index — the reason to call `floor` in the first place.
+Rust returns `f64` because Rust has `as i64`; Omni does not. A value
+that does not fit in an `Int` — including `nan` and `inf` — panics
+rather than producing the poison `fptosi` would.
+
+## Arithmetic edge cases
+
+Written down because two implementations have to agree about them, and
+because "whatever the hardware does" is the answer this language exists
+to improve on.
+
+- **`Int` division or modulo by zero panics**, in both runtimes. There is
+  no integer `nan` for it to produce, and the C answer — a hardware trap
+  with no diagnostic — is not one. `INT_MIN / -1` panics too: it is an
+  overflow whose result is not representable.
+- **`Float` division by zero follows IEEE 754**: `1.0/0.0` is `inf`,
+  `-1.0/0.0` is `-inf`, `0.0/0.0` is `nan`. No panic. Every language
+  with IEEE floats does this (C, C++, Rust, Java, Go); Python is the
+  outlier, and the reference interpreter used to follow Python here
+  while compiled programs already followed IEEE.
+- `nan` and infinities print as `nan`, `inf` and `-inf`.
+- `nan` compares `false` against everything, including itself, so
+  `nan == nan` is `false`. `sort` is the one place that needs a total
+  order and gets one — see below.
 
 ## `Map<K,V>`
 

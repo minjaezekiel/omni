@@ -67,7 +67,13 @@ _FLOAT_PREDICATES = {
     "!=": "one",
 }
 _INT_ARITH = {"iadd": "add", "isub": "sub", "imul": "mul", "idiv": "sdiv", "imod": "srem"}
-_FLOAT_ARITH = {"fadd": "fadd", "fsub": "fsub", "fmul": "fmul", "fdiv": "fdiv"}
+_FLOAT_ARITH = {
+    "fadd": "fadd",
+    "fsub": "fsub",
+    "fmul": "fmul",
+    "fdiv": "fdiv",
+    "frem": "frem",
+}
 
 #: Alignment of a coroutine's promise slot (M28b). 8 covers every type
 #: Omni can currently return — i64, double and every pointer — and the
@@ -809,13 +815,29 @@ class IRToLLVM(LLVMCodegen):
         left, right = self._operands(inst)
         return getattr(self.builder, _INT_ARITH[inst.op])(left, right)
 
-    _emit_iadd = _emit_isub = _emit_imul = _emit_idiv = _emit_imod = _emit_arith
+    _emit_iadd = _emit_isub = _emit_imul = _emit_arith
+
+    def _emit_idiv(self, inst: omniir.Inst) -> ir.Value:
+        """Through a checked helper, not a bare `sdiv`.
+
+        `sdiv`/`srem` by zero and `INT_MIN / -1` are **undefined
+        behaviour** in LLVM, and on x86 they raise SIGFPE — so a
+        compiled Omni program used to die on signal 8 with no message
+        where `omni run` printed `error: division by zero in '/'` and
+        exited 1. M34, spec/09.
+        """
+        left, right = self._operands(inst)
+        return self.builder.call(
+            self.runtime.int_divide("/" if inst.op == "idiv" else "%"), [left, right]
+        )
+
+    _emit_imod = _emit_idiv
 
     def _emit_float_arith(self, inst: omniir.Inst) -> ir.Value:
         left, right = self._operands(inst)
         return getattr(self.builder, _FLOAT_ARITH[inst.op])(left, right)
 
-    _emit_fadd = _emit_fsub = _emit_fmul = _emit_fdiv = _emit_float_arith
+    _emit_fadd = _emit_fsub = _emit_fmul = _emit_fdiv = _emit_frem = _emit_float_arith
 
     def _emit_ineg(self, inst: omniir.Inst) -> ir.Value:
         return self.builder.neg(self._operands(inst)[0])
@@ -833,6 +855,42 @@ class IRToLLVM(LLVMCodegen):
     def _emit_fcmp(self, inst: omniir.Inst) -> ir.Value:
         left, right = self._operands(inst)
         return self.builder.fcmp_ordered(_FLOAT_PREDICATES[inst.attrs["pred"]], left, right)
+
+    def _emit_select(self, inst: omniir.Inst) -> ir.Value:
+        condition, when_true, when_false = self._operands(inst)
+        return self.builder.select(condition, when_true, when_false)
+
+    # numbers (M34) ------------------------------------------------------------------
+    #
+    # Single intrinsics or a short checked helper. None of them calls
+    # libm and none allocates.
+
+    def _emit_iabs(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.int_abs(), self._operands(inst))
+
+    def _emit_fabs(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.intrinsic("fabs"), self._operands(inst))
+
+    def _emit_fsqrt(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.intrinsic("sqrt"), self._operands(inst))
+
+    def _emit_fpow(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.intrinsic("pow", 2), self._operands(inst))
+
+    def _emit_f_to_int(self, inst: omniir.Inst) -> ir.Value:
+        helper = self.runtime.float_to_int(inst.attrs["mode"])
+        return self.builder.call(helper, self._operands(inst))
+
+    def _emit_array_sort(self, inst: omniir.Inst) -> None:
+        helper = self.runtime.array_sort(inst.attrs["order"])
+        self.builder.call(helper, self._operands(inst))
+
+    def _emit_array_reverse(self, inst: omniir.Inst) -> None:
+        array = self._operands(inst)[0]
+        element = self.runtime.array_element_type(array.type)
+        if element is None:
+            raise LLVMCodegenError("'reverse' expects an Array")
+        self.builder.call(self.runtime.array_reverse(element), [array])
 
     def _emit_sitofp(self, inst: omniir.Inst) -> ir.Value:
         return self.builder.sitofp(self._operands(inst)[0], _F64)

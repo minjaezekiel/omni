@@ -233,6 +233,17 @@ class RuntimeHelpers:
             build(fn, builder)
         return fn
 
+    def _declare(self, name: str, fn_type: ir.FunctionType) -> ir.Function:
+        """An external declaration with no body — an LLVM intrinsic or a
+        libc symbol. Distinct from `_get_or_define`, which builds a body
+        and marks the result `internal`; doing either to `llvm.sqrt.f64`
+        would give the module a private, empty definition of it."""
+        fn = self._fns.get(name)
+        if fn is None:
+            fn = ir.Function(self.module, fn_type, name=name)
+            self._fns[name] = fn
+        return fn
+
     def define_helper(self, name: str, fn_type: ir.FunctionType, build) -> ir.Function:
         """Public form of `_get_or_define`, for helpers whose bodies need
         metadata this module deliberately doesn't own — M26's per-class
@@ -3196,3 +3207,763 @@ class RuntimeHelpers:
         return self._get_or_define(
             "omni.string.to_float", ir.FunctionType(_F64, [_I8_PTR]), build
         )
+
+    # -- numbers (M34) -----------------------------------------------------
+
+    def intrinsic(self, name: str, arity: int = 1) -> ir.Function:
+        """An `llvm.*.f64` intrinsic, declared on demand.
+
+        Declared by hand rather than through llvmlite's
+        `declare_intrinsic`, which knows only a fixed list and spells the
+        overloaded ones differently across versions. These four are all
+        `double -> double` (or `(double, double) -> double`), so one
+        helper covers them.
+        """
+        return self._declare(f"llvm.{name}.f64", ir.FunctionType(_F64, [_F64] * arity))
+
+    def int_abs(self) -> ir.Function:
+        """`abs` on an `Int`, with the one case that has no answer.
+
+        `-9223372036854775808` has no positive counterpart in 64 bits.
+        C's `llabs` calls that undefined and Rust's `i64::abs` panics; a
+        two's-complement negate would return the *same negative number*,
+        which is the one outcome that is silently wrong. spec/09 says it
+        panics, so it panics.
+        """
+
+        def build(fn, builder):
+            value = fn.args[0]
+            value.name = "value"
+            fail_block = fn.append_basic_block("abs.overflow")
+            ok_block = fn.append_basic_block("abs.ok")
+            builder.cbranch(
+                builder.icmp_signed(
+                    "==", value, ir.Constant(_I64, -9223372036854775808)
+                ),
+                fail_block,
+                ok_block,
+            )
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg._string_constant(
+                    "error: 'abs' overflows: there is no positive Int for "
+                    "-9223372036854775808"
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            negative = builder.icmp_signed("<", value, ir.Constant(_I64, 0))
+            builder.ret(builder.select(negative, builder.neg(value), value))
+
+        return self._get_or_define(
+            "omni.int.abs", ir.FunctionType(_I64, [_I64]), build
+        )
+
+    #: One past the largest `Int`, exactly representable as a Float. The
+    #: range test is half-open at the top and closed at the bottom for
+    #: that reason: `-2**63` *is* an Int, `2**63` is not.
+    _INT_MAX_AS_FLOAT = 9223372036854775808.0
+
+    def float_to_int(self, mode: str) -> ir.Function:
+        """`floor`/`ceil`/`round` — round the Float, then narrow.
+
+        The narrowing is checked. LLVM's `fptosi` on a value out of the
+        target's range produces **poison**, not a trap and not a clamped
+        number, and poison propagating into an array index is precisely
+        the class of bug this language exists to not have. `nan` and the
+        infinities fall out of the range test on their own, because no
+        comparison against `nan` is true.
+
+        `round` is `llvm.round`, which breaks ties **away from zero** —
+        C's rule and Rust's, not Python's round-half-to-even. The
+        reference interpreter implements the same rule by hand rather
+        than calling Python's `round`.
+        """
+
+        def build(fn, builder):
+            value = fn.args[0]
+            value.name = "value"
+            rounded = builder.call(self.intrinsic(mode), [value], name="rounded")
+
+            in_range = builder.and_(
+                builder.fcmp_ordered(
+                    ">=", rounded, ir.Constant(_F64, -self._INT_MAX_AS_FLOAT)
+                ),
+                builder.fcmp_ordered(
+                    "<", rounded, ir.Constant(_F64, self._INT_MAX_AS_FLOAT)
+                ),
+            )
+            fail_block = fn.append_basic_block("narrow.out_of_range")
+            ok_block = fn.append_basic_block("narrow.ok")
+            builder.cbranch(in_range, ok_block, fail_block)
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    f"error: '{mode}' result ",
+                    self.cg._stringify_float(rounded),
+                    " does not fit in an Int",
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            builder.ret(builder.fptosi(rounded, _I64))
+
+        return self._get_or_define(
+            f"omni.float.{mode}", ir.FunctionType(_I64, [_F64]), build
+        )
+
+    def int_divide(self, op: str) -> ir.Function:
+        """`/` and `%` on two `Int`s, with the two divisors that have no
+        answer refused rather than trapped.
+
+        `sdiv`/`srem` by zero, and `INT_MIN / -1`, are both **undefined
+        behaviour** in LLVM — on x86 they raise SIGFPE, so before this a
+        compiled Omni program died on signal 8 with no message where
+        `omni run` printed `error: division by zero in '/'` and exited 1.
+        A language whose pitch is that it is safer than C++ cannot ship
+        the C behaviour for the most common arithmetic mistake there is.
+
+        The cost is one compare and one not-taken branch per division,
+        which is what every checked language pays and what D9 is the
+        milestone to remove where the divisor is a known non-zero
+        constant.
+        """
+        symbol = "div" if op == "/" else "mod"
+
+        def build(fn, builder):
+            left, right = fn.args
+            left.name, right.name = "left", "right"
+
+            zero_block = fn.append_basic_block("div.by_zero")
+            checked = fn.append_basic_block("div.checked")
+            builder.cbranch(
+                builder.icmp_signed("==", right, ir.Constant(_I64, 0)),
+                zero_block,
+                checked,
+            )
+
+            builder.position_at_end(zero_block)
+            self.emit_panic(
+                builder,
+                self.cg._string_constant(f"error: division by zero in '{op}'"),
+            )
+
+            builder.position_at_end(checked)
+            overflow_block = fn.append_basic_block("div.overflow")
+            ok_block = fn.append_basic_block("div.ok")
+            builder.cbranch(
+                builder.and_(
+                    builder.icmp_signed(
+                        "==", left, ir.Constant(_I64, -9223372036854775808)
+                    ),
+                    builder.icmp_signed("==", right, ir.Constant(_I64, -1)),
+                ),
+                overflow_block,
+                ok_block,
+            )
+
+            builder.position_at_end(overflow_block)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    f"error: overflow in '{op}': ",
+                    self.cg._stringify_int(left),
+                    f" {op} -1 is not an Int",
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            builder.ret(
+                builder.sdiv(left, right) if op == "/" else builder.srem(left, right)
+            )
+
+        return self._get_or_define(
+            f"omni.int.{symbol}", ir.FunctionType(_I64, [_I64, _I64]), build
+        )
+
+    # -- Array ordering (M34) ----------------------------------------------
+
+    def float_sort_key(self) -> ir.Function:
+        """IEEE 754 totalOrder, as a signed integer key — with every
+        `nan` folded to one maximal value.
+
+        `<` is not a total order on Float — it says nothing about `nan`
+        and calls `-0.0` and `0.0` equal — so an array containing either
+        has no single correct sorted form under `<`, and two
+        implementations could disagree while both being right. The
+        transform is the one Rust's `f64::total_cmp` uses: reinterpret
+        the bits, then flip the sign bit for positives and every other
+        bit for negatives, turning sign-magnitude into two's complement.
+
+        **`nan` is deliberately handled outside totalOrder.** totalOrder
+        reads a `nan`'s sign bit, and IEEE 754 leaves the sign of a `nan`
+        produced by an invalid operation **unspecified**. `0.0 / 0.0` is
+        a *negative* `nan` when x86 computes it and a *positive* one when
+        LLVM's constant folder does — so this backend sorted the same
+        array two ways depending on whether the expression was folded,
+        which `stress/numerics.om` caught. One key for every `nan`, above
+        every number including `inf`, makes the answer independent of a
+        bit the standard does not pin down.
+        """
+
+        def build(fn, builder):
+            value = fn.args[0]
+            value.name = "value"
+            bits = builder.bitcast(value, _I64)
+            # (bits >> 63) as an arithmetic shift is 0 or -1; masking off
+            # the sign bit gives 0 or 0x7fff_ffff_ffff_ffff.
+            mask = builder.and_(
+                builder.ashr(bits, ir.Constant(_I64, 63)),
+                ir.Constant(_I64, 0x7FFFFFFFFFFFFFFF),
+            )
+            ordered = builder.xor(bits, mask)
+            # `fcmp uno x, x` is true only for a nan.
+            is_nan = builder.fcmp_unordered("uno", value, value)
+            builder.ret(
+                builder.select(
+                    is_nan, ir.Constant(_I64, 0x7FFFFFFFFFFFFFFF), ordered
+                )
+            )
+
+        return self._get_or_define(
+            "omni.float.sort_key", ir.FunctionType(_I64, [_F64]), build
+        )
+
+    def _order_less(self, order: str):
+        """`a < b` for one element ordering, as a callable taking a
+        builder and two loaded elements."""
+        if order == "int":
+            return lambda b, x, y: b.icmp_signed("<", x, y)
+        if order == "float":
+            key = self.float_sort_key()
+            return lambda b, x, y: b.icmp_signed(
+                "<", b.call(key, [x]), b.call(key, [y])
+            )
+        # Byte order, via `strcmp`, which is what String comparison
+        # already means everywhere else in this backend.
+        return lambda b, x, y: b.icmp_signed(
+            "<", b.call(self.cg._strcmp(), [x, y]), ir.Constant(_I32, 0)
+        )
+
+    def _element_type(self, order: str) -> ir.Type:
+        return {"int": _I64, "float": _F64}.get(order, _I8_PTR)
+
+    def array_reverse(self, elem_type: ir.Type) -> ir.Function:
+        """In place, by swapping ends inward.
+
+        No reference counting: a reversal is a permutation of the same
+        elements within the same array, so every count is unchanged. That
+        is worth stating, because the obvious "build a new array and
+        release the old" implementation would touch every one of them.
+        """
+
+        def build(fn, builder):
+            array = fn.args[0]
+            array.name = "array"
+            data = self.array_data(builder, array)
+            low = self._alloca(builder, _I64, "low")
+            high = self._alloca(builder, _I64, "high")
+            builder.store(ir.Constant(_I64, 0), low)
+            builder.store(
+                builder.sub(self.array_len(builder, array), ir.Constant(_I64, 1)), high
+            )
+
+            cond_block = fn.append_basic_block("reverse.cond")
+            body_block = fn.append_basic_block("reverse.body")
+            done_block = fn.append_basic_block("reverse.done")
+            builder.branch(cond_block)
+
+            builder.position_at_end(cond_block)
+            builder.cbranch(
+                builder.icmp_signed("<", builder.load(low), builder.load(high)),
+                body_block,
+                done_block,
+            )
+
+            builder.position_at_end(body_block)
+            left_slot = builder.gep(data, [builder.load(low)], inbounds=True)
+            right_slot = builder.gep(data, [builder.load(high)], inbounds=True)
+            left_value = builder.load(left_slot)
+            builder.store(builder.load(right_slot), left_slot)
+            builder.store(left_value, right_slot)
+            builder.store(builder.add(builder.load(low), ir.Constant(_I64, 1)), low)
+            builder.store(builder.sub(builder.load(high), ir.Constant(_I64, 1)), high)
+            builder.branch(cond_block)
+
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.array.reverse.{mangle_type(elem_type)}",
+            ir.FunctionType(ir.VoidType(), [self.array_ptr_type(elem_type)]),
+            build,
+        )
+
+    # Introsort: quicksort, with a heapsort fallback once recursion goes
+    # deeper than `2·log2(n)`, and insertion sort for short runs.
+    #
+    # The fallback is the whole point and is why this is not a plain
+    # quicksort. Quicksort's O(n^2) worst case is not a theoretical
+    # curiosity — it is reachable by an input a user can supply, and for
+    # a `sort` in a standard library that is a denial-of-service surface,
+    # the same argument that makes M37's regex a Thompson NFA. Introsort
+    # keeps quicksort's constant factor and caps the worst case at
+    # O(n log n). It is what libstdc++'s `std::sort` and Rust's
+    # `sort_unstable` both ship.
+    #
+    # Emitted per (element type, ordering) pair, so `Array<Int>` gets a
+    # sort that compares two `i64`s with one instruction rather than
+    # calling through a comparator. M35's comparator version will need
+    # the indirect call; this one does not, and should not pay for it.
+
+    def _sort_helper(self, order: str, suffix: str, extra: list, build) -> ir.Function:
+        elem = self._element_type(order)
+        return self._get_or_define(
+            f"omni.sort.{suffix}.{order}",
+            ir.FunctionType(ir.VoidType(), [elem.as_pointer()] + extra),
+            build,
+        )
+
+    def _swap(self, builder: ir.IRBuilder, data: ir.Value, i: ir.Value, j: ir.Value) -> None:
+        left_slot = builder.gep(data, [i], inbounds=True)
+        right_slot = builder.gep(data, [j], inbounds=True)
+        held = builder.load(left_slot)
+        builder.store(builder.load(right_slot), left_slot)
+        builder.store(held, right_slot)
+
+    def sort_insertion(self, order: str) -> ir.Function:
+        """`insertion(data, low, high)` — inclusive bounds.
+
+        Used for runs of 16 or fewer, where its lack of overhead beats
+        quicksort's partitioning. libstdc++ and Rust both do the same;
+        the threshold is theirs.
+        """
+        less = self._order_less(order)
+
+        def build(fn, builder):
+            data, low, high = fn.args
+            data.name, low.name, high.name = "data", "low", "high"
+            i = self._alloca(builder, _I64, "i")
+            j = self._alloca(builder, _I64, "j")
+            builder.store(builder.add(low, ir.Constant(_I64, 1)), i)
+
+            outer_cond = fn.append_basic_block("ins.outer")
+            outer_body = fn.append_basic_block("ins.outer.body")
+            inner_cond = fn.append_basic_block("ins.inner")
+            inner_body = fn.append_basic_block("ins.inner.body")
+            outer_next = fn.append_basic_block("ins.next")
+            done = fn.append_basic_block("ins.done")
+
+            builder.branch(outer_cond)
+            builder.position_at_end(outer_cond)
+            builder.cbranch(
+                builder.icmp_signed("<=", builder.load(i), high), outer_body, done
+            )
+
+            builder.position_at_end(outer_body)
+            builder.store(builder.load(i), j)
+            builder.branch(inner_cond)
+
+            builder.position_at_end(inner_cond)
+            position = builder.load(j)
+            # `j > low && data[j] < data[j-1]`, short-circuited: the
+            # second test reads `data[j-1]`, which only exists once the
+            # first holds.
+            in_range = builder.icmp_signed(">", position, low)
+            guard = fn.append_basic_block("ins.inner.guard")
+            builder.cbranch(in_range, guard, outer_next)
+
+            builder.position_at_end(guard)
+            previous = builder.sub(position, ir.Constant(_I64, 1))
+            builder.cbranch(
+                less(
+                    builder,
+                    builder.load(builder.gep(data, [position], inbounds=True)),
+                    builder.load(builder.gep(data, [previous], inbounds=True)),
+                ),
+                inner_body,
+                outer_next,
+            )
+
+            builder.position_at_end(inner_body)
+            self._swap(builder, data, position, previous)
+            builder.store(previous, j)
+            builder.branch(inner_cond)
+
+            builder.position_at_end(outer_next)
+            builder.store(builder.add(builder.load(i), ir.Constant(_I64, 1)), i)
+            builder.branch(outer_cond)
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self._sort_helper(order, "insertion", [_I64, _I64], build)
+
+    def sort_sift_down(self, order: str) -> ir.Function:
+        """One step of heapsort: push `root` down until the max-heap
+        property holds again, over `data[low .. low+count-1]`."""
+        less = self._order_less(order)
+
+        def build(fn, builder):
+            data, low, root_arg, count = fn.args
+            data.name, low.name, root_arg.name, count.name = "data", "low", "root", "count"
+            root = self._alloca(builder, _I64, "r")
+            builder.store(root_arg, root)
+
+            cond_block = fn.append_basic_block("sift.cond")
+            body_block = fn.append_basic_block("sift.body")
+            right_block = fn.append_basic_block("sift.right")
+            check_block = fn.append_basic_block("sift.check")
+            swap_block = fn.append_basic_block("sift.swap")
+            done = fn.append_basic_block("sift.done")
+            largest = self._alloca(builder, _I64, "largest")
+
+            builder.branch(cond_block)
+            builder.position_at_end(cond_block)
+            current = builder.load(root)
+            child = builder.add(builder.mul(current, ir.Constant(_I64, 2)), ir.Constant(_I64, 1))
+            builder.cbranch(builder.icmp_signed("<", child, count), body_block, done)
+
+            builder.position_at_end(body_block)
+            builder.store(current, largest)
+            # left child
+            self._take_larger(builder, data, low, largest, child, less)
+            builder.branch(right_block)
+
+            builder.position_at_end(right_block)
+            sibling = builder.add(child, ir.Constant(_I64, 1))
+            has_right = fn.append_basic_block("sift.has_right")
+            builder.cbranch(
+                builder.icmp_signed("<", sibling, count), has_right, check_block
+            )
+            builder.position_at_end(has_right)
+            self._take_larger(builder, data, low, largest, sibling, less)
+            builder.branch(check_block)
+
+            builder.position_at_end(check_block)
+            winner = builder.load(largest)
+            builder.cbranch(
+                builder.icmp_signed("==", winner, builder.load(root)), done, swap_block
+            )
+
+            builder.position_at_end(swap_block)
+            self._swap(
+                builder,
+                data,
+                builder.add(low, builder.load(root)),
+                builder.add(low, winner),
+            )
+            builder.store(winner, root)
+            builder.branch(cond_block)
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self._sort_helper(order, "sift", [_I64, _I64, _I64], build)
+
+    @staticmethod
+    def _take_larger(builder, data, low, largest, candidate, less) -> None:
+        """`if data[low+largest] < data[low+candidate] { largest = candidate }`."""
+        current = builder.load(
+            builder.gep(data, [builder.add(low, builder.load(largest))], inbounds=True)
+        )
+        other = builder.load(
+            builder.gep(data, [builder.add(low, candidate)], inbounds=True)
+        )
+        builder.store(
+            builder.select(less(builder, current, other), candidate, builder.load(largest)),
+            largest,
+        )
+
+    def sort_heap(self, order: str) -> ir.Function:
+        """Heapsort over `data[low .. high]`, inclusive — introsort's
+        guaranteed-O(n log n) fallback."""
+        sift = self.sort_sift_down(order)
+
+        def build(fn, builder):
+            data, low, high = fn.args
+            data.name, low.name, high.name = "data", "low", "high"
+            count = builder.add(builder.sub(high, low), ir.Constant(_I64, 1))
+            cursor = self._alloca(builder, _I64, "i")
+
+            # Build the heap: sift every internal node, bottom up.
+            builder.store(
+                builder.sub(
+                    builder.sdiv(count, ir.Constant(_I64, 2)), ir.Constant(_I64, 1)
+                ),
+                cursor,
+            )
+            build_cond = fn.append_basic_block("heap.build")
+            build_body = fn.append_basic_block("heap.build.body")
+            drain_init = fn.append_basic_block("heap.drain.init")
+            builder.branch(build_cond)
+
+            builder.position_at_end(build_cond)
+            builder.cbranch(
+                builder.icmp_signed(">=", builder.load(cursor), ir.Constant(_I64, 0)),
+                build_body,
+                drain_init,
+            )
+            builder.position_at_end(build_body)
+            builder.call(sift, [data, low, builder.load(cursor), count])
+            builder.store(builder.sub(builder.load(cursor), ir.Constant(_I64, 1)), cursor)
+            builder.branch(build_cond)
+
+            # Drain: swap the max to the end, shrink, sift.
+            builder.position_at_end(drain_init)
+            builder.store(builder.sub(count, ir.Constant(_I64, 1)), cursor)
+            drain_cond = fn.append_basic_block("heap.drain")
+            drain_body = fn.append_basic_block("heap.drain.body")
+            done = fn.append_basic_block("heap.done")
+            builder.branch(drain_cond)
+
+            builder.position_at_end(drain_cond)
+            builder.cbranch(
+                builder.icmp_signed(">", builder.load(cursor), ir.Constant(_I64, 0)),
+                drain_body,
+                done,
+            )
+            builder.position_at_end(drain_body)
+            end = builder.load(cursor)
+            self._swap(builder, data, low, builder.add(low, end))
+            builder.call(sift, [data, low, ir.Constant(_I64, 0), end])
+            builder.store(builder.sub(end, ir.Constant(_I64, 1)), cursor)
+            builder.branch(drain_cond)
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self._sort_helper(order, "heap", [_I64, _I64], build)
+
+    #: Runs at or below this length go to insertion sort instead of being
+    #: partitioned further — libstdc++'s threshold.
+    _SORT_INSERTION_THRESHOLD = 16
+
+    def sort_intro(self, order: str) -> ir.Function:
+        """`intro(data, low, high, depth)` — quicksort with a
+        median-of-three pivot, falling back to heapsort at `depth == 0`.
+
+        Recursion is on the *smaller* side only; the larger side is
+        looped on in place. That caps stack depth at O(log n) regardless
+        of how the partitions fall, which matters because the fallback
+        bounds comparisons but not frames.
+        """
+        less = self._order_less(order)
+        insertion = self.sort_insertion(order)
+        heap = self.sort_heap(order)
+        elem = self._element_type(order)
+
+        def build(fn, builder):
+            data, low_arg, high_arg, depth_arg = fn.args
+            data.name = "data"
+            low = self._alloca(builder, _I64, "low")
+            high = self._alloca(builder, _I64, "high")
+            depth = self._alloca(builder, _I64, "depth")
+            builder.store(low_arg, low)
+            builder.store(high_arg, high)
+            builder.store(depth_arg, depth)
+
+            loop = fn.append_basic_block("intro.loop")
+            small = fn.append_basic_block("intro.small")
+            not_small = fn.append_basic_block("intro.not_small")
+            deep = fn.append_basic_block("intro.deep")
+            partition = fn.append_basic_block("intro.partition")
+            done = fn.append_basic_block("intro.done")
+            builder.branch(loop)
+
+            builder.position_at_end(loop)
+            span = builder.sub(builder.load(high), builder.load(low))
+            builder.cbranch(
+                builder.icmp_signed(
+                    "<", span, ir.Constant(_I64, self._SORT_INSERTION_THRESHOLD)
+                ),
+                small,
+                not_small,
+            )
+
+            builder.position_at_end(small)
+            builder.call(insertion, [data, builder.load(low), builder.load(high)])
+            builder.branch(done)
+
+            builder.position_at_end(not_small)
+            builder.cbranch(
+                builder.icmp_signed("<=", builder.load(depth), ir.Constant(_I64, 0)),
+                deep,
+                partition,
+            )
+
+            builder.position_at_end(deep)
+            builder.call(heap, [data, builder.load(low), builder.load(high)])
+            builder.branch(done)
+
+            builder.position_at_end(partition)
+            builder.store(builder.sub(builder.load(depth), ir.Constant(_I64, 1)), depth)
+            pivot = self._median_of_three(fn, builder, data, low, high, less, elem)
+
+            # Hoare-style partition into [low..store) and [store..high].
+            i = self._alloca(builder, _I64, "i")
+            store = self._alloca(builder, _I64, "store")
+            builder.store(builder.load(low), i)
+            builder.store(builder.load(low), store)
+
+            scan_cond = fn.append_basic_block("intro.scan")
+            scan_body = fn.append_basic_block("intro.scan.body")
+            scan_take = fn.append_basic_block("intro.scan.take")
+            scan_step = fn.append_basic_block("intro.scan.step")
+            scan_done = fn.append_basic_block("intro.scan.done")
+            builder.branch(scan_cond)
+
+            builder.position_at_end(scan_cond)
+            builder.cbranch(
+                builder.icmp_signed("<", builder.load(i), builder.load(high)),
+                scan_body,
+                scan_done,
+            )
+
+            builder.position_at_end(scan_body)
+            here = builder.load(i)
+            builder.cbranch(
+                less(builder, builder.load(builder.gep(data, [here], inbounds=True)), pivot),
+                scan_take,
+                scan_step,
+            )
+
+            # Smaller than the pivot: move it into the left half.
+            builder.position_at_end(scan_take)
+            self._swap(builder, data, here, builder.load(store))
+            builder.store(builder.add(builder.load(store), ir.Constant(_I64, 1)), store)
+            builder.branch(scan_step)
+
+            builder.position_at_end(scan_step)
+            builder.store(builder.add(builder.load(i), ir.Constant(_I64, 1)), i)
+            builder.branch(scan_cond)
+
+            builder.position_at_end(scan_done)
+            # The pivot was parked at `high`; put it between the halves.
+            self._swap(builder, data, builder.load(store), builder.load(high))
+            split = builder.load(store)
+
+            # Recurse into the smaller half, loop on the larger.
+            left_span = builder.sub(split, builder.load(low))
+            right_span = builder.sub(builder.load(high), split)
+            left_smaller = fn.append_basic_block("intro.left_smaller")
+            right_smaller = fn.append_basic_block("intro.right_smaller")
+            builder.cbranch(
+                builder.icmp_signed("<", left_span, right_span),
+                left_smaller,
+                right_smaller,
+            )
+
+            builder.position_at_end(left_smaller)
+            builder.call(
+                fn,
+                [
+                    data,
+                    builder.load(low),
+                    builder.sub(split, ir.Constant(_I64, 1)),
+                    builder.load(depth),
+                ],
+            )
+            builder.store(builder.add(split, ir.Constant(_I64, 1)), low)
+            builder.branch(loop)
+
+            builder.position_at_end(right_smaller)
+            builder.call(
+                fn,
+                [
+                    data,
+                    builder.add(split, ir.Constant(_I64, 1)),
+                    builder.load(high),
+                    builder.load(depth),
+                ],
+            )
+            builder.store(builder.sub(split, ir.Constant(_I64, 1)), high)
+            builder.branch(loop)
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self._sort_helper(order, "intro", [_I64, _I64, _I64], build)
+
+    def _median_of_three(self, fn, builder, data, low, high, less, elem) -> ir.Value:
+        """Sorts `data[low]`, `data[mid]`, `data[high]` between
+        themselves and parks the median at `high` as the pivot.
+
+        Median-of-three is what turns an already-sorted input — the
+        commonest real one — from quicksort's worst case into its best.
+        """
+        first = builder.load(low)
+        last = builder.load(high)
+        middle = builder.add(
+            first, builder.sdiv(builder.sub(last, first), ir.Constant(_I64, 2))
+        )
+        for left, right in ((first, middle), (middle, last), (first, middle)):
+            swap_block = fn.append_basic_block("median.swap")
+            after = fn.append_basic_block("median.after")
+            builder.cbranch(
+                less(
+                    builder,
+                    builder.load(builder.gep(data, [right], inbounds=True)),
+                    builder.load(builder.gep(data, [left], inbounds=True)),
+                ),
+                swap_block,
+                after,
+            )
+            builder.position_at_end(swap_block)
+            self._swap(builder, data, left, right)
+            builder.branch(after)
+            builder.position_at_end(after)
+        # `data[middle]` is now the median; park it at `high`.
+        self._swap(builder, data, middle, last)
+        return builder.load(builder.gep(data, [last], inbounds=True))
+
+    def array_sort(self, order: str) -> ir.Function:
+        """`sort(arr)` — the entry point: compute the depth limit, then
+        introsort. Arrays of 0 or 1 elements are already sorted."""
+        intro = self.sort_intro(order)
+        elem = self._element_type(order)
+
+        def build(fn, builder):
+            array = fn.args[0]
+            array.name = "array"
+            length = self.array_len(builder, array)
+            done = fn.append_basic_block("sort.done")
+            work = fn.append_basic_block("sort.work")
+            builder.cbranch(
+                builder.icmp_signed("<", length, ir.Constant(_I64, 2)), done, work
+            )
+
+            builder.position_at_end(work)
+            # depth limit = 2 * floor(log2(length)), the introsort
+            # constant. `log2` is the position of the highest set bit,
+            # which `ctlz` gives directly.
+            leading = builder.call(
+                self._ctlz(), [length, ir.Constant(_I1, 1)], name="lz"
+            )
+            log2 = builder.sub(ir.Constant(_I64, 63), leading)
+            builder.call(
+                intro,
+                [
+                    self.array_data(builder, array),
+                    ir.Constant(_I64, 0),
+                    builder.sub(length, ir.Constant(_I64, 1)),
+                    builder.mul(log2, ir.Constant(_I64, 2)),
+                ],
+            )
+            builder.branch(done)
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.array.sort.{order}",
+            ir.FunctionType(ir.VoidType(), [self.array_ptr_type(elem)]),
+            build,
+        )
+
+    def _ctlz(self) -> ir.Function:
+        return self._declare("llvm.ctlz.i64", ir.FunctionType(_I64, [_I64, _I1]))

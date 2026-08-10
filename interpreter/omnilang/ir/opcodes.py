@@ -87,6 +87,10 @@ OPCODES: dict[str, OpcodeInfo] = {
         _op("fsub", arity=2, ownership="natural"),
         _op("fmul", arity=2, ownership="natural"),
         _op("fdiv", arity=2, ownership="natural"),
+        # IEEE remainder, truncating like C's `fmod`: the sign follows
+        # the dividend, as Int `%` already does. No effects — unlike
+        # `idiv`, a Float division by zero is an infinity, not a panic.
+        _op("frem", arity=2, ownership="natural"),
         _op("fneg", arity=1, ownership="natural"),
         _op("not", arity=1, ownership="natural"),
         # `pred` is one of ==, !=, <, <=, >, >=. Signedness comes from the
@@ -94,6 +98,25 @@ OPCODES: dict[str, OpcodeInfo] = {
         _op("icmp", arity=2, ownership="natural", attrs=("pred",)),
         _op("fcmp", arity=2, ownership="natural", attrs=("pred",)),
         # -- numeric conversions -----------------------------------------
+        # `cond ? a : b` on scalars. Branchless, and the reason `min` and
+        # `max` are worth being builtins rather than Omni source. Values
+        # only — a `select` over managed operands would have to consume
+        # both arms and release the one not taken, which is a `cond_br`
+        # with block arguments, not this.
+        _op("select", arity=3, ownership="natural"),
+        # -- numbers (M34) ---------------------------------------------------
+        # Each of these is a single LLVM intrinsic or two instructions.
+        # `effects` marks the ones that can **panic**: `iabs` on INT_MIN
+        # has no representable answer, and narrowing a Float that does not
+        # fit an Int would otherwise produce `fptosi`'s poison.
+        _op("iabs", arity=1, ownership="natural", effects=True),
+        _op("fabs", arity=1, ownership="natural"),
+        _op("fsqrt", arity=1, ownership="natural"),
+        _op("fpow", arity=2, ownership="natural"),
+        # `mode` is floor/ceil/round — one opcode because all three are
+        # "round the Float this way, then narrow to Int with the same
+        # range check".
+        _op("f_to_int", arity=1, ownership="natural", effects=True, attrs=("mode",)),
         _op("sitofp", arity=1, ownership="natural"),
         _op("trunc", arity=1, ownership="natural"),
         _op("sext", arity=1, ownership="natural"),
@@ -214,6 +237,11 @@ OPCODES: dict[str, OpcodeInfo] = {
         _op("map_keys", arity=1, ownership="natural", effects=True),
         _op("map_values", arity=1, ownership="natural", effects=True),
         _op("map_len", arity=1, ownership="natural"),
+        # In place, like `push` and `map_remove`, so they mutate rather
+        # than produce. `array_sort` carries the element ordering to use;
+        # `array_reverse` is a permutation and needs none.
+        _op("array_sort", arity=1, effects=True, attrs=("order",)),
+        _op("array_reverse", arity=1, effects=True),
         # -- strings ---------------------------------------------------------
         # Managed since M26b-2, so the ones that produce a String
         # produce an owned one. `str_concat` has no effects: an unused

@@ -3107,6 +3107,124 @@ moved. Phase E's lexer is now writable in Omni.
 
 ---
 
+## 44. M34 — numbers, sorting, and the arithmetic the two runtimes never agreed on
+
+**Status**: accepted, implemented.
+
+**Context**: M34's brief was small — `abs`/`min`/`max`/`sqrt`/`floor`/
+`ceil`/`round`/`pow`, plus `sort` and `reverse`. Checking the ground it
+was to be built on found that the two runtimes disagreed about
+arithmetic in five separate ways, one of them serious. Both halves are
+below, because the second is the more important one.
+
+### The builtins
+
+**1 — `min`/`max` are the *definition*, not an intrinsic.** `a < b ? a :
+b`: one compare and one `select`, branchless, which is what makes them
+worth being builtins rather than Omni source. Using `llvm.minnum` would
+have been shorter and would have given `min(nan, 1.0)` its own rule,
+which the reference interpreter would then have had to reproduce from
+LLVM's documentation instead of from the definition. Both runtimes now
+implement the definition, so `nan` lands the same way by construction.
+
+**2 — `floor`/`ceil`/`round` return `Int`, and the narrowing is
+checked.** `Float` never narrows to `Int` implicitly in Omni and there
+is no conversion function, so returning `Float` — Rust's choice, which
+it can afford because it has `as i64` — would leave the result unusable
+as an index, the reason to call `floor` at all. The check is not
+optional: LLVM's `fptosi` on an out-of-range value produces **poison**,
+not a trap and not a clamp, and poison flowing into an array index is
+the exact class of bug this language exists not to have.
+
+`round` breaks ties away from zero (C, Rust, `llvm.round`), not to even
+(Python). The reference interpreter implements the rule by hand rather
+than calling Python's `round`.
+
+**3 — `sort` is introsort, and its ordering is *total*.** Quicksort's
+O(n²) worst case is reachable by an input a user supplies, which in a
+standard library is a denial-of-service surface — the same argument that
+makes M37's regex a Thompson NFA. Introsort caps it at O(n log n) with
+quicksort's constant factor, and is what libstdc++ and Rust's
+`sort_unstable` ship.
+
+Making the *order* total matters as much as the algorithm. `<` is not a
+total order on `Float`: it says nothing about `nan` and calls `-0.0` and
+`0.0` equal, so an array containing either has no single correct sorted
+form and two implementations could disagree while both being right.
+Under IEEE 754 totalOrder — Rust's `f64::total_cmp` — the sorted array
+is a *function of its input*, so the interpreter's Timsort and the
+native introsort must agree element for element. That is what makes the
+differential check a test of the specification rather than of two copies
+of one algorithm staying in step.
+
+**With one departure, which `stress/numerics.om` found.** totalOrder
+reads a `nan`'s sign bit, and IEEE 754 leaves the sign of a `nan`
+produced by an invalid operation **unspecified**. It genuinely varies:
+`0.0 / 0.0` written over literals is folded by LLVM into a *positive*
+`nan`; the same expression over variables is computed by x86 into a
+*negative* one. The backend therefore sorted the same array two ways
+depending on whether the expression got folded. Every `nan` now maps to
+one key above every number, so the answer does not depend on a bit the
+standard declines to pin down.
+
+### The five divergences it found
+
+None of these was in new code.
+
+**1 — a compiled program died on SIGFPE where `omni run` printed an
+error.** `sdiv`/`srem` by zero, and `INT_MIN / -1`, are undefined
+behaviour in LLVM; on x86 they raise a hardware exception. So
+`10 / z` with `z == 0` exited with signal 8 and no output, while
+`omni run` printed `error: division by zero in '/'` and exited 1. The
+opcode table had said *"`idiv`/`imod` carry effects because a zero
+divisor panics"* since D2 — the intent was recorded, the check was never
+emitted. Both divisors are now refused in both runtimes.
+
+The cost is one compare and one not-taken branch per division. Measured
+at 20M checked `%` operations in 0.19s — about 28 cycles each, of which
+the `sdiv` itself is most. D9 is the milestone that removes it where the
+divisor is a known non-zero constant.
+
+**2 — `Float` division by zero raised in the interpreter and followed
+IEEE natively.** The interpreter followed *Python*, which is the outlier
+here; C, C++, Rust, Java, Go and JavaScript all produce `inf`/`nan`. The
+interpreter changed, and it had to: `sqrt(-1.0)` puts a `nan` in the
+language whether or not division does, and having `/` panic while `sqrt`
+returns `nan` would be incoherent.
+
+**3 — `%` on `Float` floored in one runtime and truncated in the
+other** — and was a native scope cut besides. Python's `%` floors, so
+`-7.0 % 2.0` was `1.0` under `omni run`; C's `fmod` and LLVM's `frem`
+truncate, giving `-1.0`, which is the rule Int `%` has documented since
+M4. `frem` implemented, and the interpreter routed through
+`builtins.float_remainder`.
+
+**4 — `pow` and `fmod` raised in Python where libm returns a value.**
+`math.pow(0.0, -1.0)`, a negative base with a fractional exponent, and
+overflow all raise; `math.fmod` raises for a non-finite dividend. C99
+returns `inf`, `nan` and `±inf` respectively. Translated back, so a
+program cannot get a runtime error from `omni run` that `omni build`
+would never produce.
+
+**5 — `Int` overflow is still divergent, and is deliberately left
+alone.** `9223372036854775807 + 1` is `-9223372036854775808` natively and
+`9223372036854775808` — a value no Omni `Int` can hold — under
+`omni run`, because a Python `int` has no range. This is a *language*
+decision (wrap, like C and release-mode Rust, or panic, like Swift and
+debug-mode Rust), not a library one, and it touches every `+`, `-` and
+`*` in both runtimes. Recorded as **M39** rather than settled inside a
+milestone about `sqrt`.
+
+**Consequences**: 10 builtins in both runtimes plus `frem`,
+`examples/20_numbers_and_sorting.om`, `stress/numerics.om`, 20 tests, and
+~1,600 fuzzed cases diffed against `omni run` — covering nan, ±0.0, ±inf,
+`INT_MIN`, and sorts of every adversarial shape at sizes spanning both
+the insertion-sort threshold and the heapsort fallback. The fallback was
+verified by forcing the depth limit to zero and re-running the whole
+sort corpus. No benchmark counter moved.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

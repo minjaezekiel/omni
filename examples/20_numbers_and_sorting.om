@@ -1,0 +1,77 @@
+// M34 — the numeric builtins and Array ordering. Free functions, like
+// the rest of the standard library: `abs(x)`, not `x.abs()`.
+
+// -- whole numbers --------------------------------------------------------
+
+println(abs(-42))
+println(min(3, 7))
+println(max(3, 7))
+
+// `min`/`max` mix Int and Float the way `+` does: the Int widens.
+println(min(3, 2.5))
+println(max(3, 2.5))
+
+// -- real numbers ---------------------------------------------------------
+
+println(sqrt(144.0))
+println(pow(2.0, 10.0))
+
+// `floor`/`ceil`/`round` hand back an **Int**, because that is what you
+// wanted one for — and Omni has no Float-to-Int conversion otherwise.
+println(floor(3.7))
+println(ceil(3.2))
+
+// `round` breaks ties **away from zero**, like C and Rust — not to even,
+// the way Python does.
+println(round(2.5))
+println(round(-2.5))
+
+// A result that will not fit in an Int panics rather than producing a
+// garbage number, the same way an out-of-range `arr[i]` does.
+
+// -- IEEE 754 -------------------------------------------------------------
+//
+// Floats follow the standard, so dividing by zero is an infinity rather
+// than an error, and `sqrt` of a negative is `nan`.
+
+let zero = 0.0
+println(1.0 / zero)
+println(-1.0 / zero)
+println(zero / zero)
+println(sqrt(-1.0))
+
+// Nothing compares equal to `nan`, including `nan`.
+let nan = zero / zero
+println(nan == nan)
+
+// `%` truncates, so the remainder takes the sign of the dividend —
+// the same rule Int `%` follows.
+println(-7.0 % 2.0)
+println(-7 % 2)
+
+// Integer division has no `nan` to fall back on, so dividing by zero
+// stops the program with a real message instead.
+
+// -- sorting --------------------------------------------------------------
+//
+// `sort` and `reverse` mutate in place, like `push`. Sorting by your own
+// comparator needs function values and is not here yet; until then the
+// element type's built-in ordering is used.
+
+var scores = [88, 42, 99, 15, 42, 73]
+sort(scores)
+println(scores)
+
+reverse(scores)
+println(scores)
+
+var names = ["Zuri", "aria", "Kofi", "Aria"]
+sort(names)
+println(names)
+
+// Sorting is O(n log n) — introsort, so there is no input that makes it
+// quadratic. Floats sort under a *total* order, which puts `-0.0` before
+// `0.0` and every `nan` last; `<` alone cannot decide either.
+var readings = [2.5, -1.0, 0.0, 10.25, nan, -0.0]
+sort(readings)
+println(readings)

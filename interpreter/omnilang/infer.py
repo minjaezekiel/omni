@@ -302,6 +302,17 @@ class TypeChecker:
             # how many Strings they take and what they hand back, and a
             # table is one place to read them off.
             **{name: self._synth_string_builtin for name in _STRING_BUILTIN_SIGNATURES},
+            # M34 — numbers and Array ordering.
+            "abs": self._synth_builtin_abs,
+            "min": self._synth_builtin_min_max,
+            "max": self._synth_builtin_min_max,
+            "sqrt": self._synth_builtin_float_fn,
+            "pow": self._synth_builtin_float_fn,
+            "floor": self._synth_builtin_narrowing,
+            "ceil": self._synth_builtin_narrowing,
+            "round": self._synth_builtin_narrowing,
+            "sort": self._synth_builtin_sort,
+            "reverse": self._synth_builtin_reverse,
         }
 
     # -- entry point --------------------------------------------------------
@@ -1832,6 +1843,77 @@ class TypeChecker:
     def _require_arity(self, expr: ast.CallExpr, name: str, n: int) -> None:
         if len(expr.args) != n:
             raise self._error(f"'{name}' expects {n} argument(s), got {len(expr.args)}")
+
+    # -- M34: numbers and Array ordering ----------------------------------
+
+    def _synth_numeric_arg(self, expr: ast.CallExpr, env: TypeEnv, name: str, index: int) -> Type:
+        actual = self._synth(expr.args[index], env)
+        if isinstance(actual, AnyType) or is_numeric(actual):
+            return actual
+        raise self._error(f"'{name}' expects an Int or Float, got {actual}")
+
+    def _synth_builtin_abs(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "abs", 1)
+        actual = self._synth_numeric_arg(expr, env, "abs", 0)
+        # `abs` preserves its argument's type rather than widening — an
+        # `Int` in, an `Int` out — which is why it is not one of the
+        # Float-only functions below.
+        return FloatType() if isinstance(actual, FloatType) else IntType()
+
+    def _synth_builtin_min_max(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        name = expr.callee.name  # type: ignore[union-attr]
+        self._require_arity(expr, name, 2)
+        left = self._synth_numeric_arg(expr, env, name, 0)
+        right = self._synth_numeric_arg(expr, env, name, 1)
+        # Mixed operands widen exactly as `+` does, through the same
+        # function, so there is one rule for numeric promotion rather
+        # than one for operators and another for builtins.
+        if isinstance(left, AnyType) or isinstance(right, AnyType):
+            return AnyType()
+        return numeric_result(left, right)
+
+    def _synth_builtin_float_fn(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        name = expr.callee.name  # type: ignore[union-attr]
+        arity = 2 if name == "pow" else 1
+        self._require_arity(expr, name, arity)
+        for index in range(arity):
+            self._synth_numeric_arg(expr, env, name, index)
+        return FloatType()
+
+    def _synth_builtin_narrowing(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """`floor`/`ceil`/`round` — Float in, **Int** out.
+
+        Not `Float` out: `Float` never narrows to `Int` implicitly and
+        Omni has no conversion function, so a `Float` result would leave
+        the value unusable as an index, which is the reason to call
+        `floor` at all. See spec/09.
+        """
+        name = expr.callee.name  # type: ignore[union-attr]
+        self._require_arity(expr, name, 1)
+        self._synth_numeric_arg(expr, env, name, 0)
+        return IntType()
+
+    def _synth_builtin_sort(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "sort", 1)
+        actual = self._synth(expr.args[0], env)
+        if isinstance(actual, AnyType):
+            return NilType()
+        if not isinstance(actual, ArrayType):
+            raise self._error(f"'sort' expects an Array, got {actual}")
+        element = actual.element
+        if not isinstance(element, (IntType, FloatType, StringType, AnyType)):
+            raise self._error(
+                f"'sort' has no built-in ordering for {element} — sorting by a "
+                f"comparator needs function values (see docs/roadmap.md M35)"
+            )
+        return NilType()
+
+    def _synth_builtin_reverse(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "reverse", 1)
+        actual = self._synth(expr.args[0], env)
+        if not isinstance(actual, (ArrayType, AnyType)):
+            raise self._error(f"'reverse' expects an Array, got {actual}")
+        return NilType()
 
     def _synth_string_builtin(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         """M33 — every String-library builtin, off one table.

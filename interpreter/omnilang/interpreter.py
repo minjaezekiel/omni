@@ -3,11 +3,12 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import math
 from typing import Any
 
 from . import ast_nodes as ast
 from .arc import ArcSimulator
-from .builtins import BUILTINS, _map_has
+from .builtins import BUILTINS, _INT_MIN, _map_has, float_remainder
 from .errors import OmniRuntimeError
 from .values import (
     BoundMethod,
@@ -759,17 +760,41 @@ class Interpreter:
                 return left - right
             if op == "*":
                 return left * right
-            if right == 0:
-                raise OmniRuntimeError(f"division by zero in '{op}'")
             if isinstance(left, int) and isinstance(right, int):
                 # Int/Int: truncating division/modulo (C/Rust/Java
                 # convention, and LLVM's own `sdiv`/`srem`), not
                 # Python's `/` (real/float) or `%` (floors) — see
                 # _truncating_divmod's docstring.
+                if right == 0:
+                    raise OmniRuntimeError(f"division by zero in '{op}'")
+                if left == _INT_MIN and right == -1:
+                    # The one integer overflow with no representable
+                    # answer. Python happily produces 2**63, a value no
+                    # Omni `Int` can hold, and the hardware traps. Both
+                    # runtimes refuse instead. See spec/09.
+                    raise OmniRuntimeError(f"overflow in '{op}': {left} {op} -1 is not an Int")
                 quotient, remainder = _truncating_divmod(left, right)
                 return quotient if op == "/" else remainder
-            # Any Float operand: real division/modulo, unchanged.
-            return left / right if op == "/" else left % right
+            # Any Float operand: **IEEE 754**, so dividing by zero gives
+            # an infinity or a `nan` rather than raising. Every language
+            # with IEEE floats does this; Python is the outlier, and this
+            # interpreter followed Python while compiled programs already
+            # followed the standard. M34, spec/09.
+            # `%` is C's `fmod`, which truncates — the remainder takes
+            # the sign of the *dividend* (`-7.0 % 2.0` is `-1.0`), the
+            # rule Int `%` already documents. Python's `%` floors and
+            # answers `1.0`, so it is not used. See `float_remainder`.
+            if op == "%":
+                return float_remainder(float(left), float(right))
+            if right == 0:
+                if left == 0 or left != left:
+                    return float("nan")
+                # `copysign`, not `right < 0`: the divisor may be `-0.0`,
+                # which compares equal to zero but gives `1.0 / -0.0`
+                # its `-inf`.
+                negative = (left < 0) != (math.copysign(1.0, right) < 0)
+                return float("-inf") if negative else float("inf")
+            return left / right
         if op == "==":
             return _equals(left, right)
         if op == "!=":

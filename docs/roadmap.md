@@ -1823,19 +1823,25 @@ rediscovered:
    `to_int`. No math functions either, and no `sort`/`reverse`. A text
    file cannot be processed in Omni today, which also blocks Phase E:
    `omnic`'s own lexer needs most of M33. *(M33 closed the String half —
-   17 functions, both runtimes. The math and `sort`/`reverse` half is
-   M34.)*
+   17 functions, both runtimes; M34 closed the math and `sort`/`reverse`
+   half.)*
 
 The order below is deliberate. M31/M32 are small and close a
 correctness hole; M33/M34 are the largest user-visible gap; M35
 unblocks three separate things at once; M37 is built *on* M33 rather
 than beside it.
 
-**M31, M32 and M33 are done** (ADR #42, ADR #43). The example gate's
-remaining cuts are `09` (`map` — M35), `10` (generics — M36), `13`
-(`weak` — M30), `15` (sized-int print — M38), `16` (`extern` — M38) and
-`18` (boxed `Any` — M38). Every other example compiles natively and
-matches its `.expected`.
+**M31–M34 are done** (ADR #42, #43, #44). The example gate's remaining
+cuts are `09` (`map` — M35), `10` (generics — M36), `13` (`weak` — M30),
+`15` (sized-int print — M38), `16` (`extern` — M38) and `18` (boxed
+`Any` — M38). Every other example compiles natively and matches its
+`.expected`.
+
+M34 also found that the two runtimes had never agreed about arithmetic:
+`Int` division by zero **crashed a compiled program with SIGFPE**, and
+`Float` division by zero, `Float` `%`, and `pow` each answered
+differently under `omni run`. Four are fixed there; `Int` overflow is
+**M39**.
 
 ### M31 — `panic` and `assert` natively ✅
 
@@ -1943,24 +1949,51 @@ Implementation, as built:
   CSV filter and a tokenizer), 20 tests, and ~5,000 fuzzed calls diffed
   against `omni run` with `alloc == free` throughout.
 
-### M34 — Numeric and Array builtins
+### M34 — Numeric and Array builtins ✅
 
-- [ ] `abs`, `min`, `max` on `Int` and `Float`; `sqrt`, `floor`, `ceil`,
-  `round`, `pow` on `Float`. All of these are single LLVM intrinsics
-  (`llvm.fabs`, `llvm.sqrt`, `llvm.floor`, `llvm.pow`) or two
-  instructions — no libm call, no allocation.
-- [ ] `min`/`max` on `Int` lower to `icmp` + `select`, which is
-  branchless and is what makes them worth having as builtins rather than
-  as Omni source.
-- [ ] `sort(arr)` and `reverse(arr)` — in place, mutating, matching
-  `push`/`remove`. `sort` needs a comparison, so on `Array<Int>`,
-  `Array<Float>` and `Array<String>` it uses the built-in ordering; an
-  arbitrary comparator waits for **M35** (function values).
-- [ ] `sort` must be a real O(n log n) sort in the runtime, not a bubble
-  sort — `stress/dsa.om` already implements several in Omni and is the
-  cross-check. Introsort (quicksort with a heapsort fallback at depth
-  `2*log n`) is the choice: it is what libstdc++ and Rust's
-  `sort_unstable` ship, and it has no worst case a user can trigger.
+**Complete** — see ADR #44.
+
+- [x] `abs`, `min`, `max` on `Int` and `Float`; `sqrt`, `pow` on
+  `Float`. Single LLVM intrinsics or two instructions — no libm call, no
+  allocation.
+- [x] `min`/`max` are `a < b ? a : b` — one compare and one `select`,
+  branchless. The *definition*, not `llvm.minnum`, so `nan` lands the
+  same way in both runtimes by construction rather than by copying
+  LLVM's rule into the interpreter.
+- [x] `floor`, `ceil`, `round` return **`Int`**, not `Float`: `Float`
+  never narrows implicitly and Omni has no conversion function, so a
+  `Float` result would be unusable as an index. The narrowing is
+  **checked** — `fptosi` out of range is poison, not a trap.
+  `round` breaks ties away from zero (C/Rust), not to even (Python).
+- [x] `sort(arr)` and `reverse(arr)` — in place, mutating, matching
+  `push`/`remove`. `Array<Int>`, `Array<Float>`, `Array<String>`; an
+  arbitrary comparator waits for **M35**, and `sort` on any other
+  element type is a named refusal pointing there.
+- [x] `sort` is a real **introsort** — quicksort with median-of-three,
+  insertion sort under 16 elements, and a heapsort fallback at depth
+  `2·log₂ n`. Verified against `stress/dsa.om`'s shapes; the fallback
+  was verified by forcing the depth limit to zero and re-running the
+  whole sort corpus.
+- [x] `sort` on `Float` uses a **total** order (IEEE 754 totalOrder,
+  Rust's `f64::total_cmp`), so the sorted array is a function of its
+  input and the two runtimes must agree element for element — with every
+  `nan` folded to one key, because the sign of a produced `nan` is
+  unspecified and LLVM's folder and x86 disagree about it.
+
+Five pre-existing divergences found while building it, four fixed here
+and one deferred:
+
+- [x] **`Int` division by zero crashed a compiled program with SIGFPE**
+  where `omni run` printed a clean error. `INT_MIN / -1` too. Both are
+  UB in LLVM; both now panic in both runtimes.
+- [x] `Float` division by zero raised in the interpreter and followed
+  IEEE natively. The interpreter now follows the standard.
+- [x] `%` on `Float` floored under `omni run` (Python) and was a native
+  scope cut. Now `frem` in both — truncating, sign of the dividend.
+- [x] `pow`/`fmod` raised in Python where libm returns `inf`/`nan`.
+- [ ] **`Int` overflow is still divergent** — wraps natively, unbounded
+  under `omni run`. A language decision touching every `+`/`-`/`*`, so
+  it is **M39** below rather than a footnote here.
 
 ### M35 — Closures and function values
 
@@ -2072,7 +2105,47 @@ The tail, each independently small, tracked so none is forgotten:
 - [ ] **`args` natively** — `main`'s `argc`/`argv`, an `Array<String>`
   built once at startup and released at teardown.
 
-When M31–M38 are done, every `examples/*.om` compiles natively and the
+### M39 — `Int` overflow: one answer, in both runtimes
+
+Found by M34 and deliberately not settled inside it. Today
+`9223372036854775807 + 1` is `-9223372036854775808` in a compiled binary
+and `9223372036854775808` under `omni run` — a value no Omni `Int` can
+hold — because a Python `int` has no range and the interpreter never
+imposed one. Every `+`, `-` and `*` on `Int` is affected, in both
+runtimes, and no test had ever noticed.
+
+This is a **language** decision, not a library one, and there are three
+real answers:
+
+1. **Wrap**, two's complement. C, Go, Java, and Rust in release mode.
+   Free, and silently wrong.
+2. **Panic on overflow.** Swift always; Rust in debug. `llvm.sadd.with.
+   overflow` makes it a flag test and a well-predicted branch, so the
+   cost is small but not nothing, and it is paid on every arithmetic
+   instruction rather than on the few that D9 can prove safe.
+3. **Unbounded integers.** Python. Requires a bignum representation and
+   an allocation on overflow, which ends the performance story.
+
+**Recommendation: panic (2).** It is the only one of the three that
+cannot silently produce a wrong number, Omni already pays for bounds
+checks on the same reasoning, and the north star is explicitly "as safe
+as or safer than Rust" — Rust's *safe* mode here is the checked one, and
+its release default is a performance concession Omni has D9 to make
+differently. The interpreter would gain the same range check, which is
+also what finally gives a Python `int` an Omni-sized boundary.
+
+- [ ] Decide and record as an ADR before writing code — this changes
+  the meaning of existing programs.
+- [ ] `iadd`/`isub`/`imul`/`ineg` gain checked forms; `INT_MIN` negation
+  joins `abs` and `INT_MIN / -1`, which M34 already refuses.
+- [ ] Sized integers (`Int8`–`UInt64`, M17) need the same rule at their
+  own widths, and currently wrap.
+- [ ] Differential fuzzing over the boundaries, the way M34 did — that
+  is what found this.
+- [ ] Benchmark impact measured, not assumed. `rc_churn` and `matrix`
+  are the arithmetic-heavy ones.
+
+When M31–M39 are done, every `examples/*.om` compiles natively and the
 "declared scope cut" branch of the example gate
 (`tests/test_llvm_codegen.py`) should have nothing left to take. That is
 the completeness bar for this phase.

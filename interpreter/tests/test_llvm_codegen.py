@@ -283,12 +283,26 @@ def test_float_division_is_not_the_int_truncating_division():
     assert "sdiv" not in ir_text
 
 
-def test_float_modulo_is_still_explicitly_unsupported():
-    # Scope cut for S6a specifically (no `frem` yet) -- not an
-    # oversight, see _lower_float_binary's docstring.
-    program = parse("let x = 7.0 % 2.0")
-    with pytest.raises(LLVMCodegenError):
-        _module(program)
+def test_float_modulo_truncates_like_c_not_like_python():
+    """`%` on Floats was an S6a scope cut until M34 implemented it as
+    `frem`.
+
+    It truncates, so the remainder takes the sign of the **dividend** —
+    C's `fmod`, LLVM's `frem`, and the rule Int `%` has always
+    documented. Python's `%` floors and answers `1.0` for the first case
+    here, which is why the reference interpreter routes through
+    `builtins.float_remainder` rather than through the operator.
+    """
+    source = (
+        "println(-7.0 % 2.0)\n"
+        "println(7.0 % -2.0)\n"
+        "println(7.5 % 2.0)\n"
+        "println(-7.5 % -2.0)\n"
+    )
+    assert _compiled_source_output(source) == "-1.0\n1.0\n1.5\n-1.5\n"
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "-1.0\n1.0\n1.5\n-1.5\n"
 
 
 # -- Stabilization pass, S6b: Float print formatting (ADR #19) ---------
@@ -3673,6 +3687,7 @@ _STRESS_PROGRAMS = (
     "nested_scan.om",
     "failure_model.om",
     "text_processing.om",
+    "numerics.om",
 )
 
 
@@ -4129,6 +4144,223 @@ def test_a_string_helper_nothing_reads_is_dead_code():
         assert not OPCODES[op].effects, f"{op} should be deletable when unused"
     for op in ("str_split", "str_replace", "str_repeat", "str_substring"):
         assert OPCODES[op].effects, f"{op} can panic and must not be deleted"
+
+
+# -- M34: numbers and Array ordering -------------------------------------
+
+_NUMERIC_CASES = {
+    "abs min max": (
+        "println(abs(-5))\nprintln(abs(5))\nprintln(abs(-2.5))\n"
+        "println(min(3, 7))\nprintln(max(3, 7))\n"
+        # Mixed operands widen the way `+` does.
+        "println(min(3, 7.5))\nprintln(max(2.5, 1))\n"
+    ),
+    "float functions": (
+        "println(sqrt(16.0))\nprintln(sqrt(2.0))\n"
+        "println(pow(2.0, 10.0))\nprintln(pow(2.0, 0.5))\nprintln(pow(-8.0, 2.0))\n"
+    ),
+    "narrowing": (
+        "println(floor(3.7))\nprintln(ceil(3.2))\n"
+        "println(floor(-3.7))\nprintln(ceil(-3.2))\n"
+        # Ties away from zero, not Python's round-half-to-even.
+        "println(round(2.5))\nprintln(round(-2.5))\n"
+        "println(round(3.5))\nprintln(round(2.4))\nprintln(round(-2.4))\n"
+    ),
+    "nan and infinities": (
+        "let nan = 0.0 / 0.0\nlet inf = 1.0 / 0.0\n"
+        "println(nan)\nprintln(inf)\nprintln(-1.0 / 0.0)\n"
+        "println(sqrt(-1.0))\n"
+        "println(nan == nan)\n"
+        # No comparison against nan is true, so `b` wins in `a < b ? a : b`.
+        "println(min(nan, 1.0))\nprintln(min(1.0, nan))\n"
+        "println(max(nan, 1.0))\nprintln(max(1.0, nan))\n"
+    ),
+    "sort and reverse": (
+        "var xs = [5, 3, 9, 1, 3]\nsort(xs)\nprintln(xs)\nreverse(xs)\nprintln(xs)\n"
+        'var ss = ["pear", "apple", "fig", "apple"]\nsort(ss)\nprintln(ss)\n'
+        "var fs = [2.5, -1.0, 0.0, 10.25]\nsort(fs)\nprintln(fs)\n"
+        "var empty: Array<Int> = []\nsort(empty)\nreverse(empty)\nprintln(empty)\n"
+        "var one = [42]\nsort(one)\nreverse(one)\nprintln(one)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("label", sorted(_NUMERIC_CASES))
+def test_every_numeric_builtin_matches_omni_run(label):
+    source = _NUMERIC_CASES[label]
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0, label
+    assert _compiled_source_output(source) == expected, label
+
+
+_NUMERIC_PANICS = {
+    "abs of INT_MIN": "var m = -9223372036854775807 - 1\nprintln(abs(m))\n",
+    "floor out of range": (
+        "var big = 1.0\nvar i = 0\nwhile i < 30 { big = big * 10.0\n i += 1 }\n"
+        "println(floor(big))\n"
+    ),
+    "round of nan": "let n = 0.0 / 0.0\nprintln(round(n))\n",
+    "ceil of inf": "let i = 1.0 / 0.0\nprintln(ceil(i))\n",
+    "int division by zero": "var z = 0\nprintln(10 / z)\n",
+    "int modulo by zero": "var z = 0\nprintln(10 % z)\n",
+    "INT_MIN over -1": (
+        "var m = -9223372036854775807 - 1\nvar d = -1\nprintln(m / d)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("label", sorted(_NUMERIC_PANICS))
+def test_every_numeric_failure_matches_omni_run(label):
+    """Three of these used to crash the compiled program with **SIGFPE**.
+
+    `sdiv`/`srem` by zero and `INT_MIN / -1` are undefined behaviour in
+    LLVM, and on x86 they raise a hardware exception — so a compiled
+    Omni program died on signal 8 with no output where `omni run`
+    printed `error: division by zero in '/'` and exited 1. The opcode
+    table had said "`idiv`/`imod` carry effects because a zero divisor
+    panics" since D2; the panic was never emitted. M34.
+    """
+    stdout, stderr, returncode = _assert_matches_omni_run(_NUMERIC_PANICS[label])
+    assert returncode == 1, f"{label} exited {returncode}"
+    assert stderr.startswith("error: "), stderr
+
+
+def test_float_division_by_zero_follows_ieee_in_both_runtimes():
+    """`1.0/0.0` is `inf`, not an error — and `omni run` used to disagree.
+
+    The reference interpreter followed *Python*, which raises
+    `ZeroDivisionError`, while compiled programs already followed IEEE
+    754 like every other language with floating point. M34 made the
+    interpreter follow the standard, which it had to: `sqrt(-1.0)` puts
+    a `nan` in the language whether or not division does, and having `/`
+    panic while `sqrt` returns `nan` would be incoherent.
+    """
+    source = (
+        "println(1.0 / 0.0)\nprintln(-1.0 / 0.0)\nprintln(0.0 / 0.0)\n"
+        "println(1.0 / -0.0)\nprintln(0.0 % 0.0)\n"
+    )
+    assert _compiled_source_output(source) == "inf\n-inf\nnan\n-inf\nnan\n"
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "inf\n-inf\nnan\n-inf\nnan\n"
+
+
+def test_sort_orders_negative_zero_and_nan_deterministically():
+    """`<` is not a total order on Float, so `sort` uses IEEE 754
+    totalOrder instead — Rust's `f64::total_cmp`.
+
+    Without it an array containing `nan` has no correct sorted form, and
+    two implementations could disagree while both being right. With it
+    the sorted array is a function of its input, so the interpreter's
+    Timsort and the native introsort agree element for element — which
+    is what makes the differential check test the *specification*.
+    """
+    source = (
+        "let nan = 0.0 / 0.0\nlet inf = 1.0 / 0.0\n"
+        "var xs = [1.0, nan, -0.0, inf, 0.0, -1.0, -inf]\n"
+        "sort(xs)\n"
+        "println(xs)\n"
+    )
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert _compiled_source_output(source) == expected
+    # -0.0 before 0.0, and nan last.
+    assert expected == "[-inf, -1.0, -0.0, 0.0, 1.0, inf, nan]\n"
+
+
+def test_a_nan_sorts_last_however_it_was_produced():
+    """The one place `sort` departs from totalOrder, and why.
+
+    totalOrder reads a `nan`'s sign bit, and IEEE 754 leaves the sign of
+    a `nan` produced by an invalid operation **unspecified**. It really
+    does vary: `0.0 / 0.0` written with literal operands is folded by
+    LLVM into a *positive* `nan`, while the same expression over
+    variables is computed by x86 at runtime into a *negative* one. So
+    the same backend sorted the same array two ways depending on whether
+    the expression got folded — found by `stress/numerics.om`. Every
+    `nan` now maps to one key, above every number.
+    """
+    source = (
+        "let folded = 0.0 / 0.0\n"
+        "var z = 0.0\n"
+        "let computed = z / z\n"
+        "var a = [1.0, folded]\nsort(a)\nprintln(a)\n"
+        "var b = [1.0, computed]\nsort(b)\nprintln(b)\n"
+        "var c = [computed, folded, 1.0, -1.0]\nsort(c)\nprintln(c)\n"
+    )
+    assert _compiled_source_output(source) == (
+        "[1.0, nan]\n[1.0, nan]\n[-1.0, 1.0, nan, nan]\n"
+    )
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "[1.0, nan]\n[1.0, nan]\n[-1.0, 1.0, nan, nan]\n"
+
+
+def test_sort_is_n_log_n_on_the_inputs_that_break_a_naive_quicksort():
+    """Already-sorted, reverse-sorted, all-equal and organ-pipe inputs.
+
+    Each is quicksort's O(n²) worst case under some common pivot choice,
+    and a `sort` in a standard library with a reachable quadratic case is
+    a denial-of-service surface — the same argument that makes M37's
+    regex a Thompson NFA. Median-of-three handles the first three;
+    introsort's heapsort fallback caps the rest.
+    """
+    size = 400
+    shapes = {
+        "sorted": list(range(size)),
+        "reversed": list(range(size, 0, -1)),
+        "equal": [7] * size,
+        "organ_pipe": list(range(size // 2)) + list(range(size // 2, 0, -1)),
+    }
+    for name, values in shapes.items():
+        literal = ", ".join(str(v) for v in values)
+        source = (
+            f"var xs: Array<Int> = [{literal}]\n"
+            "sort(xs)\n"
+            "var ok = true\n"
+            "var i = 1\n"
+            "while i < len(xs) {\n"
+            "    if xs[i - 1] > xs[i] { ok = false }\n"
+            "    i += 1\n"
+            "}\n"
+            "println(ok)\n"
+            "println(len(xs))\n"
+        )
+        assert _compiled_source_output(source) == f"true\n{size}\n", name
+
+
+def test_sorting_a_type_with_no_ordering_is_refused_by_both_runtimes():
+    source = "var xs: Array<Bool> = [true, false]\nsort(xs)\n"
+    with pytest.raises(OmniTypeError, match="no built-in ordering for Bool"):
+        _module(parse(source))
+    _, stderr, returncode = _interpreted_streams(source)
+    assert returncode == 1
+    assert "no built-in ordering for Bool" in stderr
+    # And it says what would fix it.
+    assert "M35" in stderr
+
+
+def test_sorting_and_reversing_managed_elements_does_not_leak():
+    """`reverse` is a permutation, so no count changes; `sort` moves the
+    same handles around a buffer it does not own. Neither should touch a
+    refcount, and the counter is what says so."""
+    source = (
+        'var names = ["delta", "alpha", "charlie", "bravo", "alpha"]\n'
+        "var i = 0\n"
+        "while i < 40 {\n"
+        '    push(names, "extra-${i}")\n'
+        "    sort(names)\n"
+        "    reverse(names)\n"
+        "    i += 1\n"
+        "}\n"
+        "sort(names)\n"
+        "println(len(names))\n"
+        "println(names[0])\n"
+    )
+    assert _live_objects(source) == 0
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert _compiled_source_output(source) == expected
 
 
 # -- The native-example gate ---------------------------------------------
