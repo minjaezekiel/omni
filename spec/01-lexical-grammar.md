@@ -19,7 +19,12 @@ only (Phase B) — see [10-self-hosting.md](./10-self-hosting.md).
 
 ## Literals
 - Int: digit sequence, e.g. `42`
-- Float: digit sequence with a required fractional part, e.g. `3.14`
+- Float: digit sequence with a required fractional part, e.g. `3.14`.
+  An optional exponent may follow: `e` or `E`, an optional `+`/`-`, then
+  a digit sequence — `1.0e300`, `6.02e23`, `1.5E-8`. The fractional part
+  stays required, so `1e300` is not a Float literal; `1.0e300` is.
+  *(M40 — until then the exponent form does not lex, and there is no
+  other way to write a large float literal. See docs/roadmap.md.)*
 - String: double-quoted, escapes `\n \t \r \" \\`. May contain `${expr}`
   interpolations (M11) — see [09-standard-library.md](./09-standard-library.md);
   a string with no `${` tokenizes exactly as before (a single `STRING`

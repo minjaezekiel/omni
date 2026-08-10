@@ -3397,6 +3397,182 @@ and every example still diff byte-for-byte with zero leaks.
 
 ---
 
+## 46. The remaining milestones, researched — five designs that changed
+
+**Status**: accepted. Documentation only; no code changed.
+
+**Context**: ADR #45 fixed a method, not just a bug. Every arithmetic
+rule in the language had been chosen by diffing Omni's two runtimes
+against each other and recalling what C, Rust, Java and Go do — a method
+that cannot see a case where *both* runtimes are wrong, and that
+silently inherited Python's semantics wherever nobody thought to ask.
+Installing the real reference found three defects in a milestone that
+was supposed to be finished.
+
+The rest of the roadmap has never had that treatment. M30 and M35–M38
+each carry a design that was written down once, from memory, and not
+checked against anything that shipped. So each was researched against
+languages that have an answer in production; the findings are in
+`docs/references.md` §7–§11, and the recommendation table there is the
+index.
+
+**Most of what was recorded survived** — the `{ code, env }` closure
+pair, monomorphization over erasure, `RcBox` over a side table, refusing
+backtracking in the regex engine, a tagged box for `Any`. Research that
+only confirmed the existing plan stays in `references.md` and is
+deliberately *not* an ADR; this records the five that changed something,
+plus the ordering that fell out of them.
+
+### 1 — M37 targets the hybrid, not a bare Thompson NFA
+
+The roadmap said "Thompson construction, not backtracking". Refusing
+backtracking is right and unchanged: `(a+)+b` is a pattern a user writes
+by accident, and ReDoS is a security bug rather than a performance
+quirk. But the entry stopped there, and a Thompson simulation *alone* is
+the slow path — Rust's own documentation calls the Pike VM "generally
+the most powerful regex engine in the crate" and "simultaneously often
+the slowest in practice", because it advances every active state in
+lock-step carrying up to `len(regex)` copies of the capture groups.
+
+RE2 and Rust's `regex` both ship a meta engine instead: a **lazy DFA**
+finds the overall match span, and the Pike VM runs only on that span
+when captures are needed. The lazy DFA builds its states during the
+search under a memory cap, at most one per byte examined — which is
+what dodges a fully compiled DFA's O(2^m) construction while keeping the
+linear-time guarantee.
+
+**Decision**: M37 targets the hybrid and says so before the engine is
+written, because retrofitting a lazy DFA means writing the engine twice.
+The Pike VM stays as the semantic reference and the always-correct
+fallback, and step 1 alone is still a shippable milestone.
+
+### 2 — M30 packs the counts now, and expects a zombie allocation
+
+Two amendments to a choice that is otherwise unchanged.
+
+The roadmap said to grow `%omni.Header` from 16 to 24 bytes and "pack
+`strong`/`weak` as two `i32`s if it shows up". **Pack them from the
+start**: the header stays at 16 bytes, so there is no growth, no
+benchmark to re-run, and no second decision to make later. 2^31 is the
+bound Swift already ships against, and exceeding it is a check rather
+than a wrap, like every other limit in this language.
+
+More important, the research surfaced a property the entry never
+mentioned: under `RcBox` the destructor runs at `strong == 0` but **the
+allocation is not returned until `weak == 0`**. Rust's own documentation
+is explicit that a `Weak` "does prevent the allocation itself (the
+backing store) from being deallocated". That is permanent to the design
+— it is precisely why Swift moved to a side table in Swift 4 — and Omni
+has an oracle that will notice: M27's `alloc - free` gate counts
+allocations, not objects, so a live weak reference legitimately reads as
+a live allocation. M30's tests must assert that shape rather than assert
+zero, or a correct implementation will look like a leak.
+
+Vale's generational references are recorded as **considered and
+deferred** rather than passed over: 8 bytes instead of a second count, a
+weak read that is a compare rather than a dereference-and-check, no
+zombies, free weak creation, and a reported 2.3x over reference
+counting. They lose only because they replace the memory model instead
+of extending it — reuse depends on virtual-memory techniques rather than
+on the allocator Omni has. **D9** reopens it, where the allocator and
+object layout are already in scope.
+
+### 3 — Sized integers are one milestone (M40), not two items in two places
+
+M39 left `Int8`–`UInt64` arithmetic wrapping and recorded why: the
+reference interpreter is handed the AST with the checker's results
+discarded, so it cannot know a value is a `UInt8` at an arithmetic site.
+M38 separately listed "sized-integer printing needs a width-aware
+`_stringify_int`".
+
+**Those are the same missing fact.** Both need the interpreter to see
+static types; `TypedProgram` already exists and the native backend
+already consumes it. Filed apart, each looked like it needed its own
+plumbing and neither was worth doing alone.
+
+**Decision**: promote both into **M40**, and schedule it third — ahead
+of the rest of M38 — because it closes the *last known case where the
+two runtimes can disagree*, and two-runtime agreement is this project's
+primary correctness invariant.
+
+### 4 — M36 records why not witness tables, and attaches a remedy
+
+Monomorphization was already the decision and is unchanged. Two things
+were missing from the entry.
+
+The rejected alternative was not named, which is what lets a settled
+question be reopened. Swift's witness tables pass a type's size and its
+move/copy/free operations alongside the value, so one compiled body
+works with any type without boxing or monomorphization — bought for
+**ABI stability and dynamic linking**, so a shipped library works with
+types its compiler never saw. Omni is a whole-program compiler with no
+stable ABI to maintain: it would pay a dynamic lookup on every generic
+call for a benefit it has no use for. Rust tried a polymorphic design
+first and backed off.
+
+And the mitigation for monomorphization's real risk was "measure the
+code-size cost" — a number with no remedy attached, which is a number
+that gets recorded and ignored. Rust's **polymorphization** is the
+principled remedy: a body that does not actually depend on the type
+parameter does not need a copy per instantiation. Omni is better placed
+than Rust to do it, because OmniIR is typed and M36's instantiation
+worklist already knows which substitutions each body used.
+
+### 5 — M35 names the optimisation its representation enables
+
+The `{ code, env }` pair is unchanged and correct. What was missing is
+the argument *for* it over the more aggressive alternative.
+
+Roc compiles closures with **lambda sets**: the set of functions a
+closure might be is carried in the function *type*, so a closure is a
+tagged union and a call is a switch on an integer tag — direct calls,
+working inlining, environments that usually stay on the stack.
+
+**Omni should not copy that**, and the reason is a distinction worth
+stating once:
+
+> Defunctionalization is an optimisation of the **calling convention**,
+> not a different **representation**.
+
+A `{ code, env }` closure can be lowered to a tag switch wherever the
+set of targets at a call site is known — which a whole-program compiler
+can see, and Omni is one through Phase E — and neither the surface
+syntax nor the type system ever learns about it. Lambda sets are a
+type-system commitment (`FunctionType` would have to carry the set, and
+the checker to unify sets) for a win available at lowering time. Ship
+the general form in M35; specialise in Phase D. That also keeps the
+escape hatch: a closure whose target set is genuinely unknown still
+works, where a lambda-set design must prove the set finite up front.
+
+Related: closure environments allocate through the ordinary ARC path,
+and **D4's partial escape analysis** stack-promotes them. A closure
+environment has a syntactically visible lifetime, so it is an unusually
+easy case for that pass — and a second stack-allocation mechanism built
+for closures alone would be work D4 then has to route around.
+
+### The order, which the research also changed
+
+Four of the remaining milestones unblock each other, and one was
+scheduled behind something it does not depend on. Recorded in the
+roadmap: **M35** (closures — the most unblocking item there is), then
+**M36** (generics — M38's `Any` decision is explicitly supposed to
+follow it), then **M40** (the last runtime divergence), then **M30**
+(depends on nothing), then the rest of **M38**, then **M37** (which
+wants M35 to exist first). Phase D after, with atomic refcounts as the
+gate before anything concurrent.
+
+**Consequences**: `docs/references.md` gains §7–§11 (~290 lines) and 20
+sources; its recommendation table now has a row for every unresolved
+item, which is what makes it an index rather than a summary. The roadmap
+gains M40, an execution order, and two previously untracked defects —
+**no float exponent literal** (`1.0e300` does not parse, and spec/01
+confirms Omni has no exponent syntax at all) and **a generic-class
+refusal that names neither the feature nor its milestone**. No item in
+the inventory is now left with "measure it and decide later" as its
+whole answer.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

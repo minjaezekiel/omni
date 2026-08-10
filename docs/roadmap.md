@@ -1780,11 +1780,30 @@ Unblocked by M29 (`Option<T>` exists in this backend now) and made
 urgent by ADR #40: both modifiers are currently rejected at lowering,
 which is honest but is not support.
 
+Researched against four shipped designs — see `docs/references.md` §9
+and ADR #46. The choice below is unchanged; two of its details are.
+
 - [ ] **A second count in the object header — Rust's `RcBox`, not a side
-  table.** `%omni.Header` becomes `{ i64 strong, i64 weak, destroy* }`.
-  A weak field bumps `weak`; the destructor runs at `strong == 0`; the
-  storage goes back at `strong == 0 && weak == 0`. O(1), no allocation,
-  no hash lookup on any path.
+  table.** A weak field bumps `weak`; the destructor runs at
+  `strong == 0`; the storage goes back at `strong == 0 && weak == 0`.
+  O(1), no allocation, no hash lookup on any path. Objective-C's global
+  hash map makes weak *reads* fast but pays a mutex and a hash on every
+  create and destroy; Swift's side table spares objects that never have
+  a weak reference, at one indirection for those that do.
+- [ ] **Pack `strong`/`weak` as two `i32`s from the start**, so
+  `%omni.Header` stays at **16 bytes**: `{ i32 strong, i32 weak,
+  destroy* }`. The earlier plan was to grow to 24 bytes and pack later
+  if a measurement complained — but packing immediately means there is
+  no growth, no benchmark to re-run and no second decision, and 2^31 is
+  the bound Swift already ships against. Overflowing it is a check, not
+  a wrap, the way every other Omni limit is.
+- [ ] **Expect the zombie allocation, and test for it.** Under `RcBox`
+  the destructor runs at `strong == 0` but the storage is not returned
+  until `weak == 0`. That is permanent to the design — it is why Swift
+  moved to a side table — and M27's `alloc - free` gate counts
+  *allocations*, so an outstanding weak reference legitimately reads as
+  a live one. The M30 tests must assert that shape rather than assert
+  zero, or the leak gate will look broken when it is right.
 - [ ] **A weak read is `strong == 0 ? none : Some(retain(p))`.**
   `spec/04` describes proactive nil-out at the moment of dealloc,
   walking a `(holder, field)` set — that is what the *interpreter* does,
@@ -1794,14 +1813,22 @@ which is honest but is not support.
   dies is `none`) rather than the mechanism.
 - [ ] **`unowned` shares the mechanism** and panics where `weak` returns
   `none` — same header, same counts, different arm.
-- [ ] Measure the header growth. 16 -> 24 bytes on every object is not
-  free; if it shows up, pack `strong`/`weak` as two `i32`s, which is
-  what Swift does and what 2^31 references makes safe.
+- [ ] **Vale's generational references were considered and deferred**,
+  not overlooked: an 8-byte generation per object, a weak read that is a
+  compare rather than a dereference-and-check, no zombies, free weak
+  creation, and a reported 2.3x over reference counting. They lose here
+  only because they replace the memory model instead of extending it —
+  reuse depends on virtual-memory techniques rather than on the
+  allocator Omni has. **D9** is where that is reopened, since the
+  allocator and object layout are already on the table there.
 - [ ] `examples/13_weak_and_unowned_references.om` compiles natively and
   matches its `.expected`, and a two-class cycle through a `weak` field
-  reports `alloc == free`.
+  runs every destructor. Note the gate is *destructors run*, not
+  `alloc == free`: a live weak reference holds its allocation by design
+  (see the zombie bullet above), so the counter is only expected to
+  balance once the weak references are gone too.
 
-## Language completeness (M31–M38)
+## Language completeness (M31–M40)
 
 An audit run on 2026-08-08 measured what a developer can actually write
 today, by compiling and running it rather than by reading these
@@ -1833,15 +1860,38 @@ than beside it.
 
 **M31–M34 are done** (ADR #42, #43, #44). The example gate's remaining
 cuts are `09` (`map` — M35), `10` (generics — M36), `13` (`weak` — M30),
-`15` (sized-int print — M38), `16` (`extern` — M38) and `18` (boxed
+`15` (sized-int print — M40), `16` (`extern` — M38) and `18` (boxed
 `Any` — M38). Every other example compiles natively and matches its
 `.expected`.
 
 M34 also found that the two runtimes had never agreed about arithmetic:
 `Int` division by zero **crashed a compiled program with SIGFPE**, and
 `Float` division by zero, `Float` `%`, and `pow` each answered
-differently under `omni run`. Four are fixed there; `Int` overflow is
-**M39**.
+differently under `omni run`. Four are fixed there; `Int` overflow was
+**M39**, now complete.
+
+### The order the rest should be done in
+
+M31–M34 and M39 are done. What is left was researched against languages
+that have shipped an answer — `docs/references.md` §7–§11, decided in
+ADR #46 — and that pass changed the sequence as well as the designs.
+Four of these unblock each other, so the order is not arbitrary:
+
+| | Milestone | Why here |
+|---|---|---|
+| 1 | **M35** — closures | The most unblocking item in the list: `map`/`filter`/`reduce`, `sort` with a comparator, `examples/09`, and M37's engine being writable in Omni at all |
+| 2 | **M36** — generics | Closes `examples/10`, and M38's `Any` decision is explicitly supposed to be made *after* it, since generics may remove the demand |
+| 3 | **M40** — sized integers | Closes the **last** case where the two runtimes can disagree, which is this project's primary correctness invariant. Small, and it is the only known divergence left |
+| 4 | **M30** — `weak`/`unowned` | Depends on nothing else; closes `examples/13` |
+| 5 | **M38** — the remainder | `extern`, boxed `Any`, `read_file`/`write_file`, `args`. Phase E's driver needs the last two |
+| 6 | **M37** — regex | Last of the library work by design, and now genuinely last: it wants M35 to exist first |
+
+Then Phase D from D3 onward, with **atomic refcounts as the gate before
+anything concurrent**, and Phase E after that.
+
+Two small defects found by the same audit are tracked at the end of this
+section. Neither blocks anything, and each fits into whichever milestone
+touches its file first.
 
 ### M31 — `panic` and `assert` natively ✅
 
@@ -2005,9 +2055,29 @@ Unblocks three things at once: `map`/`filter`/`reduce` natively,
   functions, which is exactly today's limitation, and widening it later
   would change the calling convention of every higher-order function.
   Pick the representation that does not need revisiting.
+- [ ] **Defunctionalization is the Phase D follow-up, and it is an
+  argument *for* this representation rather than against it.** Where the
+  set of closures reaching a call site is known — which a whole-program
+  compiler can see, and Omni is one — the indirect call becomes a switch
+  on an integer tag: direct calls, inlining that works because the
+  target is explicit, and environments that can stay on the stack. Roc
+  goes furthest here with *lambda sets*, carrying the possible-function
+  set in the **function type**.
+  **Do not copy that.** Lambda sets are a type-system commitment —
+  `FunctionType` would have to carry the set and the checker to unify
+  them — for a win that is really about the calling convention.
+  A `{ code, env }` closure can be lowered to a tag switch wherever the
+  target set is known, and neither the surface syntax nor the type
+  system ever learns about it. Ship the general form; specialise later.
+  See `docs/references.md` §7.2.
 - [ ] The environment is an ARC-managed heap object holding the captured
   values, allocated by `omni.alloc` with a destructor that releases
   them. A closure capturing nothing gets a null env and no allocation.
+  **Allocate it through the ordinary ARC path** and let D4's partial
+  escape analysis stack-promote it — a closure environment has a
+  syntactically visible lifetime, so it is an unusually easy case for
+  that pass. Inventing a second stack-allocation mechanism for closures
+  alone would be work that D4 then has to work around.
 - [ ] Capture is **by value, at closure-creation time** — the same rule
   M28's `spawn` settled on (ADR #37, bug 8), and for the same reason: a
   loop variable captured late is a bug factory. Captured `var`s are
@@ -2034,6 +2104,16 @@ The last whole-declaration scope cut, and the only remaining blocker for
   backend must not, or every generic call pays a boxing cost and Omni
   loses the claim in its own slogan. One specialization per distinct
   concrete instantiation, keyed on the substituted type tuple.
+- [ ] **Record why not witness tables**, because it is the alternative
+  that will be raised again. Swift passes a table carrying a type's size
+  and its move/copy/free operations, so one compiled body works with any
+  type without boxing *or* monomorphization — and it buys that for **ABI
+  stability and dynamic linking**, so a shipped library works with types
+  its compiler never saw. Omni has neither requirement: it is a
+  whole-program compiler with no stable ABI to maintain, so it would be
+  paying Swift's cost (a dynamic lookup on every generic call) for
+  Swift's benefit without having Swift's problem. Rust tried a
+  polymorphic design first and backed off. `docs/references.md` §8.2.
 - [ ] The mechanism already exists in miniature: M29 builds
   `Option.Int`/`Result.Int.String` on demand per instantiation
   (`_builtin_enum` in `ir/lower.py`), and M26a monomorphizes trait
@@ -2048,6 +2128,16 @@ The last whole-declaration scope cut, and the only remaining blocker for
 - [ ] Emit specializations with internal linkage and let LLVM's inliner
   see them; measure the code-size cost on `benchmarks/` before and
   after, because monomorphization's real risk is binary size, not speed.
+- [ ] **Attach a remedy to that measurement, not just a number.** Rust's
+  **polymorphization** is the principled one: where a body does not
+  actually depend on the type parameter, the instantiations can share a
+  copy instead of each getting one. Omni is better placed to do it than
+  Rust is — OmniIR is typed, and the instantiation worklist this
+  milestone has to build already knows which substitutions each body
+  used. Swift keeps both halves (erased by default, specialised for
+  `@inlinable`); monomorphizing by default and sharing where provably
+  identical is the same hybrid approached from the other side, and is
+  where Omni should expect to end up.
 
 ### M37 — Regex
 
@@ -2061,6 +2151,29 @@ duplicate them.
   (`(a+)+b`), and ReDoS is a security bug, not a performance quirk. Go's
   `regexp` and Rust's `regex` both refuse backtracking for this reason,
   and Omni's north star makes that the only defensible choice.
+- [ ] **Target the hybrid, and decide it now.** "Thompson NFA" alone is
+  not an implementation plan: a Thompson simulation (a Pike VM) is the
+  engine Rust's own documentation calls "generally the most powerful"
+  and "simultaneously often the slowest in practice" — it advances every
+  active state in lock-step and carries up to `len(regex)` copies of the
+  capture groups. What RE2 and Rust's `regex` actually ship is a meta
+  engine: **a lazy DFA finds the overall match span, and the Pike VM
+  runs only on that span when capture groups are needed.** The lazy DFA
+  builds its states during the search under a memory cap, adding at most
+  one state per byte examined, which is what avoids a fully compiled
+  DFA's O(2^m) construction while keeping the linear-time guarantee.
+  This is recorded up front because retrofitting it means writing the
+  engine twice. Build order:
+  1. Thompson NFA + Pike VM — the semantic reference and the fallback
+     that must always work. **This alone is a shippable M37.**
+  2. A literal-prefix prefilter, reusing M33's `find`. Often the largest
+     single win and the cheapest to add.
+  3. The lazy DFA over the *same* NFA, with automatic fallback to the
+     Pike VM for anything it cannot handle.
+
+  Steps 2–3 are performance work behind an unchanged surface, so they
+  can be their own milestone. What has to be settled now is only that
+  the NFA is built to be shared by both. `docs/references.md` §10.
 - [ ] Consequence, stated up front: **no backreferences and no lookaround**,
   because neither is expressible in a finite automaton. Document the
   omission in the spec rather than leaving it to be discovered.
@@ -2086,9 +2199,10 @@ duplicate them.
 
 The tail, each independently small, tracked so none is forgotten:
 
-- [ ] **Sized-integer printing** (`examples/15_sized_integers.om`) —
-  `print`/`println` handle `String`/`Int`/`Bool`/`Float`/`Array`/`Map`
-  and nothing else. Sized ints need a width-aware `_stringify_int`.
+**Sized-integer printing moved out of this list** — it is in **M40**,
+because it needs the same missing fact that sized-int overflow does. See
+there.
+
 - [ ] **`extern` declarations** (`examples/16_ffi_extern_declarations.om`)
   — `ExternFunctionDecl` is parsed and checked but not lowered. It is a
   declaration with no body and a C calling convention; the work is in
@@ -2100,6 +2214,16 @@ The tail, each independently small, tracked so none is forgotten:
   with the same ARC header as everything else. This is the one item here
   with real design content, and it should be settled *after* M36:
   generics may remove most of the demand for `Any`.
+
+  **Not NaN boxing**, and the reason is worth keeping: NaN boxing pays
+  off when the dynamic representation is the *universal* one, so halving
+  its size halves the program's memory traffic. In Omni `Any` is an
+  escape hatch reached by `Map<String, Any>` and little else — every
+  other value is statically typed and unboxed — so the cache argument is
+  being made about a representation most programs never instantiate.
+  Against that, it would make `Float` the special case in the one type
+  whose `nan` behaviour ADR #44 and #45 have just finished specifying
+  exactly. `docs/references.md` §11.
 - [ ] **`read_file`/`write_file` natively** — needed by Phase E's own
   driver, and the reason they exist at all (spec/10).
 - [ ] **`args` natively** — `main`'s `argc`/`argv`, an `Array<String>`
@@ -2165,15 +2289,66 @@ Two things the audit that framed this also fixed, both in ADR #45:
 equalled `max(nan, 1.0)`), and `INT_MIN % -1` was refused though `0` is
 its exact answer.
 
-**Still open — sized-int overflow.** `Int8`-`UInt64` wrap at their own
-widths, which spec/03 documents. Giving them this rule needs the
-reference interpreter to know static types at an arithmetic site, and it
-is handed the AST with the checker's results discarded by design. That
-is its own milestone; the one corner where the runtimes still disagree
-(`UInt64` above `2**63-1`) was already divergent before M39.
+**Still open — sized-int overflow**, now **M40** below.
 
-When M31–M39 are done, every `examples/*.om` compiles natively and the
-"declared scope cut" branch of the example gate
+### M40 — Sized integers, properly
+
+Two items that were filed separately turn out to be **one missing
+fact**, which is why they are now one milestone (ADR #46):
+
+- M39 left `Int8`–`UInt64` arithmetic wrapping at its own widths, and
+  recorded the blocker — the reference interpreter is handed the AST
+  with the checker's results discarded, so it cannot know a value is a
+  `UInt8` at an arithmetic site.
+- M38 separately listed "sized-integer printing needs a width-aware
+  `_stringify_int`" (`examples/15_sized_integers.om`).
+
+Both need exactly the same thing: **the interpreter has to see static
+types.** `TypedProgram` already exists and the native backend already
+consumes it, so this is threading, not invention — and doing the two
+together pays that cost once.
+
+This also closes **the last known case where the two runtimes can
+disagree**, which is why it is scheduled early rather than with the rest
+of M38. A `UInt64` above `2**63-1` currently wraps natively and is
+refused by `omni run`.
+
+- [ ] Thread `TypedProgram` into `Interpreter`, or record the static
+  type on the nodes the interpreter already walks. Prefer whichever
+  keeps the interpreter's "walk the AST" character — it is the readable
+  reference implementation and that is worth protecting.
+- [ ] Checked arithmetic at each sized width, the M39 rule applied at
+  8/16/32/64 bits, signed and unsigned. Reuse `llvm.sadd.with.overflow`
+  and friends at the narrower widths and `llvm.uadd.with.overflow` for
+  the unsigned ones; the helper shape from `int_arith` generalises.
+- [ ] Width-aware printing in both runtimes, which is the same fact used
+  a second time.
+- [ ] `examples/15_sized_integers.om` compiles natively and matches its
+  `.expected`.
+- [ ] Extend `stress/arithmetic_sweep.py` to the sized widths — the
+  boundary operand pool is per-width, but the harness is unchanged.
+- [ ] spec/03's "runtime arithmetic overflow is not checked" paragraph
+  and spec/09's arithmetic section both updated: after this, **no**
+  Omni integer arithmetic is unchecked.
+
+### Tracked defects (found by the M39 audit, neither blocking)
+
+- [ ] **No float exponent literal.** `1.0e300` is `error: expected ')'`
+  — and it is *conformant*: spec/01 defines a Float as "digit sequence
+  with a required fractional part", so Omni has no exponent syntax at
+  all and no way to write a large float literal. Every systems language
+  has this. Add `e`/`E` with an optional sign to the lexer and to
+  spec/01. Lexer-only; the value is already a Python/LLVM double.
+- [ ] **The generic-class refusal does not name its milestone.**
+  `let b: Box<Int> = Box { value: 7 }` runs under `omni run` and fails
+  to compile with `cannot use a Int value where T is expected`, from
+  `_coerce` in `ir/lower.py` — which names neither the feature nor M36.
+  The project's rule is "a gap is a refusal to compile"; `sort`'s
+  refusal already names M35, and this should read the same way. Fold
+  into M36, which deletes the refusal anyway.
+
+When M30 and M35–M40 are done, every `examples/*.om` compiles natively
+and the "declared scope cut" branch of the example gate
 (`tests/test_llvm_codegen.py`) should have nothing left to take. That is
 the completeness bar for this phase.
 

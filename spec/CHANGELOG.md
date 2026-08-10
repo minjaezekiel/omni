@@ -1852,3 +1852,21 @@
   Sized integers (`Int8`–`UInt64`) still wrap at their own widths, which
   03-types-and-inference.md documents — they are now the one place
   Omni's integer arithmetic is unchecked.
+- Research pass over the remaining milestones (M30, M35–M38) against
+  languages that have shipped an answer — ../docs/references.md §7–§11,
+  decided in ../docs/decisions.md ADR #46. Two spec changes fall out of
+  it:
+
+  **01-lexical-grammar.md — Float gains an exponent form.** `1.0e300`
+  did not lex, and that was *conformant*: the Float rule said "digit
+  sequence with a required fractional part", so Omni had no exponent
+  syntax and no way to write a large float literal at all. The
+  fractional part stays required, so `1e300` is still not a Float and
+  `1.0e300` now is. Implemented in **M40**.
+
+  **03-types-and-inference.md — sized-int overflow and sized-int
+  printing are one milestone.** Both are blocked on the same missing
+  fact, the reference interpreter seeing static types at the point of
+  use, so they are now **M40** together rather than an M39 footnote and
+  an M38 bullet. After it, no Omni integer arithmetic is unchecked and
+  the two runtimes have no known disagreement left.

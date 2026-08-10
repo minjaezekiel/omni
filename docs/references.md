@@ -505,7 +505,292 @@ than redundant:
 
 ---
 
-## 7. Open items, with the recommended answer
+## 7. Closures and function values (M35)
+
+### 7.1 The representation everyone starts from
+
+Closure conversion is the standard transformation: a language where
+functions may capture free variables becomes one where only *closed*
+functions are first-class, and a function value is a pair of a code
+pointer and an environment holding the captured values. The environment
+is needed because "captured variables are determined at runtime, not
+statically determined like the code."
+
+This is what M35's roadmap entry already specifies, and nothing found
+here argues against it. The reason to be deliberate is the one the
+roadmap gives: a bare function pointer works only for top-level
+functions, and widening it later changes the calling convention of every
+higher-order function in the language.
+
+### 7.2 Defunctionalization, and Roc's lambda sets
+
+The interesting finding is what can be done *on top of* that
+representation.
+
+**Defunctionalization** replaces the indirect call with a switch on an
+integer tag: instead of dereferencing a code pointer, the compiler
+enumerates the functions that can reach a call site and branches. It is
+"most easily implemented in the context of a whole-program compiler,
+where all call sites and functions are known" — which is exactly what
+Omni is, and will remain through Phase E.
+
+**Roc** takes this furthest, via *lambda sets*: the set of functions a
+closure might be is carried **in the function type**, so a closure value
+is a tagged union rather than an opaque pointer. Roc reports the
+payoff as direct calls with no indirection, captured environments that
+"stay on the stack in most cases, avoiding heap overhead", inlining that
+works because call targets are explicit, and integer switching that can
+beat indirect-branch prediction.
+
+**The recommendation is not to copy Roc.** Lambda sets are a type-system
+commitment: `FunctionType` in `types.py` would have to carry the set and
+the checker would have to unify sets, which is a far larger M35 than the
+one scoped. And Omni does not need it to get the benefit, because of a
+distinction worth stating plainly:
+
+> Defunctionalization is an optimisation of the **calling convention**,
+> not a different **representation**. A `{ code, env }` closure can be
+> lowered to a tag switch wherever the set of targets at a call site is
+> known, and the language surface and the type system never learn about
+> it.
+
+So: ship `{ code, env }` in M35, because it is the form that is always
+correct and never needs revisiting; add the specialization in Phase D,
+where OmniIR already has the whole program in front of it. That ordering
+also keeps the escape hatch — a closure whose target set is genuinely
+unknown still works, where a lambda-set design must prove the set is
+finite up front.
+
+### 7.3 Where the environment lives
+
+Roc's claim that environments "stay on the stack in most cases" is the
+same result D4 is chasing by a different route: partial escape analysis
+turns a heap allocation into stack slots or registers when the object
+does not escape. A closure environment is an unusually easy case for it —
+its lifetime is syntactically visible — so M35 should allocate
+environments through the ordinary ARC path and let D4 remove them,
+rather than inventing a second stack-allocation mechanism for closures
+alone.
+
+A closure capturing nothing gets a null environment and no allocation at
+all, which the roadmap already specifies and which costs one branch.
+
+---
+
+## 8. Generics: monomorphization and its alternatives (M36)
+
+### 8.1 The three models
+
+| Model | Used by | Runtime cost | Code size | Separate compilation |
+|---|---|---|---|---|
+| Monomorphization | Rust, C++ | none — direct calls | **large** | difficult |
+| Boxing / erasure | Java, Go `interface{}` | dynamic dispatch, indirection, cache misses | small | easy |
+| Dictionary passing (witness tables) | Swift | dynamic lookup, no boxing allocation | small | easy |
+
+Monomorphization "produces the fastest possible code, but comes at the
+cost of bloat in code size and compile times as the same code with minor
+tweaks is compiled many times."
+
+### 8.2 Why Omni monomorphizes, stated so it is not reopened
+
+The roadmap says to monomorphize and gives the right reason (erasure
+would make every generic call pay a boxing cost, which the slogan
+forbids). What it does not record is why the *good* alternative is
+rejected, and that is the one that will be raised again.
+
+Swift's witness tables put a type's size and its move/copy/free
+operations into a table passed alongside the value, so one compiled body
+works "with any type in a uniform way without boxing or
+monomorphization." The reason Swift wanted that is **ABI stability and
+dynamic linking** — a Swift library must work with types its compiler
+never saw. Omni has no dynamic-linking requirement and no stable ABI to
+maintain; it is a whole-program compiler. It would be paying Swift's
+cost for Swift's benefit without having Swift's problem.
+
+The historical note matters too: **Rust originally tried a polymorphic
+design and backed off from it once the difficulties became clear.**
+Swift succeeded at it with substantially more resources and a concrete
+business reason.
+
+### 8.3 The mitigation, which is not just "measure it"
+
+The roadmap's answer to monomorphization's real risk is to measure
+binary size before and after. That is necessary and not sufficient — a
+number with no remedy attached is a number that gets recorded and then
+ignored.
+
+Rust's **polymorphization** working group is the principled remedy:
+where a body is not actually dependent on the type parameter, the
+copies can be shared rather than emitted per instantiation. Omni is
+better placed than Rust to do this, because OmniIR is typed and the
+instantiation worklist M36 has to build already knows which
+substitutions a body used.
+
+Recorded as the follow-up so that the measurement has somewhere to go.
+
+Note also that Swift keeps *both* — it can specialize within a module
+and across modules for functions marked `@inlinable`. Monomorphizing by
+default and sharing where provably identical is the same hybrid from the
+other end, and it is where Omni should expect to land.
+
+---
+
+## 9. Weak references (M30)
+
+Four shipped designs, and they differ more than the roadmap's single
+sentence implies.
+
+| Design | Layout | On dealloc | Weak read | Cost |
+|---|---|---|---|---|
+| **Objective-C** | global hash map, address → weak-ref slots, under a mutex | object nils out every registered slot | check for nil — "extremely fast" | slow create/destroy, a global lock |
+| **Swift ≤ 3** | strong + weak counts in the object | object deinitialized but not freed — a **zombie** | check the strong count; cache-friendly, counts adjacent to fields | second counter on every object; zombies persist |
+| **Swift ≥ 4** | *side table*, allocated on first weak reference | side-table entry freed when weak count hits zero | one indirection, then check | objects that never have a weak ref pay nothing |
+| **Rust `Rc`/`Weak`** | both counts adjacent to the object, always | value dropped at `strong == 0`; **allocation freed at `weak == 0`** | dereference, check strong count, `upgrade()` returns `Option` | zombie *allocation*; counts on every `Rc` |
+| **Vale** | 8-byte generation per object | generation incremented; memory reused via virtual-memory tricks | compare remembered generation against current — reported **2.3× faster than reference counting** | 8 bytes per allocation; heap only |
+
+### 9.1 What this changes for M30
+
+**The roadmap's choice — Rust's `RcBox` — stands.** Its `upgrade()` is
+precisely the roadmap's `strong == 0 ? none : Some(retain(p))`, and
+returning `Option` is already Omni's shape.
+
+Two amendments:
+
+**Pack the counts as two `i32` from the start, not "if it shows up".**
+The roadmap says grow the header 16 → 24 bytes and pack later if a
+measurement complains. Packing immediately keeps the header at **16
+bytes**, so there is no growth, no benchmark to re-run, and no second
+decision. 2^31 references is the bound Swift ships against, and Omni's
+own bounds-check discipline makes exceeding it a check, not a wrap.
+
+**Write down the zombie allocation.** Under `RcBox` the destructor runs
+at `strong == 0` but the storage is not returned until `weak == 0`. That
+is a real, permanent property of the design — it is exactly why Swift
+moved to a side table — and Omni has an oracle that will notice it:
+`alloc - free` (M27) counts allocations, not objects, so an outstanding
+weak reference reads as a live allocation. The M30 tests have to expect
+that and say so, or the leak gate will look broken.
+
+### 9.2 Vale's generational references — considered, deferred
+
+They are faster on the read, they cost 8 bytes rather than a second
+count, they have **no zombies**, weak-reference creation is free, and
+they are reported to enable safe FFI with C. On the merits they beat
+`RcBox` at the thing M30 is for.
+
+They are deferred because they are not an extension of Omni's memory
+model — they are a different one. Reuse depends on virtual-memory
+techniques (the Mesh algorithm) rather than on the allocator Omni has,
+and the generation check would sit alongside reference counting rather
+than replacing it, so the object would carry both. The place to revisit
+is **D9**, where the allocator and object layout are already open, not
+M30, where it would mean rewriting ARC to land a feature.
+
+---
+
+## 10. Regex engines (M37)
+
+### 10.1 Backtracking is refused, and that part is settled
+
+Perl/PCRE-style backtracking has exponential blowup on patterns a user
+can write by accident (`(a+)+b`), and ReDoS is a security bug rather
+than a performance quirk. Go's `regexp` and Rust's `regex` both refuse
+it. The roadmap already says this and it is right.
+
+### 10.2 "Thompson NFA" is not by itself an implementation plan
+
+The roadmap stops at "Thompson construction, not backtracking". The
+finding is that a Thompson NFA simulation *alone* is the slow path, not
+the fast one. Rust's own documentation calls the PikeVM "generally the
+most powerful regex engine in the crate" and "simultaneously often the
+slowest regex engine in practice" — it computes all active states in
+lock-step and carries up to `len(regex)` copies of the capture groups.
+
+What RE2 and Rust's `regex` actually ship is a **meta engine over
+several**:
+
+| Engine | Handles | Speed | Limit |
+|---|---|---|---|
+| PikeVM (Thompson NFA) | everything, including captures | slowest | — |
+| Bounded backtracker | captures, small inputs | ~2× PikeVM | needs `len(regex) × len(haystack)` within a memory bound |
+| One-pass DFA | captures, when ≤1 active state per byte | fastest for captures | anchored only; may fail to build |
+| **Lazy DFA (hybrid)** | overall match span | "as fast as a fully compiled DFA" in most cases | no captures, no Unicode word boundaries |
+| Fully compiled DFA | match span | fastest | **O(2^m)** construction — unusable for untrusted patterns |
+
+The composition that matters for Omni: **run the lazy DFA to find the
+overall match, then run the PikeVM only on that span when capture groups
+are needed.** The lazy DFA builds its states during the search under a
+configured memory cap, which is what avoids the fully-compiled DFA's
+exponential construction while keeping the linear-time guarantee — it
+builds at most one state per byte examined.
+
+There is also a literal-prefix prefilter in front of everything, which
+is often the largest single win and is cheap to add once `find` exists
+(M33, done).
+
+### 10.3 Recommendation
+
+M37 should target the hybrid, and should say so before the engine is
+written, because "add a lazy DFA later" means writing the engine twice.
+Concretely, in order:
+
+1. Thompson NFA + PikeVM — the semantic reference, and the fallback that
+   must always work. This alone is a shippable M37.
+2. Literal-prefix prefilter, reusing M33's `find`.
+3. Lazy DFA over the same NFA for the match span, with a memory cap and
+   automatic fallback to the PikeVM on any feature it cannot handle.
+
+Steps 2 and 3 are performance work over an unchanged surface, so they
+can be their own milestone without the API moving. What must be decided
+now is only that the NFA is built to be shared by both.
+
+The roadmap's other M37 decisions — no backreferences or lookaround
+(neither is expressible in a finite automaton), `Regex` as a compiled
+value produced by a `Result`-returning constructor, patterns as ordinary
+Strings with no `/.../` literal, and the engine written in Omni itself —
+all stand.
+
+---
+
+## 11. Dynamic values, for `Any` (M38)
+
+Three representations are in wide use:
+
+- **Tagged box** — a tag word beside a payload word. Simple; "a good
+  middle ground and a popular choice for interpreters". Costs the size
+  of the largest member regardless of what is stored.
+- **NaN boxing** — everything packed into 64 bits by hiding payloads in
+  the unused bit patterns of an IEEE-754 quiet NaN. More values per
+  cache line, no heap allocation for ordinary floats, and room for 30+
+  type tags.
+- **Low-bit tagging** — spare bits of an aligned pointer. "The simplest
+  and usually fastest choice for mostly symbolic workloads", but few
+  tags — typically about 8.
+
+**Recommendation: the two-word tagged box the roadmap already
+proposes.** The reasoning is that the usual argument for NaN boxing does
+not apply to Omni.
+
+NaN boxing pays off when the dynamic representation is the *universal*
+one — every value in the program is a `Value`, so halving its size halves
+the program's memory traffic. In Omni, `Any` is an escape hatch reached
+by `Map<String, Any>` and little else; every other value is statically
+typed and unboxed. The cache argument is being made about a
+representation that most programs never instantiate.
+
+Against that, NaN boxing makes `Float` the special case in the one type
+where Omni has just finished specifying `nan` behaviour precisely (ADR
+#44, ADR #45) — a representation that consumes NaN payload bits to store
+non-float data has to be very careful about which NaNs are real, and
+Omni deliberately maps every produced `nan` to one key. The interaction
+is avoidable and there is no reason to buy it.
+
+The roadmap's sequencing also stands: settle `Any` **after** M36,
+because generics may remove most of the demand for it.
+
+---
+
+## 12. Open items, with the recommended answer
 
 | Item | Recommendation | Basis |
 |---|---|---|
@@ -520,6 +805,19 @@ than redundant:
 | Test coverage of combinations | EMI (Orion-style dead-code pruning) on top of the existing differential harness | Le et al., PLDI 2014 |
 | ~~Leak checking off macOS~~ | **Done — M27 / ADR #34.** The program measures itself: `alloc - free` natively, `--check-leaks` in the interpreter. No sanitizer, every platform | §6.4; the LSan-in-CI recommendation is superseded |
 | String interning | **Do not.** Lifetime problems, and immortal interned strings read as leaks | §1.4 |
+| M35 (closures) | `{ code, env }` pair now; defunctionalize to a tag switch in Phase D, where the whole program is visible. Do **not** adopt lambda sets — that is a type-system commitment for a calling-convention win | §7; Roc, closure-conversion literature |
+| M35 (environments) | Allocate through the ordinary ARC path and let D4's partial escape analysis stack-promote them. No second mechanism for closures | §7.3 |
+| M36 (generics) | Monomorphize. Reject witness tables explicitly: they buy ABI stability and dynamic linking, neither of which Omni needs. Polymorphization is the remedy for the code-size number | §8; Swift ABI, Rust polymorphization WG |
+| M30 (weak refs) | Rust `RcBox` — but pack `strong`/`weak` as two `i32` **from the start**, keeping the header at 16 bytes, and document the zombie *allocation* so the `alloc - free` gate expects it | §9 |
+| M30 (alternative) | Vale generational references are faster and zombie-free, but replace the memory model rather than extending it. Revisit at **D9**, not M30 | §9.2 |
+| M37 (regex) | Hybrid, decided up front: Thompson NFA + PikeVM as the semantic core, literal prefilter, then a lazy DFA for the match span with PikeVM fallback for captures. A PikeVM alone is the slow path | §10; RE2, rust-lang/regex |
+| M38 (`Any`) | Two-word tagged box, not NaN boxing: `Any` is an escape hatch, not the universal representation, so the cache argument does not apply — and NaN boxing collides with ADR #45's `nan` rules | §11 |
+| Sized-int overflow + printing | One milestone, not two. Both need the interpreter to see static types; `TypedProgram` already exists and the backend already consumes it | ADR #45; roadmap M40 |
+| Float exponent literals | Add `e`/`E` with an optional sign to spec/01's Float rule. Omni currently has no way to write `1e300` at all | Every systems language; row added because nothing else tracked it |
+| Generic-class refusal names no milestone | `_coerce` should name the feature and M36, the way `sort`'s refusal already names M35. "A gap is a refusal to compile" is only half-kept if the refusal does not say what would fix it | Omni's own rule; row added because nothing else tracked it |
+| M38 (`extern` FFI) | The work is the **type mapping** and refusing what cannot be passed safely (spec/11), not codegen — a declaration with no body and a C calling convention | roadmap M38 |
+| M38 (`read_file`/`write_file`, `args`) | Needed by Phase E's own driver, which is why they exist (spec/10). No design content; sequence them before Phase E | roadmap M38, spec/10 |
+| M28d (structured concurrency + panics) | Every `async def` activation joins its children before returning; a panic in a task surfaces at the parent boundary. Swift's `TaskGroup` is the shipped precedent — a child throwing cancels the remaining children and propagates. Until then, a dropped unfinished task must **stop the program and say so** | roadmap M28d; ADR #7, #37 |
 
 ---
 
@@ -535,7 +833,7 @@ Reference counting and immortality
 - [ORC — Vorsprung durch Algorithmen (Nim)](https://nim-lang.org/blog/2020/12/08/introducing-orc.html)
 - [Nim's Memory Management](https://nim-lang.org/docs/mm.html)
 - [Biased Reference Counting: Minimizing Atomic Operations in Garbage Collection (PACT 2018)](https://iacoma.cs.uiuc.edu/iacoma-papers/pact18.pdf)
-- [Concurrent Cycle Collection in Reference Counted Systems (Bacon & Rajan, ECOOP 2001)](https://pages.cs.wisc.edu/~cymen/misc/interests/Bacon01Concurrent.pdf)
+- [Concurrent Cycle Collection in Reference Counted Systems (Bacon & Rajan, ECOOP 2001)](https://link.springer.com/chapter/10.1007/3-540-45337-7_12)
 
 Strings
 - [UTF-8 String — Swift.org](https://www.swift.org/blog/utf8-string/)
@@ -547,7 +845,7 @@ Strings
 Cleanup, ownership, and IR
 - [swift/lib/SILGen/Cleanup.h](https://github.com/apple/swift/blob/main/lib/SILGen/Cleanup.h)
 - [Swift Intermediate Language (SIL)](https://apple-swift.readthedocs.io/en/latest/SIL.html)
-- [rustc elaborate_drops](https://github.com/rust-lang/rust/blob/main/compiler/rustc_mir_transform/src/elaborate_drops.rs) · [DropCtxt docs](https://doc.rust-lang.org/nightly/nightly-rustc/rustc_mir_dataflow/elaborate_drops/struct.DropCtxt.html)
+- [rustc elaborate_drops](https://github.com/rust-lang/rust/blob/main/compiler/rustc_mir_transform/src/elaborate_drops.rs) · [drop elaboration — rustc dev guide](https://rustc-dev-guide.rust-lang.org/mir/drop-elaboration.html)
 - [Simple and Efficient Construction of Static Single Assignment Form (Braun et al., CC 2013)](https://c9x.me/compile/bib/braun13cc.pdf)
 - [A catalog of ways to generate SSA — Max Bernstein](https://bernsteinbear.com/blog/ssa/)
 
@@ -555,8 +853,37 @@ Optimization
 - [ABCD: Eliminating Array Bounds Checks on Demand (PLDI 2000)](https://www.classes.cs.uchicago.edu/archive/2006/spring/32630-1/papers/p321-bodik.pdf)
 - [Partial Escape Analysis and Scalar Replacement for Java (CGO 2014)](https://ssw.jku.at/Research/Papers/Stadler14/Stadler2014-CGO-PEA.pdf)
 
+Closures and defunctionalization (§7)
+- [How Roc Compiles Closures — RWX](https://www.rwx.com/blog/how-roc-compiles-closures)
+- [Closure conversion: How to compile lambda — Matt Might](https://matt.might.net/articles/closure-conversion/)
+- [A Survey of Topics in Closure Conversion (Rosenwasser)](https://www.cs.rit.edu/~mtf/student-resources/20123_rosenwasser_istudy.pdf)
+- [Polymorphic Typed Defunctionalization and Concretization (Pottier & Gauthier)](http://gallium.inria.fr/~fpottier/publis/fpottier-gauthier-hosc.pdf)
+- [Functional programming languages III: program transformations — Xavier Leroy](https://xavierleroy.org/mpri/2-4/transformations.pdf)
+
+Generics (§8)
+- [A Tour of Metaprogramming Models for Generics — Tristan Hume](https://thume.ca/2019/07/14/a-tour-of-metaprogramming-models-for-generics/)
+- [How Swift Achieved Dynamic Linking Where Rust Couldn't — Faultlore](https://faultlore.com/blah/swift-abi/)
+- [Polymorphization Working Group — Rust Lang](https://rust-lang.github.io/compiler-team/working-groups/polymorphization/)
+- [Monomorphization — Guide to Rustc Development](https://rustc-dev-guide.rust-lang.org/backend/monomorph.html)
+
+Weak references (§9)
+- [Surprising Weak-Ref Implementations: Swift, Obj-C, C++, Rust, and Vale — Verdagon](https://verdagon.dev/blog/surprising-weak-refs)
+- [swift/docs/WeakReferences.md](https://github.com/swiftlang/swift/blob/main/docs/WeakReferences.md)
+- [std::rc::Weak — Rust](https://doc.rust-lang.org/std/rc/struct.Weak.html)
+- [Swift 4 Weak References — mikeash.com](https://mikeash.com/pyblog/friday-qa-2017-09-22-swift-4-weak-references.html)
+
+Regex (§10)
+- [Regex engine internals as a library — Andrew Gallant](https://burntsushi.net/regex-internals/)
+- [regex_automata::hybrid (lazy DFA)](https://docs.rs/regex-automata/latest/regex_automata/hybrid/index.html)
+- [regex_automata::nfa::thompson::pikevm::PikeVM](https://docs.rs/regex-automata/latest/regex_automata/nfa/thompson/pikevm/struct.PikeVM.html)
+
+Dynamic values (§11)
+- [Dynamic Typing and NaN Boxing](https://leonard.swiss/blog/nan-boxing/)
+- [How dynamic languages efficiently handle data types — DeepSource](https://deepsource.com/blog/dynamic-values)
+- [Look Before You Leap: Checking In on Type Tag Checking](https://arxiv.org/abs/2606.05466)
+
 Verification
-- [Compiler Validation via Equivalence Modulo Inputs (PLDI 2014)](https://fm.csl.sri.com/SSFT14/PLDI14-Orion.pdf)
+- [Compiler Validation via Equivalence Modulo Inputs (PLDI 2014)](https://people.inf.ethz.ch/suz/emi/index.html)
 - [High-coverage metamorphic testing of concurrency support in C compilers](https://johnwickerson.github.io/papers/c4_stvr.pdf)
 - [AddressSanitizer / LeakSanitizer wiki](https://github.com/google/sanitizers/wiki//AddressSanitizerLeakSanitizer)
 - [Comparison of memory tools (Google sanitizers wiki)](https://github.com/google/sanitizers/wiki/AddressSanitizerComparisonOfMemoryTools)

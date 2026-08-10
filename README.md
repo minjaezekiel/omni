@@ -67,7 +67,9 @@ monomorphization isn't implemented), `weak`/`unowned` fields (M30),
 `extern` FFI linking, printing sized integers, and boxed `Any` (M38).
 Each is a compile error, not a wrong answer at runtime — a deliberate
 rule: **a gap is a refusal to compile.** Most name the milestone that
-covers them. See [docs/roadmap.md](./docs/roadmap.md)'s M30–M38.
+covers them. See [docs/roadmap.md](./docs/roadmap.md)'s M30 and
+M35–M40, which carry a researched design and a recommended order for
+each (ADR #46).
 
 ## Arithmetic
 

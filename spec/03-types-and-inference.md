@@ -391,7 +391,15 @@ interpreter to know static types at an arithmetic site, and it is handed
 the AST with the checker's results discarded by design. It is also the
 one corner where the two runtimes can still disagree — a `UInt64` above
 `2**63-1` wraps natively and is refused by `omni run` — which is
-recorded rather than hidden, and is the follow-up that closes it.
+recorded rather than hidden.
+
+**`M40` is the milestone that closes both**, and it closes them together
+because they need the same missing fact: sized-int *printing* is blocked
+on the interpreter knowing static types for exactly the same reason
+sized-int *overflow* is. `TypedProgram` already exists and the native
+backend already consumes it. After M40, no Omni integer arithmetic is
+unchecked and the two runtimes have no known disagreement left. See
+`docs/roadmap.md` M40 and `docs/decisions.md` ADR #46.
 
 What **is** checked, both statically:
 
