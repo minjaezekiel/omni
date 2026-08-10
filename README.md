@@ -49,7 +49,7 @@ for how this is being carried out, and
 |---|---|---|
 | **A / A2** | Python-hosted reference interpreter, covering the whole language design | complete |
 | **B** | `omnic`, an Omni compiler written in Omni, transpiling to Python | complete |
-| **C** | LLVM native backend — `omni build` produces a real binary | complete through M33 |
+| **C** | LLVM native backend — `omni build` produces a real binary | complete through M34, plus M39 |
 | **D** | Efficiency, memory safety, concurrency safety | D1–D2e complete; D3–D11 designed |
 | **E** | `omnic` gains the native backend; Python leaves the shipping toolchain | after Phase D |
 
@@ -58,7 +58,8 @@ functions and recursion, classes/traits/methods with real encapsulation,
 `enum`s with exhaustive `match`, `Option`/`Result` with `?`/`.?`/`??`,
 `Array`/`Map`/`String` as real values, `for`/`while`/`break`/`continue`,
 modules, `async`/`spawn`/`await` on LLVM coroutines, `exit`, the panic
-and `assert` failure model, and the String library.
+and `assert` failure model, the String library, and the numeric builtins
+with `sort`/`reverse`.
 
 **What still refuses to compile**: closures and `map`/`filter`/`reduce`
 (M35), generics (M36 — generic code runs under `omni run`, but
@@ -67,6 +68,23 @@ monomorphization isn't implemented), `weak`/`unowned` fields (M30),
 Each is a compile error, not a wrong answer at runtime — a deliberate
 rule: **a gap is a refusal to compile.** Most name the milestone that
 covers them. See [docs/roadmap.md](./docs/roadmap.md)'s M30–M38.
+
+## Arithmetic
+
+An `Int` is 64 bits, and arithmetic that leaves that range **stops the
+program** rather than wrapping to a number that is not the answer. C,
+Go, Java and release-mode Rust all wrap; wrapping is the only outcome
+that is silently wrong.
+
+Every rule here was checked against a real C, Java, Go and Rust program
+rather than recalled — Omni's two runtimes agreeing with each other
+cannot catch a case where both are wrong, and the reference interpreter
+runs on Python, whose integers are unbounded and whose `round`, `%` and
+`sorted()` are each the outlier. `sort` on `Float` gives byte-identical
+output to Java's `Arrays.sort` and Rust's `total_cmp`; Go misorders
+`-0.0`, and Python's `sorted()` returns an unsorted array when a `nan`
+is present. See [docs/decisions.md](./docs/decisions.md) ADR #45 for the
+full table.
 
 ## Memory
 

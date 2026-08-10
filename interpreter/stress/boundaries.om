@@ -1,0 +1,122 @@
+// M39 — arithmetic that lives close to the edge of an Int without
+// going over it, plus the Float cases where `<` is not enough to decide
+// an answer. Every `+`, `-` and `*` in here goes through the checked
+// path, so this is also the program that says the check does not change
+// what correct arithmetic computes.
+//
+// Deliberately does not overflow: a program that panicked could not be
+// diffed to completion or leak-checked, so the failing paths are covered
+// by tests instead (see tests/test_llvm_codegen.py, M39 section) and the
+// exhaustive both-runtimes sweep lives in stress/arithmetic_sweep.py.
+
+// -- a checksum that stays just inside the range -------------------------
+//
+// A 64-bit FNV-style mix, except every step is kept under INT_MAX by
+// hand rather than by wrapping — which is exactly the discipline the
+// checked arithmetic forces on you.
+//
+// The result is negative, and that is right: `%` truncates, so the
+// remainder takes the sign of the dividend. C, Rust, Go and Java all
+// agree; Python is the one that floors and would print a positive
+// number here.
+
+def mix(accumulator: Int, value: Int) -> Int {
+    let scaled = (accumulator % 1000000007) * 31
+    return (scaled + value) % 1000000007
+}
+
+var checksum = 0
+var i = 0
+while i < 5000 {
+    checksum = mix(checksum, i * 7 - 3)
+    i += 1
+}
+println("checksum ${checksum}")
+
+// -- the largest values that still work ----------------------------------
+
+let mx = 9223372036854775807
+let mn = -9223372036854775807 - 1
+
+println(mx - 1 + 1)
+println(mn + 1 - 1)
+println(mx / 2 * 2 + 1)
+println(abs(mn + 1))
+
+// `3037000499` is ceil(sqrt(INT_MAX)) — one more and the square leaves
+// the range. This is the last product that fits.
+let root = 3037000499
+println(root * 3037000498)
+
+// -- accumulating near the top -------------------------------------------
+//
+// Three levels of nesting, each layer adding to a total that climbs
+// toward the boundary without reaching it.
+
+var total = 0
+var outer = 0
+while outer < 20 {
+    var middle = 0
+    while middle < 20 {
+        var inner = 0
+        while inner < 20 {
+            total = total + (outer * 400 + middle * 20 + inner)
+            inner += 1
+        }
+        middle += 1
+    }
+    outer += 1
+}
+println("total ${total}")
+
+// -- min/max, where a comparison decides nothing -------------------------
+
+let zero = 0.0
+let nan = zero / zero
+let inf = 1.0 / zero
+
+// `nan` propagates, both ways round — the naive `a < b ? a : b` answered
+// `1.0` for *both* min and max here.
+println(min(nan, 1.0))
+println(max(nan, 1.0))
+println(min(1.0, nan))
+println(max(1.0, nan))
+
+// `-0.0 == 0.0` is true, so `<` cannot separate them. `min` puts the
+// negative one first, agreeing with `sort`'s total order.
+println(min(-0.0, 0.0))
+println(max(-0.0, 0.0))
+
+println(min(inf, 1.0))
+println(max(inf, 1.0))
+println(min(0.0 - inf, 1.0))
+
+// Int min/max is a plain compare — no nan, no signed zero to worry about.
+println(min(mn, mx))
+println(max(mn, mx))
+
+// -- remainder at the boundary -------------------------------------------
+//
+// `INT_MIN % -1` is 0. Only the quotient overflows; -1 divides every
+// integer exactly.
+
+let minus_one = -1
+println(mn % minus_one)
+println(mx % minus_one)
+println(-7 % 2)
+println(7 % -2)
+println(-7.0 % 2.0)
+
+// -- sorting values that arithmetic just produced ------------------------
+
+var readings = [mx / 3, mn / 3, 0, root, 0 - root, 1, -1]
+sort(readings)
+println(readings)
+reverse(readings)
+println(readings[0])
+
+var floats = [2.5, -0.0, nan, inf, 0.0, 0.0 - inf, -1.5]
+sort(floats)
+println(floats)
+
+println("done")

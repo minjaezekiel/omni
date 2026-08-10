@@ -180,8 +180,8 @@ program that needs character counts should not use `len`.
 | Function | Signature | Notes |
 |---|---|---|
 | `abs(x)` | `(Int) -> Int` / `(Float) -> Float` | **panics** on `abs(INT_MIN)`, which has no positive counterpart |
-| `min(a, b)` | `(Int, Int) -> Int` / `(Float, Float) -> Float` | defined as `a < b ? a : b` — see below |
-| `max(a, b)` | `(Int, Int) -> Int` / `(Float, Float) -> Float` | defined as `a > b ? a : b` |
+| `min(a, b)` | `(Int, Int) -> Int` / `(Float, Float) -> Float` | `nan` propagates; `-0.0` is below `0.0` — see below |
+| `max(a, b)` | `(Int, Int) -> Int` / `(Float, Float) -> Float` | likewise |
 | `sqrt(x)` | `(Float) -> Float` | `sqrt` of a negative is `nan`, not an error |
 | `pow(x, y)` | `(Float, Float) -> Float` | |
 | `floor(x)` | `(Float) -> Int` | **panics** if the result is not representable as an `Int` |
@@ -191,12 +191,33 @@ program that needs character counts should not use `len`.
 `min`/`max` mix `Int` and `Float` the same way `+` does — the `Int`
 widens, and the result is `Float`.
 
-**`min` and `max` are exactly `a < b ? a : b` and `a > b ? a : b`.** That
-is one compare and one select, branchless, which is what makes them
-worth being builtins rather than Omni source. It also fixes their answer
-for `nan`, which no comparison is true of: `min(nan, 1.0)` is `1.0` and
-`min(1.0, nan)` is `nan`. Both runtimes implement the definition, not an
-intrinsic with its own `nan` rule, so they agree.
+**On `Int`, `min` and `max` are `a < b ? a : b` and `a > b ? a : b`** —
+one compare and one select, branchless, which is what makes them worth
+being builtins rather than Omni source.
+
+**On `Float` they are IEEE 754-2019 `minimum` and `maximum`**, which the
+compare-and-select form is not, in two cases where `<` decides nothing:
+
+- **`nan` propagates.** `min(nan, 1.0)`, `min(1.0, nan)`, `max(nan,
+  1.0)` and `max(1.0, nan)` are all `nan`. The naive form is asymmetric
+  here — no comparison against `nan` is true, so the *second* operand
+  wins by default and the answer depends on argument order. It also made
+  `min(nan, 1.0)` and `max(nan, 1.0)` both `1.0`. Propagating is what
+  every other operation in Omni does with a `nan` (`nan + 1.0` is
+  `nan`), and it matches Java's `Math.min` and Go's `math.Min`. C's
+  `fmin` and Rust's `f64::min` instead return the non-`nan` operand
+  (754-2008 `minNum`); 754-2019 replaced that operation because it
+  discards the evidence that the data was bad.
+- **`-0.0` is below `0.0`.** `min(-0.0, 0.0)` is `-0.0` and
+  `max(-0.0, 0.0)` is `0.0`, in either argument order. They compare
+  equal, so the naive form again returns whichever came second. This is
+  the same total order `sort` uses (below), so `min(a, b)` is always the
+  one `sort` would put first.
+
+The cheaper intrinsic (`llvm.minnum`) leaves the signed-zero case
+**unspecified** — either operand may be returned — and an unspecified
+answer is one two implementations may differ on. Every input pair here
+has exactly one correct result.
 
 **`round` breaks ties away from zero**, matching C's `round`, Rust's
 `f64::round` and LLVM's `llvm.round` — *not* Python's `round`, which
@@ -217,10 +238,29 @@ Written down because two implementations have to agree about them, and
 because "whatever the hardware does" is the answer this language exists
 to improve on.
 
+- **`Int` arithmetic that leaves the range panics**, in both runtimes.
+  `+`, `-`, `*` and unary `-` are checked: `9223372036854775807 + 1`
+  stops the program rather than producing `-9223372036854775808`. C, Go,
+  Java and release-mode Rust all wrap here, and wrapping is the one
+  outcome that is *silently* wrong — the program keeps running with a
+  number that is not the answer. Omni already refused every other
+  integer overflow it could produce (`INT_MIN / -1`, `abs(INT_MIN)`, a
+  `floor` result too large to narrow), so this is the completion of an
+  existing rule rather than a new one. The cost is a flag test and a
+  branch that a correct program never takes.
+- **An integer literal too large to be an `Int` is a compile-time
+  error**, not a runtime one, as in Rust and Go. `-9223372036854775808`
+  is legal: a literal directly under a unary `-` may be one larger,
+  since the smallest `Int` has no other spelling.
 - **`Int` division or modulo by zero panics**, in both runtimes. There is
   no integer `nan` for it to produce, and the C answer — a hardware trap
-  with no diagnostic — is not one. `INT_MIN / -1` panics too: it is an
-  overflow whose result is not representable.
+  with no diagnostic — is not one. `INT_MIN / -1` panics too: its result
+  is not representable.
+- **`INT_MIN % -1` is `0`**, and does *not* panic. Only the quotient
+  overflows; the remainder is exact, since -1 divides every integer.
+  x86's `idiv` traps because it computes both at once, but that is a
+  fact about the instruction rather than about the arithmetic — Java and
+  Go both specify `0` here.
 - **`Float` division by zero follows IEEE 754**: `1.0/0.0` is `inf`,
   `-1.0/0.0` is `-inf`, `0.0/0.0` is `nan`. No panic. Every language
   with IEEE floats does this (C, C++, Rust, Java, Go); Python is the

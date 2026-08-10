@@ -3225,6 +3225,178 @@ sort corpus. No benchmark counter moved.
 
 ---
 
+## 45. M39 — the cross-language audit, and `Int` overflow
+
+**Status**: accepted, implemented.
+
+**Context**: every arithmetic decision in this project up to here had
+been made by comparing the two Omni runtimes against each other, and
+where they disagreed, by asking which one matched "C/Rust/Java/Go" —
+from memory, and with Python as the accidental reference on the
+interpreter side because the interpreter *is* Python. That method found
+real bugs (ADR #44 found five), but it has a blind spot: it cannot see a
+case where **both** runtimes are wrong, and it silently inherits
+Python's semantics wherever nobody thought to ask.
+
+So this milestone started by installing the reference. Every case was
+run as a real program in **C (Apple clang 17, `-O2`), Java 22, Go 1.26
+and Rust 1.96** — plus Python 3.13 as the outlier to be measured, not
+followed — on this machine, and the answers written down before any
+Omni code changed. `volatile`/`black_box`/`//go:noinline` throughout, so
+a constant-folded answer could not stand in for what the CPU does.
+
+### What the audit confirmed
+
+Omni was already right, and for better reasons than "it matched
+something":
+
+| Behaviour | C | Java | Go | Rust | Omni |
+|---|---|---|---|---|---|
+| `/` truncates toward zero | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `%` takes the dividend's sign | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Int `/` and `%` by zero refused | SIGFPE | throws | panics | panics | panics |
+| `round` ties away from zero | ✓ | ✗ | ✓ | ✓ | ✓ |
+| Float `/` by zero is IEEE `inf` | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `pow`/`sqrt`/`fmod` follow C99 | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `INT_MIN / -1` refused | SIGFPE | wraps | wraps | panics | panics |
+| `abs(INT_MIN)` refused | wraps | wraps | wraps | debug only | panics |
+| Float→Int out of range refused | UB | saturates | undefined | saturates | panics |
+
+Two are worth calling out. Omni is **stricter than all four** on
+float→int narrowing — Rust and Java saturate, which turns
+`floor(1e30)` into a plausible-looking index rather than an error — and
+its Int division-by-zero message beats C's bare signal 8. Java's
+`Math.round` is `floor(x + 0.5)`, so it answers `-2` for `round(-2.5)`
+where C, Go and Rust answer `-3`; Omni follows the three.
+
+Float sorting deserves its own note, because it is where the audit was
+most reassuring. Omni's sorted output is **byte-identical to Java's
+`Arrays.sort` and Rust's `total_cmp`**. Go's `slices.Sort` puts `NaN`
+first and leaves `-0.0`/`0.0` in input order — it cannot separate them,
+since `cmp.Less` says neither is less. Python's `sorted()` is outright
+broken here: it returned `[-inf, -1.0, 0.0, -0.0, 2.5, 10.25, nan,
+inf]`, with `inf` *after* `nan`, because every comparison against `nan`
+is false and the sort quietly produces an unsorted array. Omni matches
+the two that are right and avoids both that are not.
+
+### What the audit found
+
+**1 — `min`/`max` on `Float` were asymmetric on `nan`, and no language
+ships that.** `min(nan, 1.0)` was `1.0` but `min(1.0, nan)` was `nan`,
+and worse, `min(nan, 1.0)` and `max(nan, 1.0)` *both* answered `1.0` —
+min and max of the same pair agreeing. ADR #44 chose `a < b ? a : b`
+deliberately, to avoid `llvm.minnum`'s "own `nan` rule"; the audit shows
+why every one of the four wraps that expression in a library function
+instead. Every comparison against `nan` is false, so the second operand
+always wins by default, and the choice carries no information about
+which value is smaller.
+
+The four split 2–2: C's `fmin` and Rust's `f64::min` return the non-`nan`
+operand (IEEE 754-2008 `minNum`); Java's `Math.min` and Go's `math.Min`
+propagate (IEEE 754-2019 `minimum`). **Omni propagates**, for three
+reasons. It is what the rest of the language already does — `nan + 1.0`
+is `nan`, so `min` *swallowing* one would have been the exception. It is
+the direction the standard moved: 754-2019 introduced `minimum`/
+`maximum` precisely because `minNum` is non-associative and discards
+evidence that the data was bad. And it is the safer half of the split,
+which is the tie-breaker this project is committed to.
+
+The signed-zero half of the same fix is what settled the *implementation*.
+`-0.0 == 0.0` is true, so `<` decides nothing and the naive form again
+returns whichever operand came second. LLVM's cheaper `minnum` leaves
+this case **unspecified** — either operand may be returned — and an
+unspecified answer is one two independently written runtimes are free to
+disagree about, which is the one thing this project's verification
+strategy cannot tolerate. `llvm.minimum` specifies every input pair. It
+costs 16 x86 instructions against `minnum`'s 9, and that is the right
+trade: `min(-0.0, 0.0)` is now `-0.0`, matching Java and Go exactly
+(verified against both) and agreeing with the total order `sort` already
+uses.
+
+**2 — `INT_MIN % -1` was refused, and it has an answer.** It is `0`, and
+`0` is an `Int`. Only the *quotient* overflows; the remainder is exact,
+because -1 divides every integer. x86's `idiv` traps anyway — it
+computes both at once — and LLVM calls `srem` undefined for the same
+reason, but that is a fact about the instruction, not about the
+arithmetic. Java and Go both specify `0`; Rust panics, which its own
+`checked_rem` returning `None` documents as the quotient's overflow
+leaking into an operation that never had one. Omni had inherited the
+hardware's excuse. The branch that dodges the trap was already there, so
+answering costs nothing over refusing. `INT_MIN / -1` still panics,
+because that one genuinely has no representable answer.
+
+**3 — `Int` overflow, which was the milestone's actual subject.** ADR
+#44 recorded the recommendation (panic) and three options. The audit
+replaced the argument with a better one, and it needs no other language
+at all:
+
+```
+subtract: -9223372036854775808     <- 0 - INT_MIN, silently wrong
+error: 'abs' overflows...          <- abs(INT_MIN), the same computation, panics
+```
+
+Both lines are from one Omni program. Omni already refused **every**
+integer overflow it could produce — `INT_MIN / -1`, `abs(INT_MIN)`, a
+`floor` result too large to narrow — except the three operators that
+produce most of them. Wrapping `+`/`-`/`*` was not a policy choice
+alongside those; it was the absence of one, and it left the language
+disagreeing with itself about what `abs` means. **Panicking is the
+completion of a rule Omni already had.**
+
+A third divergence of the same family turned up while implementing it:
+an out-of-range *literal*. `9223372036854775808` printed the bignum
+under `omni run` and the wrapped negative natively — for a value that
+was never an `Int` either way. Rust ("literal out of range for `i64`")
+and Go ("overflows") both refuse before the program runs, and now so
+does Omni, at compile time, which is strictly better than a runtime
+panic. The bound is one larger for a literal directly under a unary `-`,
+since `-9223372036854775808` has no other spelling.
+
+### Cost, measured
+
+`benchmarks/run.py --compare` first read **+63% on `sieve` and +51% on
+`matrix`**, which would have been fatal. The cause was not the check: the
+module pipeline runs at **O0 on purpose** (ADR #36), so nothing inlined
+`omni.int.add` and every `+` became a real call with a stack frame.
+Marking the checked helpers `alwaysinline` fixes it — LLVM runs the
+AlwaysInliner even at O0 — and the check becomes what it was designed to
+be, an `add` and a `jo` on the flag the hardware already set.
+
+Re-measured properly, with both arms built through the same path and
+runs interleaved so machine drift hits both equally: **-7.6% to +2.1%
+across the five benchmark programs, with no consistent direction**. On a
+dedicated 100M-iteration arithmetic loop the checked build was
+*marginally faster* than the unchecked one. The cost is below what this
+hardware can resolve, because a not-taken, perfectly-predicted branch
+beside an `add` is free in a loop that is already memory-bound. The
+benchmark suite's own +15–25% swings on 20–140ms programs were its noise
+floor, not a signal — which is worth recording, because reading them as
+one would have produced the wrong decision twice.
+
+Every deterministic counter — allocations, refcount traffic, bounds
+checks — is unchanged.
+
+### What is deliberately not in this
+
+**Sized integers still wrap** at their own widths. spec/03 already
+documents that M17's `Int8`–`UInt64` are not range-checked, and giving
+them the same rule needs the reference interpreter to know static types
+at an arithmetic site — it is handed the AST and discards the checker's
+results by design. That is a milestone, not a patch, and the one corner
+where the runtimes still disagree (`UInt64` above `2**63-1`) was already
+divergent before this and is now loud instead of silent.
+
+**Consequences**: `+`, `-`, `*` and unary `-` checked in both runtimes;
+`min`/`max` on `Float` rebuilt on `llvm.minimum`/`llvm.maximum`;
+`INT_MIN % -1` answered; out-of-range literals refused at compile time.
+`stress/boundaries.om`, `stress/arithmetic_sweep.py`, and 11 tests. The
+sweep ran **1445 cases** over every (operand, operator, operand) triple
+at the boundaries — 275 of them refused by both runtimes — with zero
+disagreements on stdout, stderr or exit status. All 10 stress programs
+and every example still diff byte-for-byte with zero leaks.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

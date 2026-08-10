@@ -11,6 +11,18 @@ println(max(3, 7))
 println(min(3, 2.5))
 println(max(3, 2.5))
 
+// Arithmetic that leaves an Int's range **stops the program** rather
+// than wrapping around to a negative number. C, Go, Java and Rust's
+// release mode all wrap here; wrapping is the one outcome that is
+// silently wrong, and Omni already refused every other integer
+// overflow — `abs(INT_MIN)`, `INT_MIN / -1`, an out-of-range `floor`.
+//
+//     let big = 9223372036854775807
+//     println(big + 1)     // error: overflow in '+'
+//
+// A literal too large to be an Int does not even compile, the way Rust
+// and Go refuse one.
+
 // -- real numbers ---------------------------------------------------------
 
 println(sqrt(144.0))
@@ -43,6 +55,16 @@ println(sqrt(-1.0))
 // Nothing compares equal to `nan`, including `nan`.
 let nan = zero / zero
 println(nan == nan)
+
+// Which is why `min`/`max` cannot just be `a < b ? a : b` — that answer
+// would depend on which argument came first. `nan` propagates instead,
+// the same way it does through `+` and `*`.
+println(min(nan, 1.0))
+println(max(nan, 1.0))
+
+// And `-0.0 == 0.0` is true, so a comparison cannot separate them
+// either. `min` picks the negative one, agreeing with `sort` below.
+println(min(-0.0, 0.0))
 
 // `%` truncates, so the remainder takes the sign of the dividend —
 // the same rule Int `%` follows.

@@ -380,8 +380,20 @@ checked.** `let x: UInt8 = 200; let y: UInt8 = 100; println(x + y)`
 prints `300`, not a panic — genuinely catching that would require sized
 ints to carry their width at *runtime* (a new wrapped value
 representation touched by arithmetic, comparison, and stringify alike),
-a much larger change than this milestone's actual scope. What **is**
-checked, both statically:
+a much larger change than this milestone's actual scope.
+
+This is now the **one** place Omni's integer arithmetic is unchecked.
+M39 made `+`, `-`, `*` and unary `-` on a plain `Int` panic on overflow
+rather than wrap (see
+[09-standard-library.md](./09-standard-library.md)); sized ints keep the
+older behaviour because giving them the same rule needs the reference
+interpreter to know static types at an arithmetic site, and it is handed
+the AST with the checker's results discarded by design. It is also the
+one corner where the two runtimes can still disagree — a `UInt64` above
+`2**63-1` wraps natively and is refused by `omni run` — which is
+recorded rather than hidden, and is the follow-up that closes it.
+
+What **is** checked, both statically:
 
 - **An out-of-range integer literal assigned directly to a sized-int-typed
   `let`/`var`** — the one case where the actual value is known at compile

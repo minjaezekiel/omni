@@ -14,6 +14,15 @@ diff <(/tmp/dsa) <(python3 -m omnilang.cli run stress/dsa.om)
 leaks --atExit -- /tmp/dsa
 ```
 
+One thing in here is not a program: `arithmetic_sweep.py` drives the same
+two-runtime comparison over every `(operand, operator, operand)` triple
+at `Int`'s boundaries — 1445 cases, too slow for `pytest`, and the
+harness M39 was verified with.
+
+```
+cd interpreter && python3 stress/arithmetic_sweep.py
+```
+
 | Program | Covers |
 |---|---|
 | `dsa.om` | stack, queue, arena-backed linked list, bubble / merge / radix sort, binary and linear search, string building, 2000-element cross-check |
@@ -24,6 +33,7 @@ leaks --atExit -- /tmp/dsa
 | `numerics.om` | M34 — statistics over parsed input (`min`/`max`/`abs`/`sqrt`/`pow` composed), the rounding cases where Python disagrees with every compiled language, IEEE `nan`/`inf` behaviour, and `sort`/`reverse` over the five array shapes that break a naive quicksort at sizes spanning the insertion-sort threshold. Found the `nan` sign-bit bug: the *same* backend sorted the same array two ways depending on whether LLVM folded the expression that produced the `nan` |
 | `text_processing.om` | M33 — a CSV filter and a tokenizer, which is the shape Phase E's own lexer takes: `split`/`trim`/`to_int` composed into a pipeline, byte-at-a-time scanning through `substring`/`starts_with`/`find`, text built up with `+=` in a nested loop, the strict number grammars including the ones that must fail, and a non-ASCII string indexed and sliced to hold both runtimes to byte semantics |
 | `failure_model.om` | M31/M32 — `assert` guarding every loop body (including three levels deep, with an interpolated message that must never be built), `is_some`/`is_ok` deciding control flow, and `unwrap`/`unwrap_err` pulling managed payloads — Strings, Arrays and class instances — out of both wrappers, then pushing them into containers. Deliberately does not panic: the failing paths cannot satisfy this directory's two gates, so they are covered by dedicated tests instead |
+| `boundaries.om` | M39 — arithmetic that lives just inside `Int`'s range without leaving it, so every `+`/`-`/`*` goes through the checked path: a checksum kept under the boundary by hand, `3037000499 * 3037000498` (the last product that fits), a three-deep accumulation, and the Float cases where `<` decides nothing — `min`/`max` over `nan` and `-0.0`. Cannot overflow on purpose; the failing paths are tests, and the exhaustive sweep is `arithmetic_sweep.py` |
 | `nested_scan.om` | three levels of nesting, everywhere — every loop in it is the innermost of three, and every layer owns a heap value. `break` out of the middle loop, `continue` in the innermost, an early `return` past three live iterables, `?` propagating from the innermost body, `spawn`/`await` at the third level, `??`/`.?`, and the degenerate zero-trip nests |
 
 ## What they found

@@ -2403,11 +2403,13 @@ class ASTToIR:
     def _lower_numeric_builtin(self, name: str, expr: ast.CallExpr) -> Value:
         """`abs` `min` `max` `sqrt` `pow` `floor` `ceil` `round`.
 
-        None of these calls anything and none allocates. `min`/`max` are
-        a compare and a `select` — branchless, and the definition
-        spec/09 gives rather than `llvm.minnum`, which has its own `nan`
-        rule and would make the two runtimes disagree about
-        `min(nan, 1.0)`.
+        None of these calls anything and none allocates. `min`/`max` on
+        `Int` are a compare and a `select` — branchless. On `Float` they
+        are `fmin`/`fmax`, which is IEEE 754-2019 `minimum`/`maximum`:
+        the compare-and-select form is *asymmetric* on `nan`
+        (`min(nan, 1.0)` and `min(1.0, nan)` disagree, and `min` and
+        `max` of the same pair both answer `1.0`), which is why no
+        language ships it as its library `min`. ADR #45.
         """
         assert self.builder is not None
         arity = 2 if name in ("min", "max", "pow") else 1
@@ -2423,10 +2425,12 @@ class ASTToIR:
             result_type = FLOAT if floating else INT
             left = self._coerce(left, result_type)
             right = self._coerce(right, result_type)
+            if floating:
+                return self.builder.emit(
+                    "fmin" if name == "min" else "fmax", (left, right), FLOAT
+                )
             predicate = "<" if name == "min" else ">"
-            condition = self.builder.emit(
-                "fcmp" if floating else "icmp", (left, right), BOOL, {"pred": predicate}
-            )
+            condition = self.builder.emit("icmp", (left, right), BOOL, {"pred": predicate})
             return self.builder.emit("select", (condition, left, right), result_type)
 
         if name == "abs":

@@ -35,6 +35,8 @@ from .types import (
 _EQUALITY_OPS = ("==", "!=")
 _COMPARISON_OPS = ("<", ">", "<=", ">=")
 _ARITH_OPS = ("-", "*", "/", "%")
+#: The largest `Int`. M39 — see `_synth_IntLiteral`.
+_INT_MAX = 2**63 - 1
 # M17 — sized integer type names, each mapping to SizedIntType(bits, signed).
 _SIZED_INT_NAMES: dict[str, tuple[int, bool]] = {
     "Int8": (8, True),
@@ -241,6 +243,19 @@ class TypeChecker:
         self.stmt_types: dict[int, Type] = {}
         self.trait_method_types: dict[str, dict[str, FunctionType]] = {}
         self._ambiguous_exprs: set[int] = set()
+        # M39 — IntLiterals that are *not* bounded by `Int`'s maximum,
+        # mapping id(node) -> (node, the bound that applies instead, or
+        # None for "some other check owns this one"). Two kinds:
+        # the operand of a unary `-`, which may be one larger because
+        # `-9223372036854775808` has no other spelling; and a literal in
+        # a sized-int slot, where `_check_literal_fits_sized_int` knows
+        # the real range and words the error better.
+        #
+        # Keyed by id and *holding the node*, never a bare id: an id
+        # whose object has been freed is handed straight back to the next
+        # allocation, and that aliasing has already cost this project a
+        # day (ADR #31).
+        self._literal_limits: dict[int, tuple[ast.IntLiteral, int | None]] = {}
         self._current_stmt: ast.Stmt | None = None
         self._current_expected_return: Type = AnyType()
         self._purity_boundary: TypeEnv | None = None
@@ -1225,7 +1240,37 @@ class TypeChecker:
         return type_
 
     def _synth_IntLiteral(self, expr: ast.IntLiteral, env: TypeEnv) -> Type:
+        # M39 — an `Int` is 64 bits, so a literal too big to be one is
+        # not a program that overflows at runtime, it is a program that
+        # never had a value to begin with. Rejected here, at compile
+        # time, exactly as Rust ("literal out of range for `i64`") and Go
+        # ("overflows") do. Before this, `omni run` printed the bignum
+        # and a compiled binary printed the wrapped negative.
+        #
+        # The bound is `2**63`, not `2**63 - 1`, only for a literal the
+        # parser handed to a unary `-`: `-9223372036854775808` is the
+        # smallest Int and there is no other way to write it, since the
+        # lexer never produces a negative literal directly.
+        _, limit = self._literal_limits.get(id(expr), (expr, _INT_MAX))
+        if limit is not None and expr.value > limit:
+            raise self._error(
+                f"{expr.value} doesn't fit in an Int (-{_INT_MAX + 1}..{_INT_MAX})"
+            )
         return IntType()
+
+    def _exempt_literal(self, expr: ast.Expr, limit: int | None) -> None:
+        """Record a looser bound for an integer literal — see
+        `_literal_limits`. Reaches through a unary `-`, since that is how
+        every negative literal is spelled.
+
+        `setdefault`, not assignment: a sized-int slot registers its
+        exemption before `_synth_UnaryExpr` sees the same literal, and
+        the outer context is the one that knows which check owns it.
+        """
+        if isinstance(expr, ast.UnaryExpr) and expr.op == "-":
+            expr = expr.operand
+        if isinstance(expr, ast.IntLiteral):
+            self._literal_limits.setdefault(id(expr), (expr, limit))
 
     def _synth_FloatLiteral(self, expr: ast.FloatLiteral, env: TypeEnv) -> Type:
         return FloatType()
@@ -1243,6 +1288,10 @@ class TypeChecker:
         return entry[0]
 
     def _synth_UnaryExpr(self, expr: ast.UnaryExpr, env: TypeEnv) -> Type:
+        if expr.op == "-":
+            # Recorded *before* synthesising it, since that is what reads
+            # the table. See `_synth_IntLiteral`.
+            self._exempt_literal(expr.operand, _INT_MAX + 1)
         operand = self._synth(expr.operand, env)
         if expr.op == "-":
             if not is_numeric(operand) and not isinstance(operand, (AnyType, SizedIntType)):
@@ -1469,6 +1518,13 @@ class TypeChecker:
         this closes the "container-literal synthesis isn't
         bidirectional" gap (see ADR #19) as a small, additive entry
         point instead of a change to that shared, most-traveled path."""
+        if isinstance(expected, SizedIntType):
+            # M39 — every position that can put a literal in a sized-int
+            # slot goes through here (see the docstring's list), and a
+            # `UInt64` literal is legitimately larger than `Int`'s
+            # maximum. `_check_literal_fits_sized_int` owns the range for
+            # these, and knows which range to name.
+            self._exempt_literal(expr, None)
         if expected is not None and not self._contains_type_var(expected):
             # Recorded here too: these two are the only paths that
             # produce a type without going through `_synth`.

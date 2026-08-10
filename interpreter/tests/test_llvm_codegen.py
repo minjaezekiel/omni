@@ -44,6 +44,7 @@ from omnilang.llvm_codegen import (
     IMMORTAL_REFCOUNT,
     LLVMCodegenError,
     compile_to_object,
+    run_pass_pipeline,
 )
 from omnilang.llvm_from_ir import compile_typed_program
 from omnilang.parser import parse
@@ -166,7 +167,11 @@ def test_a_function_local_is_an_ssa_value_with_no_stack_slot():
     body = ir_text[ir_text.index('define i64 @"go"') :]
     body = body[: body.index("\n}\n")]
     assert "alloca" not in body, body
-    assert "add i64 5, 10" in body, body
+    # Both operands reach the addition as SSA values — as *constants*
+    # here, since neither local needed a slot to be read back out of.
+    # M39 made the addition itself a call to the checked helper; the
+    # point of this test is the absence of the slot, not the opcode.
+    assert 'call i64 @"omni.int.add"(i64 5, i64 10)' in body, body
 
 
 def test_reassignment_stores_into_the_same_alloca():
@@ -1878,7 +1883,11 @@ def test_unary_minus_on_an_int_lowers_to_a_real_negation():
     program = parse("let x = 7\nprintln(-x)\n")
     ir_text = str(_module(program))
 
-    assert "sub i64 0," in ir_text
+    # M39 — through the checked helper, because `-INT_MIN` is the same
+    # overflow `abs(INT_MIN)` refuses. It is still a real negation: the
+    # helper is `0 - x`, so the `sub` is there, one level down.
+    assert 'call i64 @"omni.int.negate"' in ir_text
+    assert 'call i64 @"omni.int.subtract"(i64 0,' in ir_text
 
 
 def test_unary_minus_on_a_float_lowers_to_fneg():
@@ -4361,6 +4370,257 @@ def test_sorting_and_reversing_managed_elements_does_not_leak():
     expected, _, returncode = _interpreted_streams(source)
     assert returncode == 0
     assert _compiled_source_output(source) == expected
+
+
+# -- M39: Int overflow, and the cross-language audit that found it -------
+#
+# Every case here was checked against a real C, Java, Go and Rust
+# program on this machine before being written down — see
+# docs/decisions.md ADR #45 for the full table. The point of that
+# exercise was to stop using Python as the reference for what
+# arithmetic *means*: Python is the only one of the six with unbounded
+# integers, and Omni's interpreter had been inheriting that by accident.
+
+
+_OVERFLOWING_PROGRAMS = {
+    "addition": "let mx = 9223372036854775807\nlet one = 1\nprintln(mx + one)\n",
+    "subtraction": (
+        "let mn = -9223372036854775807 - 1\nlet one = 1\nprintln(mn - one)\n"
+    ),
+    "multiplication": "let mx = 9223372036854775807\nlet two = 2\nprintln(mx * two)\n",
+    "negation": "let mn = -9223372036854775807 - 1\nprintln(-mn)\n",
+    "compound assignment": (
+        "var mx = 9223372036854775807\nmx += 1\nprintln(mx)\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("label", sorted(_OVERFLOWING_PROGRAMS))
+def test_int_overflow_panics_identically_in_both_runtimes(label):
+    """The M39 divergence, in the five shapes that can reach it.
+
+    Before this, `9223372036854775807 + 1` was `9223372036854775808`
+    under `omni run` — a value no Omni `Int` can hold, because a Python
+    `int` has no range — and `-9223372036854775808` in a compiled
+    binary. Two runtimes, two different wrong answers, and no test had
+    ever noticed.
+
+    Panicking rather than wrapping is not a new rule: Omni already
+    refuses `INT_MIN / -1`, `abs(INT_MIN)`, and a `floor` result too
+    large for an Int. Leaving `+`/`-`/`*` to wrap made the language
+    disagree with itself — `abs(x)` panicked where `0 - x`, the same
+    computation, quietly returned a negative "absolute value".
+    """
+    stdout, stderr, returncode = _assert_matches_omni_run(_OVERFLOWING_PROGRAMS[label])
+    assert returncode == 1, label
+    assert stderr.startswith("error: overflow in "), stderr
+    assert "does not fit in an Int" in stderr, stderr
+    assert stdout == "", stdout
+
+
+def test_arithmetic_that_fits_is_untouched():
+    """The check fires on the boundary and nowhere near it."""
+    source = (
+        "let mx = 9223372036854775807\n"
+        "let mn = -9223372036854775807 - 1\n"
+        "println(mx - 1 + 1)\n"
+        "println(mn + 1 - 1)\n"
+        "println(mx * 1)\n"
+        "println(mn * 1)\n"
+        "println(-(mn + 1))\n"
+        "println(4611686018427387903 * 2 + 1)\n"
+    )
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert _compiled_source_output(source) == expected
+    assert expected.splitlines() == [
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "-9223372036854775808",
+        "9223372036854775807",
+        "9223372036854775807",
+    ]
+
+
+def test_an_int_literal_too_large_is_a_compile_time_error():
+    """Rust says "literal out of range for `i64`" and Go says
+    "overflows"; both refuse before the program runs, and so does Omni.
+
+    Until M39 this was a *third* divergence of the same family: `omni
+    run` printed the bignum and a compiled binary printed the wrapped
+    negative, for a literal that was never a valid Int either way.
+    """
+    source = "println(9223372036854775808)\n"
+    with pytest.raises(OmniTypeError, match="doesn't fit in an Int"):
+        _module(parse(source))
+    _, stderr, returncode = _interpreted_streams(source)
+    assert returncode == 1
+    assert "doesn't fit in an Int" in stderr
+
+
+def test_the_smallest_int_can_still_be_written():
+    """`-9223372036854775808` is the one literal that is legal only
+    because a unary `-` is in front of it — the lexer never produces a
+    negative literal directly, so the bound has to be one larger for a
+    literal being negated. Every language with a 64-bit int has this
+    exact wrinkle."""
+    source = "println(-9223372036854775808)\n"
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "-9223372036854775808\n"
+    assert _compiled_source_output(source) == expected
+
+
+def test_checked_arithmetic_is_inlined_even_at_o0():
+    """The check must be an instruction and a branch, not a call.
+
+    The module pipeline runs at O0 on purpose (ADR #36), so nothing
+    would inline `omni.int.add` by itself — and measured, a real call
+    per `+` cost +63% on `sieve` and +51% on `matrix`. Marking the
+    helpers `alwaysinline` fixes it because LLVM runs the AlwaysInliner
+    even at O0, which is what this asserts rather than assumes. With it,
+    the same A/B measures between -7.6% and +2.1% across the benchmark
+    programs — noise, in both directions.
+    """
+    source = "var t = 0\nvar i = 0\nwhile i < 10 {\n    t = t + i * 2\n    i = i + 1\n}\nprintln(t)\n"
+    module = _module(parse(source))
+    assert 'call i64 @"omni.int.add"' in str(module)
+
+    ref = llvm_binding.parse_assembly(str(module))
+    ref.verify()
+    llvm_binding.initialize_native_target()
+    llvm_binding.initialize_native_asmprinter()
+    target_machine = llvm_binding.Target.from_triple(
+        llvm_binding.get_process_triple()
+    ).create_target_machine(reloc="pic", codemodel="small")
+    run_pass_pipeline(ref, target_machine)
+
+    optimised = str(ref)
+    assert "call i64 @omni.int.add" not in optimised, optimised
+    assert "define internal i64 @omni.int.add" not in optimised, optimised
+    # And what replaced it is the overflow flag the hardware already set.
+    assert "\tjo\t" in target_machine.emit_assembly(ref)
+
+
+def test_int_min_modulo_minus_one_is_zero_not_a_panic():
+    """`INT_MIN % -1` is 0, and 0 is an Int.
+
+    Only the *quotient* overflows; the remainder is exact, since -1
+    divides every integer. x86's `idiv` traps anyway because it computes
+    both at once, and LLVM calls `srem` undefined for the same reason —
+    but that is a fact about the instruction, not about the arithmetic.
+    Java and Go both specify 0, and this returned an error until the
+    cross-language audit asked why. `INT_MIN / -1` still panics, because
+    that one genuinely has no answer.
+    """
+    source = (
+        "let mn = -9223372036854775807 - 1\n"
+        "let m1 = -1\n"
+        "println(mn % m1)\n"
+    )
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "0\n"
+    assert _compiled_source_output(source) == expected
+
+    divide = "let mn = -9223372036854775807 - 1\nlet m1 = -1\nprintln(mn / m1)\n"
+    _, stderr, returncode = _assert_matches_omni_run(divide)
+    assert returncode == 1
+    assert "overflow in '/'" in stderr
+
+
+def test_min_and_max_propagate_nan_symmetrically():
+    """`min(nan, 1.0)` and `max(nan, 1.0)` both answered `1.0`.
+
+    `min`/`max` lowered to `a < b ? a : b`, and every comparison against
+    `nan` is false — so the *second* operand always won by default, which
+    makes the result depend on argument order and says nothing about
+    which value is smaller. No language ships that as its library `min`:
+    C and Rust return the non-`nan` operand, Java and Go propagate.
+
+    Omni propagates, which is IEEE 754-2019 `minimum`/`maximum` and
+    matches Java and Go exactly (verified against both). It is also the
+    rule the rest of the language already follows — `nan + 1.0` is
+    `nan` — so `min` swallowing it would have been the exception.
+    """
+    source = (
+        "let z = 0.0\n"
+        "let nan = z / z\n"
+        "let one = 1.0\n"
+        "println(min(nan, one))\n"
+        "println(min(one, nan))\n"
+        "println(max(nan, one))\n"
+        "println(max(one, nan))\n"
+    )
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "nan\nnan\nnan\nnan\n"
+    assert _compiled_source_output(source) == expected
+
+
+def test_min_and_max_order_signed_zero_the_way_sort_does():
+    """The second reason `a < b ? a : b` is not `min`: `-0.0 == 0.0` is
+    true, so the comparison decides nothing and the answer falls out of
+    whichever operand came second.
+
+    This is why `llvm.minnum` — the cheaper intrinsic, and what C's
+    `fmin` and Rust's `f64::min` use — could not be used: it leaves this
+    case *unspecified*, and an unspecified answer is one the two runtimes
+    are free to disagree about. `sort` already puts `-0.0` first
+    (spec/09's total order); `min` now agrees with it.
+    """
+    source = (
+        "println(min(-0.0, 0.0))\n"
+        "println(min(0.0, -0.0))\n"
+        "println(max(-0.0, 0.0))\n"
+        "println(max(0.0, -0.0))\n"
+    )
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert expected == "-0.0\n-0.0\n0.0\n0.0\n"
+    assert _compiled_source_output(source) == expected
+
+
+def test_arithmetic_boundaries_agree_across_both_runtimes():
+    """Differential fuzzing over the values that break arithmetic.
+
+    Fixed seed, so a failure is reproducible. Twenty-four cases here,
+    because each one is two subprocesses and a compile. The full sweep
+    over every (operand, operand, operator) triple is
+    `stress/arithmetic_sweep.py`, which is where the wider run lives so
+    this stays a regression gate rather than a five-minute one.
+    """
+    import random
+
+    rng = random.Random(39)
+    # Every value at or next to a boundary. A uniformly random 64-bit
+    # pair essentially never overflows an addition, so it would test
+    # nothing; 3037000499 is ceil(sqrt(INT_MAX)), where multiplication
+    # starts to.
+    interesting = [
+        0, 1, -1, 2, -2, 3037000499, -3037000499, 4611686018427387904,
+        9223372036854775807, -9223372036854775808, 1000000007, -1000000007,
+    ]
+    seen = set()
+    while len(seen) < 24:
+        seen.add(
+            (rng.choice(interesting), rng.choice(interesting), rng.choice("+-*/%"))
+        )
+
+    for left, right, op in sorted(seen):
+        # `-9223372036854775808` is only writable with a unary `-` in
+        # front of a literal, so it is built rather than spelled.
+        spell = lambda v: "mn" if v == -(2**63) else str(v)  # noqa: E731
+        program = (
+            "let mn = -9223372036854775807 - 1\n"
+            f"let l = {spell(left)}\n"
+            f"let r = {spell(right)}\n"
+            f"println(l {op} r)\n"
+        )
+        native = _compiled_source_streams(program)
+        interpreted = _interpreted_streams(program)
+        assert native == interpreted, f"{left} {op} {right}: {native!r} != {interpreted!r}"
 
 
 # -- The native-example gate ---------------------------------------------

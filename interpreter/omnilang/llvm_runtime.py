@@ -219,12 +219,25 @@ class RuntimeHelpers:
     def token_none() -> _TokenNone:
         return _TokenNone()
 
-    def _get_or_define(self, name: str, fn_type: ir.FunctionType, build) -> ir.Function:
+    def _get_or_define(
+        self, name: str, fn_type: ir.FunctionType, build, *, inline: bool = False
+    ) -> ir.Function:
         fn = self._fns.get(name)
         if fn is not None:
             return fn
         fn = ir.Function(self.module, fn_type, name=name)
         fn.linkage = "internal"
+        if inline:
+            # `alwaysinline` for helpers that are a *code-size* device
+            # rather than a call: the checked-arithmetic ones expand to
+            # an instruction and a branch, and a real call for that would
+            # cost more than the check it exists to perform.
+            #
+            # This matters because the module pipeline runs at O0 on
+            # purpose (ADR #36), so nothing else will inline them. LLVM
+            # runs the AlwaysInliner even at O0 — verified in
+            # test_checked_arithmetic_is_inlined_even_at_o0, not assumed.
+            fn.attributes.add("alwaysinline")
         # Registered *before* its body is built, so a helper that ends up
         # needing itself resolves to the same function instead of
         # recursing forever while being defined.
@@ -3261,6 +3274,95 @@ class RuntimeHelpers:
             "omni.int.abs", ir.FunctionType(_I64, [_I64]), build
         )
 
+    #: `+`, `-`, `*` and unary `-`, and the LLVM intrinsic that checks
+    #: each. Every one returns `{i64, i1}` — the wrapped result and an
+    #: overflow flag — so the check is a flag test the hardware already
+    #: computed, not a re-derivation of it.
+    _CHECKED_ARITH = {
+        "+": ("sadd", "add"),
+        "-": ("ssub", "subtract"),
+        "*": ("smul", "multiply"),
+    }
+
+    def int_arith(self, op: str) -> ir.Function:
+        """`+`, `-` and `*` on two `Int`s, checked.
+
+        Before M39 these were a bare `add`/`sub`/`mul`, so a compiled
+        program wrapped silently while `omni run` — backed by a Python
+        `int`, which has no range — printed a value no Omni `Int` can
+        hold. Two runtimes, two different wrong answers.
+
+        Wrapping is what C, Go, Java and release-mode Rust do, and it is
+        free. It is also the one outcome that is **silently** wrong, and
+        Omni already refuses every other integer overflow it can produce
+        — `INT_MIN / -1`, `abs(INT_MIN)`, and a `floor` result too large
+        for an Int all panic. Leaving `+`/`-`/`*` to wrap made the
+        language disagree with itself: `abs(x)` panicked where `0 - x`,
+        the same computation, quietly returned a negative "absolute
+        value". Panicking is the completion of a rule Omni already had,
+        not a new one. See docs/decisions.md ADR #45.
+
+        The cost is a flag test and a branch that never falls through in
+        a correct program — `jo`, which every predictor gets right. D9 is
+        the milestone that removes it where a range is already known.
+        """
+        intrinsic_stem, verb = self._CHECKED_ARITH[op]
+
+        def build(fn, builder):
+            left, right = fn.args
+            left.name, right.name = "left", "right"
+
+            checker = self._declare(
+                f"llvm.{intrinsic_stem}.with.overflow.i64",
+                ir.FunctionType(ir.LiteralStructType([_I64, _I1]), [_I64, _I64]),
+            )
+            pair = builder.call(checker, (left, right))
+            result = builder.extract_value(pair, 0)
+            overflowed = builder.extract_value(pair, 1)
+
+            fail_block = fn.append_basic_block("arith.overflow")
+            ok_block = fn.append_basic_block("arith.ok")
+            builder.cbranch(overflowed, fail_block, ok_block)
+
+            builder.position_at_end(fail_block)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    f"error: overflow in '{op}': ",
+                    self.cg._stringify_int(left),
+                    f" {op} ",
+                    self.cg._stringify_int(right),
+                    f" does not fit in an Int",
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            builder.ret(result)
+
+        return self._get_or_define(
+            f"omni.int.{verb}", ir.FunctionType(_I64, [_I64, _I64]), build, inline=True
+        )
+
+    def int_negate(self) -> ir.Function:
+        """Unary `-` on an `Int`, checked.
+
+        `-INT_MIN` is the same overflow `abs(INT_MIN)` already refuses,
+        reached by a different spelling. Lowered as `0 - x` so it shares
+        `int_arith`'s wording rather than inventing a second phrasing for
+        the same failure.
+        """
+
+        def build(fn, builder):
+            value = fn.args[0]
+            value.name = "value"
+            builder.ret(
+                builder.call(self.int_arith("-"), (ir.Constant(_I64, 0), value))
+            )
+
+        return self._get_or_define(
+            "omni.int.negate", ir.FunctionType(_I64, [_I64]), build, inline=True
+        )
+
     #: One past the largest `Int`, exactly representable as a Float. The
     #: range test is half-open at the top and closed at the bottom for
     #: that reason: `-2**63` *is* an Int, `2**63` is not.
@@ -3367,14 +3469,28 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(overflow_block)
-            self.emit_panic(
-                builder,
-                self.cg.build_message(
-                    f"error: overflow in '{op}': ",
-                    self.cg._stringify_int(left),
-                    f" {op} -1 is not an Int",
-                ),
-            )
+            if op == "%":
+                # `INT_MIN % -1` is **0**, and 0 is an Int. Only the
+                # *quotient* overflows here; the remainder is exact, and
+                # -1 divides every integer. x86's `idiv` traps anyway
+                # because it computes both at once, and LLVM calls
+                # `srem` undefined for the same reason — but that is a
+                # statement about the instruction, not about the
+                # arithmetic. Java and Go both specify 0; Rust panics,
+                # which its own `checked_rem` documents as the quotient's
+                # overflow leaking into an operation that did not have
+                # one. The branch is already here to dodge the trap, so
+                # answering costs nothing over refusing. ADR #45.
+                builder.ret(ir.Constant(_I64, 0))
+            else:
+                self.emit_panic(
+                    builder,
+                    self.cg.build_message(
+                        f"error: overflow in '{op}': ",
+                        self.cg._stringify_int(left),
+                        f" {op} -1 is not an Int",
+                    ),
+                )
 
             builder.position_at_end(ok_block)
             builder.ret(
@@ -3382,7 +3498,7 @@ class RuntimeHelpers:
             )
 
         return self._get_or_define(
-            f"omni.int.{symbol}", ir.FunctionType(_I64, [_I64, _I64]), build
+            f"omni.int.{symbol}", ir.FunctionType(_I64, [_I64, _I64]), build, inline=True
         )
 
     # -- Array ordering (M34) ----------------------------------------------

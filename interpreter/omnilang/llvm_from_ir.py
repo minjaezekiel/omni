@@ -811,9 +811,29 @@ class IRToLLVM(LLVMCodegen):
 
     # arithmetic ---------------------------------------------------------------------
 
+    #: The source operator each checked-arithmetic opcode came from —
+    #: only for the panic wording, which quotes what was written.
+    _CHECKED_INT_OP = {"iadd": "+", "isub": "-", "imul": "*"}
+
     def _emit_arith(self, inst: omniir.Inst) -> ir.Value:
+        """Through a checked helper, not a bare `add`/`sub`/`mul`.
+
+        A wrapped result is representable but wrong, and it is the only
+        way a correct-looking Omni program could produce a number that is
+        not the answer. M39, spec/09.
+
+        **Plain `Int` only.** M17's sized integers are deliberately not
+        range-checked at their own widths — spec/03 says so in as many
+        words, and `Int8 + Int8` is computed wide rather than wrapped —
+        so they keep the bare instruction. Giving them the same rule is
+        real work and its own milestone; see docs/roadmap.md.
+        """
         left, right = self._operands(inst)
-        return getattr(self.builder, _INT_ARITH[inst.op])(left, right)
+        if left.type != _I64:
+            return getattr(self.builder, _INT_ARITH[inst.op])(left, right)
+        return self.builder.call(
+            self.runtime.int_arith(self._CHECKED_INT_OP[inst.op]), [left, right]
+        )
 
     _emit_iadd = _emit_isub = _emit_imul = _emit_arith
 
@@ -840,7 +860,12 @@ class IRToLLVM(LLVMCodegen):
     _emit_fadd = _emit_fsub = _emit_fmul = _emit_fdiv = _emit_frem = _emit_float_arith
 
     def _emit_ineg(self, inst: omniir.Inst) -> ir.Value:
-        return self.builder.neg(self._operands(inst)[0])
+        # `-INT_MIN` is the overflow `abs(INT_MIN)` already refuses,
+        # spelled differently. M39 — plain `Int` only, as in `_emit_arith`.
+        operand = self._operands(inst)[0]
+        if operand.type != _I64:
+            return self.builder.neg(operand)
+        return self.builder.call(self.runtime.int_negate(), [operand])
 
     def _emit_fneg(self, inst: omniir.Inst) -> ir.Value:
         return self.builder.fneg(self._operands(inst)[0])
@@ -876,6 +901,16 @@ class IRToLLVM(LLVMCodegen):
 
     def _emit_fpow(self, inst: omniir.Inst) -> ir.Value:
         return self.builder.call(self.runtime.intrinsic("pow", 2), self._operands(inst))
+
+    # `minimum`/`maximum`, not `minnum`/`maxnum` — see opcodes.py. Seven
+    # instructions dearer on x86, and the difference buys a specified
+    # answer for `min(-0.0, 0.0)`.
+
+    def _emit_fmin(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.intrinsic("minimum", 2), self._operands(inst))
+
+    def _emit_fmax(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.intrinsic("maximum", 2), self._operands(inst))
 
     def _emit_f_to_int(self, inst: omniir.Inst) -> ir.Value:
         helper = self.runtime.float_to_int(inst.attrs["mode"])

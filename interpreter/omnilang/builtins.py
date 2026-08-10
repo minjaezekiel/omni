@@ -148,16 +148,44 @@ def _abs(x: Any) -> Any:
 def _min(a: Any, b: Any) -> Any:
     _check_number("min", a, "Int or Float arguments")
     _check_number("min", b, "Int or Float arguments")
-    # Exactly `a < b ? a : b` — one compare and one select, and the
-    # definition rather than an intrinsic, so `nan` lands the same way in
-    # both runtimes (no comparison against `nan` is true, so `b` wins).
-    return _widen(a, b, a if a < b else b)
+    return _widen(a, b, _extremum(a, b, smaller=True))
 
 
 def _max(a: Any, b: Any) -> Any:
     _check_number("max", a, "Int or Float arguments")
     _check_number("max", b, "Int or Float arguments")
-    return _widen(a, b, a if a > b else b)
+    return _widen(a, b, _extremum(a, b, smaller=False))
+
+
+def _extremum(a: Any, b: Any, *, smaller: bool) -> Any:
+    """IEEE 754-2019 `minimum`/`maximum`, matching the backend's
+    `llvm.minimum`/`llvm.maximum` — see docs/decisions.md ADR #45.
+
+    Two cases make this more than `a < b ? a : b`, and both are cases
+    where that form gives an answer no language agrees with:
+
+    - **`nan` propagates.** The naive form is asymmetric — it answers
+      `min(nan, 1.0) == 1.0` but `min(1.0, nan) == nan`, and worse, it
+      answers `min(nan, 1.0) == max(nan, 1.0)`. Every comparison against
+      `nan` is false, so the *second* operand always wins by default and
+      the choice says nothing about which is smaller.
+    - **`-0.0` sorts below `0.0`.** They compare equal, so the naive form
+      returns whichever operand the comparison happened to fall through
+      to. This is the rule `sort` already uses (spec/09's total order).
+    """
+    if isinstance(a, float) or isinstance(b, float):
+        fa, fb = float(a), float(b)
+        if fa != fa:
+            return fa
+        if fb != fb:
+            return fb
+        if fa == 0.0 and fb == 0.0:
+            # Both zero, possibly with different signs. `copysign` reads
+            # the sign bit without branching on a value that `==` cannot
+            # tell apart.
+            negative = math.copysign(1.0, fa) < 0
+            return fa if negative == smaller else fb
+    return a if ((a < b) if smaller else (a > b)) else b
 
 
 def _widen(a: Any, b: Any, chosen: Any) -> Any:

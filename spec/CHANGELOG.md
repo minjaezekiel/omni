@@ -1812,3 +1812,43 @@
   `Int` **overflow** remains divergent — it wraps natively and is
   unbounded under `omni run` — and is deferred to **M39** as a language
   decision rather than settled inside a milestone about `sqrt`.
+- M39: **`Int` arithmetic is checked.** `+`, `-`, `*` and unary `-` panic
+  on overflow rather than wrapping, in both runtimes — see
+  09-standard-library.md's arithmetic section and ../docs/decisions.md
+  ADR #45.
+
+  The divergence M34 deferred: `9223372036854775807 + 1` was
+  `9223372036854775808` under `omni run` — a value no Omni `Int` can
+  hold, because a Python `int` has no range — and `-9223372036854775808`
+  in a compiled binary. Two runtimes, two different wrong answers.
+
+  Panicking is not a new policy. Omni already refused `INT_MIN / -1`,
+  `abs(INT_MIN)`, and a `floor` result too large to narrow, so one
+  program could print `0 - INT_MIN` as a silently wrong negative and
+  then panic on `abs(INT_MIN)` — the same computation. Wrapping was the
+  absence of a rule, not an alternative to one.
+
+  **An out-of-range integer literal is now a compile-time error**, as in
+  Rust and Go: `9223372036854775808` printed the bignum under `omni run`
+  and the wrapped negative natively, for a value that was never an `Int`
+  either way. `-9223372036854775808` stays legal — a literal directly
+  under a unary `-` may be one larger, since the smallest `Int` has no
+  other spelling.
+
+  Two more fixes from the cross-language audit that framed this
+  milestone — every case was run as a real C, Java, Go and Rust program
+  rather than recalled, because the two-runtime comparison cannot see a
+  case where *both* runtimes are wrong:
+
+  - **`min`/`max` on `Float` were asymmetric on `nan`.** `min(nan, 1.0)`
+    was `1.0` and `min(1.0, nan)` was `nan`, and `min(nan, 1.0)` equalled
+    `max(nan, 1.0)`. They are now IEEE 754-2019 `minimum`/`maximum`:
+    `nan` propagates and `-0.0` sorts below `0.0`, matching Java and Go
+    exactly and agreeing with the total order `sort` already used.
+  - **`INT_MIN % -1` is `0`**, not a panic. Only the quotient overflows;
+    the remainder is exact. Java and Go both specify `0`; Omni had
+    inherited x86's excuse for trapping.
+
+  Sized integers (`Int8`–`UInt64`) still wrap at their own widths, which
+  03-types-and-inference.md documents — they are now the one place
+  Omni's integer arithmetic is unchecked.

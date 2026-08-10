@@ -2105,7 +2105,9 @@ The tail, each independently small, tracked so none is forgotten:
 - [ ] **`args` natively** — `main`'s `argc`/`argv`, an `Array<String>`
   built once at startup and released at teardown.
 
-### M39 — `Int` overflow: one answer, in both runtimes
+### M39 — `Int` overflow: one answer, in both runtimes ✅
+
+**Complete** — see ADR #45.
 
 Found by M34 and deliberately not settled inside it. Today
 `9223372036854775807 + 1` is `-9223372036854775808` in a compiled binary
@@ -2134,16 +2136,41 @@ its release default is a performance concession Omni has D9 to make
 differently. The interpreter would gain the same range check, which is
 also what finally gives a Python `int` an Omni-sized boundary.
 
-- [ ] Decide and record as an ADR before writing code — this changes
-  the meaning of existing programs.
-- [ ] `iadd`/`isub`/`imul`/`ineg` gain checked forms; `INT_MIN` negation
-  joins `abs` and `INT_MIN / -1`, which M34 already refuses.
-- [ ] Sized integers (`Int8`–`UInt64`, M17) need the same rule at their
-  own widths, and currently wrap.
-- [ ] Differential fuzzing over the boundaries, the way M34 did — that
-  is what found this.
-- [ ] Benchmark impact measured, not assumed. `rc_churn` and `matrix`
-  are the arithmetic-heavy ones.
+**Decided: panic (2)** — and the argument that settled it needed no
+other language. Omni already refused every integer overflow it could
+produce *except* these three operators, so one program could print
+`0 - INT_MIN` as a silently wrong negative and then panic on
+`abs(INT_MIN)`, the same computation. Wrapping was not a policy sitting
+alongside the others; it was the absence of one.
+
+- [x] Recorded as ADR #45 before the code — this changes the meaning of
+  existing programs.
+- [x] `iadd`/`isub`/`imul`/`ineg` gained checked forms via
+  `llvm.sadd.with.overflow` and friends; `INT_MIN` negation joins `abs`
+  and `INT_MIN / -1`. The helpers are `alwaysinline`, without which the
+  O0 pipeline (ADR #36) left a real call per `+` — measured at +63% on
+  `sieve` before the fix.
+- [x] The interpreter's Python `int` gained an Omni-sized boundary.
+- [x] Out-of-range **literals** refused at compile time, as Rust and Go
+  do — a third divergence of the same family, found while implementing.
+- [x] Differential fuzzing over the boundaries: `stress/arithmetic_sweep.py`,
+  1445 cases, zero disagreements.
+- [x] Benchmark impact measured, not assumed: -7.6% to +2.1% across the
+  five programs with no consistent direction, and every deterministic
+  counter unchanged. The suite's own noise floor on 20-140ms programs is
+  wider than the effect.
+
+Two things the audit that framed this also fixed, both in ADR #45:
+`min`/`max` on `Float` were asymmetric on `nan` (and `min(nan, 1.0)`
+equalled `max(nan, 1.0)`), and `INT_MIN % -1` was refused though `0` is
+its exact answer.
+
+**Still open — sized-int overflow.** `Int8`-`UInt64` wrap at their own
+widths, which spec/03 documents. Giving them this rule needs the
+reference interpreter to know static types at an arithmetic site, and it
+is handed the AST with the checker's results discarded by design. That
+is its own milestone; the one corner where the runtimes still disagree
+(`UInt64` above `2**63-1`) was already divergent before M39.
 
 When M31–M39 are done, every `examples/*.om` compiles natively and the
 "declared scope cut" branch of the example gate

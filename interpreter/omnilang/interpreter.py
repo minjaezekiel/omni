@@ -8,7 +8,7 @@ from typing import Any
 
 from . import ast_nodes as ast
 from .arc import ArcSimulator
-from .builtins import BUILTINS, _INT_MIN, _map_has, float_remainder
+from .builtins import BUILTINS, _INT_MAX, _INT_MIN, _map_has, float_remainder
 from .errors import OmniRuntimeError
 from .values import (
     BoundMethod,
@@ -734,7 +734,10 @@ class Interpreter:
         operand = await self._eval(expr.operand, env)
         if expr.op == "-":
             _check_number(operand, "-")
-            return -operand
+            # `-INT_MIN` is the overflow `abs(INT_MIN)` already refuses,
+            # spelled differently — and the backend lowers unary `-` as
+            # `0 - x`, so the wording matches. M39.
+            return _fit_int(-operand, 0, operand, "-")
         if expr.op == "!":
             return not _truthy(operand)
         raise OmniRuntimeError(f"unknown unary operator '{expr.op}'")
@@ -757,9 +760,9 @@ class Interpreter:
         if op in ("-", "*", "/", "%"):
             _check_numbers(left, right, op)
             if op == "-":
-                return left - right
+                return _fit_int(left - right, left, right, op)
             if op == "*":
-                return left * right
+                return _fit_int(left * right, left, right, op)
             if isinstance(left, int) and isinstance(right, int):
                 # Int/Int: truncating division/modulo (C/Rust/Java
                 # convention, and LLVM's own `sdiv`/`srem`), not
@@ -767,11 +770,16 @@ class Interpreter:
                 # _truncating_divmod's docstring.
                 if right == 0:
                     raise OmniRuntimeError(f"division by zero in '{op}'")
-                if left == _INT_MIN and right == -1:
-                    # The one integer overflow with no representable
-                    # answer. Python happily produces 2**63, a value no
-                    # Omni `Int` can hold, and the hardware traps. Both
-                    # runtimes refuse instead. See spec/09.
+                if left == _INT_MIN and right == -1 and op == "/":
+                    # The one integer *division* with no representable
+                    # answer: the quotient is 2**63, which no Omni `Int`
+                    # can hold, and the hardware traps computing it.
+                    #
+                    # `%` is deliberately not here. `INT_MIN % -1` is 0,
+                    # which is perfectly representable — only the
+                    # quotient overflows, and x86 traps solely because
+                    # `idiv` produces both at once. Java and Go both
+                    # specify 0. See spec/09 and ADR #45.
                     raise OmniRuntimeError(f"overflow in '{op}': {left} {op} -1 is not an Int")
                 quotient, remainder = _truncating_divmod(left, right)
                 return quotient if op == "/" else remainder
@@ -1071,7 +1079,27 @@ def _add(left: Any, right: Any) -> Any:
             f"cannot add {_type_name(left)} and {_type_name(right)} — convert one side to String first"
         )
     _check_numbers(left, right, "+")
-    return left + right
+    return _fit_int(left + right, left, right, "+")
+
+
+def _fit_int(result: Any, left: Any, right: Any, op: str) -> Any:
+    """Hold an `Int` result to 64 bits, the way the hardware does.
+
+    The reference interpreter's `Int` is a Python `int`, which has no
+    range at all — so `9223372036854775807 + 1` printed
+    `9223372036854775808` here and `-9223372036854775808` in a compiled
+    binary, and neither is the answer Omni promises. This is the check
+    that gives a Python `int` an Omni-sized boundary; the backend gets
+    the same rule from `llvm.sadd.with.overflow`. M39, ADR #45.
+
+    Float results are returned untouched: IEEE 754 already says what
+    happens when a Float leaves its range, and the answer is `inf`.
+    """
+    if isinstance(result, int) and not _INT_MIN <= result <= _INT_MAX:
+        raise OmniRuntimeError(
+            f"overflow in '{op}': {left} {op} {right} does not fit in an Int"
+        )
+    return result
 
 
 def _check_number(value: Any, op: str) -> None:

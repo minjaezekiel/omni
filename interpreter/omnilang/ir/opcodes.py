@@ -75,14 +75,16 @@ OPCODES: dict[str, OpcodeInfo] = {
     info.name: info
     for info in (
         # -- integer and float arithmetic --------------------------------
-        # `idiv`/`imod` carry effects because a zero divisor panics: the
-        # result being unused does not make the division removable.
-        _op("iadd", arity=2, ownership="natural"),
-        _op("isub", arity=2, ownership="natural"),
-        _op("imul", arity=2, ownership="natural"),
+        # **Every** Int arithmetic opcode carries effects, because every
+        # one of them can panic: a zero divisor, and — since M39 — a
+        # result that does not fit in 64 bits. The result being unused
+        # does not make the operation removable.
+        _op("iadd", arity=2, ownership="natural", effects=True),
+        _op("isub", arity=2, ownership="natural", effects=True),
+        _op("imul", arity=2, ownership="natural", effects=True),
         _op("idiv", arity=2, ownership="natural", effects=True),
         _op("imod", arity=2, ownership="natural", effects=True),
-        _op("ineg", arity=1, ownership="natural"),
+        _op("ineg", arity=1, ownership="natural", effects=True),
         _op("fadd", arity=2, ownership="natural"),
         _op("fsub", arity=2, ownership="natural"),
         _op("fmul", arity=2, ownership="natural"),
@@ -113,6 +115,14 @@ OPCODES: dict[str, OpcodeInfo] = {
         _op("fabs", arity=1, ownership="natural"),
         _op("fsqrt", arity=1, ownership="natural"),
         _op("fpow", arity=2, ownership="natural"),
+        # IEEE 754-2019 `minimum`/`maximum`, not 754-2008 `minNum`. The
+        # older pair is two instructions cheaper and is what C's `fmin`
+        # and Rust's `f64::min` use, but it leaves `min(-0.0, 0.0)`
+        # **unspecified** — LLVM's `minnum` may return either operand —
+        # and an unspecified answer is one the two runtimes are free to
+        # disagree about. See docs/decisions.md ADR #45.
+        _op("fmin", arity=2, ownership="natural"),
+        _op("fmax", arity=2, ownership="natural"),
         # `mode` is floor/ceil/round — one opcode because all three are
         # "round the Float this way, then narrow to Int with the same
         # range check".
