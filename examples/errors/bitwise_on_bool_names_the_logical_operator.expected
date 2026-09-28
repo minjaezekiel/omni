@@ -1,0 +1,4 @@
+error: operator '&' expects an integer, got Bool — for logical 'and'/'or' on Bool, use '&&'
+  --> line 6, column 1
+println(ready & done)
+^

@@ -130,6 +130,24 @@ class ClassLiteral(Expr):
 
 
 @dataclass(frozen=True)
+class FunctionExpr(Expr):
+    """`def (x: Int) -> Int { return x * 2 }` — an anonymous function
+    literal (M35). Reuses FunctionDecl's parser with the name omitted, so
+    the surface syntax is one way to write a function, named or not.
+
+    A function value is a *closure*: it captures the outer variables its
+    body reads, by value at the moment it is created (ADR — the same rule
+    `spawn` settled on, so a loop variable captured late is not a bug
+    factory). `params`/`return_type`/`body` mirror FunctionDecl; there is
+    deliberately no `compute`/`is_async`/`type_params` — a closure is a
+    plain synchronous value in v1."""
+
+    params: tuple[Param, ...]
+    return_type: TypeExpr | None
+    body: Block
+
+
+@dataclass(frozen=True)
 class TryExpr(Expr):
     """Postfix `expr?` — unwraps Ok(v) to v, or propagates Err(e) as an
     early return from the enclosing function."""

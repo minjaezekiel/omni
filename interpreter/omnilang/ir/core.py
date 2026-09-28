@@ -115,9 +115,11 @@ def is_managed(type_: Type) -> bool:
     rather than through a special case here — see `Const.ownership`.
     """
     from ..types import (
+        AnyType,
         ArrayType,
         ClassTypeRef,
         EnumTypeRef,
+        FunctionType,
         MapType,
         OptionType,
         ResultType,
@@ -136,9 +138,14 @@ def is_managed(type_: Type) -> bool:
     # allocates and never releases. The leak counter said `alloc=3
     # free=0` the first time an enum ran natively, which is how the
     # omission was found rather than reasoned about.
+    # `Any` joined in M38. A dynamic value is a heap box carrying a tag
+    # and a payload, allocated through the same allocator with the same
+    # header — so a `Map<String, Any>` releases its values exactly the
+    # way a `Map<String, String>` does, with no new drop path. See ADR #52.
     return isinstance(
         type_,
         (
+            AnyType,
             ClassTypeRef,
             ArrayType,
             MapType,
@@ -147,6 +154,9 @@ def is_managed(type_: Type) -> bool:
             EnumTypeRef,
             OptionType,
             ResultType,
+            # M35 — a function value is a managed closure box, reclaimed
+            # by the same ARC path as every other Omni aggregate.
+            FunctionType,
         ),
     )
 
@@ -553,6 +563,14 @@ class ClassLayout:
     name: str
     fields: tuple[tuple[str, Type], ...] = ()
     methods: tuple[str, ...] = ()
+    # M30 — the `weak`/`unowned` fields, by name. Their `fields` entry
+    # carries the *target* type (`Node`, not `Node?`): a weak field stores
+    # a raw pointer to its target and bumps the target's weak count rather
+    # than its strong one, so the storage is a `Node*`, and the `Option`
+    # a weak read produces is built on demand. A field is in at most one of
+    # these sets; a plain strong field is in neither.
+    weak_fields: frozenset[str] = frozenset()
+    unowned_fields: frozenset[str] = frozenset()
 
     def field_index(self, field_name: str) -> int:
         for index, (name, _) in enumerate(self.fields):
@@ -564,10 +582,61 @@ class ClassLayout:
         return self.fields[self.field_index(field_name)][1]
 
 
+@dataclass(frozen=True)
+class ClosureLayout:
+    """A closure as the IR sees it (M35): the impl function's symbol and
+    the ordered types of the values it captures.
+
+    The box is laid out `{ i8* code, capture0, capture1, ... }` — capture
+    order is the order `freevars.free_names` returned, which both runtimes
+    share, so `make_closure`, `closure_capture` and the destructor all
+    agree on which slot is which the same way an enum's variant order is
+    its discriminant."""
+
+    name: str
+    impl: str
+    captures: tuple[Type, ...] = ()
+
+
+#: M38 — the tags an `any_box`/`any_unbox` instruction carries, in the
+#: order that *is* the runtime discriminant. One entry per concrete type
+#: the dynamic box holds; the names are the Omni spellings, so a failed
+#: unbox reports "expected Int, found String" straight from this table.
+#: See ADR #52.
+ANY_TAGS: tuple[str, ...] = ("None", "Int", "Float", "Bool", "String")
+
+#: The tags whose payload is a managed pointer, so the box's destructor
+#: knows which ones to release. Derived here rather than re-listed at the
+#: two call sites that need it.
+ANY_MANAGED_TAGS: frozenset[str] = frozenset({"String"})
+
+
+@dataclass(frozen=True)
+class ExternFunction:
+    """M38 — a foreign function: a signature, a library, and no body.
+
+    Deliberately *not* a `Function` with zero blocks. A `Function` is
+    something this compiler emits and owns; an extern is something the
+    linker supplies, and every pass that walks `module.functions`
+    (verification, definition, the leak oracle) would have to special-
+    case an empty one. Keeping them in a separate table means those
+    passes need no change at all.
+
+    Every type here is a register-passed scalar — the checker refuses
+    the rest at the declaration (ADR #51), so there is no ownership
+    transfer at this boundary for the IR to describe.
+    """
+
+    name: str
+    params: tuple[Type, ...]
+    return_type: Type
+    lib: str
+
+
 class Module:
     """A whole compilation unit."""
 
-    __slots__ = ("name", "functions", "globals", "classes", "enums")
+    __slots__ = ("name", "functions", "globals", "classes", "enums", "closures", "externs")
 
     def __init__(self, name: str = "omni_module") -> None:
         self.name = name
@@ -575,6 +644,8 @@ class Module:
         self.globals: dict[str, Global] = {}
         self.classes: dict[str, ClassLayout] = {}
         self.enums: dict[str, EnumLayout] = {}
+        self.closures: dict[str, ClosureLayout] = {}
+        self.externs: dict[str, ExternFunction] = {}
 
     def add_function(self, function: Function) -> Function:
         if function.name in self.functions:

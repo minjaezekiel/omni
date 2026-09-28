@@ -38,6 +38,7 @@ import re
 import llvmlite.binding as llvm_binding
 import pytest
 
+from omnilang.ffi import link_flags
 from omnilang.errors import OmniTypeError
 from omnilang.infer import TypeChecker
 from omnilang.llvm_codegen import (
@@ -124,13 +125,19 @@ def test_unsupported_expression_raises_a_clear_codegen_error():
         _module(program)
 
 
-def test_unsupported_statement_raises_a_clear_codegen_error():
-    # `if`/`while`/`for` landed in M21/M25 and `match` in M29, so the
-    # live example of a still-unsupported statement is a generic
-    # function — the last whole-declaration scope cut left.
-    program = parse("def identity<T>(x: T) -> T { return x }\nprintln(identity(1))\n")
-    with pytest.raises(LLVMCodegenError, match="doesn't support generic functions yet"):
-        _module(program)
+def test_every_statement_the_checker_accepts_now_lowers():
+    """The counterpart of the test this replaces.
+
+    `if`/`while`/`for` landed in M21/M25, `match` in M29, generic
+    functions in M36 and `extern` in M38 — so there is no statement left
+    for "unsupported statement" to point at. The `doesn't support
+    '<Node>'` diagnostic stays as the fallback for a *future* node; what
+    is worth asserting now is that the last one on that list really did
+    close, which is what a compiled `extern` proves.
+    """
+    program = parse('extern def labs(x: Int) -> Int from "libc"\nprintln(labs(0 - 1))\n')
+    ir_text = str(_module(program))
+    assert "declare i64 @\"labs\"(i64" in ir_text
 
 
 def test_print_with_multiple_arguments_raises_a_clear_codegen_error():
@@ -327,7 +334,7 @@ def test_printing_a_float_declares_the_s6b_externs():
         assert f'declare' in ir_text and f'@"{name}"' in ir_text
 
 
-def _run_object_bytes(object_bytes: bytes) -> str:
+def _run_object_bytes(object_bytes: bytes, link_libs: "list[str]" = []) -> str:
     """Links `object_bytes` into a real native binary, runs it, and
     returns its stdout -- the only way to actually prove S6b's
     formatting logic is correct (a static IR-text check can't verify
@@ -342,7 +349,9 @@ def _run_object_bytes(object_bytes: bytes) -> str:
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        link = subprocess.run(
+            ["cc", object_path, "-o", binary_path, *link_libs], capture_output=True, text=True
+        )
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
         return run.stdout
@@ -1493,10 +1502,16 @@ def test_spawn_needs_a_call_to_an_async_function():
         )
 
 
-def test_generic_function_is_explicitly_unsupported():
-    program = parse("def f<T>(x: T) -> T { return x }")
-    with pytest.raises(LLVMCodegenError, match="doesn't support generic functions yet"):
-        _module(program)
+def test_generic_function_is_monomorphized_natively():
+    # Was explicitly unsupported until M36. A generic function is now
+    # compiled once per concrete instantiation — one `identity$Int`, one
+    # `identity$String` — so both calls type their result concretely.
+    source = (
+        "def identity<T>(x: T) -> T { return x }\n"
+        "println(identity(5))\n"
+        "println(identity(\"hi\"))\n"
+    )
+    assert _compiled_source_output(source) == "5\nhi\n"
 
 
 def test_nested_function_declaration_is_explicitly_unsupported():
@@ -1530,7 +1545,7 @@ def test_wrong_arity_call_raises_a_clear_codegen_error():
 
 def test_bare_return_from_a_value_returning_function_is_unsupported():
     program = parse("def f() -> Int { return }")
-    with pytest.raises(OmniTypeError, match="declared to return Int, but this returns nil"):
+    with pytest.raises(OmniTypeError, match="declared to return Int, but this returns None"):
         _module(program)
 
 
@@ -1628,7 +1643,9 @@ def test_string_literal_is_a_general_value_not_just_print_s_own_arg():
     # now. The point stands: a String is a first-class value that a
     # function can bind, return, and a caller can consume.
     assert 'define i8* @"f"()' in ir_text
-    assert '%".2" = call i8* @"f"()' in ir_text
+    # The SSA name is deliberately not pinned: M38 gave `main` its C
+    # `(argc, argv)` signature, which shifts every unnamed value in it.
+    assert re.search(r'%"\.\d+" = call i8\* @"f"\(\)', ir_text), ir_text
 
 
 def test_string_concatenation_lowers_to_malloc_strcpy_strcat():
@@ -2496,18 +2513,31 @@ def test_substring_in_requires_a_string_on_the_left():
         _module(program)
 
 
-def test_an_unlowerable_call_names_the_callee():
-    # "doesn't support 'CallExpr' yet" said nothing about *which* call
-    # failed, which made a build error on a real program hard to act on.
-    # `double` is declared so the program type-checks — otherwise the
-    # checker rejects it for an undefined name and this never reaches
-    # the backend at all, which is what happened when D2d's cleanup
-    # routed these tests through the path that actually ships.
-    program = parse(
-        "def double(n: Int) -> Int { return n * 2 }\nlet xs = [1, 2]\nlet ys = map(xs, double)"
-    )
-    with pytest.raises(LLVMCodegenError, match="calling 'map'"):
-        _module(program)
+def test_every_builtin_the_checker_knows_lowers_natively():
+    """What "an unlowerable call names the callee" became.
+
+    That test pinned the wording of `doesn't support calling '<name>'`
+    by naming whichever builtin was still a scope cut — `map` until M35,
+    then `read_file` until M38. M38 closed the last one, so there is no
+    builtin left to name, and the useful assertion inverted: *every*
+    builtin the checker knows has a native lowering. A builtin added
+    without one fails here rather than in whoever's program first calls
+    it. The diagnostic itself stays as the fallback.
+    """
+    from omnilang.builtins import BUILTINS
+    from omnilang.ir.lower import LoweringError
+
+    missing = []
+    for name, (arity, _) in BUILTINS.items():
+        source = f'{name}({", ".join(["1"] * arity)})'
+        try:
+            _module(parse(source))
+        except (LLVMCodegenError, LoweringError) as exc:
+            if "doesn't support calling" in str(exc):
+                missing.append(name)
+        except Exception:
+            pass  # a type error for these stand-in arguments; not this test's business
+    assert missing == [], f"builtins with no native lowering: {missing}"
 
 
 # -- M26a: classes, traits, methods, and constructors --------------------
@@ -2772,6 +2802,7 @@ def _stat_counters(source: str, path: "pathlib.Path | None" = None) -> dict[str,
     from pathlib import Path
 
     from omnilang.cli import _parse
+    from omnilang.ffi import link_flags
 
     program = _parse(source, path)[0] if path is not None else parse(source)
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
@@ -2780,7 +2811,9 @@ def _stat_counters(source: str, path: "pathlib.Path | None" = None) -> dict[str,
     binary_path = object_path.replace(".o", "_bin")
     try:
         link = subprocess.run(
-            ["cc", object_path, "-o", binary_path], capture_output=True, text=True
+            ["cc", object_path, "-o", binary_path, *link_flags(program)],
+            capture_output=True,
+            text=True,
         )
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
@@ -2841,7 +2874,8 @@ def test_managed_objects_are_allocated_through_the_arc_allocator():
     )
     ir_text = str(_module(source))
 
-    assert '%"omni.Header" = type {i64, void (i8*)*}' in ir_text
+    # M30 — `{ i32 strong, i32 weak, destroy* }`, still 16 bytes.
+    assert '%"omni.Header" = type {i32, i32, void (i8*)*}' in ir_text
     assert '@"omni.alloc"' in ir_text
     assert '@"omni.retain"' in ir_text
     assert '@"omni.release"' in ir_text
@@ -3472,11 +3506,13 @@ def test_string_literal_globals_carry_an_arc_header():
     unchanged. The global is no longer `constant`, because `release`
     writes to the count."""
     module = str(_module('println("hi")'))
-    assert '%"omni.Header" = type {i64, void (i8*)*}' in module
+    # M30 — the header is `{ i32 strong, i32 weak, destroy* }`; a literal is
+    # born `{ IMMORTAL, 0, noop }`.
+    assert '%"omni.Header" = type {i32, i32, void (i8*)*}' in module
     literal = [line for line in module.splitlines() if line.startswith('@".str.')]
     assert literal, module
     assert "constant" not in literal[0], literal[0]
-    assert f"i64 {IMMORTAL_REFCOUNT}" in literal[0], literal[0]
+    assert f"i32 {IMMORTAL_REFCOUNT}" in literal[0], literal[0]
 
 
 def test_returning_out_of_a_for_loop_releases_the_iterable_on_both_paths():
@@ -4664,22 +4700,648 @@ def test_every_example_either_is_a_declared_scope_cut_or_matches_expected(name):
     assert _run_object_bytes(object_bytes) == expected_path.read_text(), name
 
 
-def test_weak_and_unowned_fields_are_rejected_rather_than_silently_strong():
-    """The native backend dropped `weak`/`unowned` at lowering, so both
-    behaved as ordinary strong fields: the target stayed alive, and a
-    cycle through a `weak` field leaked. `examples/13` compiled and
-    printed `leaf's parent after root deallocates: root` against an
-    `.expected` that says `none`.
+# -- M30: weak and unowned references -------------------------------------
+#
+# The header carries two counts, `{ i32 strong, i32 weak, destroy* }`
+# (Rust's `RcBox`). A `weak`/`unowned` field bumps `weak`, not `strong`,
+# so it never keeps its target alive; the destructor runs at `strong == 0`
+# and the storage is freed at `strong == 0 && weak == 0`. A weak read is
+# `strong == 0 ? none : Some(retain(p))`; an unowned read panics where a
+# weak read is `none`. See ADR #50.
 
-    Loud until M30 implements it — a second count in the header, Rust's
-    `RcBox` layout, so a weak read is `refcount == 0 ? none :
-    Some(retain(p))`. A scope cut you can see is one you can plan
-    around; a wrong answer is not.
-    """
-    for source, kind in (
-        ("class N { name: String\n weak parent: N? }\nprintln(1)\n", "weak"),
-        ("class O { name: String }\nclass B { unowned o: O }\nprintln(1)\n", "unowned"),
-    ):
-        with pytest.raises(LLVMCodegenError) as excinfo:
-            compile_to_object(parse(source))
-        assert f"'{kind}' fields" in str(excinfo.value)
+
+def test_example_13_compiles_natively_and_matches_its_expected_output():
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "examples" / "13_weak_and_unowned_references.om").read_text()
+    expected = (root / "examples" / "expected" / "13_weak_and_unowned_references.expected").read_text()
+    assert _compiled_source_output(source) == expected
+
+
+def test_a_weak_reference_nils_out_when_its_target_dies():
+    source = (
+        "class Node { name: String\n    weak buddy: Node? }\n"
+        "var kept: Node? = none\n"
+        "def build() {\n"
+        "    let a = Node { name: \"a\", buddy: none }\n"
+        "    let b = Node { name: \"b\", buddy: Some(a) }\n"
+        "    kept = Some(b)\n"
+        "    match b.buddy { case Some(x) => println(x.name)\n        case none => println(\"none\") }\n"
+        "}\n"
+        "build()\n"
+        "match kept { case Some(b) => match b.buddy { case Some(x) => println(x.name)\n"
+        "        case none => println(\"none\") }\n    case none => println(\"gone\") }\n"
+    )
+    # `a` dies when build() returns; `b.buddy` was weak, so the read after
+    # is `none`, not `a`.
+    assert _compiled_source_output(source) == "a\nnone\n"
+    # Everything frees by exit — the weak reference kept `a`'s storage a
+    # zombie only until `b` (and its weak field) died.
+    assert _live_objects(source) == 0
+
+
+def test_a_weak_broken_cycle_runs_every_destructor():
+    source = (
+        "class Parent { name: String }\n"
+        "class Child { name: String\n    weak parent: Parent? }\n"
+        "var kept: Child? = none\n"
+        "def make() {\n"
+        "    let p = Parent { name: \"P\" }\n"
+        "    let c = Child { name: \"C\", parent: Some(p) }\n"
+        "    kept = Some(c)\n"
+        "}\n"
+        "make()\n"
+        "match kept { case Some(c) => match c.parent {\n"
+        "        case Some(pp) => println(pp.name)\n        case none => println(\"none\") }\n"
+        "    case none => println(\"gone\") }\n"
+    )
+    assert _compiled_source_output(source) == "none\n"
+    assert _live_objects(source) == 0  # the weak edge lets the cycle be reclaimed
+
+
+def test_an_unowned_read_after_the_target_dies_panics():
+    source = (
+        "class Owner { name: String }\n"
+        "class Badge { label: String\n    unowned owner: Owner }\n"
+        "var kept: Badge? = none\n"
+        "def setup() {\n"
+        "    let owner = Owner { name: \"Aria\" }\n"
+        "    kept = Some(Badge { label: \"VIP\", owner: owner })\n"
+        "}\n"
+        "setup()\n"
+        "match kept { case Some(badge) => println(badge.owner.name)\n"
+        "    case none => println(\"no badge\") }\n"
+    )
+    # The owner is gone; `unowned` trusted it would not be, so reading it
+    # panics rather than returning `none` the way a weak read would.
+    _live_objects(source, expect_panic=True)
+
+
+# -- M35: closures and function values ------------------------------------
+#
+# A function value is a managed heap box `{ i8* code, ...captures }`,
+# reusing the ARC header, per-type destructor and leak oracle every other
+# Omni aggregate has (ADR #47). These check the three things M35 unblocks
+# — `map`/`filter`/`reduce`, `examples/09`, and closures with capture —
+# compile natively and match `omni run` byte for byte, and that the boxes
+# and their captures are reclaimed (`alloc == free`).
+
+
+def test_example_09_compiles_natively_and_matches_its_expected_output():
+    """The stdlib-breadth example: `map`/`filter`/`reduce` over top-level
+    functions used as values, plus the container and Option builtins. It
+    could not compile at all before M35 — `map` was rejected at lowering."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "examples" / "09_stdlib_breadth.om").read_text()
+    expected = (root / "examples" / "expected" / "09_stdlib_breadth.expected").read_text()
+    assert _compiled_source_output(source) == expected
+
+
+def test_a_closure_captures_an_enclosing_local_by_value():
+    source = (
+        "def make_adder(n: Int) -> (Int) -> Int {\n"
+        "    return def (x: Int) -> Int { return x + n }\n"
+        "}\n"
+        "let add5 = make_adder(5)\n"
+        "let add10 = make_adder(10)\n"
+        "println(add5(1))\n"
+        "println(add10(1))\n"
+    )
+    assert _compiled_source_output(source) == "6\n11\n"
+    assert _live_objects(source) == 0
+
+
+def test_closures_in_an_array_each_capture_a_distinct_value():
+    """The loop-variable capture bug's native counterpart: each closure
+    must see the `i` it was built with, not the loop's final value."""
+    source = (
+        "def adder(n: Int) -> (Int) -> Int { return def (x: Int) -> Int { return x + n } }\n"
+        "var fns: Array<(Int) -> Int> = []\n"
+        "for i in 0..3 { push(fns, adder(i * 100)) }\n"
+        "for f in fns { println(f(7)) }\n"
+    )
+    assert _compiled_source_output(source) == "7\n107\n207\n"
+    assert _live_objects(source) == 0
+
+
+def test_map_filter_reduce_with_inline_closures_run_natively():
+    source = (
+        "println(map([1, 2, 3, 4], def (x: Int) -> Int { return x * x }))\n"
+        "println(filter([1, 2, 3, 4, 5, 6], def (x: Int) -> Bool { return x % 2 == 0 }))\n"
+        "println(reduce([1, 2, 3, 4, 5], def (a: Int, x: Int) -> Int { return a + x }, 0))\n"
+    )
+    assert _compiled_source_output(source) == "[1, 4, 9, 16]\n[2, 4, 6]\n15\n"
+    assert _live_objects(source) == 0
+
+
+def test_a_closure_capturing_a_managed_value_is_leak_free():
+    """The capture is a String — the box's destructor has to release it,
+    or the closure leaks its environment."""
+    source = (
+        "let prefix = \"item-\"\n"
+        "let label = def (s: String) -> String { return prefix + s }\n"
+        "println(label(\"42\"))\n"
+    )
+    assert _compiled_source_output(source) == "item-42\n"
+    assert _live_objects(source) == 0
+
+
+def test_reduce_building_a_string_neither_leaks_nor_uses_after_free():
+    """A managed accumulator: each step releases the previous String
+    before storing the next, so `alloc == free` and the output is right."""
+    source = (
+        "println(reduce([\"a\", \"b\", \"c\"], "
+        "def (a: String, x: String) -> String { return a + x }, \"\"))\n"
+    )
+    assert _compiled_source_output(source) == "abc\n"
+    assert _live_objects(source) == 0
+
+
+def test_nested_closures_capture_through_three_levels_natively():
+    source = (
+        "def outer(a: Int) -> (Int) -> (Int) -> Int {\n"
+        "    return def (b: Int) -> (Int) -> Int {\n"
+        "        return def (c: Int) -> Int { return a + b + c }\n"
+        "    }\n"
+        "}\n"
+        "println(outer(100)(20)(3))\n"
+    )
+    assert _compiled_source_output(source) == "123\n"
+    assert _live_objects(source) == 0
+
+
+def test_a_closure_parameter_and_return_type_can_be_inferred():
+    """The bidirectional path: no annotations, both read off the expected
+    function type."""
+    source = (
+        "let f: (Int) -> Int = def (x) { return x + 7 }\n"
+        "println(f(35))\n"
+    )
+    assert _compiled_source_output(source) == "42\n"
+
+
+# -- M36: generic functions and classes (monomorphization) ----------------
+#
+# A generic is a template with no single machine form, so the backend
+# emits one specialization per distinct concrete instantiation (ADR #48),
+# keyed on the substituted type tuple — `identity$Int`, `Box$String`. The
+# interpreter erases; the native backend must not, or a generic call would
+# pay a boxing cost and Omni would lose its own slogan.
+
+
+def test_example_10_compiles_natively_and_matches_its_expected_output():
+    """Generic functions, a generic class, a trait-bounded generic, and
+    Option sugar — the last whole-declaration scope cut, closed by M36."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "examples" / "10_generics_and_option_sugar.om").read_text()
+    expected = (root / "examples" / "expected" / "10_generics_and_option_sugar.expected").read_text()
+    assert _compiled_source_output(source) == expected
+
+
+def test_a_generic_function_specializes_per_concrete_type():
+    source = (
+        "def identity<T>(x: T) -> T { return x }\n"
+        "def pair<T>(a: T, b: T) -> Array<T> { return [a, b] }\n"
+        "println(identity(5))\n"
+        "println(identity(\"hi\"))\n"
+        "println(pair(1, 2))\n"
+        "println(pair(\"a\", \"b\"))\n"
+    )
+    assert _compiled_source_output(source) == "5\nhi\n[1, 2]\n[\"a\", \"b\"]\n"
+    assert _live_objects(source) == 0
+
+
+def test_a_generic_class_is_monomorphized_with_its_methods():
+    source = (
+        "class Box<T> {\n"
+        "    value: T\n"
+        "    def get() -> T { return self.value }\n"
+        "}\n"
+        "let a: Box<Int> = Box { value: 42 }\n"
+        "let b: Box<String> = Box { value: \"hi\" }\n"
+        "println(a.get())\n"
+        "println(b.value)\n"
+    )
+    assert _compiled_source_output(source) == "42\nhi\n"
+    assert _live_objects(source) == 0
+
+
+def test_a_generic_calling_a_generic_instantiates_transitively():
+    source = (
+        "def wrap<T>(x: T) -> Array<T> { return [x] }\n"
+        "def wrap_twice<T>(x: T) -> Array<Array<T>> { return [wrap(x), wrap(x)] }\n"
+        "println(wrap_twice(7))\n"
+        "println(wrap_twice(\"z\"))\n"
+    )
+    assert _compiled_source_output(source) == "[[7], [7]]\n[[\"z\"], [\"z\"]]\n"
+    assert _live_objects(source) == 0
+
+
+def test_a_generic_class_nested_in_a_generic_class_is_leak_free():
+    source = (
+        "class Box<T> { value: T\n    def get() -> T { return self.value } }\n"
+        "let bb: Box<Box<Int>> = Box { value: Box { value: 5 } }\n"
+        "println(bb.get().get())\n"
+    )
+    assert _compiled_source_output(source) == "5\n"
+    assert _live_objects(source) == 0
+
+
+def test_generics_compose_with_closures_and_map():
+    source = (
+        "def triple<T>(x: T) -> Array<T> { return [x, x, x] }\n"
+        "println(map(triple(4), def (n: Int) -> Int { return n * 10 }))\n"
+    )
+    assert _compiled_source_output(source) == "[40, 40, 40]\n"
+    assert _live_objects(source) == 0
+
+
+def test_a_closure_inside_a_generic_references_the_enclosing_type_parameter():
+    """A closure lowered off the worklist long after its specialization's
+    substitution was restored: its body still resolves the enclosing `T`,
+    because each pending closure carries the bindings active where it was
+    written (M35 x M36)."""
+    source = (
+        "def repeater<T>(x: T) -> (Int) -> Array<T> {\n"
+        "    return def (n: Int) -> Array<T> {\n"
+        "        var out: Array<T> = []\n"
+        "        var i = 0\n"
+        "        while i < n { push(out, x)\n            i = i + 1 }\n"
+        "        return out\n"
+        "    }\n"
+        "}\n"
+        "println(repeater(7)(3))\n"
+        "println(repeater(\"ab\")(2))\n"
+    )
+    assert _compiled_source_output(source) == "[7, 7, 7]\n[\"ab\", \"ab\"]\n"
+    assert _live_objects(source) == 0
+
+
+def test_a_generic_function_over_a_generic_class_type():
+    """`make<T>(x) -> Box<T>` and `unbox<T>(b: Box<T>) -> T`: the `Box<T>`
+    in each signature is itself monomorphized (`Box$String`), and the
+    instantiation is recovered from a `Box<String>` argument while it
+    still carries its type argument."""
+    source = (
+        "class Box<T> { value: T\n    def get() -> T { return self.value } }\n"
+        "def make<T>(x: T) -> Box<T> { return Box { value: x } }\n"
+        "def unbox<T>(b: Box<T>) -> T { return b.get() }\n"
+        "println(make(42).get())\n"
+        "println(unbox(make(\"hello\")))\n"
+        "println(make([1, 2, 3]).get())\n"
+    )
+    assert _compiled_source_output(source) == "42\nhello\n[1, 2, 3]\n"
+    assert _live_objects(source) == 0
+
+
+# -- M40: sized integers, checked at their own width ----------------------
+#
+# Before M40 sized arithmetic was the one place Omni integer math still
+# wrapped, and it wrapped *differently* from `omni run` (a Python `int`
+# with no range): `Int8` 100 + 50 was -106 natively and 150 under the
+# interpreter. M40 checks `+`/`-`/`*`/`/`/`%` at 8/16/32/64 bits, signed
+# and unsigned, in both runtimes — closing the last known divergence —
+# and prints unsigned values unsigned (ADR #49).
+
+
+def test_example_15_compiles_natively_and_matches_its_expected_output():
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "examples" / "15_sized_integers.om").read_text()
+    expected = (root / "examples" / "expected" / "15_sized_integers.expected").read_text()
+    assert _compiled_source_output(source) == expected
+
+
+def test_a_uint64_above_signed_range_prints_unsigned():
+    # `%lld` would render this as a negative number; the value is positive.
+    source = "let x: UInt64 = 18000000000000000000\nprintln(x)\n"
+    assert _compiled_source_output(source) == "18000000000000000000\n"
+
+
+def test_an_unsigned_sized_integer_compares_unsigned():
+    # `UInt8` 200 is 200, not the -56 a signed compare would see.
+    source = "let a: UInt8 = 200\nprintln(a > 100)\nprintln(a < 100)\n"
+    assert _compiled_source_output(source) == "true\nfalse\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "let a: Int8 = 100\nlet b: Int8 = 50\nprintln(a + b)\n",
+        "let a: UInt8 = 200\nlet b: UInt8 = 100\nprintln(a + b)\n",
+        "let a: Int16 = 30000\nlet b: Int16 = 30000\nprintln(a + b)\n",
+        "let a: UInt8 = 0\nlet b: UInt8 = 1\nprintln(a - b)\n",
+        "let a: Int32 = 2000000000\nlet b: Int32 = 2\nprintln(a * b)\n",
+        "let a: Int8 = -128\nlet b: Int8 = -1\nprintln(a / b)\n",
+    ],
+)
+def test_sized_overflow_panics_natively(source):
+    # A panic abandons whatever it held (spec/07), so `_live_objects` is
+    # read with expect_panic — the point is that it panics rather than
+    # wrapping, which `expect_panic=True` asserts.
+    _live_objects(source, expect_panic=True)
+
+
+def test_a_sized_arithmetic_function_stays_at_its_width():
+    source = (
+        "def add8(a: Int8, b: Int8) -> Int8 { return a + b }\n"
+        "def mul16(a: Int16, b: Int16) -> Int16 { return a * b }\n"
+        "println(add8(100, 27))\n"
+        "println(mul16(100, 200))\n"
+    )
+    assert _compiled_source_output(source) == "127\n20000\n"
+
+
+def test_a_sized_integer_interpolates_with_its_signedness():
+    source = (
+        "let x: UInt8 = 200\n"
+        "let y: Int8 = -50\n"
+        "let big: UInt64 = 18000000000000000000\n"
+        'println("x=${x} y=${y} big=${big}")\n'
+    )
+    assert _compiled_source_output(source) == "x=200 y=-50 big=18000000000000000000\n"
+
+
+# -- M38: FFI, the dynamic box, file I/O, and `args` ----------------------
+#
+# The last four native scope cuts, and the milestone that closes the
+# example gate: every example in the repository compiles now. Each of
+# these is checked the same way everything since M19 has been — against
+# a real compiled binary's stdout, not against the emitted IR's shape —
+# because "the linker resolved it and the call returned the right
+# number" is not something a text assertion can decide.
+
+
+def test_an_extern_function_is_declared_and_called_for_real():
+    """No wrapper, no marshalling: the same direct call an Omni function
+    gets. The C ABI and Omni already agree about every type that is
+    allowed to cross (ADR #51), which is what makes that possible."""
+    source = (
+        'extern def sqrt(x: Float) -> Float from "libm"\n'
+        'extern def pow(base: Float, exponent: Float) -> Float from "libm"\n'
+        'extern def labs(x: Int) -> Int from "libc"\n'
+        "println(sqrt(16.0))\n"
+        "println(pow(2.0, 10.0))\n"
+        "println(labs(0 - 9000000000))\n"
+    )
+    program = parse(source)
+    ir_text = str(_module(program))
+    assert 'declare double @"sqrt"(double' in ir_text
+    assert _run_object_bytes(
+        _compile_to_object_bytes(program), link_flags(program)
+    ) == "4.0\n1024.0\n9000000000\n"
+
+
+def test_an_extern_signature_maps_int_to_int64_not_to_c_int():
+    """`Int` is Omni's 64-bit integer. A C function declared `int` needs
+    `Int32` on the Omni side, and the sized types exist so you can say
+    so — getting this wrong is the classic FFI truncation bug, so the
+    mapping is pinned here rather than left to a comment."""
+    source = (
+        'extern def labs(x: Int) -> Int from "libc"\n'
+        'extern def abs(x: Int32) -> Int32 from "libc"\n'
+        "println(labs(0 - 3000000000))\n"
+        "println(abs(0 - 42))\n"
+    )
+    program = parse(source)
+    ir_text = str(_module(program))
+    assert 'declare i64 @"labs"(i64' in ir_text
+    assert 'declare i32 @"abs"(i32' in ir_text
+    assert _run_object_bytes(
+        _compile_to_object_bytes(program), link_flags(program)
+    ) == "3000000000\n42\n"
+
+
+def test_a_dynamic_value_is_one_managed_box_that_prints_like_its_contents():
+    source = (
+        'let m: Map<String, Any> = {"name": "Aria", "age": 30, "active": true}\n'
+        "println(m)\n"
+        'let xs: Array<Any> = [1, "two", true, 1.5]\n'
+        "println(xs)\n"
+    )
+    program = parse(source)
+    ir_text = str(_module(program))
+    assert '%"omni.Any" = type {i64, i64}' in ir_text
+    assert _compiled_source_output(source) == (
+        '{"name": "Aria", "age": 30, "active": true}\n[1, "two", true, 1.5]\n'
+    )
+
+
+def test_a_dynamic_box_releases_what_it_holds():
+    """`Any` is on `is_managed`'s list, which is the single fact that
+    makes a `Map<String, Any>` release its values — the container runtime
+    asks that one predicate about its value type."""
+    assert (
+        _live_objects(
+            'let m: Map<String, Any> = {"a": "one", "b": "two"}\nprintln(m)\n'
+        )
+        == 0
+    )
+
+
+def test_unboxing_an_any_checks_the_tag_and_panics_on_a_mismatch():
+    """Omni has no `unsafe`, and `Any` is assignable in both directions
+    (`assignable()` in types.py), so `let n: Int = m["name"]`
+    type-checks with nothing static left to catch it. Both runtimes
+    check the tag, and say the same words when it doesn't match."""
+    source = (
+        'let m: Map<String, Any> = {"name": "Aria", "age": 30}\n'
+        "let n: Int = m[\"name\"]\n"
+        "println(n)\n"
+    )
+    stdout, stderr, code = _compiled_source_streams(source)
+    interpreted_out, interpreted_err, interpreted_code = _interpreted_streams(source)
+    assert stderr == interpreted_err == "error: this Any holds a String, but Int was expected\n"
+    assert (stdout, code) == (interpreted_out, interpreted_code) == ("", 1)
+
+
+def test_unboxing_an_any_whose_tag_does_match_hands_back_the_value():
+    source = (
+        'let m: Map<String, Any> = {"name": "Aria", "age": 30}\n'
+        'let who: String = m["name"]\n'
+        'let age: Int = m["age"]\n'
+        'println("${who} is ${age}")\n'
+    )
+    assert _compiled_source_output(source) == "Aria is 30\n"
+
+
+def test_read_file_and_write_file_round_trip_natively(tmp_path):
+    path = tmp_path / "round.txt"
+    source = (
+        f'let w = write_file("{path}", "hello from omni")\n'
+        'if is_ok(w) { println("wrote it") }\n'
+        f'match read_file("{path}") {{\n'
+        '    case Ok(text) => println("read: ${text}")\n'
+        '    case Err(e) => println("failed: ${e}")\n'
+        "}\n"
+    )
+    assert _compiled_source_output(source) == "wrote it\nread: hello from omni\n"
+    assert path.read_text() == "hello from omni"
+
+
+def test_a_failed_read_reports_the_same_words_as_omni_run(tmp_path):
+    """`strerror(errno)` in the compiled binary, `OSError.strerror` under
+    `omni run` — the same string, which is why the interpreter stopped
+    reporting Python's `[Errno 2] ...: 'path'` rendering (see
+    builtins._os_error)."""
+    missing = tmp_path / "not-here.txt"
+    source = (
+        f'match read_file("{missing}") {{\n'
+        '    case Ok(text) => println("unexpected")\n'
+        '    case Err(e) => println("error: ${e}")\n'
+        "}\n"
+    )
+    assert _compiled_source_output(source) == "error: No such file or directory\n"
+    assert _interpreted_streams(source)[0] == "error: No such file or directory\n"
+
+
+def test_file_io_leaks_nothing(tmp_path):
+    path = tmp_path / "leak.txt"
+    assert (
+        _live_objects(
+            f'let w = write_file("{path}", "x")\n'
+            f'match read_file("{path}") {{\n'
+            "    case Ok(t) => println(t)\n"
+            "    case Err(e) => println(e)\n"
+            "}\n"
+        )
+        == 0
+    )
+
+
+def test_args_is_argv_without_the_program_name():
+    """`main` gained C's `(argc, argv)` so there is something to read.
+    OmniIR's `main` stays parameterless: the arguments are a property of
+    the process, reached through the `args` opcode, which is how the
+    interpreter's `args` global works too."""
+    import subprocess
+    import tempfile
+
+    source = 'println(len(args))\nfor a in args { println("arg: ${a}") }\n'
+    program = parse(source)
+    ir_text = str(_module(program))
+    assert 'define i32 @"main"(i32 %"argc", i8** %"argv")' in ir_text
+
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(_compile_to_object_bytes(program))
+        object_path = f.name
+    binary_path = object_path.replace(".o", "_bin")
+    try:
+        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        assert link.returncode == 0, link.stderr
+        run = subprocess.run([binary_path, "alpha", "beta"], capture_output=True, text=True)
+        assert run.stdout == "2\narg: alpha\narg: beta\n"
+        # No arguments at all is the boundary that would underflow a
+        # naive `argc - 1`.
+        assert subprocess.run([binary_path], capture_output=True, text=True).stdout == "0\n"
+    finally:
+        pathlib.Path(object_path).unlink(missing_ok=True)
+        pathlib.Path(binary_path).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(
+    "name", ("16_ffi_extern_declarations.om", "18_container_literal_inference.om")
+)
+def test_the_last_two_gated_examples_compile_natively(name):
+    """The example gate's final two cuts. With these, every example in
+    the repository compiles natively — `16` needed real `extern` and `18`
+    needed `Any` to have a machine representation, and neither was going
+    to be closed by anything smaller than this milestone.
+
+    `16` prints a live pid, so its expected output is compared against
+    what `omni run` produces in the same process rather than against a
+    recorded file: the assertion that matters is that the two runtimes
+    agree, which is stronger than either matching a transcript."""
+    root = pathlib.Path(__file__).resolve().parents[2]
+    source = (root / "examples" / name).read_text()
+    program = parse(source)
+    native = _run_object_bytes(_compile_to_object_bytes(program), link_flags(program))
+    assert native == _interpreted_streams(source)[0]
+
+
+# -- ADR #55: a String crosses the FFI boundary, one way ------------------
+
+
+def test_a_string_argument_crosses_as_a_borrowed_c_string():
+    """An Omni String *is* a NUL-terminated `i8*` with no interior NUL,
+    so it is already a valid `const char*`: no copy, no conversion, no
+    wrapper, and nothing transferred in either direction."""
+    source = (
+        'extern def strlen(s: String) -> Int from "libc"\n'
+        'extern def atoi(s: String) -> Int32 from "libc"\n'
+        'println(strlen("hello"))\n'
+        # Bytes, not characters — consistently with `len`.
+        'println(strlen("héllo"))\n'
+        'println(atoi("  -42 trailing"))\n'
+        'let built = "hello, " + "world"\n'
+        "println(strlen(built))\n"
+    )
+    program = parse(source)
+    assert _run_object_bytes(
+        _compile_to_object_bytes(program), link_flags(program)
+    ) == "5\n6\n-42\n12\n"
+
+
+def test_declaring_a_symbol_the_runtime_already_uses_is_the_same_symbol():
+    """`strlen` is declared by Omni's own runtime for its internals. A
+    module has one of it, so a program declaring it gets that
+    declaration rather than a duplicate — which used to crash the
+    compiler while `omni run` succeeded."""
+    source = (
+        'extern def strlen(s: String) -> Int from "libc"\n'
+        'let s = "abc" + "de"\n'
+        # `+` uses the runtime's own `strlen`, and so does the call.
+        "println(strlen(s) + len(s))\n"
+    )
+    program = parse(source)
+    ir_text = str(_module(program))
+    assert ir_text.count('declare i64 @"strlen"') == 1
+    assert _run_object_bytes(
+        _compile_to_object_bytes(program), link_flags(program)
+    ) == "10\n"
+
+
+def test_two_disagreeing_declarations_of_one_symbol_are_refused():
+    """An ABI mismatch, and it would surface as corrupted arguments
+    rather than as anything the linker complains about."""
+    program = parse(
+        # `Int32`, where the runtime uses `Int` — and the concatenation
+        # below is what makes the runtime need its own `strlen` too, so
+        # the two declarations actually meet.
+        'extern def strlen(s: String) -> Int32 from "libc"\n'
+        'let joined = "ab" + "c"\n'
+        "println(strlen(joined))\n"
+    )
+    with pytest.raises(LLVMCodegenError, match="signatures have to agree"):
+        _module(program)
+
+
+def test_a_file_with_a_nul_byte_is_not_text(tmp_path):
+    """An Omni String contains no NUL byte, because a compiled one is a
+    bare NUL-terminated `i8*` and `len` is `strlen`. Before this,
+    reading such a file made `omni run` answer 3 where a compiled binary
+    answered 1 — on the same input."""
+    path = tmp_path / "binary.bin"
+    path.write_bytes(b"a\x00b")
+    source = (
+        f'match read_file("{path}") {{\n'
+        '    case Ok(t) => println("len=${len(t)}")\n'
+        '    case Err(e) => println("refused")\n'
+        "}\n"
+    )
+    assert _compiled_source_output(source) == "refused\n"
+    assert _interpreted_streams(source)[0] == "refused\n"
+
+
+def test_reading_ordinary_text_still_works(tmp_path):
+    path = tmp_path / "text.txt"
+    path.write_text("héllo\nworld\n")
+    source = (
+        f'match read_file("{path}") {{\n'
+        '    case Ok(t) => println(len(t))\n'
+        '    case Err(e) => println(e)\n'
+        "}\n"
+    )
+    # 13 bytes: "héllo\n" is 7 (é is two) and "world\n" is 6. The
+    # assertion that matters is that the two runtimes agree about it.
+    native = _compiled_source_output(source)
+    assert native == _interpreted_streams(source)[0]
+    assert native == "13\n"

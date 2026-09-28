@@ -14,7 +14,7 @@ from .types import (
     FunctionType,
     IntType,
     MapType,
-    NilType,
+    NoneType,
     OptionType,
     RangeType,
     ResultType,
@@ -35,6 +35,11 @@ from .types import (
 _EQUALITY_OPS = ("==", "!=")
 _COMPARISON_OPS = ("<", ">", "<=", ">=")
 _ARITH_OPS = ("-", "*", "/", "%")
+# M41 — bitwise. `&`/`|`/`^` want two operands of the *same* integer
+# type, exactly as arithmetic does; the shifts are asymmetric, because a
+# shift count is not the same kind of thing as the value being shifted.
+_BITWISE_OPS = ("&", "|", "^")
+_SHIFT_OPS = ("<<", ">>")
 #: The largest `Int`. M39 — see `_synth_IntLiteral`.
 _INT_MAX = 2**63 - 1
 # M17 — sized integer type names, each mapping to SizedIntType(bits, signed).
@@ -320,6 +325,9 @@ class TypeChecker:
             # M34 — numbers and Array ordering.
             "abs": self._synth_builtin_abs,
             "min": self._synth_builtin_min_max,
+            "wrapping_add": self._synth_builtin_wrapping,
+            "wrapping_sub": self._synth_builtin_wrapping,
+            "wrapping_mul": self._synth_builtin_wrapping,
             "max": self._synth_builtin_min_max,
             "sqrt": self._synth_builtin_float_fn,
             "pow": self._synth_builtin_float_fn,
@@ -569,12 +577,69 @@ class TypeChecker:
 
     def _extern_function_type(self, decl: ast.ExternFunctionDecl) -> FunctionType:
         """M18 — same shape as _function_type, minus the async/Task
-        wrapping (an extern declaration can't be `async`)."""
+        wrapping (an extern declaration can't be `async`).
+
+        M38 — and every type in the signature is checked against the FFI
+        boundary here, at declaration time rather than at the call site:
+        the restriction *is* Omni's safety story for FFI (ADR #51), so a
+        program that could not be called safely must not type-check at
+        all, in either runtime.
+        """
         params = tuple(
             self._resolve_type(p.type_annotation) if p.type_annotation else AnyType() for p in decl.params
         )
-        ret = self._resolve_type(decl.return_type) if decl.return_type else AnyType()
+        # No `-> T` means a `void` C function, not `Any`: there is no
+        # inference to do across the boundary, so the absent annotation
+        # can only mean "returns nothing".
+        ret = self._resolve_type(decl.return_type) if decl.return_type else NoneType()
+        for param, t in zip(decl.params, params):
+            self._check_ffi_type(t, f"parameter '{param.name}' of extern function '{decl.name}'")
+        self._check_ffi_type(ret, f"the return type of extern function '{decl.name}'", is_return=True)
         return FunctionType(params, ret)
+
+    #: The types that cross the FFI boundary. Every one is passed by
+    #: value in a machine register with an unambiguous C ABI mapping, so
+    #: no Omni memory is ever handed to foreign code and no foreign
+    #: pointer ever enters the ARC graph. See ADR #51 and spec/11.
+    _FFI_SCALARS = (IntType, FloatType, BoolType, SizedIntType)
+
+    def _check_ffi_type(self, t: Type, what: str, is_return: bool = False) -> None:
+        if isinstance(t, self._FFI_SCALARS):
+            return
+        if is_return and isinstance(t, NoneType):
+            return
+        if isinstance(t, StringType):
+            # M41 — a String *parameter* is a `const char*`: Omni strings
+            # are already NUL-terminated `i8*` with no interior NUL (see
+            # spec/09), so the pointer a C function receives is a valid C
+            # string with no copy, no conversion and no check. It is
+            # **borrowed** — alive for the duration of the call, and no
+            # ownership transfers in either direction.
+            #
+            # A String *return* is refused, and that line is the whole
+            # design: a returned `char*` needs an ownership answer the
+            # signature cannot express. `strdup` transfers and the caller
+            # must free; `getenv` does not and freeing it is a crash —
+            # and nothing about `char *f(void)` distinguishes them. See
+            # ADR #55.
+            if not is_return:
+                return
+            raise self._error(
+                f"{what} is 'String', which can't be returned across the FFI "
+                f"boundary — a returned 'char*' carries no ownership: 'strdup' "
+                f"expects the caller to free it and 'getenv' crashes if you do, "
+                f"and the C signature does not say which. A String *parameter* is "
+                f"fine, since nothing is transferred (see spec/11-ffi.md)"
+            )
+        allowed = "Int, Int8-Int64, UInt8-UInt64, Float, Bool, String"
+        if is_return:
+            allowed = "Int, Int8-Int64, UInt8-UInt64, Float, Bool, None"
+        raise self._error(
+            f"{what} has type '{t}', which can't cross the FFI boundary — "
+            f"an extern signature may only use {allowed}. Omni has no 'unsafe', so "
+            f"types whose layout or ownership a C function could violate are refused "
+            f"rather than trusted (see spec/11-ffi.md)"
+        )
 
     # -- class/trait registration ----------------------------------------
 
@@ -822,7 +887,7 @@ class TypeChecker:
     # written as a `loop { ... return ... }` is otherwise unwritable.
 
     def _check_returns_on_every_path(self, decl: ast.FunctionDecl, return_type: Type) -> None:
-        if isinstance(return_type, (NilType, AnyType)):
+        if isinstance(return_type, (NoneType, AnyType)):
             # No declared return type, or one that nil satisfies —
             # falling off the end is the value.
             return
@@ -1049,7 +1114,7 @@ class TypeChecker:
 
     def _check_ReturnStmt(self, stmt: ast.ReturnStmt, env: TypeEnv, expected_return: Type) -> None:
         value_type = (
-            self._synth_with_expected(stmt.value, env, expected_return) if stmt.value is not None else NilType()
+            self._synth_with_expected(stmt.value, env, expected_return) if stmt.value is not None else NoneType()
         )
         if not isinstance(expected_return, AnyType) and not assignable(expected_return, value_type):
             raise self._error(
@@ -1287,6 +1352,60 @@ class TypeChecker:
             raise self._error(f"undefined variable '{expr.name}'")
         return entry[0]
 
+    def _synth_FunctionExpr(self, expr: ast.FunctionExpr, env: TypeEnv) -> Type:
+        """An anonymous function literal (M35). Bottom-up, every parameter
+        and the return type must be annotated; the bidirectional path
+        (`_synth_with_expected`) fills them from an expected FunctionType
+        when they are omitted, so `map(xs, def (x) -> Int { ... })` is the
+        only shape that ever needs the annotations spelled out here."""
+        return self._type_function_expr(expr, env, None)
+
+    def _type_function_expr(
+        self, expr: ast.FunctionExpr, env: TypeEnv, expected: Type | None
+    ) -> FunctionType:
+        expected_fn = expected if isinstance(expected, FunctionType) else None
+        if expected_fn is not None and len(expected_fn.params) != len(expr.params):
+            expected_fn = None  # arity mismatch — fall back to the annotations
+        param_types: list[Type] = []
+        for i, p in enumerate(expr.params):
+            if p.type_annotation is not None:
+                param_types.append(self._resolve_type(p.type_annotation))
+            elif expected_fn is not None:
+                param_types.append(expected_fn.params[i])
+            else:
+                raise self._error(
+                    f"closure parameter '{p.name}' needs a type annotation "
+                    f"(a `def (...)` used where its type isn't already known)"
+                )
+        if expr.return_type is not None:
+            ret = self._resolve_type(expr.return_type)
+        elif expected_fn is not None:
+            ret = expected_fn.ret
+        else:
+            raise self._error(
+                "this closure needs a return type — write `def (...) -> T { ... }` "
+                "(it can be omitted only where the expected function type is known)"
+            )
+
+        body_env = TypeEnv(env)
+        for p, pt in zip(expr.params, param_types):
+            body_env.define(p.name, pt, True)
+        # A synthetic decl so the shared body checks (return-on-every-path,
+        # nested-return expectations) apply to a closure unchanged. Never
+        # async — a closure is a plain synchronous value in v1.
+        synthetic = ast.FunctionDecl("closure", expr.params, expr.return_type, expr.body)
+        outer_expected_return = self._current_expected_return
+        outer_is_async = self._is_async_context
+        self._current_expected_return = ret
+        self._is_async_context = False
+        try:
+            self._check_stmt(expr.body, body_env, ret)
+            self._check_returns_on_every_path(synthetic, ret)
+        finally:
+            self._current_expected_return = outer_expected_return
+            self._is_async_context = outer_is_async
+        return FunctionType(tuple(param_types), ret)
+
     def _synth_UnaryExpr(self, expr: ast.UnaryExpr, env: TypeEnv) -> Type:
         if expr.op == "-":
             # Recorded *before* synthesising it, since that is what reads
@@ -1297,9 +1416,140 @@ class TypeChecker:
             if not is_numeric(operand) and not isinstance(operand, (AnyType, SizedIntType)):
                 raise self._error(f"operator '-' expects a number, got {operand}")
             return operand
+        if expr.op == "~":
+            if isinstance(operand, AnyType):
+                return operand
+            self._require_bit_operand("~", operand, "right")
+            return operand
         if not isinstance(operand, (BoolType, AnyType)):
             raise self._error(f"operator '!' expects a Bool, got {operand}")
         return BoolType()
+
+    @staticmethod
+    def _literal_chain(expr: ast.Expr) -> "list[ast.Expr] | None":
+        """The nodes from `expr` down to a written-out integer, or None
+        if `expr` is not one.
+
+        Reaches through `-` and `~`, the two unary operators that make a
+        constant out of a constant: `-5`, `~0xFF`, `~~0`. Everything on
+        the chain gets the adopted type stamped on it, because the
+        interpreter reads each node's *own* static type to know what
+        width to answer at — `~0xFF` at 64 unsigned bits is not the same
+        number as `~0xFF` at 64 signed bits.
+        """
+        chain: list[ast.Expr] = []
+        while isinstance(expr, ast.UnaryExpr) and expr.op in ("-", "~"):
+            chain.append(expr)
+            expr = expr.operand
+        if not isinstance(expr, ast.IntLiteral):
+            return None
+        chain.append(expr)
+        return chain
+
+    def _is_int_literal(self, expr: ast.Expr) -> bool:
+        return self._literal_chain(expr) is not None
+
+    def _adopt_sized(
+        self, left_expr: ast.Expr, right_expr: ast.Expr, left: Type, right: Type
+    ) -> tuple[Type, Type]:
+        """Let a written-out integer take the other operand's sized type.
+
+        M17's rule is that two different sized types never implicitly
+        mix, and that stands: `Int8 + Int16` is still an error. But a
+        literal is not a sized type — it is a number with no width until
+        the context supplies one, exactly as in Rust, where `let x: u8 =
+        200; x + 55` compiles because `55` is inferred `u8`.
+
+        Without this, `byte + 55` and `flags & 0xFF` are compile errors
+        whenever the other side is anything but the unsized `Int`, which
+        makes the sized types unusable for the bit manipulation they
+        exist to serve. The range check comes along: `byte + 300` still
+        fails, now naming `UInt8` rather than `Int`.
+        """
+        for literal_side, other in ((left_expr, right), (right_expr, left)):
+            if not isinstance(other, SizedIntType):
+                continue
+            chain = self._literal_chain(literal_side)
+            if chain is None:
+                continue
+            self._stamp_literal(chain, other)
+        if isinstance(left, SizedIntType) and self._is_int_literal(right_expr):
+            return left, left
+        if isinstance(right, SizedIntType) and self._is_int_literal(left_expr):
+            return right, right
+        return left, right
+
+    def _stamp_literal(self, chain: "list[ast.Expr]", sized: SizedIntType) -> None:
+        """Record `sized` on every node of a literal chain, range-checking
+        the value the source actually wrote."""
+        literal = chain[-1]
+        assert isinstance(literal, ast.IntLiteral)
+        low, high = sized_int_bounds(sized)
+        # `-5` is the only spelling of a negative literal, so the sign
+        # is applied before the check.
+        #
+        # A **complemented** literal is checked more leniently, and
+        # deliberately: `~0xFF` on a signed `Int8` means "the complement
+        # of the byte 0xFF", and 0xFF is not writable as an `Int8` even
+        # though the byte pattern is perfectly ordinary. So it is
+        # accepted when it fits *either* reading at that width, and the
+        # complement of an in-range value is in range at the same width
+        # by construction.
+        negated = any(
+            isinstance(node, ast.UnaryExpr) and node.op == "-" for node in chain[:-1]
+        )
+        value = -literal.value if negated else literal.value
+        complemented = any(
+            isinstance(node, ast.UnaryExpr) and node.op == "~" for node in chain[:-1]
+        )
+        self._exempt_literal(literal, None)
+        if not complemented and not low <= value <= high:
+            raise self._error(f"{value} doesn't fit in {sized} ({low}..{high})")
+        if complemented and not low <= literal.value <= high and not 0 <= literal.value <= high:
+            raise self._error(f"{literal.value} doesn't fit in {sized} ({low}..{high})")
+        for node in chain:
+            self.expr_types[id(node)] = sized
+
+    def _bitwise_result(self, op: str, left: Type, right: Type, either_any: bool) -> Type:
+        """`&`/`|`/`^` — both sides the same integer type.
+
+        The same rule arithmetic follows (M17): two *different* sized
+        types never implicitly mix, and a sized type never silently
+        becomes the unsized `Int`. A bit pattern's width is the whole
+        point of it, so widening one behind the programmer's back is
+        exactly the operation that must not happen quietly."""
+        if either_any:
+            return AnyType()
+        self._require_bit_operand(op, left, "left")
+        self._require_bit_operand(op, right, "right")
+        if left != right:
+            raise self._error(
+                f"operator '{op}' expects both sides to be the same integer type, "
+                f"got {left} and {right} — a bit pattern's width is part of its "
+                f"meaning, so it is never widened implicitly"
+            )
+        return left
+
+    def _require_bit_operand(self, op: str, t: Type, side: str, what: str = "an integer") -> None:
+        if isinstance(t, (IntType, SizedIntType)):
+            return
+        if isinstance(t, BoolType):
+            # The single most likely mistake, so it gets its own answer
+            # rather than "expects an integer".
+            logical = {"&": "&&", "|": "||"}.get(op)
+            hint = (
+                f" — for logical 'and'/'or' on Bool, use '{logical}'"
+                if logical is not None
+                else ""
+            )
+            raise self._error(f"operator '{op}' expects {what}, got Bool{hint}")
+        if isinstance(t, FloatType):
+            raise self._error(
+                f"operator '{op}' expects {what} on the {side}, got Float — a Float "
+                f"has no bit pattern Omni will let you take apart; convert to an "
+                f"integer first"
+            )
+        raise self._error(f"operator '{op}' expects {what} on the {side}, got {t}")
 
     def _synth_BinaryExpr(self, expr: ast.BinaryExpr, env: TypeEnv) -> Type:
         op = expr.op
@@ -1316,6 +1566,12 @@ class TypeChecker:
         left = self._synth(expr.left, env)
         right = self._synth(expr.right, env)
         either_any = isinstance(left, AnyType) or isinstance(right, AnyType)
+        if op in _ARITH_OPS or op in _BITWISE_OPS or op == "+":
+            # A literal adopts the other side's width before any of the
+            # rules below look at the pair. Not for the shifts: there
+            # the count is a count, and not for comparisons, which are
+            # already lenient about mixing a sized value with `Int`.
+            left, right = self._adopt_sized(expr.left, expr.right, left, right)
 
         if op == "+":
             if isinstance(left, StringType) or isinstance(right, StringType):
@@ -1330,6 +1586,19 @@ class TypeChecker:
                     return AnyType()
                 raise self._error(f"cannot add {left} and {right}")
             return result
+
+        if op in _BITWISE_OPS:
+            return self._bitwise_result(op, left, right, either_any)
+
+        if op in _SHIFT_OPS:
+            # The value keeps its own type; the count may be any integer.
+            # `x << 1` should not force the literal `1` to be a UInt8
+            # just because `x` is — a count is a count.
+            if either_any:
+                return AnyType()
+            self._require_bit_operand(op, left, "left")
+            self._require_bit_operand(op, right, "right", what="a shift count")
+            return left
 
         if op in _ARITH_OPS:
             result = numeric_result(left, right)
@@ -1525,6 +1794,11 @@ class TypeChecker:
             # maximum. `_check_literal_fits_sized_int` owns the range for
             # these, and knows which range to name.
             self._exempt_literal(expr, None)
+        if isinstance(expr, ast.FunctionExpr) and isinstance(expected, FunctionType):
+            # M35 — a closure whose parameter/return types can be read off
+            # the expected function type, so `f: (Int) -> Int = def (x) { ... }`
+            # and a callback argument need no annotations spelled out.
+            return self._record(expr, self._type_function_expr(expr, env, expected))
         if expected is not None and not self._contains_type_var(expected):
             # Recorded here too: these two are the only paths that
             # produce a type without going through `_synth`.
@@ -1928,6 +2202,36 @@ class TypeChecker:
             return AnyType()
         return numeric_result(left, right)
 
+    def _synth_builtin_wrapping(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """M41 — `wrapping_add(a, b)` and friends: both operands the same
+        integer type, result that type, wrapping at its width.
+
+        The same operand rule `&`/`|`/`^` follow, and for the same
+        reason: the width *is* the modulus, so mixing widths would make
+        the answer depend on a promotion the programmer never wrote."""
+        name = expr.callee.name  # type: ignore[union-attr]
+        self._require_arity(expr, name, 2)
+        left = self._synth(expr.args[0], env)
+        right = self._synth(expr.args[1], env)
+        if isinstance(left, AnyType) or isinstance(right, AnyType):
+            return AnyType()
+        # A literal argument adopts the other one's width, exactly as it
+        # does for `+` and `&` — `wrapping_mul(h, 0x100000001b3)` on a
+        # `UInt64` hash is the whole point of the function.
+        left, right = self._adopt_sized(expr.args[0], expr.args[1], left, right)
+        for side, t in (("first", left), ("second", right)):
+            if not isinstance(t, (IntType, SizedIntType)):
+                raise self._error(
+                    f"'{name}' expects an integer as its {side} argument, got {t}"
+                )
+        if left != right:
+            raise self._error(
+                f"'{name}' expects both arguments to be the same integer type, got "
+                f"{left} and {right} — the width is the modulus, so mixing widths "
+                f"would make the answer depend on a promotion you did not write"
+            )
+        return left
+
     def _synth_builtin_float_fn(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         name = expr.callee.name  # type: ignore[union-attr]
         arity = 2 if name == "pow" else 1
@@ -1953,7 +2257,7 @@ class TypeChecker:
         self._require_arity(expr, "sort", 1)
         actual = self._synth(expr.args[0], env)
         if isinstance(actual, AnyType):
-            return NilType()
+            return NoneType()
         if not isinstance(actual, ArrayType):
             raise self._error(f"'sort' expects an Array, got {actual}")
         element = actual.element
@@ -1962,14 +2266,14 @@ class TypeChecker:
                 f"'sort' has no built-in ordering for {element} — sorting by a "
                 f"comparator needs function values (see docs/roadmap.md M35)"
             )
-        return NilType()
+        return NoneType()
 
     def _synth_builtin_reverse(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "reverse", 1)
         actual = self._synth(expr.args[0], env)
         if not isinstance(actual, (ArrayType, AnyType)):
             raise self._error(f"'reverse' expects an Array, got {actual}")
-        return NilType()
+        return NoneType()
 
     def _synth_string_builtin(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         """M33 — every String-library builtin, off one table.
@@ -1997,12 +2301,12 @@ class TypeChecker:
         arr_t = self._synth(expr.args[0], env)
         val_t = self._synth(expr.args[1], env)
         if isinstance(arr_t, AnyType):
-            return NilType()
+            return NoneType()
         if not isinstance(arr_t, ArrayType):
             raise self._error(f"'push' argument 1 expects an Array, got {arr_t}")
         if not assignable(arr_t.element, val_t):
             raise self._error(f"'push' argument 2 expects {arr_t.element} (the Array's element type), got {val_t}")
-        return NilType()
+        return NoneType()
 
     def _synth_builtin_pop(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "pop", 1)
@@ -2052,7 +2356,7 @@ class TypeChecker:
         self._synth(expr.args[1], env)
         if not isinstance(map_t, (MapType, AnyType)):
             raise self._error(f"'remove' expects a Map, got {map_t}")
-        return NilType()
+        return NoneType()
 
     def _synth_builtin_assert(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "assert", 2)
@@ -2060,7 +2364,7 @@ class TypeChecker:
         self._synth(expr.args[1], env)
         if not isinstance(cond_t, (BoolType, AnyType)):
             raise self._error(f"'assert' expects a Bool condition, got {cond_t}")
-        return NilType()
+        return NoneType()
 
     def _synth_builtin_panic(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "panic", 1)
@@ -2145,7 +2449,7 @@ class TypeChecker:
             raise self._error(f"'write_file' expects a String path, got {path_t}")
         if not isinstance(contents_t, (StringType, AnyType)):
             raise self._error(f"'write_file' expects String contents, got {contents_t}")
-        return ResultType(NilType(), StringType())
+        return ResultType(NoneType(), StringType())
 
     def _synth_builtin_map(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "map", 2)
@@ -2279,7 +2583,7 @@ class TypeChecker:
         if isinstance(callee_type, VariadicAnyFunctionType):
             for arg in expr.args:
                 self._synth(arg, env)
-            return NilType()
+            return NoneType()
 
         if isinstance(callee_type, FunctionType):
             name = _callee_name(expr.callee)

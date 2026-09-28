@@ -1,0 +1,772 @@
+// Omni's regular expressions — M37.
+//
+// **Written in Omni.** Not a builtin in either runtime: the tree-walker
+// and the compiled binary run the *same* engine, so there is no second
+// implementation free to disagree with the first, and the engine is
+// itself a proof that the language carries real work (docs/roadmap.md
+// M37, and Phase E's whole thesis).
+//
+// **A Thompson NFA simulated by a Pike VM — never backtracking.**
+// Perl/PCRE-style backtracking has exponential blowup on patterns a
+// user can write by accident (`(a+)+b`), and ReDoS is a security bug
+// rather than a performance quirk. Go's `regexp` and Rust's `regex`
+// both refuse backtracking for this reason. The simulation advances
+// every live thread in lock-step and visits each program counter at
+// most once per input position, so the work is O(len(pattern) *
+// len(input)) on every input there is.
+//
+// **Consequently: no backreferences and no lookaround.** Neither is
+// expressible in a finite automaton, and pretending otherwise is what
+// forces an engine back into backtracking. See spec/09.
+//
+// Matching is **leftmost-first**, the semantics Perl, Python, Go and
+// Rust all give: the earliest start wins, and among matches starting
+// there, the one the pattern's own alternation order prefers. `a|ab`
+// finds `a` in "ab". The Pike VM gets this for free from thread
+// priority — threads are kept in preference order, and a match cuts
+// every thread behind it.
+
+// --- the compiled program --------------------------------------------
+//
+// One instruction per array element. `ch`, `x` and `y` are read
+// according to `op`, which is the flat, allocation-free shape a VM
+// wants — a sum type per opcode would put an enum box on the hot path.
+
+let OP_CHAR = 0     // `ch` must equal the input character
+let OP_ANY = 1      // any character except a newline
+let OP_CLASS = 2    // `x` indexes `classes`
+let OP_MATCH = 3    // accept
+let OP_JMP = 4      // continue at `x`
+let OP_SPLIT = 5    // try `x` first, then `y`
+let OP_BOL = 6      // start of input
+let OP_EOL = 7      // end of input
+
+export class Inst {
+    op: Int
+    ch: String
+    x: Int
+    y: Int
+}
+
+// A character class as sorted-by-construction range pairs: `lo[i]` to
+// `hi[i]` inclusive, compared with String `<=`, which compares by
+// content. Omni has no `Char` and no `ord`, and it does not need one
+// here — a length-1 String is exactly a character, and the comparison
+// operators already order them.
+export class CharClass {
+    negated: Bool
+    lo: Array<String>
+    hi: Array<String>
+}
+
+export class Regex {
+    source: String
+    code: Array<Inst>
+    classes: Array<CharClass>
+    // A literal the whole match must start with, or "" when there is
+    // none. The prefilter: `find` skips to the next occurrence with
+    // M33's own `find` rather than starting a simulation per position.
+    prefix: String
+    anchored_start: Bool
+}
+
+// --- the pattern syntax tree -----------------------------------------
+//
+// Parsed first, compiled second. One pass would have to patch jump
+// targets it has not reached yet *while* deciding what the next token
+// means; two passes are shorter, and the tree is what makes `*` binding
+// tighter than `|` a property of the grammar rather than of a fixup.
+
+let N_EMPTY = 0
+let N_CHAR = 1
+let N_ANY = 2
+let N_CLASS = 3
+let N_BOL = 4
+let N_EOL = 5
+let N_CONCAT = 6
+let N_ALT = 7
+let N_STAR = 8
+let N_PLUS = 9
+let N_QUEST = 10
+
+class Node {
+    kind: Int
+    ch: String
+    cls: Int
+    kids: Array<Node>
+}
+
+// The parser's own cursor. A class rather than a returned tuple because
+// every production has to advance it, and Omni has no tuples.
+class Cursor {
+    pattern: String
+    pos: Int
+    classes: Array<CharClass>
+    error: String
+}
+
+def peek(c: Cursor) -> String {
+    if c.pos >= len(c.pattern) { return "" }
+    return c.pattern[c.pos]
+}
+
+def advance(c: Cursor) -> String {
+    let ch = peek(c)
+    c.pos = c.pos + 1
+    return ch
+}
+
+def fail(c: Cursor, message: String) -> Node {
+    if c.error == "" { c.error = message }
+    return Node { kind: N_EMPTY, ch: "", cls: 0, kids: [] }
+}
+
+// alternation := concat ("|" concat)*
+def parse_alt(c: Cursor) -> Node {
+    var branches: Array<Node> = [parse_concat(c)]
+    while peek(c) == "|" {
+        let ignored = advance(c)
+        push(branches, parse_concat(c))
+    }
+    if len(branches) == 1 { return branches[0] }
+    return Node { kind: N_ALT, ch: "", cls: 0, kids: branches }
+}
+
+// concat := repeat*
+def parse_concat(c: Cursor) -> Node {
+    var parts: Array<Node> = []
+    while c.error == "" {
+        let ch = peek(c)
+        if ch == "" || ch == "|" || ch == ")" { break }
+        push(parts, parse_repeat(c))
+    }
+    if len(parts) == 0 {
+        return Node { kind: N_EMPTY, ch: "", cls: 0, kids: [] }
+    }
+    if len(parts) == 1 { return parts[0] }
+    return Node { kind: N_CONCAT, ch: "", cls: 0, kids: parts }
+}
+
+// repeat := atom ("*" | "+" | "?")*
+//
+// Stacked, so `a*?` is `(a*)?` rather than a parse error. Non-greedy
+// quantifiers are deliberately *not* here: they change which match is
+// preferred, and with no capture groups exposed the only observable
+// difference is the overall span — which `?` after `*` would then make
+// ambiguous. See spec/09.
+def parse_repeat(c: Cursor) -> Node {
+    var node = parse_atom(c)
+    while c.error == "" {
+        let ch = peek(c)
+        if ch == "*" {
+            let i1 = advance(c)
+            node = Node { kind: N_STAR, ch: "", cls: 0, kids: [node] }
+        } else {
+            if ch == "+" {
+                let i2 = advance(c)
+                node = Node { kind: N_PLUS, ch: "", cls: 0, kids: [node] }
+            } else {
+                if ch == "?" {
+                    let i3 = advance(c)
+                    node = Node { kind: N_QUEST, ch: "", cls: 0, kids: [node] }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    return node
+}
+
+def parse_atom(c: Cursor) -> Node {
+    let ch = advance(c)
+    if ch == "" {
+        return fail(c, "unexpected end of pattern")
+    }
+    if ch == "(" {
+        // A group, for precedence only — Omni's regex has no capture
+        // groups in v1 (the surface returns whole matches), so `(` and
+        // `(?:` mean the same thing and only one spelling is accepted.
+        let inner = parse_alt(c)
+        if peek(c) != ")" {
+            return fail(c, "missing ')'")
+        }
+        let close = advance(c)
+        return inner
+    }
+    if ch == ")" {
+        return fail(c, "unmatched ')'")
+    }
+    if ch == "." {
+        return Node { kind: N_ANY, ch: "", cls: 0, kids: [] }
+    }
+    if ch == "^" {
+        return Node { kind: N_BOL, ch: "", cls: 0, kids: [] }
+    }
+    if ch == "$" {
+        return Node { kind: N_EOL, ch: "", cls: 0, kids: [] }
+    }
+    if ch == "*" || ch == "+" || ch == "?" {
+        return fail(c, "'${ch}' has nothing to repeat")
+    }
+    if ch == "[" {
+        return parse_class(c)
+    }
+    if ch == "\\" {
+        return parse_escape(c)
+    }
+    return Node { kind: N_CHAR, ch: ch, cls: 0, kids: [] }
+}
+
+// --- character classes -------------------------------------------------
+
+def add_range(cls: CharClass, lo: String, hi: String) -> Int {
+    push(cls.lo, lo)
+    push(cls.hi, hi)
+    return len(cls.lo)
+}
+
+// `\d`, `\w`, `\s` and their negations, as ranges. Deliberately ASCII:
+// a Unicode-aware `\w` needs character property tables, which is a
+// separate piece of work and not one to fake.
+def fill_shorthand(cls: CharClass, kind: String) -> Bool {
+    if kind == "d" || kind == "D" {
+        let r1 = add_range(cls, "0", "9")
+        cls.negated = kind == "D"
+        return true
+    }
+    if kind == "w" || kind == "W" {
+        let r2 = add_range(cls, "a", "z")
+        let r3 = add_range(cls, "A", "Z")
+        let r4 = add_range(cls, "0", "9")
+        let r5 = add_range(cls, "_", "_")
+        cls.negated = kind == "W"
+        return true
+    }
+    if kind == "s" || kind == "S" {
+        let r6 = add_range(cls, " ", " ")
+        let r7 = add_range(cls, "\t", "\t")
+        let r8 = add_range(cls, "\n", "\n")
+        let r9 = add_range(cls, "\r", "\r")
+        cls.negated = kind == "S"
+        return true
+    }
+    return false
+}
+
+def intern_class(c: Cursor, cls: CharClass) -> Node {
+    push(c.classes, cls)
+    return Node { kind: N_CLASS, ch: "", cls: len(c.classes) - 1, kids: [] }
+}
+
+def parse_escape(c: Cursor) -> Node {
+    let ch = advance(c)
+    if ch == "" {
+        return fail(c, "pattern ends with a trailing '\\'")
+    }
+    var cls = CharClass { negated: false, lo: [], hi: [] }
+    if fill_shorthand(cls, ch) {
+        return intern_class(c, cls)
+    }
+    // `\n`, `\t`, `\r` are the characters they name; every other escape
+    // is the character itself, which is what makes `\.` and `\\` work
+    // without a table of "specials".
+    if ch == "n" { return Node { kind: N_CHAR, ch: "\n", cls: 0, kids: [] } }
+    if ch == "t" { return Node { kind: N_CHAR, ch: "\t", cls: 0, kids: [] } }
+    if ch == "r" { return Node { kind: N_CHAR, ch: "\r", cls: 0, kids: [] } }
+    return Node { kind: N_CHAR, ch: ch, cls: 0, kids: [] }
+}
+
+// `[abc]`, `[a-z0-9_]`, `[^ \t]`, `[\d.]`. A `]` first is a literal `]`,
+// and a `-` first or last is a literal `-`, both as POSIX and every
+// other engine have it.
+def parse_class(c: Cursor) -> Node {
+    var cls = CharClass { negated: false, lo: [], hi: [] }
+    if peek(c) == "^" {
+        let neg = advance(c)
+        cls.negated = true
+    }
+    var first = true
+    while true {
+        let ch = peek(c)
+        if ch == "" {
+            return fail(c, "missing ']'")
+        }
+        if ch == "]" && !first {
+            let close = advance(c)
+            return intern_class(c, cls)
+        }
+        first = false
+        var lo = advance(c)
+        if lo == "\\" {
+            let esc = advance(c)
+            if esc == "" {
+                return fail(c, "pattern ends with a trailing '\\'")
+            }
+            var shorthand = CharClass { negated: false, lo: [], hi: [] }
+            if fill_shorthand(shorthand, esc) {
+                if shorthand.negated {
+                    return fail(c, "'\\${esc}' can't be used inside a character class")
+                }
+                var k = 0
+                while k < len(shorthand.lo) {
+                    let r = add_range(cls, shorthand.lo[k], shorthand.hi[k])
+                    k = k + 1
+                }
+                continue
+            }
+            if esc == "n" { lo = "\n" }
+            if esc == "t" { lo = "\t" }
+            if esc == "r" { lo = "\r" }
+            if esc != "n" && esc != "t" && esc != "r" { lo = esc }
+        }
+        // A `-` is a range only between two members; `[a-]` and `[-a]`
+        // are a literal hyphen.
+        if peek(c) == "-" && c.pos + 1 < len(c.pattern) && c.pattern[c.pos + 1] != "]" {
+            let dash = advance(c)
+            var hi = advance(c)
+            if hi == "\\" {
+                let esc2 = advance(c)
+                if esc2 == "" {
+                    return fail(c, "pattern ends with a trailing '\\'")
+                }
+                hi = esc2
+            }
+            if hi < lo {
+                return fail(c, "character range '${lo}-${hi}' is out of order")
+            }
+            let r2 = add_range(cls, lo, hi)
+        } else {
+            let r3 = add_range(cls, lo, lo)
+        }
+    }
+    return fail(c, "missing ']'")
+}
+
+def class_matches(cls: CharClass, ch: String) -> Bool {
+    var i = 0
+    var found = false
+    while i < len(cls.lo) {
+        if cls.lo[i] <= ch && ch <= cls.hi[i] {
+            found = true
+            break
+        }
+        i = i + 1
+    }
+    if cls.negated { return !found }
+    return found
+}
+
+// --- Thompson construction -------------------------------------------
+//
+// Node tree -> instruction array, emitting forward and patching back.
+// Every construct below is one of the four Thompson forms; there is no
+// fifth, which is exactly why the result cannot need backtracking.
+
+def emit(code: Array<Inst>, op: Int, ch: String, x: Int, y: Int) -> Int {
+    push(code, Inst { op: op, ch: ch, x: x, y: y })
+    return len(code) - 1
+}
+
+def compile_node(code: Array<Inst>, node: Node) -> Int {
+    let kind = node.kind
+
+    if kind == N_EMPTY { return len(code) }
+    if kind == N_CHAR { return emit(code, OP_CHAR, node.ch, 0, 0) }
+    if kind == N_ANY { return emit(code, OP_ANY, "", 0, 0) }
+    if kind == N_CLASS { return emit(code, OP_CLASS, "", node.cls, 0) }
+    if kind == N_BOL { return emit(code, OP_BOL, "", 0, 0) }
+    if kind == N_EOL { return emit(code, OP_EOL, "", 0, 0) }
+
+    if kind == N_CONCAT {
+        var i = 0
+        while i < len(node.kids) {
+            let at = compile_node(code, node.kids[i])
+            i = i + 1
+        }
+        return len(code)
+    }
+
+    if kind == N_ALT {
+        // Right-nested splits, so branch order *is* preference order:
+        // the Pike VM takes `x` before `y`, which is what makes
+        // `a|ab` find "a" and not "ab" (leftmost-first, as Perl, Go
+        // and Rust all have it).
+        var jumps: Array<Int> = []
+        var i = 0
+        while i < len(node.kids) - 1 {
+            let split = emit(code, OP_SPLIT, "", 0, 0)
+            let s1 = code[split]
+            s1.x = len(code)
+            let branch = compile_node(code, node.kids[i])
+            push(jumps, emit(code, OP_JMP, "", 0, 0))
+            let s2 = code[split]
+            s2.y = len(code)
+            i = i + 1
+        }
+        let last = compile_node(code, node.kids[len(node.kids) - 1])
+        var j = 0
+        while j < len(jumps) {
+            let target = code[jumps[j]]
+            target.x = len(code)
+            j = j + 1
+        }
+        return len(code)
+    }
+
+    if kind == N_STAR {
+        let top = len(code)
+        let split = emit(code, OP_SPLIT, "", 0, 0)
+        let s1 = code[split]
+        s1.x = len(code)
+        let body = compile_node(code, node.kids[0])
+        let back = emit(code, OP_JMP, "", top, 0)
+        let s2 = code[split]
+        s2.y = len(code)
+        return len(code)
+    }
+
+    if kind == N_PLUS {
+        let top = len(code)
+        let body = compile_node(code, node.kids[0])
+        let split = emit(code, OP_SPLIT, "", top, 0)
+        let s = code[split]
+        s.y = len(code)
+        return len(code)
+    }
+
+    if kind == N_QUEST {
+        let split = emit(code, OP_SPLIT, "", 0, 0)
+        let s1 = code[split]
+        s1.x = len(code)
+        let body = compile_node(code, node.kids[0])
+        let s2 = code[split]
+        s2.y = len(code)
+        return len(code)
+    }
+
+    return len(code)
+}
+
+// --- the literal prefix prefilter -------------------------------------
+//
+// The cheapest large win in any regex engine, and the reason M33's
+// `find` was built before this milestone: a pattern beginning with a
+// literal means the search can skip whole regions with one substring
+// scan instead of starting a simulation at every position.
+
+def literal_prefix(node: Node) -> String {
+    if node.kind == N_CHAR { return node.ch }
+    if node.kind == N_CONCAT {
+        var out = ""
+        var i = 0
+        while i < len(node.kids) {
+            let kid = node.kids[i]
+            if kid.kind != N_CHAR { break }
+            out = out + kid.ch
+            i = i + 1
+        }
+        return out
+    }
+    return ""
+}
+
+def starts_anchored(node: Node) -> Bool {
+    if node.kind == N_BOL { return true }
+    if node.kind == N_CONCAT && len(node.kids) > 0 {
+        return starts_anchored(node.kids[0])
+    }
+    return false
+}
+
+// --- the public compile step -------------------------------------------
+
+export def regex(pattern: String) -> Result<Regex, String> {
+    var c = Cursor { pattern: pattern, pos: 0, classes: [], error: "" }
+    let tree = parse_alt(c)
+    if c.error != "" {
+        return Err("invalid pattern \"${pattern}\": ${c.error}")
+    }
+    if c.pos < len(pattern) {
+        return Err("invalid pattern \"${pattern}\": unexpected '${pattern[c.pos]}'")
+    }
+    var code: Array<Inst> = []
+    let end = compile_node(code, tree)
+    let done = emit(code, OP_MATCH, "", 0, 0)
+    return Ok(Regex {
+        source: pattern,
+        code: code,
+        classes: c.classes,
+        prefix: literal_prefix(tree),
+        anchored_start: starts_anchored(tree)
+    })
+}
+
+// --- the Pike VM ------------------------------------------------------
+//
+// One list of live threads, advanced in lock-step across the input.
+// `seen[pc]` records the last step at which `pc` was added, which is
+// what bounds the work: a program counter is visited at most once per
+// input position, so the whole search is O(len(code) * len(input)) —
+// on *every* input, including the ones that make a backtracker
+// exponential.
+//
+// Threads are kept in preference order and a match cuts everything
+// behind it, which is leftmost-first semantics. There are no capture
+// groups in v1, so a thread is just a program counter: the span is all
+// the surface returns, and carrying up to `len(code)` copies of a
+// capture array is the cost Rust's own docs call out as the Pike VM's
+// main expense.
+
+class Threads {
+    pc: Array<Int>
+    // Where each thread's match began. This *is* capture slot zero, and
+    // the only one v1 keeps: the surface returns whole matches, and
+    // carrying a full capture array per thread is the cost Rust's own
+    // documentation names as the Pike VM's main expense.
+    from_at: Array<Int>
+    seen: Array<Int>
+    step: Int
+}
+
+def new_threads(size: Int) -> Threads {
+    var seen: Array<Int> = []
+    var i = 0
+    while i < size {
+        push(seen, 0 - 1)
+        i = i + 1
+    }
+    return Threads { pc: [], from_at: [], seen: seen, step: 0 }
+}
+
+def reset(t: Threads, step: Int) -> Int {
+    t.pc = []
+    t.from_at = []
+    t.step = step
+    return step
+}
+
+// The epsilon closure: `jmp`, `split` and the two anchors carry no
+// input, so a thread reaching one continues in the *same* step. Written
+// with an explicit stack rather than recursively — the depth is bounded
+// by the program length, and a pattern is allowed to be long.
+//
+// `seen[pc] == step` is what bounds the whole engine: a program counter
+// is added at most once per input position, so a pattern that a
+// backtracker would explore exponentially is walked once here.
+def add_thread(re: Regex, t: Threads, start: Int, at: Int, length: Int, began: Int) -> Int {
+    var stack: Array<Int> = [start]
+    while len(stack) > 0 {
+        let pc = pop(stack)
+        if pc < 0 || pc >= len(re.code) { continue }
+        if t.seen[pc] == t.step { continue }
+        t.seen[pc] = t.step
+        let ins = re.code[pc]
+        if ins.op == OP_JMP {
+            push(stack, ins.x)
+            continue
+        }
+        if ins.op == OP_SPLIT {
+            // `y` first: the stack pops in reverse, so `x` is explored
+            // before it, which is the preference order the compiler
+            // laid down.
+            push(stack, ins.y)
+            push(stack, ins.x)
+            continue
+        }
+        if ins.op == OP_BOL {
+            if at == 0 { push(stack, pc + 1) }
+            continue
+        }
+        if ins.op == OP_EOL {
+            if at == length { push(stack, pc + 1) }
+            continue
+        }
+        push(t.pc, pc)
+        push(t.from_at, began)
+    }
+    return len(t.pc)
+}
+
+// The leftmost-first match at or after `begin`, as `[start, end]`, or an
+// empty array.
+//
+// **One pass over the input, not one per starting position.** A fresh
+// thread is seeded at the *current* position on every step — appended
+// last, so it is the lowest-priority thread and every earlier start
+// still wins — and seeding stops as soon as a match is recorded. That
+// is what makes an unanchored search O(len(code) * len(input)) rather
+// than O(len(code) * len(input)^2); restarting the simulation at each
+// offset is the obvious implementation and it is quadratic.
+def search(re: Regex, s: String, begin: Int) -> Array<Int> {
+    let length = len(s)
+    var clist = new_threads(len(re.code))
+    var nlist = new_threads(len(re.code))
+    var found_start = 0 - 1
+    var found_end = 0 - 1
+    var step = 0
+    var at = begin
+
+    let r0 = reset(clist, step)
+    while true {
+        if found_start < 0 {
+            let seeded = add_thread(re, clist, 0, at, length, at)
+        }
+        if len(clist.pc) == 0 { break }
+        step = step + 1
+        let r1 = reset(nlist, step)
+        var i = 0
+        while i < len(clist.pc) {
+            let pc = clist.pc[i]
+            let ins = re.code[pc]
+            if ins.op == OP_MATCH {
+                found_start = clist.from_at[i]
+                found_end = at
+                // Every thread behind this one is lower preference and
+                // can no longer win: leftmost-first, in one line.
+                break
+            }
+            if at < length {
+                let ch = s[at]
+                var takes = false
+                if ins.op == OP_CHAR { takes = ch == ins.ch }
+                if ins.op == OP_ANY { takes = ch != "\n" }
+                if ins.op == OP_CLASS { takes = class_matches(re.classes[ins.x], ch) }
+                if takes {
+                    let added = add_thread(re, nlist, pc + 1, at + 1, length, clist.from_at[i])
+                }
+            }
+            i = i + 1
+        }
+        if at >= length { break }
+        at = at + 1
+        let swap = clist
+        clist = nlist
+        nlist = swap
+    }
+    if found_start < 0 { return [] }
+    return [found_start, found_end]
+}
+
+// Where the single pass may begin, using the literal prefix when there
+// is one — M33's `find` skips whole regions with one substring scan
+// instead of seeding a thread per position through them. -1 when no
+// match can start at or after `start_at`.
+def next_start(re: Regex, s: String, start_at: Int) -> Int {
+    if re.anchored_start {
+        if start_at > 0 { return 0 - 1 }
+        return 0
+    }
+    if re.prefix == "" {
+        if start_at > len(s) { return 0 - 1 }
+        return start_at
+    }
+    // M33's `find` answers with an `Option<Int>`, not a -1 sentinel —
+    // which is the right shape, and the reason this is a `match` rather
+    // than a comparison against a magic number.
+    match find(substring(s, start_at, len(s)), re.prefix) {
+        case Some(hit) => return start_at + hit
+        case none => return 0 - 1
+    }
+}
+
+// --- the public surface ------------------------------------------------
+//
+// Every one of these takes a compiled `Regex`. A pattern is compiled
+// once, by `regex(...)`, and an invalid one is a `Result` rather than a
+// panic — a pattern is often data, and a program that reads one from a
+// config file should be able to report the problem rather than die.
+//
+// There is deliberately no `regex_match(pattern, s)` convenience form
+// that takes a String and caches on it. It reads better and it hides
+// the cost: the compile is the expensive step, a cache keyed on the
+// pattern string is a global the program cannot see or bound, and the
+// explicit form is one extra line. Omni asks for the line.
+
+// The span of the leftmost match, as a two-element `[start, end]`, or
+// an empty array when there is none. The primitive the rest are built
+// from; `end` is exclusive, matching `substring`.
+export def regex_span(re: Regex, s: String) -> Array<Int> {
+    return span_from(re, s, 0)
+}
+
+// `regex_span`, resumed at `cursor` — what the iterating forms below
+// advance. Factored out rather than repeated four times: each of them
+// differs only in what it does with the span, and every one of them had
+// the same empty-match termination rule to get right.
+def span_from(re: Regex, s: String, cursor: Int) -> Array<Int> {
+    if cursor > len(s) { return [] }
+    let begin = next_start(re, s, cursor)
+    if begin < 0 { return [] }
+    return search(re, s, begin)
+}
+
+// Where the next search resumes after a match of `[start, end]`. An
+// empty match must advance by one or the caller loops forever — the
+// same rule Python's `re` applies, and the reason `regex_find_all` of
+// `a*` over "b" is two empty matches rather than an infinite sequence.
+def advance_past(start: Int, end: Int) -> Int {
+    if end == start { return start + 1 }
+    return end
+}
+
+export def regex_match(re: Regex, s: String) -> Bool {
+    return len(regex_span(re, s)) > 0
+}
+
+export def regex_find(re: Regex, s: String) -> Option<String> {
+    let span = regex_span(re, s)
+    if len(span) == 0 { return none }
+    return Some(substring(s, span[0], span[1]))
+}
+
+// Every non-overlapping match, left to right.
+export def regex_find_all(re: Regex, s: String) -> Array<String> {
+    var out: Array<String> = []
+    var cursor = 0
+    while cursor <= len(s) {
+        let span = span_from(re, s, cursor)
+        if len(span) == 0 { break }
+        push(out, substring(s, span[0], span[1]))
+        cursor = advance_past(span[0], span[1])
+    }
+    return out
+}
+
+export def regex_replace(re: Regex, s: String, to: String) -> String {
+    var out = ""
+    var cursor = 0
+    var copied = 0
+    while cursor <= len(s) {
+        let span = span_from(re, s, cursor)
+        if len(span) == 0 { break }
+        out = out + substring(s, copied, span[0]) + to
+        copied = span[1]
+        cursor = advance_past(span[0], span[1])
+    }
+    return out + substring(s, copied, len(s))
+}
+
+// The pieces between matches. An empty match is skipped as a separator:
+// splitting on a pattern that can match nothing would otherwise return
+// one empty string per character, which is never what was meant. (This
+// is a deliberate divergence from Python 3.7+, which does split on empty
+// matches — see spec/09.)
+export def regex_split(re: Regex, s: String) -> Array<String> {
+    var out: Array<String> = []
+    var cursor = 0
+    var copied = 0
+    while cursor <= len(s) {
+        let span = span_from(re, s, cursor)
+        if len(span) == 0 { break }
+        if span[1] == span[0] {
+            cursor = span[0] + 1
+            continue
+        }
+        push(out, substring(s, copied, span[0]))
+        copied = span[1]
+        cursor = span[1]
+    }
+    push(out, substring(s, copied, len(s)))
+    return out
+}

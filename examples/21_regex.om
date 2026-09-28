@@ -1,0 +1,62 @@
+// Regular expressions (M37) — the standard library's first module, and
+// it is written in Omni itself (`std/regex.om`). The tree-walker and a
+// compiled binary run the *same* engine: there is no second
+// implementation free to disagree with the first.
+//
+// A Thompson NFA simulated by a Pike VM — never backtracking. The work
+// is O(len(pattern) * len(input)) on *every* input, including the ones
+// that make a Perl-style engine take exponential time. That guarantee
+// is the reason there are no backreferences and no lookaround: neither
+// is expressible in a finite automaton.
+
+import "std/regex.om"
+
+// A pattern is compiled once. An invalid one is a `Result`, not a
+// panic — patterns are often data, and a program that reads one from a
+// config file should be able to report the problem rather than die.
+def compiled(pattern: String) -> Regex {
+    match regex(pattern) {
+        case Ok(re) => return re
+        case Err(message) => {
+            println(message)
+            panic("the patterns in this example are supposed to be valid")
+        }
+    }
+}
+
+let word = compiled("[A-Za-z]+")
+let number = compiled("\\d+\\.?\\d*")
+let ident = compiled("^[a-z_][a-z0-9_]*$")
+
+let text = "order 66 shipped 3 crates at 12.50 each"
+
+println(regex_match(word, text))
+println(regex_find(word, text))
+println(regex_find_all(number, text))
+println(regex_replace(number, text, "N"))
+println(regex_split(compiled(" +"), "one   two three"))
+
+// Anchors mean the whole subject, which is how a validator is spelled.
+println(regex_match(ident, "user_name2"))
+println(regex_match(ident, "2user"))
+println(regex_match(ident, "user name"))
+
+// Alternation is leftmost-first, the semantics Perl, Python, Go and
+// Rust all give: the earliest start wins, and among matches starting
+// there the pattern's own order decides. `a|ab` finds "a".
+println(regex_find(compiled("a|ab"), "ab"))
+println(regex_find(compiled("ab|a"), "ab"))
+
+// An invalid pattern reports rather than panics.
+match regex("[unterminated") {
+    case Ok(re) => println("unexpected")
+    case Err(message) => println(message)
+}
+
+// The catastrophic-backtracking classic. A Perl-style engine needs
+// exponential time in the length of the subject here; this returns
+// immediately, because a Thompson simulation visits each program
+// counter at most once per input position.
+let bomb = compiled("(a+)+b")
+println(regex_match(bomb, repeat("a", 2000)))
+println(regex_match(bomb, repeat("a", 2000) + "b"))

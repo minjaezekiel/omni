@@ -86,6 +86,21 @@ class TokenType(Enum):
     NOT = auto()
     ARROW = auto()
 
+    # M41 — bitwise. `&&`/`||` stay the logical operators; these are the
+    # single-character forms, and the lexer must try the doubled ones
+    # first. `~` is unary-only, so it needs no counterpart.
+    AMP = auto()
+    PIPE = auto()
+    CARET = auto()
+    TILDE = auto()
+    SHL = auto()
+    SHR = auto()
+    AMP_ASSIGN = auto()
+    PIPE_ASSIGN = auto()
+    CARET_ASSIGN = auto()
+    SHL_ASSIGN = auto()
+    SHR_ASSIGN = auto()
+
     EOF = auto()
 
 

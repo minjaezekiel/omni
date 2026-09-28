@@ -33,9 +33,14 @@ class StringType(Type):
 
 
 @dataclass(frozen=True)
-class NilType(Type):
+class NoneType(Type):
+    """The type of an expression that yields no value — the result of a
+    function or closure with no `-> T`, and of the mutating builtins
+    (`push`, `remove`, `sort`, ...). Prints as `None`. Distinct from
+    `Option`'s `none` variant, which is a *value* of an `Option<T>`."""
+
     def __str__(self) -> str:
-        return "nil"
+        return "None"
 
 
 @dataclass(frozen=True)
@@ -127,19 +132,20 @@ class SizedIntType(Type):
     existing arithmetic operation in the language, a much bigger and
     riskier change than "add explicit-width types" called for).
 
-    Type-erased at runtime, exactly like M6b's user-defined generics —
-    a SizedIntType value is a plain Python int underneath, identical to
-    a plain Int. What this type buys you is entirely static: two
-    *different* sized types never implicitly interconvert (Int8 + Int16
-    is a compile-time error), and an out-of-range literal assigned
-    directly to a sized-int-typed `let`/`var` is caught at compile time.
-    Runtime arithmetic overflow (e.g. two in-range Int8 values summing
-    past 127) is NOT checked — a deliberate, documented scope cut, since
-    catching it for real would require sized ints to carry their width at
-    runtime (a new wrapped value representation touched by every
-    arithmetic/comparison/stringify call site), which is a much larger
-    change than this milestone's actual goal: explicit-width types that
-    don't silently mix.
+    Two *different* sized types never implicitly interconvert (Int8 +
+    Int16 is a compile-time error), and an out-of-range literal is caught
+    at compile time.
+
+    **Arithmetic overflow is checked, at every width, in both runtimes**
+    — M40 (ADR #49). Until then it was a documented scope cut, on the
+    reasoning that catching it would need sized ints to carry their
+    width at runtime. That turned out to be the wrong shape for the
+    problem: the width is a *static* fact the checker already knew, and
+    what was missing was only that the reference interpreter was handed
+    the AST with the checker's results discarded. Threading `TypedProgram`
+    into `Interpreter` gave it the type at each arithmetic site, and the
+    value representation never had to change — a SizedIntType value is
+    still a plain Python int underneath, and still an `iN` natively.
     """
 
     bits: int  # 8, 16, 32, or 64

@@ -1,0 +1,6 @@
+// A String *argument* crosses the FFI boundary as a borrowed
+// `const char*`. A returned `char*` does not, and the reason is that
+// nothing in the C signature says who owns it: `strdup` expects the
+// caller to free the result and `getenv` crashes if you do.
+extern def getenv(name: String) -> String from "libc"
+println(getenv("HOME"))

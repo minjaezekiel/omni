@@ -4,12 +4,22 @@ import asyncio
 import contextvars
 import inspect
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from . import ast_nodes as ast
 from .arc import ArcSimulator
 from .builtins import BUILTINS, _INT_MAX, _INT_MIN, _map_has, float_remainder
 from .errors import OmniRuntimeError
+from .ffi import (
+    FFI_ARG_CHECK as _FFI_ARG_CHECK,
+    bind as _ffi_bind,
+    _sync_output as _ffi_sync,
+)
+from .freevars import free_names
+from .types import SizedIntType
+
+if TYPE_CHECKING:  # pragma: no cover
+    from .infer import TypedProgram
 from .values import (
     BoundMethod,
     Environment,
@@ -30,6 +40,27 @@ from .values import (
     repr_value,
     stringify,
 )
+
+#: M41 — the operators `_eval_bitwise` handles. Shifts are in the same
+#: family because they share the width question, not because they share
+#: an implementation.
+_BITWISE_OPS = ("&", "|", "^", "<<", ">>")
+#: M41 — the builtins whose result is truncated to the call's static
+#: width instead of being range-checked.
+_WRAPPING_BUILTINS = ("wrapping_add", "wrapping_sub", "wrapping_mul")
+
+
+def _to_width(value: int, bits: int, signed: bool) -> int:
+    """A Python `int` reinterpreted as `bits` bits of two's complement.
+
+    The single place the interpreter turns an unbounded integer back
+    into a machine one. `~0` at 8 unsigned bits is 255; at 64 signed
+    bits it is -1; both fall out of the same two lines."""
+    value &= (1 << bits) - 1
+    if signed and value >= 1 << (bits - 1):
+        value -= 1 << bits
+    return value
+
 
 #: Bound once at import so `_eval`'s per-expression pre-filter is a bare
 #: set lookup rather than an attribute chain. See `ArcSimulator.MAYBE_HEAP`.
@@ -120,8 +151,18 @@ class ExitSignal(Exception):
 
 class Interpreter:
     def __init__(
-        self, track_arc: bool = False, trace_arc: bool = False, program_args: list[str] | None = None
+        self,
+        track_arc: bool = False,
+        trace_arc: bool = False,
+        program_args: list[str] | None = None,
+        typed: "TypedProgram | None" = None,
     ) -> None:
+        # M40 — the checker's result, so the tree-walker can see a value's
+        # *static* type at an arithmetic site and hold a sized integer to
+        # its own width. Optional: a test that builds an Interpreter
+        # without type-checking simply gets no sized-overflow check (and no
+        # sized program to run). `omni run` always threads it in.
+        self.typed = typed
         self.globals = Environment()
         self.classes: dict[str, ast.ClassDecl] = {}
         self.traits: dict[str, ast.TraitDecl] = {}
@@ -383,20 +424,40 @@ class Interpreter:
                 self.arc.mark_non_owning(stmt.name, f.name)
 
     async def _exec_ExternFunctionDecl(self, stmt: ast.ExternFunctionDecl, env: Environment) -> None:
-        """M18 — registers the name so calls resolve (and get a clear,
-        deliberate runtime error) rather than "undefined variable". There
-        is no Omni body to run in its place — unlike `compute(gpu)`,
-        which still executes as ordinary Omni code, an extern declaration
-        genuinely cannot do anything at all until Phase C's native
-        codegen exists to link against the real library."""
+        """M38 — resolves the symbol for real and binds it as a callable.
 
-        def _unavailable(*args: Any) -> Any:
-            raise OmniRuntimeError(
-                f"'{stmt.name}' is an extern function (from \"{stmt.lib}\") — FFI calls aren't "
-                f"linkable yet; Phase A/B have no native codegen to link against (see Phase C)"
-            )
+        The reference interpreter has to *do* what a compiled binary
+        does, or the two runtimes disagree and the whole verification
+        bar stops meaning anything. `ctypes` is the stdlib's own C ABI,
+        and `ctypes.util.find_library` is the same platform-specific
+        library search the linker performs — so `"libm"` resolves here
+        exactly as `-lm` resolves there.
 
-        env.define(stmt.name, NativeFunction(stmt.name, len(stmt.params), _unavailable), mutable=False)
+        Resolution is **eager**, at the declaration, for the same
+        reason: a compiled binary fails at link time on a symbol that
+        does not exist, before it prints anything. Doing it lazily on
+        first call would make `omni run` print output that `omni build`
+        never gets far enough to produce. See ADR #51.
+        """
+        fn = _ffi_bind(stmt)
+        converters = tuple(_FFI_ARG_CHECK[p.type_annotation.name] for p in stmt.params)
+
+        def _invoke(*args: Any) -> Any:
+            # Both stdout buffers drained around the call, so a foreign
+            # function that prints interleaves with `println` the way it
+            # does in a compiled binary. See `ffi._sync_output`.
+            _ffi_sync()
+            # The checker has already pinned every argument to the
+            # declared Omni type; these convert the *Python* value to
+            # what ctypes wants and re-reject an out-of-range sized int
+            # (an Int narrowed to Int32 at the boundary would silently
+            # truncate, which is exactly the class of bug FFI is famous
+            # for).
+            result = fn(*(convert(a, stmt.name) for convert, a in zip(converters, args)))
+            _ffi_sync()
+            return result
+
+        env.define(stmt.name, NativeFunction(stmt.name, len(stmt.params), _invoke), mutable=False)
 
     def _field_kind(self, class_name: str, field_name: str) -> str | None:
         """"weak"/"unowned"/None for a class field — M15. Consulted at
@@ -506,6 +567,24 @@ class Interpreter:
             return env.get(expr.name)
         except UndefinedVariable:
             raise OmniRuntimeError(f"undefined variable '{expr.name}'")
+
+    async def _eval_FunctionExpr(self, expr: ast.FunctionExpr, env: Environment) -> Any:
+        """An anonymous function literal — build a closure that captures
+        the outer locals its body reads, *by value, now* (M35). A captured
+        binding is snapshotted into the closure's own environment, so
+        reassigning the outer variable afterwards can't change what the
+        closure sees — the same rule `spawn` settled on. Names that
+        resolve to globals (other `def`s, builtins) are left to the
+        globals parent rather than copied, matching the native backend,
+        which captures only enclosing locals."""
+        captured = Environment(self.globals)
+        for name in free_names(expr):
+            owner = env._owner(name)
+            if owner is None or owner is self.globals:
+                continue  # a global/builtin — reached via the parent chain
+            captured.define(name, owner.values[name], mutable=True)
+        decl = ast.FunctionDecl("<closure>", expr.params, expr.return_type, expr.body)
+        return OmniFunction(decl, captured)
 
     async def _eval_AssignExpr(self, expr: ast.AssignExpr, env: Environment) -> Any:
         value = await self._eval(expr.value, env)
@@ -736,11 +815,90 @@ class Interpreter:
             _check_number(operand, "-")
             # `-INT_MIN` is the overflow `abs(INT_MIN)` already refuses,
             # spelled differently — and the backend lowers unary `-` as
-            # `0 - x`, so the wording matches. M39.
-            return _fit_int(-operand, 0, operand, "-")
+            # `0 - x`, so the wording matches. M39. A sized negation is
+            # held to its own width too (M40): `-` of `Int8`'s minimum
+            # overflows, and `-` of any unsigned value below zero does.
+            return self._fit_sized(expr, _fit_int(-operand, 0, operand, "-"))
+        if expr.op == "~":
+            bits, signed = self._bit_width(expr.operand)
+            return _to_width(~operand, bits, signed)
         if expr.op == "!":
             return not _truthy(operand)
         raise OmniRuntimeError(f"unknown unary operator '{expr.op}'")
+
+    def _eval_bitwise(self, expr: ast.BinaryExpr, op: str, left: Any, right: Any) -> Any:
+        """M41 — `&`/`|`/`^`/`<<`/`>>` on the two's-complement bit
+        pattern of an Omni integer.
+
+        The checker has already refused every operand that is not an
+        integer, so the work here is entirely about **width**. A Python
+        `int` has none, which is the same gap M40 closed for arithmetic
+        and closes again here: `_bit_width` asks the static type how
+        wide the value is, masks the result to it, and reinterprets the
+        top bit as a sign for the signed types. Without that,
+        `~0` under `omni run` is Python's `-1` at unbounded width while
+        a compiled binary produces `-1` at exactly 64 bits — the same
+        answer by luck, and a different one the moment a `UInt8` is
+        involved.
+        """
+        bits, signed = self._bit_width(expr.left)
+        if op == "<<" or op == ">>":
+            if right < 0:
+                raise OmniRuntimeError(
+                    f"negative shift amount {right} in '{op}' — a shift count says "
+                    f"how many bits to move, and there is no such thing as moving "
+                    f"a negative number of them"
+                )
+            # A shift at or past the width moves every bit out. That is
+            # the *defined* answer for a fixed-width value, not an
+            # overflow: zero, or the sign fill for an arithmetic `>>`.
+            # C leaves it undefined and Rust panics; Go defines it this
+            # way and so does Omni, because the answer is correct rather
+            # than merely conventional. See ADR #54.
+            if right >= bits:
+                return -1 if (op == ">>" and signed and left < 0) else 0
+            raw = (left << right) if op == "<<" else (left >> right)
+        elif op == "&":
+            raw = left & right
+        elif op == "|":
+            raw = left | right
+        else:
+            raw = left ^ right
+        return _to_width(raw, bits, signed)
+
+    def _bit_width(self, expr: ast.Expr) -> tuple[int, bool]:
+        """The width and signedness of `expr`'s static type — (64, True)
+        for the ordinary `Int`, and the declared width for a sized one.
+        A raw `Interpreter()` with no `TypedProgram` falls back to `Int`,
+        which is what every pre-M40 test constructs."""
+        if self.typed is not None:
+            type_ = self.typed.type_of(expr)
+            if isinstance(type_, SizedIntType):
+                return type_.bits, type_.signed
+        return 64, True
+
+    def _fit_sized(self, expr: ast.Expr, value: Any) -> Any:
+        """Hold an integer arithmetic result to its *sized* width (M40).
+
+        The tree-walker computes in Python `int`s, which have no range, so
+        without this an `Int8` overflow returned the true mathematical
+        value (`100 + 50 == 150`) while a compiled binary wrapped it
+        (`-106`) — two different wrong answers. This is the sized
+        counterpart to `_fit_int`'s plain-`Int` boundary: the value's
+        static type says which width applies, and an out-of-range result
+        panics, matching `llvm.{s,u}{add,sub,mul}.with.overflow` in the
+        backend. No `typed` (a raw `Interpreter()` in a test) or a
+        non-sized result means there is nothing to check."""
+        if self.typed is None or not isinstance(value, int) or isinstance(value, bool):
+            return value
+        type_ = self.typed.type_of(expr)
+        if not isinstance(type_, SizedIntType):
+            return value
+        low, high = _sized_bounds(type_)
+        if not low <= value <= high:
+            op = getattr(expr, "op", "-")
+            raise OmniRuntimeError(f"overflow in '{op}': result does not fit in {type_}")
+        return value
 
     async def _eval_BinaryExpr(self, expr: ast.BinaryExpr, env: Environment) -> Any:
         op = expr.op
@@ -755,14 +913,17 @@ class Interpreter:
         left = await self._eval(expr.left, env)
         right = await self._eval(expr.right, env)
 
+        if op in _BITWISE_OPS:
+            return self._eval_bitwise(expr, op, left, right)
+
         if op == "+":
-            return _add(left, right)
+            return self._fit_sized(expr, _add(left, right))
         if op in ("-", "*", "/", "%"):
             _check_numbers(left, right, op)
             if op == "-":
-                return _fit_int(left - right, left, right, op)
+                return self._fit_sized(expr, _fit_int(left - right, left, right, op))
             if op == "*":
-                return _fit_int(left * right, left, right, op)
+                return self._fit_sized(expr, _fit_int(left * right, left, right, op))
             if isinstance(left, int) and isinstance(right, int):
                 # Int/Int: truncating division/modulo (C/Rust/Java
                 # convention, and LLVM's own `sdiv`/`srem`), not
@@ -782,7 +943,7 @@ class Interpreter:
                     # specify 0. See spec/09 and ADR #45.
                     raise OmniRuntimeError(f"overflow in '{op}': {left} {op} -1 is not an Int")
                 quotient, remainder = _truncating_divmod(left, right)
-                return quotient if op == "/" else remainder
+                return self._fit_sized(expr, quotient if op == "/" else remainder)
             # Any Float operand: **IEEE 754**, so dividing by zero gives
             # an infinity or a `nan` rather than raising. Every language
             # with IEEE floats does this; Python is the outlier, and this
@@ -833,7 +994,15 @@ class Interpreter:
         if isinstance(callee, NativeFunction) and callee.name == "assert":
             return await self._eval_assert(expr, env)
         args = [await self._eval(arg, env) for arg in expr.args]
-        return await self._call(callee, args, expr)
+        result = await self._call(callee, args, expr)
+        if isinstance(callee, NativeFunction) and callee.name in _WRAPPING_BUILTINS:
+            # M41 — the builtin returns the unbounded Python answer;
+            # the *width* is a static fact, read here exactly as
+            # `_eval_bitwise` reads it. A user-defined `wrapping_mul`
+            # shadows the builtin and never reaches this, because the
+            # check is on the resolved callee rather than on the name.
+            return _to_width(result, *self._bit_width(expr))
+        return result
 
     async def _eval_assert(self, expr: ast.CallExpr, env: Environment) -> Any:
         """`assert(cond, msg)` evaluates `msg` **only when the assertion
@@ -1102,6 +1271,13 @@ def _fit_int(result: Any, left: Any, right: Any, op: str) -> Any:
     return result
 
 
+def _sized_bounds(type_: SizedIntType) -> tuple[int, int]:
+    """The inclusive [low, high] range of a sized integer type (M40)."""
+    if type_.signed:
+        return -(2 ** (type_.bits - 1)), 2 ** (type_.bits - 1) - 1
+    return 0, 2**type_.bits - 1
+
+
 def _check_number(value: Any, op: str) -> None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise OmniRuntimeError(f"operator '{op}' expects a number, got {_type_name(value)}")
@@ -1168,17 +1344,89 @@ def _coerce_int_to_declared_float(value: Any, type_expr: ast.TypeExpr | ast.Func
     if type_expr.name == "Float" and not type_expr.args:
         if isinstance(value, int) and not isinstance(value, bool):
             return float(value)
+    _check_dynamic(value, type_expr)
+    if type_expr.name == "Float" and not type_expr.args:
         return value
     if type_expr.name == "Array" and len(type_expr.args) == 1 and isinstance(value, list):
         element_type = type_expr.args[0]
-        return [_coerce_int_to_declared_float(v, element_type) for v in value]
+        converted = [_coerce_int_to_declared_float(v, element_type) for v in value]
+        return value if _unchanged(converted, value) else converted
     if type_expr.name == "Map" and len(type_expr.args) == 2 and isinstance(value, dict):
         key_type, value_type = type_expr.args
-        return {
+        converted = {
             _coerce_int_to_declared_float(k, key_type): _coerce_int_to_declared_float(v, value_type)
             for k, v in value.items()
         }
+        if _unchanged(list(converted), list(value)) and _unchanged(
+            list(converted.values()), list(value.values())
+        ):
+            return value
+        return converted
     return value
+
+
+def _unchanged(converted: list[Any], original: list[Any]) -> bool:
+    """Whether the recursive widening above actually converted anything.
+
+    **Arrays and maps are reference types** (spec/04-memory-model-arc.md):
+    a compiled binary passes the heap object, so `push(xs, v)` inside a
+    function is visible to the caller and `let ys: Array<Int> = xs`
+    aliases rather than copies. Rebuilding the container unconditionally
+    — which this helper's caller used to do at *every* annotated slot —
+    silently gave `omni run` value semantics instead, so the two runtimes
+    disagreed about a program as ordinary as "a function that appends to
+    the array it was passed".
+
+    Found by M37, whose engine passes its instruction array to the
+    functions that fill it. `is` rather than `==` is exact here: the
+    recursive call returns the identical object whenever no rule
+    applied, and a new one whenever a widening did.
+    """
+    return all(a is b for a, b in zip(converted, original))
+
+
+#: M38 — the five scalar types the dynamic box holds, and the Python
+#: value each one is at runtime. `bool` is listed before `int` because
+#: Python's `bool` *is* an `int`, and Omni's `Bool` and `Int` are not the
+#: same type. ADR #52.
+_ANY_KINDS: tuple[tuple[str, type | tuple[type, ...]], ...] = (
+    ("Bool", bool),
+    ("Int", int),
+    ("Float", float),
+    ("String", str),
+)
+
+
+def _check_dynamic(value: Any, type_expr: ast.TypeExpr) -> None:
+    """M38 — a value arriving in a slot of concrete scalar type must
+    actually be one.
+
+    `Any` is assignable in *both* directions (`assignable()` in
+    types.py), so `let n: Int = m["name"]` on a `Map<String, Any>`
+    type-checks and there is nothing static left to catch it. A compiled
+    binary checks the box's tag and panics; without this the tree-walker
+    would carry the Python `str` onward and fail somewhere unrelated, or
+    silently print the wrong thing. Omni has no `unsafe`, so the check is
+    unconditional in both runtimes rather than trusted in either.
+
+    Deliberately narrow: only the five types the box can hold are
+    compared, and only when the value is definitely one of the *other*
+    four. Everything else — classes, enums, containers, sized integers,
+    functions — is left alone, which is exactly the set `any_box`
+    refuses to build in the first place.
+    """
+    if type_expr.args:
+        return
+    expected = type_expr.name
+    if expected not in ("Int", "Float", "Bool", "String"):
+        return
+    for name, python_type in _ANY_KINDS:
+        if isinstance(value, python_type):
+            if name != expected:
+                raise OmniRuntimeError(
+                    f"this Any holds a {name}, but {expected} was expected"
+                )
+            return
 
 
 def _type_name(value: Any) -> str:

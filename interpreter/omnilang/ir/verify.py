@@ -330,18 +330,18 @@ def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[
     only because someone ran `leaks` — was an ownership-bookkeeping
     mistake of exactly this shape.
     """
-    owned: list[Value] = []
+    owned: list[tuple[Value, Block]] = []
     for block in function.blocks:
         if id(block) not in reachable:
             continue
         for arg in block.args:
             if arg.ownership is Ownership.OWNED:
-                owned.append(arg)
+                owned.append((arg, block))
         for inst in block.instructions:
             if inst.ownership is Ownership.OWNED:
-                owned.append(inst)
+                owned.append((inst, block))
 
-    for value in owned:
+    for value, definition in owned:
         consumers: list[_ConsumePoint] = []
         # Deduplicated by identity: an instruction that names the same
         # value in two operand positions appears twice in `uses`, and
@@ -375,7 +375,7 @@ def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[
             for head, _ in per_edge.values():
                 consumers.append(_ConsumePoint(use, position, head))
 
-        if not consumers:
+        if not consumers and _can_reach_a_return(function, reachable, definition):
             raise _fail(
                 function,
                 f"{_describe(value)} is owned but never consumed — "
@@ -392,6 +392,41 @@ def _check_ownership(function: Function, idom: dict[int, Block], reachable: set[
                         f"^{first.inst.block.label} and again by '{second.inst.op}' in "
                         f"^{second.inst.block.label}, on the same path — a double free",
                     )
+
+
+def _can_reach_a_return(function: Function, reachable: set[int], origin: Block) -> bool:
+    """Whether control leaving `origin` can reach a `ret` at all.
+
+    The "owned but never consumed" check above is about a value that
+    leaks. A value whose every path ends at `exit`, `panic` or
+    `unreachable` does not leak — it is *abandoned*, which spec/07 makes
+    deliberate: a panic ends the process, and unwinding on the way out
+    of one would be work with no observer. `_check_cleanup_coverage`
+    has always known that; this check did not, so an owned local that
+    happened to be live at a `panic` was reported as a leak.
+
+    Found by M37: the regex engine's `Err(message) => { println(message)
+    panic(...) }` is the shape, and nothing before it had held an owned
+    value across a panic site.
+    """
+    pending = [origin]
+    seen: set[int] = set()
+    while pending:
+        block = pending.pop()
+        if id(block) in seen:
+            continue
+        seen.add(id(block))
+        terminator = block.terminator
+        if terminator is None:  # pragma: no cover - _check_structure catches this
+            continue
+        if terminator.op == "ret":
+            return True
+        if terminator.op in ("exit", "panic", "unreachable"):
+            continue
+        for successor in terminator.successors():
+            if id(successor) in reachable:
+                pending.append(successor)
+    return False
 
 
 def _check_cleanup_coverage(function: Function, reachable: set[int]) -> None:

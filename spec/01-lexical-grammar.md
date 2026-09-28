@@ -18,13 +18,26 @@ continue compute async await spawn import`
 only (Phase B) — see [10-self-hosting.md](./10-self-hosting.md).
 
 ## Literals
-- Int: digit sequence, e.g. `42`
+- Int: digit sequence, e.g. `42`. Also **hex** (`0xFF`, `0XdeadBEEF`),
+  **binary** (`0b1010_0110`) and **octal** (`0o755`) — the base is
+  notation, not a type, so `0xFF == 255` and there is no second integer
+  family to convert between. A radix prefix with no digits after it
+  (`0x`, `0b2`) is a lexical error.
+- `_` may separate digits in any numeric literal — `1_000_000`,
+  `0xFF_FF`, `1_0.5` — and means nothing beyond readability.
 - Float: digit sequence with a required fractional part, e.g. `3.14`.
   An optional exponent may follow: `e` or `E`, an optional `+`/`-`, then
   a digit sequence — `1.0e300`, `6.02e23`, `1.5E-8`. The fractional part
-  stays required, so `1e300` is not a Float literal; `1.0e300` is.
-  *(M40 — until then the exponent form does not lex, and there is no
-  other way to write a large float literal. See docs/roadmap.md.)*
+  stays required, so `1e300` is not a Float literal; `1.0e300` is —
+  C, Rust, Go and Python all accept the bare form and Omni deliberately
+  does not, because `Int` and `Float` never implicitly narrow into each
+  other and a literal that is a Float has to look like one. `1e9` is
+  refused with a message naming the fix rather than lexed as `1`
+  followed by the name `e9`.
+
+  A literal too large to hold — `1.0e400`, which is `inf` as an IEEE
+  double — is refused at compile time, the same way an out-of-range Int
+  literal is (ADR #45).
 - String: double-quoted, escapes `\n \t \r \" \\`. May contain `${expr}`
   interpolations (M11) — see [09-standard-library.md](./09-standard-library.md);
   a string with no `${` tokenizes exactly as before (a single `STRING`

@@ -1,0 +1,13 @@
+true
+Some("order")
+["66", "3", "12.50"]
+order N shipped N crates at N each
+["one", "two", "three"]
+true
+false
+false
+Some("a")
+Some("ab")
+invalid pattern "[unterminated": missing ']'
+false
+true

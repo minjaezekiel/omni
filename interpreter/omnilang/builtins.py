@@ -637,6 +637,18 @@ def _unwrap_err(r: Any) -> Any:
     raise OmniRuntimeError(f"'unwrap_err' expects a Result value, got {_type_name(r)}")
 
 
+def _os_error(exc: OSError) -> str:
+    """The message an I/O failure reports, in both runtimes.
+
+    `strerror(errno)` and nothing else. M38 gave the native backend real
+    `read_file`/`write_file`, and `str(OSError)` — "[Errno 2] No such
+    file or directory: 'x'" — is a Python rendering a C program has no
+    way to reproduce. `OSError.strerror` *is* `strerror(errno)`, so
+    reporting that leaves both runtimes saying the same words, and the
+    path is already something the calling program knows."""
+    return exc.strerror or str(exc)
+
+
 def _read_file(path: Any) -> Any:
     # Not part of decisions.md's original v1 stdlib scope (which
     # explicitly deferred file I/O) — added as prerequisite
@@ -647,9 +659,23 @@ def _read_file(path: Any) -> Any:
         raise OmniRuntimeError(f"'read_file' expects a String path, got {_type_name(path)}")
     try:
         with open(path, "r") as f:
-            return OkValue(f.read())
+            text = f.read()
     except OSError as e:
-        return ErrValue(str(e))
+        return ErrValue(_os_error(e))
+    # **An Omni String contains no NUL byte** (spec/09). A compiled
+    # binary holds one as a NUL-terminated `i8*` with no length beside
+    # it, so `len(s)` is `strlen` — and a file with an embedded NUL made
+    # `omni run` answer 3 where a compiled program answered 1, on the
+    # same input. `read_file` reads *text*; a NUL byte means it is not
+    # text, and saying so is both the honest answer and the one that
+    # keeps the two runtimes agreeing. It is also what makes a String a
+    # safe `const char*` at the FFI boundary — see ADR #55.
+    if "\0" in text:
+        return ErrValue(
+            f"{path} contains a NUL byte, so it is not text — an Omni String is "
+            f"NUL-terminated and cannot hold one"
+        )
+    return OkValue(text)
 
 
 def _write_file(path: Any, contents: Any) -> Any:
@@ -662,7 +688,42 @@ def _write_file(path: Any, contents: Any) -> Any:
             f.write(contents)
         return OkValue(None)
     except OSError as e:
-        return ErrValue(str(e))
+        return ErrValue(_os_error(e))
+
+
+def _wrapping(op: str) -> Callable[..., Any]:
+    """M41 — `wrapping_add`/`wrapping_sub`/`wrapping_mul`.
+
+    Omni's ordinary `+`/`-`/`*` panic on overflow (ADR #45/#49), which is
+    right for arithmetic and wrong for the one place modular arithmetic
+    *is* the intent: hashes, PRNGs, checksums. FNV-1a is not a
+    computation that overflowed — multiplying mod 2^64 is its
+    definition.
+
+    Spelled as named functions rather than Swift's `&+`/`&*` operators
+    on purpose. Wrapping is rare and load-bearing; a reader should not
+    have to know that one glyph differs from another to see that this
+    multiply is modular. Omni's pitch is readability, and `wrapping_mul`
+    reads.
+
+    The width comes from the call's static type, applied by the
+    interpreter (`_eval_CallExpr`) — these return the unbounded Python
+    answer and are truncated there, exactly as the operators are.
+    """
+
+    def apply(left: Any, right: Any) -> Any:
+        for value in (left, right):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise OmniRuntimeError(
+                    f"'wrapping_{op}' expects integers, got {_type_name(value)}"
+                )
+        if op == "add":
+            return left + right
+        if op == "sub":
+            return left - right
+        return left * right
+
+    return apply
 
 
 BUILTINS: dict[str, tuple[int, Callable[..., Any]]] = {
@@ -713,4 +774,8 @@ BUILTINS: dict[str, tuple[int, Callable[..., Any]]] = {
     "round": (1, _round),
     "sort": (1, _sort),
     "reverse": (1, _reverse),
+    # M41 — modular arithmetic, for the code that means it.
+    "wrapping_add": (2, _wrapping("add")),
+    "wrapping_sub": (2, _wrapping("sub")),
+    "wrapping_mul": (2, _wrapping("mul")),
 }

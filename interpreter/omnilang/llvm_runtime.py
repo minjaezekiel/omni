@@ -106,7 +106,13 @@ class _TokenNone(ir.Value):
 # bits, test only the top one — because this count drifts downward (one
 # unmatched release per destroyed instance holding a literal), so an
 # equality test against a fixed sentinel would be wrong.
-IMMORTAL_REFCOUNT = 1 << 62
+# M30 shrank the strong count from `i64` to `i32` (the header now packs a
+# second `i32` weak count into the same 16 bytes), so the immortal value a
+# literal is born with has to fit `i32` while still being unreachable by
+# `release`: 2^30 unmatched releases would take ~34 years at one per
+# nanosecond, and no real program produces a fraction of that against one
+# literal. The drift-downward reasoning above is unchanged.
+IMMORTAL_REFCOUNT = 1 << 30
 
 
 class LLVMCodegenError(Exception):
@@ -133,6 +139,31 @@ def mangle_type(ty: ir.Type) -> str:
 # Every Array starts with room for at least this many elements, so a
 # freshly built array survives a few `push`es without a realloc.
 _MIN_ARRAY_CAPACITY = 4
+
+
+def declare_c(module: ir.Module, name: str, fn_type: ir.FunctionType) -> ir.Function:
+    """Declare a libc symbol, or hand back the declaration already there.
+
+    A module has exactly one `strlen`. Omni's own runtime declares a
+    handful of libc symbols for its internals, and M41 let a *program*
+    declare one too (`extern def strlen(s: String) -> Int from "libc"`)
+    — so whichever side gets there first wins and the other reuses it.
+
+    Disagreeing signatures are refused rather than merged: two
+    declarations of one symbol with different types is an ABI mismatch,
+    and it would show up as corrupted arguments at runtime rather than
+    as anything the linker complains about.
+    """
+    existing = module.globals.get(name)
+    if isinstance(existing, ir.Function):
+        if existing.ftype != fn_type:
+            raise LLVMCodegenError(
+                f"'{name}' is declared as '{fn_type}' and also as "
+                f"'{existing.ftype}' — a program has only one '{name}', so the two "
+                f"signatures have to agree"
+            )
+        return existing
+    return ir.Function(module, fn_type, name=name)
 
 
 class RuntimeHelpers:
@@ -297,9 +328,21 @@ class RuntimeHelpers:
     # native threads/async rather than a footnote.
 
     def header_type(self) -> ir.IdentifiedStructType:
+        # M30 — `{ i32 strong, i32 weak, destroy* }`, Rust's `RcBox`
+        # layout. Two `i32`s where M26b had one `i64`, so the header stays
+        # **16 bytes** and no object grows: `strong` is the reference count
+        # every managed value already had, `weak` is the count of `weak`/
+        # `unowned` fields pointing at it. The destructor runs at
+        # `strong == 0`; the storage goes back only at `strong == 0 &&
+        # weak == 0`, so a live weak reference keeps the allocation (a
+        # deliberate zombie — see `weak_release`). Overflowing 2^31 is a
+        # check, not a wrap, the way every other Omni limit is, and 2^31 is
+        # the bound Swift already ships against. See ADR #50.
         if self._header_type is None:
             struct = self.module.context.get_identified_type("omni.Header")
-            struct.set_body(_I64, ir.FunctionType(ir.VoidType(), [_I8_PTR]).as_pointer())
+            struct.set_body(
+                _I32, _I32, ir.FunctionType(ir.VoidType(), [_I8_PTR]).as_pointer()
+            )
             self._header_type = struct
         return self._header_type
 
@@ -324,8 +367,10 @@ class RuntimeHelpers:
             header_size = self._sizeof(builder, self.header_type())
             base = builder.call(self.cg._malloc(), [builder.add(header_size, payload_size)])
             header = builder.bitcast(base, self.header_type().as_pointer())
-            builder.store(ir.Constant(_I64, 1), self._field(builder, header, 0))
-            builder.store(destroy, self._field(builder, header, 1))
+            # `{ strong = 1, weak = 0, destroy }` — M30.
+            builder.store(ir.Constant(_I32, 1), self._field(builder, header, 0))
+            builder.store(ir.Constant(_I32, 0), self._field(builder, header, 1))
+            builder.store(destroy, self._field(builder, header, 2))
             builder.ret(builder.gep(base, [header_size], inbounds=True))
 
         return self._get_or_define(
@@ -346,7 +391,7 @@ class RuntimeHelpers:
             builder.position_at_end(bump_block)
             count_slot = self._field(builder, self._header_of(builder, payload), 0)
             builder.store(
-                builder.add(builder.load(count_slot), ir.Constant(_I64, 1)), count_slot
+                builder.add(builder.load(count_slot), ir.Constant(_I32, 1)), count_slot
             )
             builder.branch(done_block)
 
@@ -363,27 +408,41 @@ class RuntimeHelpers:
             payload.name = "payload"
             self.bump_stat(builder, "release")
             drop_block = fn.append_basic_block(name="drop")
-            dealloc_block = fn.append_basic_block(name="dealloc")
+            destroy_block = fn.append_basic_block(name="destroy")
+            free_block = fn.append_basic_block(name="free")
             done_block = fn.append_basic_block(name="done")
             builder.cbranch(self._is_null(builder, payload), done_block, drop_block)
 
             builder.position_at_end(drop_block)
             header = self._header_of(builder, payload)
             count_slot = self._field(builder, header, 0)
-            remaining = builder.sub(builder.load(count_slot), ir.Constant(_I64, 1))
+            remaining = builder.sub(builder.load(count_slot), ir.Constant(_I32, 1))
             builder.store(remaining, count_slot)
             builder.cbranch(
-                builder.icmp_signed("<=", remaining, ir.Constant(_I64, 0)),
-                dealloc_block,
+                builder.icmp_signed("<=", remaining, ir.Constant(_I32, 0)),
+                destroy_block,
                 done_block,
             )
 
-            builder.position_at_end(dealloc_block)
-            # The per-type destructor releases whatever this object owns
-            # (fields, elements, keys/values) and frees any secondary
-            # buffers; then the object's own allocation goes back.
-            destroy = builder.load(self._field(builder, header, 1))
+            # M30 — the destructor runs when the *strong* count hits zero:
+            # the object is logically dead, its fields released, whatever it
+            # owned freed. The storage itself is handed back only once no
+            # `weak` reference points at it either, so a weak read after
+            # this can still see `strong == 0` and answer `none` rather than
+            # dereferencing freed memory. When a weak reference does
+            # outlive the object, `weak_release` is what finally frees it.
+            builder.position_at_end(destroy_block)
+            destroy = builder.load(self._field(builder, header, 2))
             builder.call(destroy, [payload])
+            builder.cbranch(
+                builder.icmp_signed(
+                    "<=", builder.load(self._field(builder, header, 1)), ir.Constant(_I32, 0)
+                ),
+                free_block,
+                done_block,
+            )
+
+            builder.position_at_end(free_block)
             builder.call(self.cg._free(), [builder.bitcast(header, _I8_PTR)])
             # Counted here and nowhere else: this is the *only* place an
             # ARC-managed object's storage goes back, so `alloc - free`
@@ -396,6 +455,114 @@ class RuntimeHelpers:
 
         return self._get_or_define(
             "omni.release", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    # -- weak references (M30) ---------------------------------------------
+    #
+    # A `weak`/`unowned` field does not keep its target alive: it bumps the
+    # header's second count (`weak`) instead of `strong`. The destructor
+    # still runs when `strong` hits zero — the object is logically dead —
+    # but the *storage* is kept until `weak` also hits zero, so a weak read
+    # can observe `strong == 0` and answer `none` (or, for `unowned`,
+    # panic) rather than dereferencing freed memory. This is Rust's
+    # `RcBox`/`Weak`, and it is why the header carries two counts.
+
+    def weak_retain(self) -> ir.Function:
+        """`+1` on the *weak* count — a `weak`/`unowned` field now points
+        here, so the storage must outlive the object's own death."""
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            bump_block = fn.append_basic_block(name="wbump")
+            done_block = fn.append_basic_block(name="done")
+            builder.cbranch(self._is_null(builder, payload), done_block, bump_block)
+            builder.position_at_end(bump_block)
+            weak_slot = self._field(builder, self._header_of(builder, payload), 1)
+            builder.store(
+                builder.add(builder.load(weak_slot), ir.Constant(_I32, 1)), weak_slot
+            )
+            builder.branch(done_block)
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.weak_retain", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def weak_release(self) -> ir.Function:
+        """`-1` on the *weak* count. Frees the storage only when **both**
+        counts are zero — the destructor has already run (in `release`, at
+        `strong == 0`), so this never runs it again; it only hands back the
+        allocation the dead object was still occupying for this weak
+        reference's sake."""
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            drop_block = fn.append_basic_block(name="wdrop")
+            maybe_free = fn.append_basic_block(name="wmaybe_free")
+            free_block = fn.append_basic_block(name="wfree")
+            done_block = fn.append_basic_block(name="done")
+            builder.cbranch(self._is_null(builder, payload), done_block, drop_block)
+
+            builder.position_at_end(drop_block)
+            header = self._header_of(builder, payload)
+            weak_slot = self._field(builder, header, 1)
+            remaining = builder.sub(builder.load(weak_slot), ir.Constant(_I32, 1))
+            builder.store(remaining, weak_slot)
+            builder.cbranch(
+                builder.icmp_signed("<=", remaining, ir.Constant(_I32, 0)),
+                maybe_free,
+                done_block,
+            )
+
+            builder.position_at_end(maybe_free)
+            builder.cbranch(
+                builder.icmp_signed(
+                    "<=", builder.load(self._field(builder, header, 0)), ir.Constant(_I32, 0)
+                ),
+                free_block,
+                done_block,
+            )
+
+            builder.position_at_end(free_block)
+            builder.call(self.cg._free(), [builder.bitcast(header, _I8_PTR)])
+            self.bump_stat(builder, "free")
+            builder.branch(done_block)
+
+            builder.position_at_end(done_block)
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.weak_release", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def weak_is_alive(self) -> ir.Function:
+        """Whether a weak target is still strong-referenced — `strong > 0`.
+        A weak read returns `none` (and an `unowned` read panics) when this
+        is false. Null is treated as dead."""
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            alive_block = fn.append_basic_block(name="check")
+            dead_block = fn.append_basic_block(name="dead")
+            done_block = fn.append_basic_block(name="done")
+            result = builder.alloca(_I1, name="alive")
+            builder.cbranch(self._is_null(builder, payload), dead_block, alive_block)
+            builder.position_at_end(dead_block)
+            builder.store(ir.Constant(_I1, 0), result)
+            builder.branch(done_block)
+            builder.position_at_end(alive_block)
+            strong = builder.load(self._field(builder, self._header_of(builder, payload), 0))
+            builder.store(builder.icmp_signed(">", strong, ir.Constant(_I32, 0)), result)
+            builder.branch(done_block)
+            builder.position_at_end(done_block)
+            builder.ret(builder.load(result))
+
+        return self._get_or_define(
+            "omni.weak_is_alive", ir.FunctionType(_I1, [_I8_PTR]), build
         )
 
     # -- instrumentation (D1) ---------------------------------------------
@@ -3343,6 +3510,130 @@ class RuntimeHelpers:
             f"omni.int.{verb}", ir.FunctionType(_I64, [_I64, _I64]), build, inline=True
         )
 
+    def int_arith_sized(self, op: str, bits: int, signed: bool) -> ir.Function:
+        """`+`, `-`, `*` on a sized integer (`Int8`..`UInt64`), checked at
+        its own width (M40).
+
+        Before M40 a sized operation was a bare `add`/`sub`/`mul`, the one
+        place Omni integer arithmetic still wrapped — and it wrapped
+        *differently* from `omni run`, which held the value in a Python
+        `int` with no range at all: `Int8` 100 + 50 was -106 natively and
+        150 under the interpreter. This applies M39's rule at 8/16/32/64
+        bits, signed and unsigned: the `{s,u}{add,sub,mul}.with.overflow`
+        intrinsic computes the result and an overflow flag in one, and the
+        flag test panics rather than returns a value no value of that type
+        can hold. After this, no Omni integer arithmetic is unchecked."""
+        stem = {"+": "add", "-": "sub", "*": "mul"}[op]
+        prefix = "s" if signed else "u"
+        ity = ir.IntType(bits)
+        typename = f"{'Int' if signed else 'UInt'}{bits}"
+
+        def build(fn, builder):
+            left, right = fn.args
+            left.name, right.name = "left", "right"
+            checker = self._declare(
+                f"llvm.{prefix}{stem}.with.overflow.i{bits}",
+                ir.FunctionType(ir.LiteralStructType([ity, _I1]), [ity, ity]),
+            )
+            pair = builder.call(checker, (left, right))
+            result = builder.extract_value(pair, 0)
+            overflowed = builder.extract_value(pair, 1)
+
+            fail_block = fn.append_basic_block("sarith.overflow")
+            ok_block = fn.append_basic_block("sarith.ok")
+            builder.cbranch(overflowed, fail_block, ok_block)
+
+            builder.position_at_end(fail_block)
+            if signed:
+                lext, rext = builder.sext(left, _I64), builder.sext(right, _I64)
+                render = self.cg._stringify_int
+            else:
+                lext, rext = builder.zext(left, _I64), builder.zext(right, _I64)
+                render = self.cg._stringify_uint
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    f"error: overflow in '{op}': ",
+                    render(lext),
+                    f" {op} ",
+                    render(rext),
+                    f" does not fit in {typename}",
+                ),
+            )
+
+            builder.position_at_end(ok_block)
+            builder.ret(result)
+
+        return self._get_or_define(
+            f"omni.sint.{prefix}{stem}.{bits}",
+            ir.FunctionType(ity, [ity, ity]),
+            build,
+            inline=True,
+        )
+
+    def int_divide_sized(self, op: str, bits: int, signed: bool) -> ir.Function:
+        """`/` and `%` on a sized integer, checked at its own width (M40).
+
+        The same two divisors `int_divide` refuses for a plain `Int` —
+        zero, and (signed only) the type's minimum over `-1` — refused
+        here at 8/16/32/64 bits. Unsigned division has no overflow, so it
+        needs only the zero check."""
+        symbol = "div" if op == "/" else "mod"
+        prefix = "s" if signed else "u"
+        ity = ir.IntType(bits)
+        typename = f"{'Int' if signed else 'UInt'}{bits}"
+
+        def build(fn, builder):
+            left, right = fn.args
+            left.name, right.name = "left", "right"
+            zero_block = fn.append_basic_block("sdiv.by_zero")
+            checked = fn.append_basic_block("sdiv.checked")
+            builder.cbranch(
+                builder.icmp_unsigned("==", right, ir.Constant(ity, 0)), zero_block, checked
+            )
+            builder.position_at_end(zero_block)
+            self.emit_panic(
+                builder, self.cg._string_constant(f"error: division by zero in '{op}'")
+            )
+            builder.position_at_end(checked)
+            if not signed:
+                builder.ret(
+                    builder.udiv(left, right) if op == "/" else builder.urem(left, right)
+                )
+                return
+            int_min = -(2 ** (bits - 1))
+            overflow_block = fn.append_basic_block("sdiv.overflow")
+            ok_block = fn.append_basic_block("sdiv.ok")
+            builder.cbranch(
+                builder.and_(
+                    builder.icmp_signed("==", left, ir.Constant(ity, int_min)),
+                    builder.icmp_signed("==", right, ir.Constant(ity, -1)),
+                ),
+                overflow_block,
+                ok_block,
+            )
+            builder.position_at_end(overflow_block)
+            if op == "%":
+                builder.ret(ir.Constant(ity, 0))  # `MIN % -1` is 0, as for plain Int
+            else:
+                self.emit_panic(
+                    builder,
+                    self.cg.build_message(
+                        f"error: overflow in '{op}': ",
+                        self.cg._stringify_int(builder.sext(left, _I64)),
+                        f" {op} -1 does not fit in {typename}",
+                    ),
+                )
+            builder.position_at_end(ok_block)
+            builder.ret(builder.sdiv(left, right) if op == "/" else builder.srem(left, right))
+
+        return self._get_or_define(
+            f"omni.sint.{prefix}{symbol}.{bits}",
+            ir.FunctionType(ity, [ity, ity]),
+            build,
+            inline=True,
+        )
+
     def int_negate(self) -> ir.Function:
         """Unary `-` on an `Int`, checked.
 
@@ -4083,3 +4374,279 @@ class RuntimeHelpers:
 
     def _ctlz(self) -> ir.Function:
         return self._declare("llvm.ctlz.i64", ir.FunctionType(_I64, [_I64, _I1]))
+
+    # -- M38: file I/O ----------------------------------------------------
+    #
+    # POSIX `open`/`read`/`write`/`close`, not `fopen`/`fread` — the same
+    # choice `panic` made for the same reason: a FILE* means touching a
+    # platform global (`__stderrp` on macOS, `stderr` on glibc) and the
+    # descriptor calls need no such thing. The error text is
+    # `strerror(errno)`, which is exactly the string Python's
+    # `OSError.strerror` carries, so `omni run` and a compiled binary
+    # report an unreadable file with the same words.
+
+    #: `O_RDONLY`; and the flags `write_file` opens with —
+    #: `O_WRONLY|O_CREAT|O_TRUNC`. These three have the same values on
+    #: every platform Omni targets (0x001/0x200/0x400 on Darwin and BSD,
+    #: 0x001/0x040/0x200 on Linux — and *those differ*, so they are
+    #: resolved from the host's own `os` module rather than hardcoded).
+    @staticmethod
+    def _open_flags() -> tuple[int, int]:
+        import os
+
+        return os.O_RDONLY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+
+    def _libc_errno(self) -> ir.Function:
+        """The platform's `int *errno(void)` thunk. `errno` is a macro in
+        C, so there is no symbol by that name to declare — the real one
+        is `__error` on Darwin and `__errno_location` on glibc/musl. The
+        host is the target (`cmd_build` shells out to the host's own
+        `cc`), so picking by `sys.platform` here is picking for the
+        target."""
+        import sys
+
+        name = "__error" if sys.platform == "darwin" else "__errno_location"
+        return self._declare(name, ir.FunctionType(_I32.as_pointer(), []))
+
+    def strerror_now(self, builder: ir.IRBuilder) -> ir.Value:
+        """`strerror(errno)` as a fresh +1 Omni String. Copied out of
+        libc's static buffer rather than pointed at: the buffer is
+        overwritten by the next failing call, and an Omni String must
+        outlive that."""
+        errno = builder.load(builder.call(self._libc_errno(), []))
+        text = builder.call(
+            self._declare("strerror", ir.FunctionType(_I8_PTR, [_I32])), [errno]
+        )
+        length = builder.call(self.cg._strlen(), [text])
+        buf = self.string_alloc(builder, builder.add(length, ir.Constant(_I64, 1)))
+        builder.call(self.cg._strcpy(), [buf, text])
+        return buf
+
+    def _open(self) -> ir.Function:
+        # Variadic in C (`open(path, flags, ...)`), but the mode argument
+        # is only read when O_CREAT is set, and both call sites pass it.
+        return self._declare("open", ir.FunctionType(_I32, [_I8_PTR, _I32, _I32]))
+
+    def _close(self) -> ir.Function:
+        return self._declare("close", ir.FunctionType(_I32, [_I32]))
+
+    def _read(self) -> ir.Function:
+        return self._declare("read", ir.FunctionType(_I64, [_I32, _I8_PTR, _I64]))
+
+    def _lseek(self) -> ir.Function:
+        return self._declare("lseek", ir.FunctionType(_I64, [_I32, _I64, _I32]))
+
+    def read_file(self) -> ir.Function:
+        """`omni.io.read_file(path, err*)` -> the contents as a +1 String,
+        or null with a +1 `strerror` message written through `err`.
+
+        Sized by `lseek` to the end and back, then read in one call: a
+        regular file is the only thing a compiler's driver reads, and one
+        allocation of the right size beats a growing buffer for it. A
+        short read (a pipe, a file truncated underneath us) is not an
+        error — the bytes actually read are the contents, and the
+        terminator goes after them rather than at the size `lseek`
+        promised.
+        """
+
+        def build(fn, builder):
+            path, err_out = fn.args
+            path.name, err_out.name = "path", "err"
+            o_rdonly, _ = self._open_flags()
+            fd = builder.call(
+                self._open(), [path, ir.Constant(_I32, o_rdonly), ir.Constant(_I32, 0)]
+            )
+            failed = builder.append_basic_block("io.failed")
+            opened = builder.append_basic_block("io.opened")
+            builder.cbranch(
+                builder.icmp_signed("<", fd, ir.Constant(_I32, 0)), failed, opened
+            )
+
+            builder.position_at_end(failed)
+            builder.store(self.strerror_now(builder), err_out)
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+            builder.position_at_end(opened)
+            size = builder.call(
+                self._lseek(), [fd, ir.Constant(_I64, 0), ir.Constant(_I32, 2)]  # SEEK_END
+            )
+            # A negative size means the descriptor isn't seekable; treat
+            # it as empty rather than allocating a nonsense length.
+            size = builder.select(
+                builder.icmp_signed("<", size, ir.Constant(_I64, 0)),
+                ir.Constant(_I64, 0),
+                size,
+            )
+            builder.call(self._lseek(), [fd, ir.Constant(_I64, 0), ir.Constant(_I32, 0)])
+            buf = self.string_alloc(builder, builder.add(size, ir.Constant(_I64, 1)))
+            got = builder.call(self._read(), [fd, buf, size])
+            got = builder.select(
+                builder.icmp_signed("<", got, ir.Constant(_I64, 0)),
+                ir.Constant(_I64, 0),
+                got,
+            )
+            builder.store(
+                ir.Constant(_I8, 0), builder.gep(buf, [got], inbounds=True)
+            )
+            builder.call(self._close(), [fd])
+            # An Omni String contains no NUL byte (spec/09), and this is
+            # the one place a file could smuggle one in. `strlen` stops
+            # at the first NUL, so a short answer means the bytes held
+            # one — the same check the interpreter makes with `"\0" in
+            # text`, and the reason the two runtimes agree about `len`.
+            # See ADR #55.
+            embedded = builder.append_basic_block("io.binary")
+            clean = builder.append_basic_block("io.text")
+            builder.cbranch(
+                builder.icmp_signed(
+                    "!=", builder.call(self.cg._strlen(), [buf]), got
+                ),
+                embedded,
+                clean,
+            )
+
+            builder.position_at_end(embedded)
+            self.emit_release(builder, buf)
+            builder.store(
+                self.cg.build_message(
+                    self.cg.emit_retain_for_message(builder, path),
+                    " contains a NUL byte, so it is not text — an Omni String is "
+                    "NUL-terminated and cannot hold one",
+                ),
+                err_out,
+            )
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+            builder.position_at_end(clean)
+            builder.ret(buf)
+
+        return self._get_or_define(
+            "omni.io.read_file",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR.as_pointer()]),
+            build,
+        )
+
+    def write_file(self) -> ir.Function:
+        """`omni.io.write_file(path, contents)` -> null on success, or a
+        +1 `strerror` message. A partial write is retried until the
+        buffer is drained or the descriptor refuses — `write` is allowed
+        to stop short, and treating one short write as success is the
+        classic way a file ends up silently truncated."""
+
+        def build(fn, builder):
+            path, contents = fn.args
+            path.name, contents.name = "path", "contents"
+            _, create_flags = self._open_flags()
+            fd = builder.call(
+                self._open(),
+                [path, ir.Constant(_I32, create_flags), ir.Constant(_I32, 0o644)],
+            )
+            failed = builder.append_basic_block("io.failed")
+            opened = builder.append_basic_block("io.opened")
+            builder.cbranch(
+                builder.icmp_signed("<", fd, ir.Constant(_I32, 0)), failed, opened
+            )
+
+            builder.position_at_end(failed)
+            builder.ret(self.strerror_now(builder))
+
+            builder.position_at_end(opened)
+            total = builder.call(self.cg._strlen(), [contents])
+            written = builder.alloca(_I64, name="written")
+            builder.store(ir.Constant(_I64, 0), written)
+            cond = builder.function.append_basic_block("io.cond")
+            body = builder.function.append_basic_block("io.body")
+            short = builder.function.append_basic_block("io.short")
+            done = builder.function.append_basic_block("io.done")
+            builder.branch(cond)
+
+            builder.position_at_end(cond)
+            so_far = builder.load(written)
+            builder.cbranch(builder.icmp_signed("<", so_far, total), body, done)
+
+            builder.position_at_end(body)
+            so_far = builder.load(written)
+            n = builder.call(
+                self.cg._write(),
+                [
+                    fd,
+                    builder.gep(contents, [so_far], inbounds=True),
+                    builder.sub(total, so_far),
+                ],
+            )
+            builder.store(builder.add(so_far, n), written)
+            builder.cbranch(builder.icmp_signed("<=", n, ir.Constant(_I64, 0)), short, cond)
+
+            builder.position_at_end(short)
+            message = self.strerror_now(builder)
+            builder.call(self._close(), [fd])
+            builder.ret(message)
+
+            builder.position_at_end(done)
+            builder.call(self._close(), [fd])
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+        return self._get_or_define(
+            "omni.io.write_file",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR]),
+            build,
+        )
+
+    def build_args(self) -> ir.Function:
+        """`omni.args(argc, argv)` -> `Array<String>` holding `argv[1:]`.
+
+        Built fresh on each reference rather than cached in a global:
+        it is a +1 value like any other array, so caching one would need
+        a second ownership rule (an immortal count, or a teardown that
+        nothing else has). Programs read `args` once.
+        """
+
+        def build(fn, builder):
+            argc, argv = fn.args
+            argc.name, argv.name = "argc", "argv"
+            count = builder.sext(argc, _I64)
+            # `argc` is at least 1 in any hosted program, but a binary
+            # invoked through a raw `execve` with an empty vector is
+            # allowed to see 0 — and `0 - 1` elements would allocate
+            # nonsense.
+            count = builder.select(
+                builder.icmp_signed("<", count, ir.Constant(_I64, 1)),
+                ir.Constant(_I64, 1),
+                count,
+            )
+            length = builder.sub(count, ir.Constant(_I64, 1))
+            array = builder.call(self.array_new(_I8_PTR), [length])
+            data = self.array_data(builder, array)
+
+            index = builder.alloca(_I64, name="i")
+            builder.store(ir.Constant(_I64, 0), index)
+            cond = builder.function.append_basic_block("args.cond")
+            body = builder.function.append_basic_block("args.body")
+            done = builder.function.append_basic_block("args.done")
+            builder.branch(cond)
+
+            builder.position_at_end(cond)
+            i = builder.load(index)
+            builder.cbranch(builder.icmp_signed("<", i, length), body, done)
+
+            builder.position_at_end(body)
+            i = builder.load(index)
+            source = builder.load(
+                builder.gep(argv, [builder.add(i, ir.Constant(_I64, 1))], inbounds=True)
+            )
+            size = builder.call(self.cg._strlen(), [source])
+            copy = self.string_alloc(builder, builder.add(size, ir.Constant(_I64, 1)))
+            builder.call(self.cg._strcpy(), [copy, source])
+            builder.store(copy, builder.gep(data, [i], inbounds=True))
+            builder.store(builder.add(i, ir.Constant(_I64, 1)), index)
+            builder.branch(cond)
+
+            builder.position_at_end(done)
+            builder.store(length, self._field(builder, array, 0))
+            builder.ret(array)
+
+        return self._get_or_define(
+            "omni.args",
+            ir.FunctionType(self.array_ptr_type(_I8_PTR), [_I32, _I8_PTR.as_pointer()]),
+            build,
+        )

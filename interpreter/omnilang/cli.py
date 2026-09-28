@@ -4,8 +4,10 @@ import argparse
 import sys
 from pathlib import Path
 
+from . import ast_nodes as ast
 from .ast_nodes import Program
 from .errors import OmniError, OmniRuntimeError
+from .ffi import link_flags
 from .infer import TypeChecker
 from .interpreter import ExitSignal, Interpreter
 from .lexer import tokenize
@@ -74,9 +76,9 @@ def cmd_run(
     sys.setrecursionlimit(max(old_limit, 50000))
     try:
         program, positions = _parse(source, Path(path))
-        TypeChecker().check_program(program, positions, source)
+        typed = TypeChecker().check_program(program, positions, source)
         interpreter = Interpreter(
-            track_arc=trace_arc, trace_arc=trace_arc, program_args=program_args
+            track_arc=trace_arc, trace_arc=trace_arc, program_args=program_args, typed=typed
         )
         interpreter.run_sync(program)
     except ExitSignal as exit_signal:
@@ -184,7 +186,17 @@ def cmd_build(path: str, out_path: str) -> int:
         f.write(object_bytes)
         object_path = f.name
     try:
-        result = subprocess.run(["cc", object_path, "-o", out_path], capture_output=True, text=True)
+        # M38 — one `-l` per library named by an `extern def`. `"libm"`
+        # is the source spelling and `-lm` is the linker's, which is the
+        # same transformation `ctypes.util.find_library` performs for
+        # `omni run` (omnilang/ffi.py) — both runtimes resolve the same
+        # library from the same declaration.
+        link_libs = link_flags(program)
+        result = subprocess.run(
+            ["cc", object_path, "-o", out_path, *link_libs],
+            capture_output=True,
+            text=True,
+        )
     except FileNotFoundError:
         print("error: no system linker ('cc') found — required to link the native binary", file=sys.stderr)
         return 1

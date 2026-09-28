@@ -1,3 +1,5 @@
+import pathlib
+
 import pytest
 
 from omnilang.errors import OmniRuntimeError
@@ -1333,17 +1335,77 @@ def test_extern_declaration_does_not_prevent_the_rest_of_the_program_running(cap
     assert capsys.readouterr().out == "hello\n"
 
 
-def test_calling_extern_function_is_a_runtime_error(capsys):
-    with pytest.raises(OmniRuntimeError, match='\'sqrt\' is an extern function \\(from "libm"\\)'):
+def test_calling_an_extern_function_calls_the_real_c_function(capsys):
+    """M38 — the reference interpreter reaches libm through `ctypes`,
+    the stdlib's own C ABI. It has to actually *call* it: the native
+    backend links the same symbol, and a simulated answer here would be
+    a second implementation free to disagree with the real one."""
+    run(
+        """
+        extern def sqrt(x: Float) -> Float from "libm"
+        extern def pow(base: Float, exponent: Float) -> Float from "libm"
+        println(sqrt(16.0))
+        println(pow(2.0, 10.0))
+        """
+    )
+    assert capsys.readouterr().out == "4.0\n1024.0\n"
+
+
+def test_an_extern_symbol_that_does_not_exist_fails_at_the_declaration(capsys):
+    """Where a compiled binary fails — at link time, before the program
+    prints anything — rather than on the first call."""
+    with pytest.raises(OmniRuntimeError, match="was not found"):
         run(
             """
-            extern def sqrt(x: Float) -> Float from "libm"
-            println("before call")
-            println(sqrt(4.0))
+            println("before")
+            extern def omni_no_such_symbol(x: Int) -> Int from "libc"
             """
         )
-    # the statement before the call still ran
-    assert capsys.readouterr().out == "before call\n"
+
+
+def _refuse(source: str, fragment: str) -> None:
+    from omnilang.cli import _parse
+    from omnilang.errors import OmniTypeError
+    from omnilang.infer import TypeChecker
+
+    program, positions = _parse(source, pathlib.Path("t.om"))
+    with pytest.raises(OmniTypeError, match=fragment):
+        TypeChecker().check_program(program, positions, source)
+
+
+def test_a_type_that_cannot_cross_the_ffi_boundary_is_refused(capsys):
+    """The FFI's whole safety story: Omni has no `unsafe`, so a type
+    whose layout or ownership a C function could violate is refused at
+    the declaration instead of trusted at the call."""
+    _refuse(
+        'extern def sum(xs: Array<Int>) -> Int from "libc"',
+        "can't cross the FFI boundary",
+    )
+
+
+def test_a_string_argument_crosses_but_a_string_return_does_not(capsys):
+    """ADR #55. An Omni String *is* a NUL-terminated `i8*` with no
+    interior NUL, so as an argument it is already a `const char*` and
+    nothing transfers. A returned `char*` carries no ownership the C
+    signature can express — `strdup` expects the caller to free it and
+    `getenv` crashes if you do — so it is refused."""
+    run('extern def strlen(s: String) -> Int from "libc"\nprintln(strlen("hello"))')
+    assert capsys.readouterr().out == "5\n"
+
+    _refuse(
+        'extern def getenv(name: String) -> String from "libc"',
+        "can't be returned across the FFI boundary",
+    )
+
+
+def test_an_out_of_range_argument_is_refused_rather_than_truncated(capsys):
+    with pytest.raises(OmniRuntimeError, match="doesn't fit in Int32"):
+        run(
+            """
+            extern def abs(x: Int32) -> Int32 from "libc"
+            println(abs(0 - 5000000000))
+            """
+        )
 
 
 def test_cli_run_exit_from_spawned_async_task_still_propagates(tmp_path, capsys):

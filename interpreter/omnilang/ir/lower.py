@@ -37,6 +37,7 @@ from typing import Iterable
 
 from .. import ast_nodes as ast
 from ..infer import TypedProgram
+from ..freevars import free_names
 from ..types import (
     AnyType,
     ArrayType,
@@ -44,14 +45,18 @@ from ..types import (
     ClassTypeRef,
     EnumTypeRef,
     FloatType,
+    FunctionType,
     IntType,
     MapType,
+    NoneType,
     OptionType,
     ResultType,
     SizedIntType,
     StringType,
     TaskType,
     Type,
+    TypeVar,
+    substitute,
 )
 from .build import IRBuilder
 from .core import (
@@ -59,6 +64,8 @@ from .core import (
     IRError,
     Block,
     ClassLayout,
+    ClosureLayout,
+    ExternFunction,
     EnumLayout,
     Const,
     FuncRef,
@@ -76,14 +83,22 @@ INT = IntType()
 FLOAT = FloatType()
 BOOL = BoolType()
 STRING = StringType()
+ANY = AnyType()
 
 PRINT_BUILTINS = ("print", "println")
+#: M38 — `read_file`/`write_file`, each one opcode.
+FILE_BUILTINS = {"read_file": 1, "write_file": 2}
 
 
 def _contains_any(type_: Type) -> bool:
-    """Whether `Any` appears anywhere in a type. `Any` is the checker's
-    "accepts everything" answer and has no machine representation, so a
-    slot typed with one — at any depth — cannot be lowered."""
+    """Whether `Any` appears anywhere in a type.
+
+    M38 gave `Any` a machine representation (a tagged heap box, ADR
+    #52), so this no longer means "cannot be lowered" — it is now only
+    asked where a *bare* `Any` really is the checker's "I had nothing to
+    infer from" answer rather than a type the program asked for. See
+    `_reject_unlowerable_let`.
+    """
     if isinstance(type_, AnyType):
         return True
     if isinstance(type_, ArrayType):
@@ -156,8 +171,19 @@ OPTION_STRING_BUILTINS = {
 #: Floats and are listed with what they hand back.
 NUMERIC_BUILTINS = {"abs", "min", "max", "sqrt", "pow", "floor", "ceil", "round"}
 
+#: M41 — modular arithmetic. Plain LLVM `add`/`sub`/`mul` with no
+#: overflow flags, which is precisely what wrapping means.
+WRAPPING_BUILTINS = {"wrapping_add": "wadd", "wrapping_sub": "wsub", "wrapping_mul": "wmul"}
+
 #: `sort`/`reverse` mutate in place and return nil, like `push`.
 ARRAY_ORDER_BUILTINS = {"sort": "array_sort", "reverse": "array_reverse"}
+
+#: The higher-order Array builtins — each takes a function value and is
+#: lowered to a counted loop that `closure_call`s it per element (M35),
+#: rather than to a runtime helper, so it works for any element/result
+#: type with no per-type C code and reuses the array ops and ARC the
+#: backend already has.
+MAP_HOF_BUILTINS = {"map", "filter", "reduce"}
 
 #: The four predicates, as (does it want an Option?, which variant).
 #: `is_none` asks about `none` rather than negating `is_some` because
@@ -171,6 +197,12 @@ _TAG_TESTS = {
 }
 
 ARITH_OPS = {"+": "iadd", "-": "isub", "*": "imul", "/": "idiv", "%": "imod"}
+# M41 — bitwise. Kept separate from ARITH_OPS because the two answer
+# `_wider_int` differently: a shift's result takes the *left* operand's
+# type, never a common one, since the count is not a second value of the
+# same kind.
+BIT_OPS = {"&": "band", "|": "bor", "^": "bxor"}
+SHIFT_OPS = {"<<": "shl", ">>": "shr"}
 #: `%` on Floats is `frem`, which truncates like C's `fmod` — the
 #: remainder takes the sign of the *dividend*, matching the rule Int
 #: `%` already follows. Added in M34; before that it was a native
@@ -275,6 +307,32 @@ class ASTToIR:
         self._return_type: Type = VOID
         self._counter = 0
 
+        # M35 — closures lowered while a body is in flight can't be
+        # *defined* there (the lowering has one builder/scope stack), so
+        # each records a job here and they are drained as a worklist after
+        # every ordinary function, method and `main` is done. A closure
+        # whose body contains another closure appends to this list while
+        # being defined, so the loop runs to a fixed point.
+        self._pending_closures: list[
+            tuple[str, "ast.FunctionExpr | str", tuple[tuple[str, Type], ...], dict[str, Type]]
+        ] = []
+        #: One reusable thunk per top-level function used as a *value*
+        #: (`map(xs, double)`), keyed by function name.
+        self._function_value_closures: dict[str, str] = {}
+
+        # M36 — monomorphization. A generic body is lowered once per
+        # concrete instantiation; `_subst` maps the type parameters to the
+        # concrete types *for the specialization currently being lowered*,
+        # and is applied to every type read out of the checker (which
+        # recorded the body's types with `TypeVar`s in them). Empty while
+        # lowering ordinary, non-generic code. `_specialized` remembers
+        # which (name, type-tuple) specializations already exist, and
+        # `_pending_specializations` is the worklist that lets one generic
+        # instantiate another to a fixed point.
+        self._subst: dict[str, Type] = {}
+        self._specialized: dict[str, str] = {}
+        self._pending_specializations: list[tuple[str, ast.FunctionDecl, dict[str, Type]]] = []
+
     # -- entry point ------------------------------------------------------
 
     def lower(self) -> Module:
@@ -285,11 +343,22 @@ class ASTToIR:
         self._declare_classes()
         self._declare_enums()
 
-        function_decls = [s for s in statements if isinstance(s, ast.FunctionDecl)]
+        # A generic function is a *template*, not a function: it has no
+        # single machine form, so it is declared/defined once per concrete
+        # instantiation from its call sites (M36), never here. It stays in
+        # `self.function_decls` for `_specialize_function` to find.
+        function_decls = [
+            s for s in statements if isinstance(s, ast.FunctionDecl) and not s.type_params
+        ]
         main_statements = tuple(
-            s for s in statements if not isinstance(s, (ast.FunctionDecl, ast.ClassDecl, ast.TraitDecl))
+            s
+            for s in statements
+            if not isinstance(
+                s, (ast.FunctionDecl, ast.ClassDecl, ast.TraitDecl, ast.ExternFunctionDecl)
+            )
         )
 
+        self._declare_externs(statements)
         for decl in function_decls:
             self._declare_function(decl)
         self._declare_methods()
@@ -299,9 +368,31 @@ class ASTToIR:
             self._define_function(decl)
         self._define_methods()
         self._define_main(main_statements)
+        # Closures and specializations can each spawn the other (a generic
+        # body can contain a closure; a closure can call a generic), so
+        # drain both to a joint fixed point.
+        while self._pending_closures or self._pending_specializations:
+            self._define_pending_closures()
+            self._drain_specializations()
         return self.module
 
     # -- declarations -------------------------------------------------------
+
+    def _declare_externs(self, statements: Iterable[ast.Stmt]) -> None:
+        """M38 — a foreign signature, recorded so calls lower as ordinary
+        direct calls. There is nothing else to do: the checker has
+        already refused any type that can't cross the boundary (ADR #51),
+        so by the time lowering sees one, every parameter and the return
+        are register-passed scalars."""
+        for stmt in statements:
+            if not isinstance(stmt, ast.ExternFunctionDecl):
+                continue
+            signature = self.typed.function_types[stmt.name]
+            return_type = VOID if stmt.return_type is None else signature.ret
+            self.module.externs[stmt.name] = ExternFunction(
+                stmt.name, tuple(signature.params), return_type, stmt.lib
+            )
+            self.function_types[stmt.name] = (tuple(signature.params), return_type)
 
     def _collect_declarations(self, statements: Iterable[ast.Stmt]) -> None:
         # Nested declarations count too: a class declared inside a
@@ -335,43 +426,35 @@ class ASTToIR:
 
     def _declare_classes(self) -> None:
         for name, decl in self.class_decls.items():
-            self._reject_non_owning_fields(name, decl)
+            if decl.type_params:
+                continue  # a generic class is a template — specialized on use (M36)
             resolved = self.typed.class_fields.get(name, {})
             # Order from the declaration, types from the checker: the
             # order is a layout decision (D9 will change it), the types
             # are already-resolved work that must not be redone.
-            fields = tuple(
-                (field.name, resolved[field.name])
-                for field in decl.fields
-                if field.name in resolved
+            #
+            # M30 — a `weak`/`unowned` field's *storage* is a raw pointer to
+            # its target: the checker types `weak parent: Node?` as
+            # `Option<Node>`, but the field holds a `Node*` and builds the
+            # `Option` on read, so the layout records the target type and
+            # marks the field non-owning.
+            fields: list[tuple[str, Type]] = []
+            weak: set[str] = set()
+            unowned: set[str] = set()
+            for field in decl.fields:
+                if field.name not in resolved:
+                    continue
+                field_type = resolved[field.name]
+                if field.weak:
+                    weak.add(field.name)
+                    assert isinstance(field_type, OptionType)
+                    field_type = field_type.some  # Option<Node> -> Node
+                elif field.unowned:
+                    unowned.add(field.name)  # already the target ClassTypeRef
+                fields.append((field.name, field_type))
+            self.module.classes[name] = ClassLayout(
+                name, tuple(fields), self._method_names(decl), frozenset(weak), frozenset(unowned)
             )
-            self.module.classes[name] = ClassLayout(name, fields, self._method_names(decl))
-
-    def _reject_non_owning_fields(self, name: str, decl: ast.ClassDecl) -> None:
-        """`weak`/`unowned` are not implemented in this backend, and the
-        failure has to be *loud*.
-
-        It was silent: the modifier was dropped at lowering, so a `weak`
-        field retained its target like any other, and
-        `examples/13_weak_and_unowned_references.om` compiled and printed
-        the opposite of what it says. Both of the things `weak` exists
-        for were wrong — the target stayed alive, and a cycle through a
-        `weak` field leaked — with no diagnostic anywhere.
-
-        Every other gap in this backend is a refusal to compile. This one
-        was a wrong answer, which is strictly worse: a scope cut you can
-        see is a scope cut you can plan around. See docs/roadmap.md M30
-        for the design that removes this — a second count in the header,
-        Rust's `RcBox` layout, so a weak read is `refcount == 0 ? none :
-        Some(retain(p))` rather than a side table or a proactive walk.
-        """
-        for field in decl.fields:
-            if field.weak or field.unowned:
-                kind = "weak" if field.weak else "unowned"
-                raise LoweringError(
-                    f"the native backend doesn't support '{kind}' fields yet — "
-                    f"'{name}.{field.name}' is {kind} (see docs/roadmap.md M30)"
-                )
 
     def _declare_enums(self) -> None:
         for name, decl in self.enum_decls.items():
@@ -432,6 +515,169 @@ class ASTToIR:
                 f"{', '.join(p.name for p in decl.type_params)}, and monomorphization "
                 f"isn't implemented"
             )
+
+    # -- generics: monomorphization (M36) --------------------------------------
+
+    _SPECIALIZATION_DEPTH_LIMIT = 200
+
+    def _unify_bindings(
+        self, param_types: tuple[Type, ...], arg_types: tuple[Type, ...]
+    ) -> dict[str, Type]:
+        """The concrete type each type parameter takes at a call site,
+        read off by matching the generic parameter types (which contain
+        `TypeVar`s) against the actual argument types structurally. The
+        checker already proved these unify — this only needs to *recover*
+        the binding, not validate it."""
+        bindings: dict[str, Type] = {}
+
+        def unify(param: Type, arg: Type) -> None:
+            if isinstance(param, TypeVar):
+                bindings.setdefault(param.name, arg)
+            elif isinstance(param, ArrayType) and isinstance(arg, ArrayType):
+                unify(param.element, arg.element)
+            elif isinstance(param, MapType) and isinstance(arg, MapType):
+                unify(param.key, arg.key)
+                unify(param.value, arg.value)
+            elif isinstance(param, OptionType) and isinstance(arg, OptionType):
+                unify(param.some, arg.some)
+            elif isinstance(param, ResultType) and isinstance(arg, ResultType):
+                unify(param.ok, arg.ok)
+                unify(param.err, arg.err)
+            elif isinstance(param, FunctionType) and isinstance(arg, FunctionType):
+                for p, a in zip(param.params, arg.params):
+                    unify(p, a)
+                unify(param.ret, arg.ret)
+            elif isinstance(param, ClassTypeRef) and isinstance(arg, ClassTypeRef):
+                for p, a in zip(param.type_args, arg.type_args):
+                    unify(p, a)
+
+        for param, arg in zip(param_types, arg_types):
+            unify(param, arg)
+        return bindings
+
+    @staticmethod
+    def _mangle(name: str, type_args: tuple[Type, ...]) -> str:
+        """A stable, unique symbol for one instantiation — `identity$Int`,
+        `pair$String`, `Box$Int$$get`. `str(Type)` is the discriminant,
+        the same total spelling the checker prints, so two instantiations
+        collide only if they are genuinely the same type tuple."""
+        return f"{name}${'$'.join(str(t) for t in type_args)}"
+
+    def _concretize_with(self, type_: Type, bindings: dict[str, Type]) -> Type:
+        """`type_` with `bindings` applied and generic class refs mangled —
+        the specialization-signature counterpart of `_concretize`, which
+        reads the *current* `_subst` rather than a passed one. A generic
+        function whose parameter or return is itself a generic type
+        (`def make<T>(x: T) -> Box<T>`) needs the `Box<T>` in its own
+        signature turned into `Box$Int`, not left as an unmangled ref the
+        backend has no layout for."""
+        return self._monomorphize_type(substitute(type_, bindings))
+
+    def _specialize_function(self, decl: ast.FunctionDecl, bindings: dict[str, Type]) -> str:
+        """Return the symbol of the monomorphized `decl` for `bindings`,
+        declaring it and queueing its body the first time it is asked for.
+        The signature is made concrete now (so callers can be emitted
+        immediately); the body is lowered later, off the worklist."""
+        type_args = tuple(bindings.get(tp.name, AnyType()) for tp in decl.type_params)
+        symbol = self._mangle(decl.name, type_args)
+        if symbol in self._specialized:
+            return symbol
+        if len(self._specialized) > self._SPECIALIZATION_DEPTH_LIMIT:
+            raise LoweringError(
+                f"generic instantiation of '{decl.name}' did not terminate — over "
+                f"{self._SPECIALIZATION_DEPTH_LIMIT} specializations (a generic that "
+                f"instantiates itself at an ever-larger type?)"
+            )
+        self._specialized[symbol] = symbol
+        generic_sig = self.typed.function_types[decl.name]
+        params = [
+            Param(self._concretize_with(pt, bindings), index, p.name)
+            for index, (p, pt) in enumerate(zip(decl.params, generic_sig.params))
+        ]
+        return_type = self._return_type_of(decl, self._concretize_with(generic_sig.ret, bindings))
+        self.module.add_function(Function(symbol, params, return_type, origin=decl))
+        self.function_types[symbol] = (tuple(p.type for p in params), return_type)
+        self._pending_specializations.append((symbol, decl, bindings))
+        return symbol
+
+    def _drain_specializations(self) -> None:
+        while self._pending_specializations:
+            symbol, decl, bindings = self._pending_specializations.pop()
+            function = self.module.functions[symbol]
+            outer = self._subst
+            self._subst = bindings
+            try:
+                with self._in_function(function):
+                    for param in function.params:
+                        self._bind_param(param)
+                    self._lower_body(decl.body.statements)
+            finally:
+                self._subst = outer
+
+    def _specialize_class(self, base_name: str, type_args: tuple[Type, ...]) -> str:
+        """A generic class instantiated at concrete types — `Box<Int>` ->
+        the layout `Box$Int` (M36). Declares the layout and each method's
+        signature now (so callers and `_llvm_type` can see them), and
+        queues the method bodies on the same worklist as free functions,
+        because a method body cannot be lowered while another function's
+        lowering owns the builder."""
+        mangled = self._mangle(base_name, type_args)
+        if mangled in self.module.classes:
+            return mangled
+        decl = self.class_decls.get(base_name)
+        if decl is None or not decl.type_params:
+            return base_name  # not actually generic — nothing to specialize
+        bindings = {tp.name: type_args[i] for i, tp in enumerate(decl.type_params)}
+        # A placeholder first, so a field or method that names this same
+        # class (a recursive generic like `Node<T> { next: Node<T>? }`)
+        # finds it already registered and does not recurse forever.
+        self.module.classes[mangled] = ClassLayout(mangled, (), self._method_names(decl))
+        generic_fields = self.typed.class_fields.get(base_name, {})
+        outer = self._subst
+        self._subst = bindings
+        try:
+            fields = tuple(
+                (field.name, self._concretize(generic_fields[field.name]))
+                for field in decl.fields
+                if field.name in generic_fields
+            )
+            self.module.classes[mangled] = ClassLayout(mangled, fields, self._method_names(decl))
+            self_type = ClassTypeRef(mangled)
+            signatures = self.typed.class_methods.get(base_name, {})
+            for method in decl.methods:
+                sig = signatures.get(method.name)
+                if sig is None or method.body is None:
+                    continue
+                symbol = self.method_symbol(mangled, method.name)
+                params = [Param(self_type, 0, "self")]
+                for index, (p, pt) in enumerate(zip(method.params, sig.params), start=1):
+                    params.append(Param(self._concretize(pt), index, p.name))
+                return_type = self._return_type_of(method, self._concretize(sig.ret))
+                self.module.add_function(
+                    Function(symbol, params, return_type, is_method=True, origin=method)
+                )
+                self.function_types[symbol] = (tuple(pm.type for pm in params), return_type)
+                self._pending_specializations.append((symbol, method, bindings))
+        finally:
+            self._subst = outer
+        return mangled
+
+    def _lower_generic_call(self, decl: ast.FunctionDecl, expr: ast.CallExpr) -> Value:
+        """A call to a generic function: recover the instantiation from the
+        argument types, specialize, and emit a direct call to it."""
+        generic_sig = self.typed.function_types[decl.name]
+        # Unify against the *unmangled* argument types: a `Box<String>`
+        # argument recovers `T = String` only while it still carries its
+        # type argument. `_type_of` would have mangled it to `Box$String`
+        # (no type args), so the enclosing `_subst` is applied but the
+        # class rewrite is not — that happens inside `_specialize_function`.
+        arg_types = tuple(
+            substitute(self.typed.type_of(arg) or AnyType(), self._subst)
+            for arg in expr.args
+        )
+        bindings = self._unify_bindings(generic_sig.params, arg_types)
+        symbol = self._specialize_function(decl, bindings)
+        return self._lower_direct_call(symbol, expr.args, expr)
 
     def _declare_function(self, decl: ast.FunctionDecl) -> Function:
         self._reject_unsupported_function_form(decl)
@@ -545,15 +791,66 @@ class ASTToIR:
             self.module.globals[stmt.name] = Global(
                 stmt.name,
                 declared,
-                initializer=self._constant_of(stmt.value),
+                # A scalar literal can be the LLVM global's own static
+                # initializer; a managed slot can't — its object has to be
+                # built by `main` and stored (M38 made `Any` one of
+                # those, so a `let x: Any = 1` is a box, not an `i64`).
+                initializer=None if is_managed(declared) else self._constant_of(stmt.value),
                 mutable=isinstance(stmt, ast.VarStmt),
             )
 
+    def _type_of(self, expr: ast.Expr) -> Type | None:
+        """The checker's type for `expr`, made concrete for the backend
+        (M36): the current specialization's `TypeVar` bindings applied, and
+        every generic class instantiation (`Box<Int>`) rewritten to its
+        monomorphic layout (`Box$Int`). Non-generic code with no generic
+        types passing through is unaffected."""
+        return self._concretize(self.typed.type_of(expr))
+
     def _declared_type(self, stmt: ast.LetStmt | ast.VarStmt) -> Type | None:
         """The type of the slot this declaration introduces — the checker's
-        own answer, which is the annotation where there is one and the
-        value's inferred type otherwise."""
-        return self.typed.stmt_types.get(id(stmt))
+        own answer, made concrete the same way `_type_of` is."""
+        return self._concretize(self.typed.stmt_types.get(id(stmt)))
+
+    def _concretize(self, type_: Type | None) -> Type | None:
+        """Apply the current `_subst` (type-parameter bindings for the
+        specialization being lowered), then rewrite generic class refs to
+        their monomorphic layouts. One pass, used at every type-read
+        chokepoint, so the rest of the backend only ever sees concrete
+        machine types."""
+        if type_ is None:
+            return None
+        if self._subst:
+            type_ = substitute(type_, self._subst)
+        return self._monomorphize_type(type_)
+
+    def _monomorphize_type(self, type_: Type) -> Type:
+        """Rewrite `Box<Int>` -> `Box$Int` (a registered monomorphic
+        layout), recursively, leaving everything else untouched. A generic
+        class is the only `ClassTypeRef` that carries `type_args`."""
+        if isinstance(type_, ClassTypeRef) and type_.type_args:
+            args = tuple(self._monomorphize_type(a) for a in type_.type_args)
+            return ClassTypeRef(self._specialize_class(type_.name, args))
+        if isinstance(type_, ArrayType):
+            return ArrayType(self._monomorphize_type(type_.element))
+        if isinstance(type_, MapType):
+            return MapType(
+                self._monomorphize_type(type_.key), self._monomorphize_type(type_.value)
+            )
+        if isinstance(type_, OptionType):
+            return OptionType(self._monomorphize_type(type_.some))
+        if isinstance(type_, ResultType):
+            return ResultType(
+                self._monomorphize_type(type_.ok), self._monomorphize_type(type_.err)
+            )
+        if isinstance(type_, TaskType):
+            return TaskType(self._monomorphize_type(type_.inner))
+        if isinstance(type_, FunctionType):
+            return FunctionType(
+                tuple(self._monomorphize_type(p) for p in type_.params),
+                self._monomorphize_type(type_.ret),
+            )
+        return type_
 
     @staticmethod
     def _constant_of(expr: ast.Expr) -> object | None:
@@ -921,29 +1218,22 @@ class ASTToIR:
     def _reject_untypable_declaration(
         self, stmt: ast.LetStmt | ast.VarStmt, declared: Type
     ) -> None:
-        """`Any` has no machine representation, so a declaration whose
-        type contains one cannot be lowered. Reported *here*, naming the
-        expression that produced it, rather than left to `_llvm_type` —
-        which only ever sees the bare `Any` and can say nothing about
-        where it came from.
+        """An `Any` the *checker* fell back to, rather than one the
+        program asked for.
 
-        Restored in D2d's cleanup. The AST tree walk named each of these
-        cases; when OmniIR became the shipping path all three collapsed
-        into one "'Any' can't be lowered yet", which tells a developer
-        nothing they can act on.
+        Before M38 this was simply "`Any` has no machine
+        representation". It has one now (a tagged heap box, ADR #52), so
+        an annotated `Map<String, Any>` lowers like any other map. What
+        is still worth refusing is an `Any` that arrived because there
+        was nothing to infer from — an empty literal with no annotation,
+        or a void call used as a value. Those are not requests for a
+        dynamic value; they are a missing annotation, and saying so is
+        far more useful than silently building a box of nothing.
+
+        Reported *here*, naming the expression that produced it, rather
+        than left to `_llvm_type` — which only ever sees the bare `Any`
+        and can say nothing about where it came from.
         """
-        if not _contains_any(declared):
-            return  # the annotation, or inference, already answered
-        if isinstance(stmt.value, ast.ArrayLiteral) and not stmt.value.elements:
-            raise LoweringError(
-                f"an empty array literal needs a type annotation to say what it holds — "
-                f"e.g. 'let {stmt.name}: Array<Int> = []'"
-            )
-        if isinstance(stmt.value, ast.MapLiteral) and not stmt.value.pairs:
-            raise LoweringError(
-                f"an empty map literal needs a type annotation to say what it holds — "
-                f"e.g. 'let {stmt.name}: Map<String, Int> = {{}}'"
-            )
         if isinstance(stmt.value, ast.CallExpr):
             callee = stmt.value.callee
             name = callee.name if isinstance(callee, ast.Identifier) else "this call"
@@ -955,10 +1245,17 @@ class ASTToIR:
                     f"'{name}' is a void function — it returns no value, so it can't "
                     f"initialize '{stmt.name}'"
                 )
-        if _contains_any(declared):
+        if stmt.type_annotation is not None or not _contains_any(declared):
+            return  # the annotation, or inference, already answered
+        if isinstance(stmt.value, ast.ArrayLiteral) and not stmt.value.elements:
             raise LoweringError(
-                f"the native backend can't work out a concrete type for '{stmt.name}' "
-                f"(inferred {declared}) — add a type annotation"
+                f"an empty array literal needs a type annotation to say what it holds — "
+                f"e.g. 'let {stmt.name}: Array<Int> = []'"
+            )
+        if isinstance(stmt.value, ast.MapLiteral) and not stmt.value.pairs:
+            raise LoweringError(
+                f"an empty map literal needs a type annotation to say what it holds — "
+                f"e.g. 'let {stmt.name}: Map<String, Int> = {{}}'"
             )
 
     # -- M29: sum types ------------------------------------------------------
@@ -1113,7 +1410,7 @@ class ASTToIR:
         if found is None or not isinstance(subject.type, OptionType):
             raise LoweringError(f"'??' expects an Option, got {subject.type}")
         name, layout = found
-        result_type = self.typed.type_of(expr) or subject.type.some
+        result_type = self._type_of(expr) or subject.type.some
 
         some_block = self.builder.new_block("nc.some")
         none_block = self.builder.new_block("nc.none")
@@ -1397,7 +1694,7 @@ class ASTToIR:
             start = Const(INT, 0)
             limit_value = None
             sequence = self._lower_expr(stmt.iterable)
-            sequence_type = self.typed.type_of(stmt.iterable)
+            sequence_type = self._type_of(stmt.iterable)
             if isinstance(sequence_type, MapType):
                 # Snapshotting the keys into an Array up front matches
                 # `_iterate`'s `list(value.keys())` — a copy, so a body
@@ -1567,6 +1864,8 @@ class ASTToIR:
             return self._lower_member(expr)
         if isinstance(expr, ast.IndexExpr):
             return self._lower_index(expr)
+        if isinstance(expr, ast.FunctionExpr):
+            return self._lower_function_expr(expr)
         if isinstance(expr, ast.CallExpr):
             return self._lower_call(expr, expected)
         if isinstance(expr, ast.TryExpr):
@@ -1647,6 +1946,21 @@ class ASTToIR:
         if local is None:
             global_ = self.module.globals.get(expr.name)
             if global_ is None:
+                # A top-level function used as a *value* rather than called
+                # — `map(xs, double)`. Wrapped in a zero-capture closure so
+                # a function value is always a box (M35).
+                if expr.name in self.module.functions:
+                    return self._closure_for_function(expr.name)
+                if expr.name == "args":
+                    # M38 — the process's own arguments. A builtin
+                    # *binding* rather than a call, exactly as the
+                    # interpreter defines it, so it is resolved here
+                    # after the program's own names have had their turn:
+                    # a user `let args = ...` shadows it, in both
+                    # runtimes, by reaching one of the branches above.
+                    return self._own_temporary(
+                        self.builder.emit("args", (), ArrayType(STRING), origin=expr)
+                    )
                 # A payload-less variant used as a value: `Empty`, or the
                 # built-in `none`. The checker hoists these as ordinary
                 # bindings of the enum's own type, so the type it
@@ -1677,7 +1991,7 @@ class ASTToIR:
     def _payload_less_variant(
         self, expr: ast.Identifier, expected: Type | None = None
     ) -> Value | None:
-        type_ = self._enum_target(expected, self.typed.type_of(expr))
+        type_ = self._enum_target(expected, self._type_of(expr))
         if type_ is None:
             return None
         found = self._enum_of(type_)
@@ -1696,6 +2010,10 @@ class ASTToIR:
         operand = self._lower_expr(expr.operand)
         if expr.op == "!":
             return self.builder.emit("not", (self._as_bool(operand),), BOOL)
+        if expr.op == "~":
+            if not self._is_int(operand.type):
+                raise LoweringError(f"'~' only supports integer operands, got {operand.type}")
+            return self.builder.emit("bnot", (operand,), operand.type)
         if expr.op != "-":
             raise LoweringError(f"the native backend doesn't support unary '{expr.op}' yet")
         if isinstance(operand.type, FloatType):
@@ -1751,10 +2069,22 @@ class ASTToIR:
 
         if not (self._is_int(left.type) and self._is_int(right.type)):
             raise LoweringError(f"'{op}' only supports Int operands so far")
-        if op in ARITH_OPS:
+        if op in ARITH_OPS or op in BIT_OPS:
+            # The checker has already let an integer *literal* adopt the
+            # other side's sized type (M41), so the two agree on width —
+            # but the literal still lowers as a plain `Int` until it is
+            # coerced here, and LLVM will not add an `i8` to an `i64`.
+            # `_coerce` narrows a constant without emitting anything.
+            width = self._wider_int(left.type, right.type)
+            table = ARITH_OPS if op in ARITH_OPS else BIT_OPS
             return self.builder.emit(
-                ARITH_OPS[op], (left, right), self._wider_int(left.type, right.type)
+                table[op], (self._coerce(left, width), self._coerce(right, width)), width
             )
+        if op in SHIFT_OPS:
+            # The result is the *value*'s type, not a type shared with
+            # the count: `someUInt8 << 1` is a UInt8 however the `1` was
+            # written.
+            return self.builder.emit(SHIFT_OPS[op], (left, right), left.type)
         if op in ORDER_OPS or op in EQ_OPS:
             return self.builder.emit("icmp", (left, right), BOOL, {"pred": op})
         raise LoweringError(f"the native backend doesn't support operator '{op}' yet")
@@ -1918,6 +2248,18 @@ class ASTToIR:
         if not isinstance(obj.type, ClassTypeRef):
             raise LoweringError(f"cannot assign a field on a {obj.type} value")
         layout = self.module.classes[obj.type.name]
+        kind = self._field_kind(layout, target.name)
+        if kind is not None:
+            # M30 — assign a non-owning reference. The value has the read
+            # type (`Option<T>` for weak, `T` for unowned); `weak_store`
+            # takes the target out, weak-retains it, and consumes the +1 the
+            # value carried so the field never holds a strong reference.
+            read_type = self._field_read_type(layout, target.name)
+            value = self._as_owned(self._coerce(self._lower_expr(value_expr, read_type), read_type))
+            self.builder.emit(
+                "weak_store", (obj, value), VOID, {"field": target.name, "kind": kind}
+            )
+            return value
         field_type = layout.field_type(target.name)
         value = self._coerce(self._lower_expr(value_expr, field_type), field_type)
         self.builder.emit("field_store", (obj, value), VOID, {"field": target.name})
@@ -1951,7 +2293,7 @@ class ASTToIR:
 
     def _lower_array_literal(self, expr: ast.ArrayLiteral, expected: Type | None) -> Value:
         assert self.builder is not None
-        array_type = expected if isinstance(expected, ArrayType) else self.typed.type_of(expr)
+        array_type = expected if isinstance(expected, ArrayType) else self._type_of(expr)
         if not isinstance(array_type, ArrayType):
             raise LoweringError(
                 "the native backend can't work out this array literal's element type yet"
@@ -1972,7 +2314,7 @@ class ASTToIR:
 
     def _lower_map_literal(self, expr: ast.MapLiteral, expected: Type | None) -> Value:
         assert self.builder is not None
-        map_type = expected if isinstance(expected, MapType) else self.typed.type_of(expr)
+        map_type = expected if isinstance(expected, MapType) else self._type_of(expr)
         if not isinstance(map_type, MapType):
             raise LoweringError(
                 "the native backend can't work out this map literal's key/value types yet"
@@ -1990,7 +2332,12 @@ class ASTToIR:
 
     def _lower_class_literal(self, expr: ast.ClassLiteral) -> Value:
         assert self.builder is not None
-        layout = self.module.classes.get(expr.class_name)
+        # For a generic class the layout name is the monomorphic one
+        # (`Box$Int`), which the value's own concretized type carries; a
+        # plain class is its own name. M36.
+        class_type = self._type_of(expr)
+        class_name = class_type.name if isinstance(class_type, ClassTypeRef) else expr.class_name
+        layout = self.module.classes.get(class_name)
         if layout is None:
             raise LoweringError(f"the native backend doesn't know the class '{expr.class_name}' yet")
         provided = {name: value for name, value in expr.fields}
@@ -2000,13 +2347,48 @@ class ASTToIR:
                 raise LoweringError(
                     f"'{expr.class_name}' literal is missing field '{field_name}'"
                 )
+            if self._field_kind(layout, field_name) is not None:
+                # M30 — a weak/unowned field starts null and is filled by a
+                # `weak_store` after construction, so its initializer never
+                # counts as a strong reference. `class_new` still needs an
+                # operand per field, in order.
+                operands.append(Const(field_type, None))
+                continue
             value = self._coerce(self._lower_expr(provided[field_name], field_type), field_type)
             operands.append(self._as_owned(value))
-        return self._own_temporary(
+        instance = self._own_temporary(
             self.builder.emit(
-                "class_new", tuple(operands), ClassTypeRef(expr.class_name), {"class": expr.class_name}
+                "class_new", tuple(operands), ClassTypeRef(class_name), {"class": class_name}
             )
         )
+        for field_name, _ in layout.fields:
+            kind = self._field_kind(layout, field_name)
+            if kind is None:
+                continue
+            read_type = self._field_read_type(layout, field_name)
+            value = self._as_owned(
+                self._coerce(self._lower_expr(provided[field_name], read_type), read_type)
+            )
+            self.builder.emit(
+                "weak_store", (instance, value), VOID, {"field": field_name, "kind": kind}
+            )
+        return instance
+
+    @staticmethod
+    def _field_kind(layout: ClassLayout, field_name: str) -> str | None:
+        """"weak", "unowned", or None (an ordinary strong field). M30."""
+        if field_name in layout.weak_fields:
+            return "weak"
+        if field_name in layout.unowned_fields:
+            return "unowned"
+        return None
+
+    def _field_read_type(self, layout: ClassLayout, field_name: str) -> Type:
+        """The type a *read* of this field yields — `Option<T>` for a weak
+        field (which auto-nils to `none`), the target `T` for unowned and
+        for a plain strong field."""
+        target = layout.field_type(field_name)
+        return OptionType(target) if field_name in layout.weak_fields else target
 
     def _lower_member(self, expr: ast.MemberExpr) -> Value:
         assert self.builder is not None
@@ -2016,6 +2398,17 @@ class ASTToIR:
                 f"the native backend doesn't support reading '{expr.name}' on a {obj.type} yet"
             )
         layout = self.module.classes[obj.type.name]
+        kind = self._field_kind(layout, expr.name)
+        if kind is not None:
+            # M30 — a weak read is `strong == 0 ? none : Some(retain(p))`;
+            # an unowned read panics where a weak read is `none`. Either way
+            # the result is a fresh +1 the reader owns.
+            read_type = self._field_read_type(layout, expr.name)
+            return self._own_temporary(
+                self.builder.emit(
+                    "weak_load", (obj,), read_type, {"field": expr.name, "kind": kind}
+                )
+            )
         field_type = layout.field_type(expr.name)
         return self.builder.emit("field_load", (obj,), field_type, {"field": expr.name})
 
@@ -2049,10 +2442,27 @@ class ASTToIR:
         assert self.builder is not None
         if isinstance(expr.callee, ast.MemberExpr):
             return self._lower_method_call(expr)
+        # A value of function type, called through an *indirect* call:
+        # `f(x)` for a closure variable/parameter, `make_adder(5)(10)`,
+        # `fns[i](x)`. Any callee whose type is a FunctionType lands here,
+        # except a bare top-level function name — that stays a direct call
+        # (a user `def f` and a `let f = def (...)` never share a name, so
+        # the module-function check is an unambiguous split). M35.
+        if self._is_function_value(expr.callee):
+            return self._lower_closure_call(expr)
         if not isinstance(expr.callee, ast.Identifier):
             raise LoweringError("the native backend doesn't support this call yet")
 
         name = expr.callee.name
+        if name in MAP_HOF_BUILTINS and name not in self.module.functions:
+            return self._lower_hof_builtin(name, expr)
+        # A generic function, instantiated for this call's argument types
+        # (M36). Not in `module.functions` — it is a template, monomorphized
+        # on demand — so it is dispatched from the AST decl before the
+        # direct-call path below.
+        generic = self.function_decls.get(name)
+        if generic is not None and generic.type_params:
+            return self._lower_generic_call(generic, expr)
         if name in self.class_decls:
             return self._lower_construct(expr)
         # A variant constructor: `Circle(2)`, `Some(x)`, `Ok(v)`,
@@ -2063,7 +2473,7 @@ class ASTToIR:
         # — the checker has nothing to infer from — and `Any` has no
         # machine representation. The annotation or return type at the
         # use site does, and that is the type the value must be built at.
-        constructed = self._enum_target(expected, self.typed.type_of(expr))
+        constructed = self._enum_target(expected, self._type_of(expr))
         if constructed is not None and self._enum_of(constructed) is not None:
             _, layout = self._enum_of(constructed)
             try:
@@ -2072,12 +2482,14 @@ class ASTToIR:
                 pass
             else:
                 return self._lower_enum_construct(constructed, name, expr.args)
+        if name in FILE_BUILTINS:
+            return self._lower_file_builtin(name, expr)
         if name in PRINT_BUILTINS:
             return self._lower_print(expr, newline=name == "println")
         # A user-defined function wins over a same-named builtin, exactly
         # as a top-level `def len(...)` shadows the builtin in the
         # interpreter's globals.
-        if name in self.module.functions:
+        if name in self.module.functions or name in self.module.externs:
             return self._lower_direct_call(name, expr.args, expr)
         if name == "exit":
             return self._lower_exit(expr)
@@ -2091,6 +2503,8 @@ class ASTToIR:
             return self._lower_string_builtin(name, expr)
         if name in OPTION_STRING_BUILTINS:
             return self._lower_option_string_builtin(name, expr)
+        if name in WRAPPING_BUILTINS:
+            return self._lower_wrapping_builtin(name, expr)
         if name in NUMERIC_BUILTINS:
             return self._lower_numeric_builtin(name, expr)
         if name in ARRAY_ORDER_BUILTINS:
@@ -2110,6 +2524,34 @@ class ASTToIR:
             operands.append(self._coerce(self._lower_expr(arg, param_type), param_type))
         return operands
 
+    def _lower_wrapping_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        if len(expr.args) != 2:
+            raise LoweringError(f"'{name}' expects 2 argument(s), got {len(expr.args)}")
+        left = self._lower_expr(expr.args[0])
+        right = self._lower_expr(expr.args[1])
+        if not (self._is_int(left.type) and self._is_int(right.type)):
+            raise LoweringError(f"'{name}' only supports integer operands")
+        return self.builder.emit(WRAPPING_BUILTINS[name], (left, right), left.type)
+
+    def _lower_file_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """M38 — `read_file`/`write_file`. The result type comes from the
+        checker (`Result<String, String>` / `Result<None, String>`), so
+        the enum layout it needs is registered here before the emitter
+        asks for it."""
+        assert self.builder is not None
+        arity = FILE_BUILTINS[name]
+        if len(expr.args) != arity:
+            raise LoweringError(f"'{name}' expects {arity} argument(s), got {len(expr.args)}")
+        result_type = self._type_of(expr)
+        if not isinstance(result_type, ResultType):
+            raise LoweringError(f"the native backend can't type the result of '{name}'")
+        self._enum_of(result_type)  # registers the layout
+        operands = tuple(self._coerce(self._lower_expr(arg, STRING), STRING) for arg in expr.args)
+        return self._own_temporary(
+            self.builder.emit(name, operands, result_type, origin=expr)
+        )
+
     def _lower_direct_call(self, symbol: str, args: tuple[ast.Expr, ...], expr: ast.CallExpr) -> Value:
         assert self.builder is not None
         _, return_type = self.function_types[symbol]
@@ -2118,6 +2560,330 @@ class ASTToIR:
         return self._own_temporary(
             self.builder.emit("call", tuple(operands), return_type, origin=expr)
         )
+
+    # -- closures (M35) --------------------------------------------------------
+
+    def _is_function_value(self, callee: ast.Expr) -> bool:
+        """Whether `callee` is an expression of function type that must be
+        called indirectly — a closure variable, parameter or capture, or
+        the result of another call/index.
+
+        A bare *name* is one only when it resolves to a value binding: a
+        local (`_lookup`) or a module global of function type. A top-level
+        function, an enum-variant constructor (`Circle`, `Some`, `Ok`) and
+        a class name are all typed as functions by the checker but are not
+        values here — each has its own direct lowering — so they are
+        excluded by asking the environment rather than the checker."""
+        if isinstance(callee, ast.Identifier):
+            local = self._lookup(callee.name)
+            if local is not None:
+                return isinstance(local.type, FunctionType)
+            global_ = self.module.globals.get(callee.name)
+            return global_ is not None and isinstance(global_.type, FunctionType)
+        return isinstance(self._type_of(callee), FunctionType)
+
+    def _lower_closure_call(self, expr: ast.CallExpr) -> Value:
+        assert self.builder is not None
+        fn_type = self._type_of(expr.callee)
+        assert isinstance(fn_type, FunctionType), fn_type
+        closure = self._lower_expr(expr.callee)
+        if len(expr.args) != len(fn_type.params):
+            raise LoweringError(
+                f"this function value expects {len(fn_type.params)} argument(s), "
+                f"got {len(expr.args)}"
+            )
+        return_type = self._closure_return_type(fn_type)
+        operands: list[Value] = [closure]
+        for arg, param_type in zip(expr.args, fn_type.params):
+            operands.append(self._coerce(self._lower_expr(arg, param_type), param_type))
+        # Same convention as `call`: arguments borrowed, a managed result
+        # arrives owned. The closure box itself is borrowed — whoever holds
+        # the value still owes its drop.
+        return self._own_temporary(
+            self.builder.emit("closure_call", tuple(operands), return_type, origin=expr)
+        )
+
+    @staticmethod
+    def _closure_return_type(fn_type: FunctionType) -> Type:
+        """A closure with no `-> T` returns nothing. The checker types that
+        as `Any` (assignability accepts everything); at the IR boundary the
+        absence of a return has to become void, exactly as it does for a
+        named function in `_return_type_of`."""
+        ret = fn_type.ret
+        return VOID if isinstance(ret, AnyType) else ret
+
+    def _lower_function_expr(self, expr: ast.FunctionExpr) -> Value:
+        """A `def (...) { ... }` literal — build the closure box, capturing
+        the enclosing locals its body reads by value, right now (M35)."""
+        assert self.builder is not None
+        fn_type = self._type_of(expr)
+        assert isinstance(fn_type, FunctionType), fn_type
+
+        captures: list[tuple[str, Type, Value]] = []
+        for cap_name in free_names(expr):
+            local = self._lookup(cap_name)
+            if local is None or local.key.startswith("@"):
+                continue  # a global/builtin/top-level function — not captured
+            captures.append((cap_name, local.type, self.builder.read_variable(local.key)))
+
+        symbol = self._register_closure(expr, fn_type, tuple((n, t) for n, t, _ in captures))
+        # `make_closure` initializes, so it takes the +1 of each capture:
+        # hand it owned values, exactly as `class_new`/`enum_new` do.
+        operands = tuple(self._as_owned(value) for _, _, value in captures)
+        return self._own_temporary(
+            self.builder.emit("make_closure", operands, fn_type, {"closure": symbol})
+        )
+
+    def _register_closure(
+        self, expr: ast.FunctionExpr, fn_type: FunctionType, captures: tuple[tuple[str, Type], ...]
+    ) -> str:
+        """Assign the closure a symbol, declare its impl function (a `self`
+        box parameter followed by the source parameters), and record the
+        job that defines its body once the current one is finished."""
+        self._counter += 1
+        symbol = f"closure${self._counter}"
+        impl = f"{symbol}$impl"
+        return_type = self._closure_return_type(fn_type)
+        params = [Param(fn_type, 0, "self")]
+        for index, (p, param_type) in enumerate(zip(expr.params, fn_type.params), start=1):
+            params.append(Param(param_type, index, p.name))
+        self.module.add_function(Function(impl, params, return_type, origin=expr))
+        self.function_types[impl] = (tuple(pm.type for pm in params), return_type)
+        self.module.closures[symbol] = ClosureLayout(symbol, impl, tuple(t for _, t in captures))
+        self._pending_closures.append((symbol, expr, captures, dict(self._subst)))
+        return symbol
+
+    def _closure_for_function(self, name: str) -> Value:
+        """A bare top-level function used as a value — `map(xs, double)`.
+        Wrapped once in a zero-capture closure whose impl is a thunk that
+        forwards to the real function, so a function value is *always* a
+        box and the calling convention never has to special-case one."""
+        assert self.builder is not None
+        param_types, return_type = self.function_types[name]
+        fn_type = self.typed.function_types[name]
+        symbol = self._function_value_closures.get(name)
+        if symbol is None:
+            self._counter += 1
+            symbol = f"closure$fn${name}${self._counter}"
+            impl = f"{symbol}$impl"
+            params = [Param(fn_type, 0, "self")]
+            for index, param_type in enumerate(param_types, start=1):
+                params.append(Param(param_type, index, f"a{index}"))
+            self.module.add_function(Function(impl, params, return_type, origin=None))
+            self.function_types[impl] = (tuple(pm.type for pm in params), return_type)
+            self.module.closures[symbol] = ClosureLayout(symbol, impl, ())
+            self._pending_closures.append((symbol, name, (), {}))  # a str body marks a thunk
+            self._function_value_closures[name] = symbol
+        return self._own_temporary(
+            self.builder.emit("make_closure", (), fn_type, {"closure": symbol})
+        )
+
+    def _define_pending_closures(self) -> None:
+        while self._pending_closures:
+            symbol, body, captures, subst = self._pending_closures.pop()
+            # Restore the type-parameter bindings that were active where the
+            # closure was written: a closure inside a generic function can
+            # reference the enclosing `T` in its own body, and it is lowered
+            # here, long after that specialization's `_subst` was restored.
+            outer = self._subst
+            self._subst = subst
+            try:
+                if isinstance(body, str):
+                    self._define_function_thunk(symbol, body)
+                else:
+                    self._define_closure_impl(symbol, body, captures)
+            finally:
+                self._subst = outer
+
+    def _define_closure_impl(
+        self, symbol: str, expr: ast.FunctionExpr, captures: tuple[tuple[str, Type], ...]
+    ) -> None:
+        layout = self.module.closures[symbol]
+        function = self.module.functions[layout.impl]
+        with self._in_function(function):
+            self_param = function.params[0]
+            # Each capture is read out of the box, borrowed (the box owns
+            # the +1), and bound like a parameter — so the body resolves a
+            # captured name with the ordinary identifier path.
+            for index, (cap_name, cap_type) in enumerate(captures):
+                loaded = self.builder.emit(
+                    "closure_capture", (self_param,), cap_type,
+                    {"closure": symbol, "index": index},
+                )
+                key = self._fresh(cap_name)
+                self.builder.write_variable(key, loaded, display=cap_name)
+                self._scopes[-1][cap_name] = _Local(key, cap_type, mutable=False)
+            for param in function.params[1:]:
+                self._bind_param(param)
+            self._lower_body(expr.body.statements)
+
+    def _define_function_thunk(self, symbol: str, target: str) -> None:
+        """The body of a function-value thunk: forward every parameter to
+        the wrapped top-level function and return its result."""
+        layout = self.module.closures[symbol]
+        function = self.module.functions[layout.impl]
+        _, return_type = self.function_types[target]
+        with self._in_function(function):
+            forwarded = tuple(function.params[1:])
+            operands: list[Value] = [FuncRef(return_type, target), *forwarded]
+            result = self.builder.emit("call", tuple(operands), return_type)
+            if isinstance(return_type, VOID.__class__):
+                self.builder.ret()
+            else:
+                # `call` already produced a fresh +1; `ret` consumes it.
+                self.builder.ret(result)
+
+    def _emit_closure_call(
+        self, fn: Value, fn_type: FunctionType, arg_values: tuple[Value, ...]
+    ) -> Value:
+        assert self.builder is not None
+        return_type = self._closure_return_type(fn_type)
+        return self._own_temporary(
+            self.builder.emit("closure_call", (fn, *arg_values), return_type)
+        )
+
+    # -- higher-order Array builtins (M35) -------------------------------------
+
+    def _lower_hof_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        if name == "map":
+            return self._lower_map(expr)
+        if name == "filter":
+            return self._lower_filter(expr)
+        return self._lower_reduce(expr)
+
+    def _hof_source(self, expr: ast.CallExpr) -> tuple[Value, Type, Value, FunctionType]:
+        """Shared prologue: lower the array and the function value, and
+        report the element and function types the loop needs."""
+        source = self._lower_expr(expr.args[0])
+        if not isinstance(source.type, ArrayType):
+            raise LoweringError(f"'{expr.callee.name}' expects an Array, got {source.type}")
+        fn = self._lower_expr(expr.args[1])
+        fn_type = self._type_of(expr.args[1])
+        if not isinstance(fn_type, FunctionType):
+            raise LoweringError(f"'{expr.callee.name}' expects a function, got {fn_type}")
+        return source, source.type.element, fn, fn_type
+
+    def _hof_loop(self, source: Value, element_type: Type, on_element) -> None:
+        """A counted loop over `source`, calling `on_element(elem)` in the
+        body block with `elem` borrowed. `on_element` may branch, as long
+        as it leaves the builder at a non-terminated block. Modelled on
+        `_lower_for` — the same index/header/body/step/after shape and the
+        same seal ordering."""
+        b = self.builder
+        assert b is not None
+        index_key = self._fresh("hof.index")
+        b.write_variable(index_key, Const(INT, 0), display="hof.index")
+        header = b.new_block("hof.cond")
+        body = b.new_block("hof.body")
+        step = b.new_block("hof.step")
+        after = b.new_block("hof.after")
+
+        b.br(header)
+        b.position_at(header)
+        index = b.read_variable(index_key)
+        length = b.emit("array_len", (source,), INT)
+        b.cond_br(b.emit("icmp", (index, length), BOOL, {"pred": "<"}), body, after)
+
+        b.seal(body)
+        b.position_at(body)
+        mark = self._mark()
+        # Unchecked read: the condition just above is exactly `index < len`.
+        element = b.emit("array_at", (source, index), element_type)
+        on_element(element)
+        self._end_temporaries(mark)
+        if not b.block.is_terminated:
+            b.br(step)
+
+        b.seal(step)
+        b.position_at(step)
+        b.write_variable(index_key, b.emit("iadd", (b.read_variable(index_key), Const(INT, 1)), INT))
+        b.br(header)
+        b.seal(header)
+
+        b.seal(after)
+        b.position_at(after)
+
+    def _lower_map(self, expr: ast.CallExpr) -> Value:
+        """`map(arr, f)` — a fresh Array of `f` applied to each element.
+        The pushed value is passed borrowed and the runtime retains it,
+        exactly as `push` does, so the result Array owns its elements and
+        the per-iteration temporary is dropped at the body's end."""
+        b = self.builder
+        assert b is not None
+        source, element_type, fn, fn_type = self._hof_source(expr)
+        result_element = self._closure_return_type(fn_type)
+        result = self._own_temporary(
+            b.emit("array_new", (Const(INT, 0),), ArrayType(result_element), {"element": result_element})
+        )
+
+        def on_element(elem: Value) -> None:
+            arg = self._coerce(elem, fn_type.params[0])
+            mapped = self._emit_closure_call(fn, fn_type, (arg,))
+            b.emit("array_push", (result, mapped))
+
+        self._hof_loop(source, element_type, on_element)
+        return result
+
+    def _lower_filter(self, expr: ast.CallExpr) -> Value:
+        """`filter(arr, pred)` — a fresh Array of the elements `pred` keeps."""
+        b = self.builder
+        assert b is not None
+        source, element_type, fn, fn_type = self._hof_source(expr)
+        result = self._own_temporary(
+            b.emit("array_new", (Const(INT, 0),), ArrayType(element_type), {"element": element_type})
+        )
+
+        def on_element(elem: Value) -> None:
+            keep = self._emit_closure_call(fn, fn_type, (self._coerce(elem, fn_type.params[0]),))
+            kept = b.new_block("hof.keep")
+            skip = b.new_block("hof.skip")
+            b.cond_br(keep, kept, skip)
+            b.seal(kept)
+            b.position_at(kept)
+            b.emit("array_push", (result, elem))
+            b.br(skip)
+            b.seal(skip)
+            b.position_at(skip)
+
+        self._hof_loop(source, element_type, on_element)
+        return result
+
+    def _lower_reduce(self, expr: ast.CallExpr) -> Value:
+        """`reduce(arr, f, init)` — thread an accumulator left to right.
+
+        The accumulator lives in one SSA variable. Each step computes a
+        fresh +1 (the closure's `ret` dups), so the previous accumulator's
+        reference is released before the new one is stored — a managed
+        accumulator (a String being built up) neither leaks nor is used
+        after free. A trivial `Int` accumulator (example/09) releases
+        nothing."""
+        b = self.builder
+        assert b is not None
+        if len(expr.args) != 3:
+            raise LoweringError(f"'reduce' expects 3 arguments, got {len(expr.args)}")
+        source = self._lower_expr(expr.args[0])
+        if not isinstance(source.type, ArrayType):
+            raise LoweringError(f"'reduce' expects an Array, got {source.type}")
+        element_type = source.type.element
+        fn = self._lower_expr(expr.args[1])
+        fn_type = self._type_of(expr.args[1])
+        assert isinstance(fn_type, FunctionType), fn_type
+        acc_type = fn_type.ret
+        init = self._coerce(self._lower_expr(expr.args[2], acc_type), acc_type)
+        acc_key = self._fresh("reduce.acc")
+        b.write_variable(acc_key, self._as_owned(init), display="reduce.acc")
+
+        def on_element(elem: Value) -> None:
+            old = b.read_variable(acc_key)
+            new = self._emit_closure_call(
+                fn, fn_type, (old, self._coerce(elem, fn_type.params[1]))
+            )
+            if is_managed(acc_type):
+                b.emit("drop", (old,))
+            b.write_variable(acc_key, self._as_owned(new), display="reduce.acc")
+
+        self._hof_loop(source, element_type, on_element)
+        return self._own_temporary(b.read_variable(acc_key))
 
     def _lower_method_call(self, expr: ast.CallExpr) -> Value:
         assert self.builder is not None
@@ -2669,13 +3435,56 @@ class ASTToIR:
             return value
         raise LoweringError(f"a condition must be a Bool, got {value.type}")
 
+    #: M38 — the tags `any_box`/`any_unbox` carry. One per concrete type
+    #: that fits the box's single `i64` payload slot; everything else is
+    #: refused at the boxing site rather than silently mis-tagged. The
+    #: names are the Omni spellings, so a mismatch panic can say
+    #: "expected Int, found String" without a second table. ADR #52.
+    _ANY_TAGS: dict[type, str] = {
+        NoneType: "None",
+        IntType: "Int",
+        FloatType: "Float",
+        BoolType: "Bool",
+        StringType: "String",
+    }
+
+    def _any_tag(self, type_: Type) -> str:
+        tag = self._ANY_TAGS.get(type(type_))
+        if tag is None:
+            raise LoweringError(
+                f"the native backend can't put a {type_} value into an 'Any' yet — "
+                f"the dynamic box holds Int, Float, Bool, String and None. "
+                f"`omni run` handles the rest, so this is a refusal rather than a "
+                f"wrong answer; see docs/roadmap.md M38"
+            )
+        return tag
+
     def _coerce(self, value: Value, target: Type) -> Value:
         """The one implicit widening the type checker allows for a scalar
         mismatch: Int -> Float, matching `numeric_result()`. Anything else
         reaching here is a real mismatch that a type-checked program
-        should not be able to produce."""
-        if value.type == target or isinstance(target, AnyType) or isinstance(value.type, AnyType):
+        should not be able to produce.
+
+        M38 — and the two directions of the dynamic box. `Any` is
+        assignable both ways in the checker (it is the "accepts
+        everything" answer), so this funnel is exactly where a value
+        becomes dynamic and exactly where it stops being: every
+        argument, element, field and return already passes through it.
+        """
+        if value.type == target:
             return value
+        if isinstance(target, AnyType):
+            return self._own_temporary(
+                self.builder.emit(
+                    "any_box", (value,), ANY, {"tag": self._any_tag(value.type)}
+                )
+            )
+        if isinstance(value.type, AnyType):
+            return self._own_temporary(
+                self.builder.emit(
+                    "any_unbox", (value,), target, {"tag": self._any_tag(target)}
+                )
+            )
         if isinstance(target, FloatType) and self._is_int(value.type):
             return self._to_float(value)
         if isinstance(target, SizedIntType) and isinstance(value.type, IntType):

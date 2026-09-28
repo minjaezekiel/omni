@@ -3,9 +3,11 @@
 Implemented in `../interpreter/omnilang/arc.py` (M8, extended M15), hooked
 into `../interpreter/omnilang/interpreter.py`. This is a **simulation**,
 not real memory management — CPython's own garbage collector still owns
-every Python object underneath. The point of `ArcSimulator` is to validate
-the retain/release rules on paper (and via `--trace-arc`) before Phase C
-has to implement them for real at the LLVM IR level.
+every Python object underneath. It exists to validate the retain/release
+rules on paper (and via `--trace-arc`); the LLVM backend implements the
+same rules for real, as explicit `dup`/`drop` instructions in OmniIR
+that a verifier checks. The two are held to the same answers, which is
+what makes the simulation worth keeping now that the real thing exists.
 
 ## Scope
 
@@ -41,6 +43,40 @@ every expression in the program. `trace_arc`/`omni run --trace-arc`
 controls whether those events are *printed*. None of this has an
 observable effect on a program that doesn't use `weak`/`unowned`: the
 bookkeeping never raises and never changes a returned value.
+
+## Containers are reference types, in both runtimes
+
+A class instance, an `Array` and a `Map` are heap objects reached
+through a handle. Binding one, passing it to a function, returning it,
+or storing it in a field **aliases** it — it is never copied:
+
+```
+def grow(xs: Array<Int>) -> Int {
+    push(xs, 99)
+    return len(xs)
+}
+var a: Array<Int> = [1, 2]
+println(grow(a))   // 3
+println(len(a))    // 3 — `a` is the array `grow` appended to
+```
+
+That is what a compiled binary has always done: an `Array<Int>` is one
+pointer, and there is no copy anywhere on that path.
+
+> **The reference interpreter disagreed about this until M37**, and no
+> test had ever noticed. `_coerce_int_to_declared_float` — the one
+> funnel every *declared-type* site passes through, which exists so
+> `let x: Float = 5` really holds `5.0` — rebuilt the container at every
+> one of those sites in order to widen its elements. So a `let`/`var`
+> with an annotation, a parameter, a return, or a class field silently
+> gave `omni run` **value** semantics: `grow` above printed `3` then
+> `2`. It now returns the original object whenever the widening walk
+> converted nothing, which is every case that is not an actual `Int` ->
+> `Float` widening.
+>
+> Found by writing the M37 regex engine in Omni, whose compiler passes
+> its instruction array to the functions that fill it — the first
+> program in the project to depend on the aliasing. See ADR #53.
 
 ## The ownership convention
 
@@ -191,6 +227,22 @@ refcount hits zero:**
   trusts the programmer that the reference won't outlive its target, the
   same trade Swift makes for the same reason (skipping the Optional
   wrapper and the write-time bookkeeping `weak` needs).
+
+**Native implementation (M30) — the guarantee, not the mechanism.** The
+compiled backend implements the *same observable behaviour* with a
+different mechanism: the object header carries a second count
+(`{ i32 strong, i32 weak, destroy* }`, Rust's `RcBox`), a `weak`/`unowned`
+field bumps the target's weak count, the destructor runs at `strong == 0`,
+and the storage is freed only at `strong == 0 && weak == 0`. A weak read
+is then simply `strong == 0 ? none : Some(retain(p))` and an unowned read
+panics where that is `none` — evaluated **lazily, at read time**, with no
+proactive walk of a `(holder, field)` set. That is not a weaker guarantee:
+a program can observe a weak slot only by reading it, so proactive nil-out
+and a checked lazy read are indistinguishable. The proactive description
+above is what the *interpreter* does; both runtimes satisfy the same
+promise — *a weak read after the target dies is `none`* — and
+`examples/13` compiles and runs identically under each. See
+docs/decisions.md ADR #50.
 
 ```
 class Node { name: String, weak parent: Node? }

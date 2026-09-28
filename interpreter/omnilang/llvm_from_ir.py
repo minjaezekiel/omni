@@ -39,7 +39,7 @@ from . import ir as omniir
 from .infer import TypedProgram
 from .ir.lower import LoweringError, lower_program
 from .llvm_codegen import LLVMCodegen
-from .llvm_runtime import _F64, _I1, _I8, _I8_PTR, _I32, _I64, LLVMCodegenError
+from .llvm_runtime import _F64, _I1, _I8, _I8_PTR, _I32, _I64, LLVMCodegenError, declare_c
 from .types import (
     AnyType,
     ArrayType,
@@ -47,8 +47,10 @@ from .types import (
     ClassTypeRef,
     EnumTypeRef,
     FloatType,
+    FunctionType,
     IntType,
     MapType,
+    NoneType,
     OptionType,
     ResultType,
     SizedIntType,
@@ -128,6 +130,8 @@ class IRToLLVM(LLVMCodegen):
         # M29 — `Enum.<name>` prefix structs and `Enum.<name>.<variant>`
         # payload structs, both built on demand.
         self._enum_types: dict[str, ir.IdentifiedStructType] = {}
+        # M38 — the one `%omni.Any` struct, built on first use.
+        self._any_struct_type: ir.IdentifiedStructType | None = None
 
     # -- entry point --------------------------------------------------------
 
@@ -138,6 +142,7 @@ class IRToLLVM(LLVMCodegen):
 
         self._declare_class_types_from_layouts()
         self._declare_globals_from_ir(module)
+        self._declare_externs(module)
         for function in module.functions.values():
             self._declare_ir_function(function)
         for function in module.functions.values():
@@ -173,6 +178,13 @@ class IRToLLVM(LLVMCodegen):
             # value lives in the coroutine's promise, not in the task, so
             # a container of tasks needs no per-`T` monomorphization.
             return self.runtime.task_type().as_pointer()
+        if isinstance(type_, FunctionType):
+            # M35 — a function value is a pointer to a closure box. Every
+            # box shares the prefix `{ i8* code }`, so one pointer type
+            # serves all signatures: the call site reads the code pointer
+            # at offset 0 and gets the real signature from the IR type, and
+            # a container of functions needs no per-signature struct.
+            return self._closure_prefix_type().as_pointer()
         if isinstance(type_, ClassTypeRef):
             struct = self._class_types.get(type_.name)
             if struct is None:
@@ -181,13 +193,253 @@ class IRToLLVM(LLVMCodegen):
                 )
             return struct.as_pointer()
         if isinstance(type_, AnyType):
-            # Gradual typing's escape hatch has no machine representation
-            # — a value has to be *some* concrete type by the time it is
-            # emitted. Named clearly rather than guessed at.
-            raise LLVMCodegenError(
-                "the native backend needs a concrete type here — 'Any' can't be lowered yet"
-            )
+            # M38 — gradual typing's escape hatch, as one managed heap
+            # box. See `_any_struct` and ADR #52.
+            return self._any_struct().as_pointer()
+        if isinstance(type_, NoneType):
+            # M38 — the unit payload of `Ok(None)` in
+            # `Result<None, String>`, which `write_file` returns. One bit,
+            # always zero: `None` carries no information, and giving it a
+            # zero-sized representation would mean an enum variant whose
+            # arity differs between the checker and the layout.
+            return _I1
         raise LLVMCodegenError(f"the native backend doesn't support the type {type_} yet")
+
+    # -- M38: the dynamic box --------------------------------------------
+    #
+    #     %omni.Any = type { i64 tag, i64 payload }
+    #
+    # behind the standard ARC header, so an `Any` retains, releases and
+    # gets counted by the leak oracle exactly like a String or an Array
+    # — no new drop path anywhere. One struct for every boxed type, with
+    # the payload reinterpreted per tag (a double bitcast in, a String
+    # pointer `ptrtoint`'d in), rather than a struct per type: the tag
+    # has to be read at runtime to know which one it is, so a per-type
+    # struct would buy nothing and cost a second layout table.
+    #
+    # **Not NaN boxing**, and the reasoning is recorded in ADR #52 and
+    # docs/roadmap.md M38: NaN boxing pays off when the dynamic
+    # representation is the *universal* one. In Omni it is an escape
+    # hatch reached by `Map<String, Any>` and little else, so halving
+    # the size of a representation most programs never instantiate buys
+    # nothing — and it would make `Float` the special case in the one
+    # type whose `nan` behaviour ADR #44/#45 just finished pinning down.
+
+    def _any_struct(self) -> ir.IdentifiedStructType:
+        struct = self._any_struct_type
+        if struct is None:
+            struct = self.module.context.get_identified_type("omni.Any")
+            struct.set_body(_I64, _I64)
+            self._any_struct_type = struct
+        return struct
+
+    def _any_destroy(self) -> ir.Function:
+        """One destructor for every `Any`, switching on the tag. Only the
+        managed tags release anything; the scalar ones fall straight
+        through to the free the header does for them."""
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            typed = builder.bitcast(payload, self._any_struct().as_pointer())
+            tag = builder.load(_gep_field(builder, typed, 0))
+            done = builder.function.append_basic_block("done")
+            arms = [
+                (index, name, builder.function.append_basic_block(f"any.{name}"))
+                for index, name in enumerate(omniir.ANY_TAGS)
+                if name in omniir.ANY_MANAGED_TAGS
+            ]
+            switch = builder.switch(tag, done)
+            for index, _, block in arms:
+                switch.add_case(ir.Constant(_I64, index), block)
+
+            saved = self.builder
+            for _, _, block in arms:
+                self.builder = ir.IRBuilder(block)
+                word = self.builder.load(_gep_field(self.builder, typed, 1))
+                self._emit_release(self.builder.inttoptr(word, _I8_PTR))
+                self.builder.branch(done)
+            self.builder = saved
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self.runtime.define_helper(
+            "omni.any.destroy", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def _any_payload_word(self, value: ir.Value, tag: str) -> ir.Value:
+        """`value` widened to the box's single `i64` payload slot."""
+        if tag == "Int":
+            return value
+        if tag == "Float":
+            return self.builder.bitcast(value, _I64)
+        if tag == "Bool":
+            return self.builder.zext(value, _I64)
+        if tag == "String":
+            # The box takes ownership of its payload: the destructor
+            # above releases it, so it must hold a +1 reference. A
+            # borrowed operand retained here is the same discipline a
+            # class field or an array element follows.
+            self._emit_retain(value)
+            return self.builder.ptrtoint(value, _I64)
+        assert tag == "None", tag
+        return ir.Constant(_I64, 0)
+
+    def _any_payload_value(self, word: ir.Value, tag: str, llvm_type: ir.Type) -> ir.Value:
+        if tag == "Int":
+            return word
+        if tag == "Float":
+            return self.builder.bitcast(word, _F64)
+        if tag == "Bool":
+            return self.builder.trunc(word, _I1)
+        if tag == "String":
+            unboxed = self.builder.inttoptr(word, _I8_PTR)
+            # Handed out at +1, like every other managed result: the box
+            # keeps its own reference.
+            self._emit_retain(unboxed)
+            return unboxed
+        assert tag == "None", tag
+        return ir.Constant(llvm_type, None) if llvm_type.is_pointer else ir.Constant(llvm_type, 0)
+
+    def _emit_any_box(self, inst: omniir.Inst) -> ir.Value:
+        tag = inst.attrs["tag"]
+        value = self._operands(inst)[0]
+        raw = self.builder.call(
+            self.runtime.alloc(),
+            [self.runtime.sizeof(self.builder, self._any_struct()), self._any_destroy()],
+            name="any",
+        )
+        typed = self.builder.bitcast(raw, self._any_struct().as_pointer())
+        self.builder.store(
+            ir.Constant(_I64, omniir.ANY_TAGS.index(tag)), _gep_field(self.builder, typed, 0)
+        )
+        self.builder.store(
+            self._any_payload_word(value, tag), _gep_field(self.builder, typed, 1)
+        )
+        return typed
+
+    def _emit_any_unbox(self, inst: omniir.Inst) -> ir.Value:
+        """Checked, always. Omni has no `unsafe`, and an unchecked unbox
+        is precisely the hole `Any` would otherwise open in a statically
+        typed language — so a tag mismatch panics with both types named,
+        the same wording `omni run` produces."""
+        tag = inst.attrs["tag"]
+        box = self._operands(inst)[0]
+        want = omniir.ANY_TAGS.index(tag)
+        actual = self.builder.load(_gep_field(self.builder, box, 0))
+        ok_block = self.builder.append_basic_block("any.ok")
+        bad_block = self.builder.append_basic_block("any.bad")
+        self.builder.cbranch(
+            self.builder.icmp_signed("==", actual, ir.Constant(_I64, want)),
+            ok_block,
+            bad_block,
+        )
+
+        self.builder.position_at_end(bad_block)
+        self.builder.call(
+            self.runtime.panic(),
+            [
+                self.build_message(
+                    "error: this Any holds a ",
+                    self.builder.call(self._any_tag_name(), [actual]),
+                    f", but {tag} was expected",
+                )
+            ],
+        )
+        self.builder.unreachable()
+
+        self.builder.position_at_end(ok_block)
+        word = self.builder.load(_gep_field(self.builder, box, 1))
+        return self._any_payload_value(word, tag, self._llvm_type(inst.type))
+
+    def _any_tag_name(self) -> ir.Function:
+        """tag -> its Omni spelling, as a String — so the mismatch panic
+        names what was actually found, not just what was wanted."""
+
+        def build(fn, builder):
+            tag = fn.args[0]
+            tag.name = "tag"
+            blocks = [
+                (index, name, builder.function.append_basic_block(f"tag.{name}"))
+                for index, name in enumerate(omniir.ANY_TAGS)
+            ]
+            unknown = builder.function.append_basic_block("tag.unknown")
+            switch = builder.switch(tag, unknown)
+            for index, _, block in blocks:
+                switch.add_case(ir.Constant(_I64, index), block)
+            saved = self.builder
+            for _, name, block in blocks:
+                self.builder = ir.IRBuilder(block)
+                self.builder.ret(self._string_constant(name))
+            self.builder = saved
+            builder.position_at_end(unknown)
+            builder.ret(self._string_constant("?"))
+
+        return self.runtime.define_helper(
+            "omni.any.tag_name", ir.FunctionType(_I8_PTR, [_I64]), build
+        )
+
+    def _any_str(self, quoted: bool) -> ir.Function:
+        """An `Any` rendered, switching on the tag to the same per-type
+        renderer a statically typed value of that type would use — so a
+        boxed Int prints exactly as an Int does, and `omni run`'s output
+        needs no separate agreement."""
+        suffix = "repr" if quoted else "str"
+
+        def build(fn, builder):
+            box = fn.args[0]
+            box.name = "any"
+            tag = builder.load(_gep_field(builder, box, 0))
+            word_slot = _gep_field(builder, box, 1)
+            blocks = [
+                (index, name, builder.function.append_basic_block(f"any.{name}"))
+                for index, name in enumerate(omniir.ANY_TAGS)
+            ]
+            unknown = builder.function.append_basic_block("any.unknown")
+            switch = builder.switch(tag, unknown)
+            for index, _, block in blocks:
+                switch.add_case(ir.Constant(_I64, index), block)
+
+            saved = self.builder
+            for _, name, block in blocks:
+                self.builder = ir.IRBuilder(block)
+                word = self.builder.load(word_slot)
+                if name == "None":
+                    self.builder.ret(self._string_constant("None"))
+                    continue
+                value = self._any_payload_value(
+                    word, name, {"Int": _I64, "Float": _F64, "Bool": _I1, "String": _I8_PTR}[name]
+                )
+                render = self.repr_value if quoted else self._stringify_value
+                self.builder.ret(render(value))
+            self.builder = saved
+
+            builder.position_at_end(unknown)
+            builder.ret(self._string_constant("?"))
+
+        return self.runtime.define_helper(
+            f"omni.any.{suffix}",
+            ir.FunctionType(_I8_PTR, [self._any_struct().as_pointer()]),
+            build,
+        )
+
+    def _stringify_dynamic(self, value: ir.Value) -> ir.Value | None:
+        if not self._is_any(value.type):
+            return None
+        return self.builder.call(self._any_str(quoted=False), [value])
+
+    def _repr_dynamic(self, value: ir.Value) -> ir.Value | None:
+        if not self._is_any(value.type):
+            return None
+        return self.builder.call(self._any_str(quoted=True), [value])
+
+    def _is_any(self, type_: ir.Type) -> bool:
+        return (
+            self._any_struct_type is not None
+            and type_.is_pointer
+            and type_.pointee is self._any_struct_type
+        )
 
     # -- M29: sum types --------------------------------------------------
     #
@@ -334,6 +586,103 @@ class IRToLLVM(LLVMCodegen):
             _gep_field(self.builder, typed, inst.attrs["index"] + 1), name="payload"
         )
 
+    # -- closures (M35) --------------------------------------------------
+    #
+    # A function value is a managed heap box, the same ARC discipline as
+    # an enum: `make_closure` allocs it with a per-closure destructor,
+    # `closure_capture` reads a captured field, `closure_call` reads the
+    # code pointer and calls through it. Every box begins with an `i8*`
+    # code pointer, so the pointer type is shared across signatures and a
+    # call derives the real signature from the OmniIR closure value.
+
+    def _closure_prefix_type(self) -> ir.IdentifiedStructType:
+        struct = self.module.context.get_identified_type("omni.Closure")
+        if not struct.elements:
+            struct.set_body(_I8_PTR)  # { i8* code }
+        return struct
+
+    def _closure_struct(self, symbol: str) -> ir.IdentifiedStructType:
+        """The full box layout for one closure: `{ i8* code, captures... }`."""
+        module = self._ir_module
+        assert module is not None
+        layout = module.closures[symbol]
+        struct = self.module.context.get_identified_type(f"Closure.{symbol}")
+        if not struct.elements:
+            struct.set_body(_I8_PTR, *(self._llvm_type(t) for t in layout.captures))
+        return struct
+
+    def _closure_fn_ptr_type(self, inst: omniir.Inst) -> ir.Type:
+        """The LLVM function-pointer type a `closure_call` casts the code
+        pointer to: `ret (%omni.Closure* self, args...)`."""
+        closure = inst.operands[0]
+        assert isinstance(closure.type, FunctionType)
+        ret = self._llvm_type(inst.type)
+        params = [self._closure_prefix_type().as_pointer()]
+        params.extend(self._llvm_type(operand.type) for operand in inst.operands[1:])
+        return ir.FunctionType(ret, params).as_pointer()
+
+    def _closure_destroy(self, symbol: str) -> ir.Function:
+        """One destructor per closure layout, releasing exactly the managed
+        captures — the enum-destructor pattern, minus the tag switch (a
+        closure has a single shape)."""
+        module = self._ir_module
+        assert module is not None
+        layout = module.closures[symbol]
+
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "payload"
+            typed = builder.bitcast(payload, self._closure_struct(symbol).as_pointer())
+            for index, capture_type in enumerate(layout.captures):
+                if not self.is_managed(self._llvm_type(capture_type)):
+                    continue
+                self.runtime.emit_release(
+                    builder, builder.load(_gep_field(builder, typed, index + 1))
+                )
+            builder.ret_void()
+
+        return self.runtime.define_helper(
+            f"omni.closure.{symbol}.destroy",
+            ir.FunctionType(ir.VoidType(), [_I8_PTR]),
+            build,
+        )
+
+    def _emit_make_closure(self, inst: omniir.Inst) -> ir.Value:
+        symbol = inst.attrs["closure"]
+        module = self._ir_module
+        assert module is not None
+        layout = module.closures[symbol]
+        struct = self._closure_struct(symbol)
+        raw = self.builder.call(
+            self.runtime.alloc(), [self.runtime.sizeof(self.builder, struct), self._closure_destroy(symbol)],
+            name="closure",
+        )
+        typed = self.builder.bitcast(raw, struct.as_pointer())
+        impl = self._functions_by_name[layout.impl]
+        self.builder.store(
+            self.builder.bitcast(impl, _I8_PTR), _gep_field(self.builder, typed, 0)
+        )
+        for index, value in enumerate(self._operands(inst)):
+            self.builder.store(value, _gep_field(self.builder, typed, index + 1))
+        return self.builder.bitcast(raw, self._closure_prefix_type().as_pointer())
+
+    def _emit_closure_capture(self, inst: omniir.Inst) -> ir.Value:
+        symbol = inst.attrs["closure"]
+        typed = self.builder.bitcast(
+            self._operands(inst)[0], self._closure_struct(symbol).as_pointer()
+        )
+        return self.builder.load(
+            _gep_field(self.builder, typed, inst.attrs["index"] + 1), name="capture"
+        )
+
+    def _emit_closure_call(self, inst: omniir.Inst) -> ir.Value | None:
+        operands = self._operands(inst)
+        closure = operands[0]
+        code = self.builder.load(_gep_field(self.builder, closure, 0), name="code")
+        fn_ptr = self.builder.bitcast(code, self._closure_fn_ptr_type(inst))
+        result = self.builder.call(fn_ptr, [closure, *operands[1:]])
+        return None if isinstance(inst.type, omniir.VoidType) else result
+
     def _stringify_sum(self, value: ir.Value) -> ir.Value | None:
         if not self._is_named_pointer(value.type, "Enum."):
             return None
@@ -452,8 +801,46 @@ class IRToLLVM(LLVMCodegen):
 
     # -- functions ---------------------------------------------------------------
 
+    def _declare_externs(self, module: omniir.Module) -> None:
+        """M38 — one LLVM declaration per `extern def`, resolved by the
+        linker from the `-l` flags `cmd_build` derives from the same
+        table.
+
+        No wrapper, no marshalling, no trampoline: every type here is a
+        scalar the C ABI and Omni already agree on (the checker refuses
+        the rest — ADR #51), so the call site emitted for an extern is
+        byte-identical to the one emitted for an Omni function. A `Bool`
+        is the one type needing a word: C's `_Bool` is a byte in memory
+        but is passed `zeroext i1`, which is exactly what llvmlite emits
+        for an `i1` parameter here.
+        """
+        for extern in module.externs.values():
+            fn_type = ir.FunctionType(
+                self._llvm_type(extern.return_type),
+                [self._llvm_type(t) for t in extern.params],
+            )
+            # The runtime declares a handful of libc symbols for its own
+            # use — `strlen`, `strcmp`, `write`, `malloc`. A program that
+            # declares one of those itself is not an error: it is the
+            # same function, and there can only be one declaration of it
+            # in a module. Reuse it when the signature agrees, and refuse
+            # clearly when it does not, because two disagreeing
+            # declarations of one symbol is an ABI mismatch that would
+            # show up as corrupted arguments at runtime.
+            llvm_fn = declare_c(self.module, extern.name, fn_type)
+            self._functions_by_name[extern.name] = llvm_fn
+            self._function_returns[extern.name] = extern.return_type
+
     def _declare_ir_function(self, function: omniir.Function) -> None:
         param_types = [self._llvm_type(param.type) for param in function.params]
+        if function.name == "main":
+            # M38 — `main` takes C's `(argc, argv)` so `args` has
+            # something to read. OmniIR's `main` stays parameterless:
+            # the program's arguments are a *runtime* fact reached
+            # through the `args` opcode, not something an Omni function
+            # declares, and the interpreter's `args` global works the
+            # same way.
+            param_types = [_I32, _I8_PTR.as_pointer()]
         if function.is_coroutine:
             # M28b — an `async def` returns a coroutine *handle*, not its
             # value. The value lives in the frame's promise, which the
@@ -515,6 +902,11 @@ class IRToLLVM(LLVMCodegen):
 
         for param, llvm_param in zip(function.params, llvm_fn.args):
             self._values[id(param)] = llvm_param
+        if function.name == "main":
+            argc, argv = llvm_fn.args
+            argc.name, argv.name = "argc", "argv"
+            self.builder.store(argc, self._argc_global())
+            self.builder.store(argv, self._argv_global())
 
         first = True
         for block in function.blocks:
@@ -829,11 +1221,16 @@ class IRToLLVM(LLVMCodegen):
         real work and its own milestone; see docs/roadmap.md.
         """
         left, right = self._operands(inst)
+        op = self._CHECKED_INT_OP[inst.op]
+        if isinstance(inst.type, SizedIntType):
+            # M40 — checked at the sized width, signed or unsigned.
+            return self.builder.call(
+                self.runtime.int_arith_sized(op, inst.type.bits, inst.type.signed),
+                [left, right],
+            )
         if left.type != _I64:
             return getattr(self.builder, _INT_ARITH[inst.op])(left, right)
-        return self.builder.call(
-            self.runtime.int_arith(self._CHECKED_INT_OP[inst.op]), [left, right]
-        )
+        return self.builder.call(self.runtime.int_arith(op), [left, right])
 
     _emit_iadd = _emit_isub = _emit_imul = _emit_arith
 
@@ -847,9 +1244,14 @@ class IRToLLVM(LLVMCodegen):
         exited 1. M34, spec/09.
         """
         left, right = self._operands(inst)
-        return self.builder.call(
-            self.runtime.int_divide("/" if inst.op == "idiv" else "%"), [left, right]
-        )
+        op = "/" if inst.op == "idiv" else "%"
+        if isinstance(inst.type, SizedIntType):
+            # M40 — checked at the sized width, signed or unsigned.
+            return self.builder.call(
+                self.runtime.int_divide_sized(op, inst.type.bits, inst.type.signed),
+                [left, right],
+            )
+        return self.builder.call(self.runtime.int_divide(op), [left, right])
 
     _emit_imod = _emit_idiv
 
@@ -870,11 +1272,151 @@ class IRToLLVM(LLVMCodegen):
     def _emit_fneg(self, inst: omniir.Inst) -> ir.Value:
         return self.builder.fneg(self._operands(inst)[0])
 
+    # -- M41: bitwise ------------------------------------------------------
+    #
+    # `and`/`or`/`xor` on a fixed-width value are total — every bit
+    # pattern of that width is a value of that type — so these are the
+    # only integer instructions Omni emits with no check attached. One
+    # instruction each, no branch, no flag test. That is the point of
+    # putting bit manipulation on the integer types themselves.
+
+    def _emit_wadd(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.add(left, right)
+
+    def _emit_wsub(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.sub(left, right)
+
+    def _emit_wmul(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        # No `nsw`/`nuw`: LLVM's plain `mul` is two's-complement
+        # wrapping, which *is* the defined answer here. The overflow
+        # flags are what make `imul` a checked operation, and their
+        # absence is what makes this one modular.
+        return self.builder.mul(left, right)
+
+    def _emit_band(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.and_(left, right)
+
+    def _emit_bor(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.or_(left, right)
+
+    def _emit_bxor(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.xor(left, right)
+
+    def _emit_bnot(self, inst: omniir.Inst) -> ir.Value:
+        # `~x` is `x ^ -1`: LLVM has no `not` on integers, and
+        # `builder.not_` emits exactly this.
+        return self.builder.not_(self._operands(inst)[0])
+
+    def _emit_shl(self, inst: omniir.Inst) -> ir.Value:
+        return self._emit_shift(inst, left_shift=True)
+
+    def _emit_shr(self, inst: omniir.Inst) -> ir.Value:
+        return self._emit_shift(inst, left_shift=False)
+
+    def _emit_shift(self, inst: omniir.Inst, left_shift: bool) -> ir.Value:
+        """`<<` and `>>`, with the two facts LLVM will not give for free.
+
+        **A count at or past the width is defined**, not undefined:
+        every bit moves out, so the answer is 0 — or all-ones for an
+        arithmetic `>>` of a negative value, which is the same rule
+        applied to the sign. LLVM's `shl`/`ashr`/`lshr` produce `poison`
+        there and C leaves it undefined, which is the origin of a
+        well-known family of bugs (`hash >> (64 - k)` with `k == 0` is
+        ordinary, correct code). A `select` on the count costs one
+        compare and no branch, and Phase D deletes it wherever the count
+        is a constant in range.
+
+        **A negative count panics**, because it has no defined answer at
+        any width — the same standing as a negative array index.
+
+        `>>` is arithmetic for a signed type and logical for an unsigned
+        one, decided by the operand's own type exactly as `<` already is.
+        """
+        value, count = self._operands(inst)
+        value_type = inst.operands[0].type
+        signed = not (isinstance(value_type, SizedIntType) and not value_type.signed)
+        width = value.type.width
+
+        # The count arrives as whatever integer type it was written at;
+        # LLVM needs both operands of a shift to share a type.
+        if count.type.width > width:
+            in_range = self.builder.icmp_signed(
+                "<", count, ir.Constant(count.type, width)
+            )
+            negative = self.builder.icmp_signed("<", count, ir.Constant(count.type, 0))
+            narrowed = self.builder.trunc(count, value.type)
+        else:
+            widened = (
+                self.builder.sext(count, value.type)
+                if count.type.width < width
+                else count
+            )
+            in_range = self.builder.icmp_signed(
+                "<", widened, ir.Constant(value.type, width)
+            )
+            negative = self.builder.icmp_signed("<", widened, ir.Constant(value.type, 0))
+            narrowed = widened
+
+        ok_block = self.builder.append_basic_block("shift.ok")
+        bad_block = self.builder.append_basic_block("shift.neg")
+        self.builder.cbranch(negative, bad_block, ok_block)
+
+        self.builder.position_at_end(bad_block)
+        self.builder.call(
+            self.runtime.panic(),
+            [
+                self.build_message(
+                    "error: negative shift amount ",
+                    self._stringify_int(self._widen_to_i64(count)),
+                    f" in '{'<<' if left_shift else '>>'}' — a shift count says how "
+                    f"many bits to move, and there is no such thing as moving a "
+                    f"negative number of them",
+                )
+            ],
+        )
+        self.builder.unreachable()
+
+        self.builder.position_at_end(ok_block)
+        if left_shift:
+            shifted = self.builder.shl(value, narrowed)
+            overshot = ir.Constant(value.type, 0)
+        elif signed:
+            shifted = self.builder.ashr(value, narrowed)
+            # Every bit moved out leaves the sign behind: `x >> 64` is
+            # `x >> 63` repeated, which is 0 or -1.
+            overshot = self.builder.ashr(value, ir.Constant(value.type, width - 1))
+        else:
+            shifted = self.builder.lshr(value, narrowed)
+            overshot = ir.Constant(value.type, 0)
+        return self.builder.select(in_range, shifted, overshot)
+
+    def _widen_to_i64(self, value: ir.Value) -> ir.Value:
+        if value.type == _I64:
+            return value
+        if value.type.width < 64:
+            return self.builder.sext(value, _I64)
+        return self.builder.trunc(value, _I64)
+
     def _emit_not(self, inst: omniir.Inst) -> ir.Value:
         return self.builder.not_(self._operands(inst)[0])
 
     def _emit_icmp(self, inst: omniir.Inst) -> ir.Value:
         left, right = self._operands(inst)
+        # M40 — an unsigned sized integer compares unsigned: `UInt8` 200 is
+        # 200, not the -56 a signed compare would see. Ordering flips;
+        # `==`/`!=` are the same either way. A comparison against a bare
+        # `Int` literal (`byte > 0`) still counts as unsigned, because the
+        # sized operand is what fixes the interpretation.
+        if any(
+            isinstance(op.type, SizedIntType) and not op.type.signed for op in inst.operands
+        ):
+            return self.builder.icmp_unsigned(inst.attrs["pred"], left, right)
         return self.builder.icmp_signed(inst.attrs["pred"], left, right)
 
     def _emit_fcmp(self, inst: omniir.Inst) -> ir.Value:
@@ -973,6 +1515,20 @@ class IRToLLVM(LLVMCodegen):
             )
         return instance
 
+    def _non_owning_field_indices(self, class_name: str) -> set[int]:
+        module = self._ir_module
+        if module is None:
+            return set()
+        layout = module.classes.get(class_name)
+        if layout is None:
+            return set()
+        non_owning = layout.weak_fields | layout.unowned_fields
+        return {
+            index
+            for index, (name, _) in enumerate(layout.fields)
+            if name in non_owning
+        }
+
     def _emit_field_load(self, inst: omniir.Inst) -> ir.Value:
         obj = self._operands(inst)[0]
         class_name = self._class_operand(obj, "field access")
@@ -989,6 +1545,137 @@ class IRToLLVM(LLVMCodegen):
         self._store_into_slot(
             self.runtime.struct_field(self.builder, obj, index), value, initialize=False
         )
+
+    # -- weak / unowned fields (M30) --------------------------------------
+
+    def _construct_enum(self, layout: omniir.EnumLayout, variant: str, values) -> ir.Value:
+        """Allocate one enum value of `variant` with `values` as its payload
+        — the shared body of `_emit_enum_new`, factored so a weak read can
+        build the `Option` it returns."""
+        struct = self._variant_struct(layout, variant)
+        raw = self.builder.call(
+            self.runtime.alloc(),
+            [self.runtime.sizeof(self.builder, struct), self._enum_destroy(layout)],
+            name="opt",
+        )
+        typed = self.builder.bitcast(raw, struct.as_pointer())
+        self.builder.store(
+            ir.Constant(_I64, layout.tag_of(variant)), _gep_field(self.builder, typed, 0)
+        )
+        for position, value in enumerate(values):
+            self.builder.store(value, _gep_field(self.builder, typed, position + 1))
+        return self.builder.bitcast(raw, self._enum_struct(layout.name).as_pointer())
+
+    def _option_payload_or_null(
+        self, value: ir.Value, option_type: Type, target_llvm: ir.Type
+    ) -> ir.Value:
+        """The target pointer inside an `Option<T>` value — its `Some`
+        payload, or a null `T*` when it is `none`. Used to take the target
+        out of the value assigned to a weak field."""
+        layout = self._enum_layout(option_type)
+        assert layout is not None, option_type
+        tag = self.builder.load(_gep_field(self.builder, value, 0))
+        is_some = self.builder.icmp_signed(
+            "==", tag, ir.Constant(_I64, layout.tag_of("Some"))
+        )
+        some_block = self.builder.append_basic_block("wsome")
+        none_block = self.builder.append_basic_block("wnone")
+        merge_block = self.builder.append_basic_block("wmerge")
+        slot = self.builder.alloca(target_llvm, name="target")
+        self.builder.cbranch(is_some, some_block, none_block)
+
+        self.builder.position_at_end(some_block)
+        some_struct = self._variant_struct(layout, "Some")
+        typed = self.builder.bitcast(value, some_struct.as_pointer())
+        self.builder.store(
+            self.builder.load(_gep_field(self.builder, typed, 1)), slot
+        )
+        self.builder.branch(merge_block)
+
+        self.builder.position_at_end(none_block)
+        self.builder.store(ir.Constant(target_llvm, None), slot)
+        self.builder.branch(merge_block)
+
+        self.builder.position_at_end(merge_block)
+        return self.builder.load(slot)
+
+    def _emit_weak_store(self, inst: omniir.Inst) -> None:
+        obj, value = self._operands(inst)
+        field_name = inst.attrs["field"]
+        kind = inst.attrs["kind"]
+        class_name = self._class_operand(obj, "weak field assignment")
+        index = self._field_index(class_name, field_name)
+        slot = self.runtime.struct_field(self.builder, obj, index)
+        target_llvm = slot.type.pointee
+        if kind == "weak":
+            target = self._option_payload_or_null(
+                value, inst.operands[1].type, target_llvm
+            )
+        else:  # unowned — the value is the target pointer itself
+            target = value
+        target_i8 = self.builder.bitcast(target, _I8_PTR)
+        # Point the field weakly at the target, and let go of whatever it
+        # pointed at before. Weak-retain first so a self-assignment can't
+        # free the target between the two.
+        self.builder.call(self.runtime.weak_retain(), [target_i8])
+        old = self.builder.load(slot)
+        self.builder.call(
+            self.runtime.weak_release(), [self.builder.bitcast(old, _I8_PTR)]
+        )
+        self.builder.store(target, slot)
+        # The value we were handed (`Some(root)`, or the `owner` +1) is
+        # consumed: dropping it releases the *strong* reference it carried,
+        # leaving the field holding the target only weakly.
+        self._emit_release(value)
+
+    def _emit_weak_load(self, inst: omniir.Inst) -> ir.Value:
+        obj = self._operands(inst)[0]
+        field_name = inst.attrs["field"]
+        kind = inst.attrs["kind"]
+        class_name = self._class_operand(obj, "weak field access")
+        index = self._field_index(class_name, field_name)
+        raw = self.builder.load(self.runtime.struct_field(self.builder, obj, index))
+        raw_i8 = self.builder.bitcast(raw, _I8_PTR)
+        alive = self.builder.call(self.runtime.weak_is_alive(), [raw_i8])
+
+        if kind == "unowned":
+            # Panics where a weak read would be `none` — the target is gone,
+            # and `unowned` trusted that it would not be.
+            dead_block = self.builder.append_basic_block("unowned.dead")
+            ok_block = self.builder.append_basic_block("unowned.ok")
+            self.builder.cbranch(alive, ok_block, dead_block)
+            self.builder.position_at_end(dead_block)
+            self.runtime.emit_panic(
+                self.builder,
+                self._string_constant(
+                    "error: unowned reference read after its target was deallocated"
+                ),
+            )
+            self.builder.position_at_end(ok_block)
+            self._emit_retain(raw)
+            return raw
+
+        # weak — build `Some(retain(p))` when alive, `none` otherwise.
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        option_llvm = self._llvm_type(inst.type)
+        some_block = self.builder.append_basic_block("weak.some")
+        none_block = self.builder.append_basic_block("weak.none")
+        merge_block = self.builder.append_basic_block("weak.merge")
+        slot = self.builder.alloca(option_llvm, name="weakopt")
+        self.builder.cbranch(alive, some_block, none_block)
+
+        self.builder.position_at_end(some_block)
+        self._emit_retain(raw)
+        self.builder.store(self._construct_enum(layout, "Some", [raw]), slot)
+        self.builder.branch(merge_block)
+
+        self.builder.position_at_end(none_block)
+        self.builder.store(self._construct_enum(layout, "none", []), slot)
+        self.builder.branch(merge_block)
+
+        self.builder.position_at_end(merge_block)
+        return self.builder.load(slot)
 
     # globals -----------------------------------------------------------------------------
 
@@ -1115,7 +1802,24 @@ class IRToLLVM(LLVMCodegen):
         return self.builder.call(self.runtime.string_char_at(), [text, index])
 
     def _emit_to_str(self, inst: omniir.Inst) -> ir.Value:
-        return self._stringify_value(self._operands(inst)[0])
+        op_type = inst.operands[0].type
+        value = self._operands(inst)[0]
+        if isinstance(op_type, SizedIntType):
+            # M40 — width and signedness come from the OmniIR type, which
+            # the raw i8/i16/… value cannot carry. Widen to i64 and render
+            # signed or unsigned, matching the print path.
+            if op_type.bits < 64:
+                value = (
+                    self.builder.sext(value, _I64)
+                    if op_type.signed
+                    else self.builder.zext(value, _I64)
+                )
+            return (
+                self._stringify_int(value)
+                if op_type.signed
+                else self._stringify_uint(value)
+            )
+        return self._stringify_value(value)
 
     # The String library (M33). Each of these is one call to a helper in
     # `llvm_runtime.py` — the work lives there because it is real code
@@ -1301,6 +2005,94 @@ class IRToLLVM(LLVMCodegen):
             return self._class_equals(class_name)
         raise LLVMCodegenError(f"the native backend doesn't support calling '{symbol}' yet")
 
+    # -- M38: the program's arguments -------------------------------------
+
+    def _argc_global(self) -> ir.GlobalVariable:
+        return self._io_global("omni.argc", _I32)
+
+    def _argv_global(self) -> ir.GlobalVariable:
+        return self._io_global("omni.argv", _I8_PTR.as_pointer())
+
+    def _io_global(self, name: str, type_: ir.Type) -> ir.GlobalVariable:
+        existing = self.module.globals.get(name)
+        if existing is not None:
+            return existing
+        variable = ir.GlobalVariable(self.module, type_, name)
+        variable.linkage = "internal"
+        variable.initializer = ir.Constant(type_, None)
+        return variable
+
+    def _emit_args(self, inst: omniir.Inst) -> ir.Value:
+        """`args` — `main`'s `argv[1:]` as a fresh `Array<String>`.
+
+        `argv[0]` is dropped, matching the interpreter, where `args`
+        holds what was written after the program and never the program
+        itself. Each element is *copied* into an ARC string rather than
+        pointed at: `argv`'s own storage is the C runtime's, outside the
+        refcount graph, and an Omni String that aliased it could not be
+        released like every other one.
+        """
+        return self.builder.call(
+            self.runtime.build_args(),
+            [
+                self.builder.load(self._argc_global()),
+                self.builder.load(self._argv_global()),
+            ],
+            name="args",
+        )
+
+    # -- M38: file I/O ----------------------------------------------------
+
+    def _emit_read_file(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        path = self._operands(inst)[0]
+        err_slot = self.builder.alloca(_I8_PTR, name="io.err")
+        contents = self.builder.call(self.runtime.read_file(), [path, err_slot])
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned("!=", contents, ir.Constant(_I8_PTR, None)),
+            lambda: [contents],
+            lambda: [self.builder.load(err_slot)],
+        )
+
+    def _emit_write_file(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        path, contents = self._operands(inst)
+        message = self.builder.call(self.runtime.write_file(), [path, contents])
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned("==", message, ir.Constant(_I8_PTR, None)),
+            # `Result<None, String>` — `Ok` carries the unit payload, which
+            # `_llvm_type` gives one bit (see there).
+            lambda: [ir.Constant(_I1, 0)],
+            lambda: [message],
+        )
+
+    def _io_result(self, layout, ok_flag: ir.Value, ok_values, err_values) -> ir.Value:
+        """Branch on `ok_flag` and build `Ok(...)` or `Err(...)`, joining
+        the two through an alloca. Shared by both file builtins, which
+        differ only in what they carry."""
+        ok_block = self.builder.append_basic_block("io.ok")
+        err_block = self.builder.append_basic_block("io.err")
+        merge = self.builder.append_basic_block("io.merge")
+        slot = self.builder.alloca(
+            self._enum_struct(layout.name).as_pointer(), name="io.result"
+        )
+        self.builder.cbranch(ok_flag, ok_block, err_block)
+
+        self.builder.position_at_end(ok_block)
+        self.builder.store(self._construct_enum(layout, "Ok", ok_values()), slot)
+        self.builder.branch(merge)
+
+        self.builder.position_at_end(err_block)
+        self.builder.store(self._construct_enum(layout, "Err", err_values()), slot)
+        self.builder.branch(merge)
+
+        self.builder.position_at_end(merge)
+        return self.builder.load(slot)
+
     def _emit_print(self, inst: omniir.Inst) -> None:
         operands = self._operands(inst)
         if len(operands) != 1:
@@ -1308,6 +2100,23 @@ class IRToLLVM(LLVMCodegen):
                 "the native backend's print/println only supports a single argument so far"
             )
         value = operands[0]
+        op_type = inst.operands[0].type
+        if isinstance(op_type, SizedIntType):
+            # M40 — widen to i64 for the print helper, sign- or
+            # zero-extending by the type's own signedness, then print
+            # signed (`%lld`) or unsigned (`%llu`) to match. A `UInt64` is
+            # already i64 and needs no extension, only the unsigned format.
+            if op_type.bits < 64:
+                value = (
+                    self.builder.sext(value, _I64)
+                    if op_type.signed
+                    else self.builder.zext(value, _I64)
+                )
+            if op_type.signed:
+                self._print_int(value)
+            else:
+                self._print_uint(value)
+            return
         if value.type == _I64:
             self._print_int(value)
         elif value.type == _I1:
@@ -1317,11 +2126,14 @@ class IRToLLVM(LLVMCodegen):
         elif value.type == _I8_PTR:
             self.builder.call(self._puts(), [value])
         else:
-            rendered = self._stringify_container(value)
+            # M38 — an `Any` renders through its tag, unquoted at the top
+            # level exactly as a String does (`println(x)` where `x`
+            # holds "hi" prints `hi`, not `"hi"`).
+            rendered = self._stringify_dynamic(value) or self._stringify_container(value)
             if rendered is None:
                 raise LLVMCodegenError(
                     "the native backend's print/println only supports String, Int, "
-                    "Bool, Float, Array, and Map values so far"
+                    "Bool, Float, Array, Map and Any values so far"
                 )
             self.builder.call(self._puts(), [rendered])
             # The rendering is a +1 String the IR never named, so it is

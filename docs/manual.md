@@ -38,9 +38,9 @@ Four decisions do most of the work to get there:
   borrow checker is the single most-cited reason people bounce off Rust.
   Omni uses ARC (Swift's model) instead: retain/release bookkeeping the
   compiler inserts for you, with cycle detection, and `weak`/`unowned`
-  annotations (**PLANNED**, roadmap M15) for the rare case where you need
-  to break a cycle yourself. You get predictable, GC-pause-free memory
-  management without ever writing a lifetime annotation.
+  annotations for the rare case where you need to break a cycle
+  yourself. You get predictable, GC-pause-free memory management without
+  ever writing a lifetime annotation. See [§3.8](#38-memory-model--arc).
 - **Real static types, but rarely written down.** Python's dynamic typing
   makes small scripts fast to write and large programs fragile. Omni
   infers types almost everywhere (bidirectional inference) so code reads
@@ -56,15 +56,28 @@ Four decisions do most of the work to get there:
   by a compiler engineer. This is a running discipline (audited explicitly
   at the M12 release checkpoint), not a one-time feature.
 
-Omni's implementation itself is staged the same way a language's *user*
-should be able to trust it: **Phase A** is a Python-hosted reference
-interpreter (this is what you're running today — `omni run file.om`).
-**Phase B** rewrites the compiler (`omnic`) in Omni itself
-(self-hosting) — in progress, see [§6](#6-compiler-architecture). **Phase
-C** adds an LLVM native backend for real compiled binaries — not yet
-started. The Phase A interpreter is kept permanently as a
-differential-testing oracle even after Phase B/C land, not retired once
-they're trusted.
+Omni's implementation is staged the same way a language's *user* should
+be able to trust it. **Phase A** is a Python-hosted reference
+interpreter — `omni run file.om`. **Phase C** is an LLVM native backend
+that produces real compiled binaries — `omni build file.om -o prog`.
+Both are shipping, and **the bar every feature is held to is that a
+compiled binary's output matches `omni run` byte for byte**, with the
+compiled program's allocations and frees balancing to zero. The
+reference interpreter is kept permanently as a differential-testing
+oracle rather than retired once the backend is trusted; several of the
+bugs listed in `docs/decisions.md` exist as entries only because the two
+were compared.
+
+**Phase D** is optimization behind unchanged semantics, and **Phase E**
+is self-hosting — rewriting the compiler in Omni. The standard library's
+regex engine ([§3.15](#315-regular-expressions)) is written in Omni
+already, which is the first real evidence the language carries that
+kind of work.
+
+**The language is feature-complete.** Every milestone on the
+language-completeness list has shipped, every example in `examples/`
+compiles natively and matches `omni run`, and the two runtimes have no
+known disagreement left.
 
 ## 2. Getting started
 
@@ -78,11 +91,16 @@ The `omni` CLI (implemented in `interpreter/omnilang/cli.py`):
 
 | Command | What it does |
 |---|---|
-| `omni run file.om` | Type-check, then execute |
+| `omni run file.om` | Type-check, then execute (the reference interpreter) |
+| `omni build file.om -o prog` | Type-check, compile to a native binary, and link it |
 | `omni check file.om` | Type-check only, no execution |
 | `omni tokens file.om` | Dump the lexer's token stream (debugging) |
 | `omni ast file.om` | Dump the parsed AST (debugging) |
-| `omni run --trace-arc file.om` | Execute, printing every simulated retain/release event |
+| `omni run --trace-arc file.om` | Execute, printing every retain/release event |
+
+`omni build` needs a system linker (`cc`) on PATH. A program that
+declares `extern` functions ([§3.12](#312-ffi)) is linked against the
+libraries it names automatically.
 
 `file.om -- arg1 arg2` passes `arg1`/`arg2` through to the program as
 `args: Array<String>` (see [§4](#4-standard-library)).
@@ -312,7 +330,7 @@ async task. See `examples/14_exit_and_panic_model.om`.
 let found: Int? = Some(5)          // Int? is sugar for Option<Int>
 let missing: Int? = none
 
-println(found ?? 0)                // 5  (nil-coalescing)
+println(found ?? 0)                // 5  (none-coalescing)
 println(missing ?? 0)              // 0
 
 let opt_box: Option<Box<Int>> = Some(Box { value: 7 })
@@ -336,8 +354,11 @@ retain/release event — ARC bookkeeping itself is always on since M15;
 `--trace-arc` only controls whether those events are printed).
 
 Breaking a cycle on purpose: `weak`/`unowned` **class field modifiers**
-(mutually exclusive) — Swift's model, named in Phase C's original outline
-and landed in M15:
+(mutually exclusive) — Swift's model, and they work in compiled binaries
+too: the object header carries a strong and a weak count, the destructor
+runs when the strong count reaches zero, and the storage is freed only
+when both do, so a weak read can safely observe a dead object's header
+and answer `none` rather than dereferencing freed memory:
 
 ```
 class Node {
@@ -363,11 +384,13 @@ anything ARC doesn't track), and — the actual point of either existing —
 cycle-forming edge, so respelling one field in a two-class cycle this way
 is genuinely how you break it. See `examples/13_weak_and_unowned_references.om`.
 
-ARC refcount operations becoming atomic (needed once real concurrent
-threads exist, Phase C) is locked in as a decision (ADR #16) with no
-accompanying code yet — Phase A/B are single-threaded (even `async`/
-`spawn` is cooperative scheduling, not preemptive), so there's nothing to
-synchronize against until Phase C.
+ARC refcount operations becoming atomic is locked in as a decision (ADR
+#16) with no accompanying code yet, and it is deliberately **the gate
+before anything genuinely concurrent**: both runtimes are
+single-threaded today — even `async`/`spawn` is cooperative scheduling,
+not preemptive — so there is nothing to synchronize against, and
+shipping native threads before atomic counts would be shipping a data
+race. See `docs/roadmap.md`'s Phase D section.
 
 ### 3.9 Concurrency — structured async/await
 
@@ -403,8 +426,9 @@ def square(x: Int) -> Int {
 Written directly before `def`, on top-level functions or class methods:
 `compute(pure)` is compiler-enforced (no I/O, no mutating captured outer
 state); `compute(gpu)` and `compute(unsafe)` are parsed and recorded
-today, targeting GPU codegen and manual/arena memory control respectively
-once Phase C exists.
+today, targeting GPU codegen and manual/arena memory control
+respectively. Neither changes what a program does yet — a function
+carrying one still executes as ordinary Omni code in both runtimes.
 
 ### 3.11 Modules
 
@@ -449,28 +473,64 @@ the right `from "..." import name` line automatically or on accept — see
 
 ```
 extern def sqrt(x: Float) -> Float from "libm"
-extern def getpid() -> Int from "libc"
+extern def labs(x: Int) -> Int from "libc"
+extern def abs(x: Int32) -> Int32 from "libc"
+
+println(sqrt(16.0))     // 4.0
 ```
 
 `extern def NAME(params) -> ReturnType from "libname"` — a signature
-only, no body. **Parse and statically validate only** — the same scope
-cut `compute(gpu)` used: real linking has no meaning until Phase C's
-native codegen exists. A call type-checks through the exact same
-`CallExpr`/`FunctionType` path an ordinary function call does (arity and
-argument types checked with zero special-casing) — but *calling* one at
-runtime is a deliberate error, not a silent no-op:
+only, no body. It **links and calls the real function**, in both
+runtimes: `omni build` emits a direct call and passes `-lm`/`-lc` to the
+linker, and `omni run` reaches the same symbol through `ctypes`. Neither
+one simulates the other. A symbol that does not exist fails at the
+declaration, which is where a compiled binary fails too.
+
+**What crosses the boundary**: the register-passed scalars — `Int`,
+`Int8`–`Int64`, `UInt8`–`UInt64`, `Float`, `Bool`, `None` as a return
+type — and a `String` **argument**, which is a borrowed `const char*`:
 
 ```
-error: 'sqrt' is an extern function (from "libm") — FFI calls aren't
-linkable yet; Phase A/B have no native codegen to link against (see Phase C)
+extern def strlen(s: String) -> Int from "libc"
+println(strlen("héllo"))        // 6 — bytes, as `len` also counts
 ```
 
-Unlike `compute(gpu)`, which still executes as ordinary Omni code today
-(the GPU intent is just a hint the interpreter currently ignores), an
-`extern` declaration has no Omni body at all — there's nothing to fall
-back to running, so a clear runtime error is more honest than a silent
-no-op or a made-up return value. Not combinable with `async`/
-`compute(...)`. See `spec/11-ffi.md`, `examples/16_ffi_extern_declarations.om`.
+An Omni String already *is* a NUL-terminated `i8*` with no interior NUL,
+so that is the same direct call with no copy and no conversion, and
+nothing is transferred in either direction. A String *return* is
+refused: ownership of a returned `char*` isn't expressible in a C
+signature — `strdup` expects you to free it and `getenv` crashes if you
+do, and `char *f(void)` doesn't say which.
+
+Anything else is refused at the declaration:
+
+```
+error: parameter 's' of extern function 'puts' has type 'String', which
+can't cross the FFI boundary — an extern signature may only use Int,
+Int8-Int64, UInt8-UInt64, Float, Bool. Omni has no 'unsafe', so types
+whose layout or ownership a C function could violate are refused rather
+than trusted
+```
+
+That restriction *is* Omni's FFI safety story. Rust reaches its FFI
+through `unsafe extern`, C# through `unsafe`, Zig through pointer casts
+— because their boundary admits types the callee can misuse. Omni admits
+only types where there is nothing to misuse: no Omni memory reaches
+foreign code, and no foreign pointer enters the refcount graph. The cost
+is real — a C API taking a `char*` is out of reach today — and the way
+in is a specific widening with its own design, not a general escape.
+
+**`Int` is `int64_t`, not C's `int`.** A C function declared `int` needs
+`Int32` on the Omni side; this is the mapping most likely to be got
+wrong, and an argument that does not fit its declared width is refused
+at the call rather than silently truncated.
+
+A program may declare a libc symbol Omni's own runtime uses (`strlen`,
+`malloc`, `write`) — it is the same function and the declaration is
+shared. Two *disagreeing* signatures for one symbol are refused.
+
+Not combinable with `async`/`compute(...)`. See `spec/11-ffi.md` and
+`examples/16_ffi_extern_declarations.om`.
 
 ### 3.13 Sized integers
 
@@ -483,7 +543,7 @@ let also_small: Int8 = 27
 println(small + also_small)     // 127
 
 let byte: UInt8 = 200
-println(byte + 55)              // 255
+println(byte + 55)              // 255 — the literal 55 is a UInt8 here
 
 def sum32(a: Int32, b: Int32) -> Int32 {
     return a + b
@@ -496,26 +556,186 @@ mean overflow-checking *every* arithmetic operation in the language,
 since `Int` is used everywhere already; `Int` stays exactly the ordinary,
 unsized default it always was, unaffected by this feature.
 
-Two *different* sized types never implicitly mix — `Int8 + Int16`,
-`Int8 + Int`, and `Int8 * Float` are all compile errors; a sized int
-always widens to/from the ordinary `Int` though (same representation
-underneath), which is also what makes `let x: Int8 = 5` work at all.
+Two *different* sized types never implicitly mix — `Int8 + Int16` and
+`Int8 * Float` are compile errors.
+
+A written-out **literal** is not a sized type, though: it is a number
+with no width until the context gives it one, so `byte + 55` and
+`flags & 0xFF` compile and the literal takes the other side's width
+(M41, the same rule Rust follows). The range check comes with it —
+`byte + 300` fails naming `UInt8`. Reaching through `-` and `~` too, so
+`~0xFF` is a `UInt64` where the context wants one.
 Comparisons are more lenient than arithmetic on purpose: `x < 0` or
 `x == 5` against a bare literal is fine (a comparison's result is always
 `Bool` either way, unlike arithmetic where the result type would be
 ambiguous).
 
-**Honest limit**: "overflow panics by default" only landed as a
-**compile-time** check — an out-of-range literal in a sized-int `let`/
-`var` (`let x: Int8 = 300`) is a compile error, but *runtime* arithmetic
-overflow is not caught (`UInt8(200) + UInt8(100)` silently produces 300,
-doesn't panic). Sized integers are type-erased at runtime, the same
-pattern M6b's generics already use — a genuine runtime overflow check
-would need sized ints to carry their width at runtime, which is a
-meaningfully bigger change than this feature's actual goal (explicit-
-width types that don't silently mix). See
-`docs/decisions.md`/`spec/03-types-and-inference.md` for the full
-reasoning.
+**Overflow panics, at every width, in both runtimes.** An out-of-range
+literal (`let x: Int8 = 300`) is a compile error, and arithmetic that
+overflows its width at runtime panics rather than wrapping:
+
+```
+let a: UInt8 = 200
+let b: UInt8 = 100
+println(a + b)      // error: overflow in '+': result does not fit in UInt8
+```
+
+The same rule applies to plain `Int` at 64 bits. **No Omni integer
+arithmetic is unchecked** — wrapping was never a policy sitting
+alongside the others, it was the absence of one, and a silently wrong
+number is the thing a language aiming to be as safe as Rust cannot
+produce. See `docs/decisions.md` ADR #45 and #49.
+
+### 3.14 `Any` — the dynamic escape hatch
+
+Most code never needs it: generics ([§3.3](#33-generics)) cover the
+cases that would otherwise reach for a dynamic value. What is left is
+genuinely heterogeneous data — a config map, a JSON-shaped record:
+
+```
+let record: Map<String, Any> = {"name": "Aria", "age": 30, "active": true}
+println(record)          // {"name": "Aria", "age": 30, "active": true}
+
+let who: String = record["name"]
+let age: Int = record["age"]
+println("${who} is ${age}")
+```
+
+An `Any` holds an `Int`, `Float`, `Bool`, `String` or `None`, in a
+reference-counted box that is reclaimed like any other value.
+
+**Taking a value back out is checked.** `Any` is assignable in both
+directions, so `let n: Int = record["name"]` type-checks and there is
+nothing static left to catch it. Both runtimes compare the box's tag
+against the type the slot demands:
+
+```
+error: this Any holds a String, but Int was expected
+```
+
+Omni has no `unsafe`, and an unchecked unbox is exactly the hole `Any`
+would otherwise open in an otherwise statically typed language. Same
+rule as bounds checks, integer overflow and `unowned` reads after
+death: a static promise that cannot be kept statically is checked, not
+trusted.
+
+### 3.15 Regular expressions
+
+```
+import "std/regex.om"
+
+match regex("\\d+\\.?\\d*") {
+    case Ok(number) => {
+        println(regex_find_all(number, "12 crates at 3.50"))   // ["12", "3.50"]
+        println(regex_replace(number, "12 crates at 3.50", "N"))
+    }
+    case Err(message) => println(message)
+}
+```
+
+`std/regex.om` is the standard library's first module, and **it is
+written in Omni** — `omni run` and a compiled binary execute the same
+source, so there is no second implementation free to disagree with the
+first. An `import` path that is not explicitly relative (`./`, `../`)
+resolves against the Omni installation rather than the importing file.
+
+A pattern is compiled once by `regex(pattern) -> Result<Regex, String>`;
+an invalid pattern is an `Err`, never a panic, because patterns are
+often data. Then `regex_match`, `regex_find`, `regex_find_all`,
+`regex_replace`, `regex_split`, and `regex_span` for the raw offsets.
+
+Matching is **leftmost-first** — the semantics Perl, Python, Go and Rust
+all give, so `a|ab` finds `a` in `"ab"`.
+
+**It cannot backtrack, and that is the feature.** The engine is a
+Thompson NFA simulated by a Pike VM: it visits each program counter at
+most once per input position, so the work is proportional to
+`len(pattern) × len(input)` on *every* input — including the ones that
+make a Perl-style engine take exponential time.
+
+```
+let bomb = regex("(a+)+b")          // the canonical ReDoS pattern
+// 2000 characters: immediate here; Python's own `re` needs roughly a
+// third of a second for 22.
+```
+
+The consequence is stated rather than discovered: **no backreferences
+and no lookaround**, because neither is expressible in a finite
+automaton, and admitting either is what forces an engine back into
+backtracking. Capture groups, non-greedy quantifiers and Unicode-aware
+`\\w`/`\\d`/`\\s` are not here yet either — see
+`spec/09-standard-library.md`.
+
+### 3.16 Bitwise operations
+
+```
+println(0b1100 & 0b1010)        // 8
+println(0b1100 | 0b1010)        // 14
+println(0b1100 ^ 0b1010)        // 6
+println(~0)                     // -1
+println(1 << 10)                // 1024
+println(0xFF >> 4)              // 15
+```
+
+On the integer types Omni already has — `Int` and `Int8`…`UInt64`.
+There is deliberately no separate `Bits` type: a `UInt64` *is* a 64-bit
+pattern, and a second integer hierarchy would restate that while
+doubling the surface. Compound assignment (`&=`, `|=`, `^=`, `<<=`,
+`>>=`) works as you'd expect, and literals come in hex, binary and octal
+with `_` separators: `0xFF`, `0b1010_0110`, `0o755`, `1_000_000`.
+
+**These are the only integer operations in Omni with no runtime check.**
+Every arithmetic operator panics on overflow — but every bit pattern of
+a given width *is* a value of that width, so `&`, `|`, `^` and `~`
+cannot produce one that doesn't fit. One instruction, no branch.
+
+**Precedence is Python's and Rust's, not C's.** All of it binds tighter
+than a comparison:
+
+```
+if perms & FLAG_WRITE != 0 { ... }      // (perms & FLAG_WRITE) != 0
+```
+
+In C that same line means `perms & (FLAG_WRITE == 0)` — the language's
+best-known precedence mistake, and one that compiles. The shifts sit
+just above `+`/`-`, so `1 << n - 1` is `1 << (n - 1)`: the mask you
+meant.
+
+**`>>` follows the operand's own type** — arithmetic (sign-filling) for
+a signed type, logical (zero-filling) for an unsigned one, the same rule
+`<` already uses to decide how to order them.
+
+**A shift at or past the width is defined.** Every bit moves out, so the
+answer is 0, or the sign fill for an arithmetic `>>`:
+
+```
+println(1 << 64)                // 0
+def top(h: UInt64, k: UInt64) -> UInt64 { return h >> (64 - k) }
+```
+
+`top(hash, 0)` asks for the top zero bits and gets zero. In C that is
+undefined behaviour, and it is a well-known source of bugs. A
+**negative** count has no defined answer at any width, so it panics —
+the same standing as a negative array index.
+
+#### Modular arithmetic
+
+`+`, `-` and `*` panic on overflow, which is right for arithmetic and
+wrong for the one place wrapping *is* the intent: hashes, PRNGs,
+checksums. FNV-1a is not a computation that overflowed.
+
+```
+h = wrapping_mul(h, prime)
+```
+
+Named functions rather than Swift's `&+`/`&*` operators, on purpose:
+wrapping is rare and load-bearing, and a reader shouldn't have to notice
+that one glyph differs from another to see that a multiply is modular.
+
+Together these make a real PRNG ordinary Omni code — `examples/22_bitwise.om`
+has an xorshift64 that matches a reference implementation exactly, and
+`interpreter/stress/bitwise.om` runs a Sieve of Eratosthenes over a
+`UInt64` bitset.
 
 ## 4. Standard library
 
@@ -525,19 +745,34 @@ Everything below is a **free function** — `push(arr, x)`, never
 
 - **Scalars**: `Int`, `Float`, `Bool`, `String` — strings support
   `"${expr}"` interpolation, evaluated and stringified inline, arbitrarily
-  nestable.
-- **`Array<T>`**: `push`, `pop`, `len`, `map`, `filter`, `reduce`.
+  nestable. A String is a NUL-terminated UTF-8 byte sequence containing
+  no NUL byte, and `len`/`s[i]`/`substring` all count **bytes**, so
+  `len("héllo")` is 6. Binary data belongs in `Array<UInt8>`.
+- **`Array<T>`**: `push`, `pop`, `len`, `map`, `filter`, `reduce`,
+  `sort`, `reverse`.
 - **`Map<K,V>`**: `keys`, `values`, `has`, `remove`, plus `len`.
+- **String functions**: `split`, `join`, `trim`, `trim_start`,
+  `trim_end`, `upper`, `lower`, `replace`, `repeat`, `find`,
+  `starts_with`, `ends_with`, `substring`, `chars`, `to_int`,
+  `to_float`, `to_string`.
+- **Numbers**: `abs`, `min`, `max`, `sqrt`, `pow`, `floor`, `ceil`,
+  `round`, plus `wrapping_add`/`wrapping_sub`/`wrapping_mul`
+  ([§3.16](#316-bitwise-operations)).
 - **`Option<T>`**: `Some(v)` / `none`, `is_some`, `is_none`, `unwrap`.
 - **`Result<T,E>`**: `Ok(v)` / `Err(e)`, `is_ok`, `is_err`, `unwrap_err`,
   plus `unwrap` (shared with `Option`, Rust's convention).
 - **`print`/`println`**: variadic, any argument types.
 - **`assert(cond, msg)` / `panic(msg)` / `exit(code)`**: see [§3.6](#36-error-handling--resultte-and-).
 - **File I/O**: `read_file(path) -> Result<String, String>`,
-  `write_file(path, contents) -> Result<nil, String>` — added as Phase B
-  prerequisite infrastructure (a self-hosted compiler needs to read the
-  source it's compiling).
-- **`args: Array<String>`**: command-line arguments after `--`.
+  `write_file(path, contents) -> Result<None, String>`. The error is
+  `strerror(errno)` — "No such file or directory" — in both runtimes.
+- **`args: Array<String>`**: command-line arguments after `--` under
+  `omni run`, and `argv[1:]` in a compiled binary. The program's own
+  name is never included.
+- **Omni source, not builtins**: `std/regex.om`
+  ([§3.15](#315-regular-expressions)), reached with
+  `import "std/regex.om"`. This is the preferred shape for anything new:
+  a module both runtimes execute *as Omni* cannot drift between them.
 - **Explicitly out of scope for v1**: network I/O, `read_line`.
 
 ## 5. Tooling reference
@@ -546,52 +781,65 @@ Everything below is a **free function** — `push(arr, x)`, never
 |---|---|---|
 | `omni run` | shipped | Type-check, then execute |
 | `omni check` | shipped | Type-check only |
+| `omni run --trace-arc` | shipped | Execute, printing every retain/release |
 | `omni tokens` / `omni ast` | shipped | Debug dumps |
 | `omni lint` | **PLANNED** | Warnings for legal-but-probably-wrong code: unused bindings, unreachable code, shadowing — see `docs/roadmap.md`'s Linter section |
 | `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
 | `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |
 | `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |
-| `omni add` / `omni build` | **PLANNED** | Package manager, reads `omni.toml` |
+| `omni build` | shipped | Compile to a native binary and link it |
+| `omni add` | **PLANNED** | Package manager, reads `omni.toml` |
 
-None of the planned commands exist yet; all are tracked in
-`docs/roadmap.md`'s "Ecosystem & Process" section with their own
-sequencing notes.
+The planned commands are tracked in `docs/roadmap.md`'s "Ecosystem &
+Process" section with their own sequencing notes.
 
 ## 6. Compiler architecture
 
-Three phases, each a real milestone in `docs/roadmap.md`:
+Each phase is a real milestone series in `docs/roadmap.md`:
 
-- **Phase A** (complete, tagged v0.1) — a Python-hosted tree-walking
-  reference interpreter (`interpreter/omnilang/`: `lexer.py` → `parser.py`
-  → `infer.py` (type checker) → `interpreter.py`). This is the
-  `omni` CLI you use today, and stays in the toolchain permanently as a
-  differential-testing oracle even after Phases B/C land.
-- **Phase B** (in progress, currently paused for Phase A2) — `omnic`, the
-  Omni compiler, rewritten in Omni itself. `compiler/omnic/lexer.om` and
-  `parser.om` are complete and verified byte-for-byte/structurally
-  against the Phase A reference (see
-  [spec/10-self-hosting.md](../spec/10-self-hosting.md) for the full
-  methodology and the real language gaps this surfaced — file I/O, a
+- **Phase A** (complete) — a Python-hosted tree-walking reference
+  interpreter (`interpreter/omnilang/`: `lexer.py` → `parser.py` →
+  `infer.py` (type checker) → `interpreter.py`). It stays in the
+  toolchain permanently as a differential-testing oracle rather than
+  being retired once the backend is trusted.
+- **Phase C** (complete for the language) — the LLVM native backend, and
+  what `omni build` runs:
+
+  ```
+  infer.py → ir/lower.py → llvm_from_ir.py → llvm_runtime.py → object file → cc
+              (AST→OmniIR)   (OmniIR→LLVM)    (ARC, containers, I/O)
+  ```
+
+  OmniIR is an SSA intermediate representation with **ownership
+  annotations on every instruction** and a verifier that rejects a
+  function where an owned value is never consumed, consumed twice on one
+  path, or still outstanding at a `return`. That verifier is why ARC
+  bugs in this project are compile errors rather than leaks found later
+  by `leaks`.
+
+  Explicit ARC lowering, `weak`/`unowned`-based cycle breaking (no
+  runtime cycle collector), static trait dispatch, generics by
+  monomorphization, closures as a single managed box, and checked
+  arithmetic at every integer width.
+- **Phase D** (next) — optimization behind unchanged semantics:
+  reference-count elision (Perceus), escape analysis, and **atomic
+  refcounts as the gate before anything concurrent**.
+- **Phase E** — self-hosting: `omnic`, the Omni compiler, written in
+  Omni. `compiler/omnic/lexer.om` and `parser.om` are complete and
+  verified against the Phase A reference (see
+  [spec/10-self-hosting.md](../spec/10-self-hosting.md) for the
+  methodology and the real language gaps it surfaced — file I/O, a
   spellable `Any` type, string indexing, `import`, trailing commas, a
-  class-method-scoping bug, and more). Deliberately paused there through
-  Phase A2 (enums/`match`, modules, `weak`/`unowned`, panic/`exit`, sized
-  integers, `extern` — M13–M18, all now complete, see
-  `docs/roadmap.md`), so `types.om`/`codegen.om` get written once against
-  the language's settled grammar rather than early and retrofitted six
-  milestones later. Resumes at `types.om` next. Target output:
-  Omni → Python transpilation, reusing the trusted Python substrate
-  rather than building a new execution engine.
-- **Phase C** (outline only, not started) — an LLVM native backend:
-  explicit ARC lowering, `weak`/`unowned`-based cycle breaking (no
-  runtime cycle collector), static trait dispatch by default (vtables
-  only for explicit `dyn Trait`), and a stdlib rewritten in Omni plus
-  thin native primitives.
+  class-method-scoping bug, and more; every one of them has since
+  shipped). `std/regex.om` is the first standard-library module written
+  in Omni, and the first substantial evidence the language carries this
+  kind of work.
 
-The self-hosting bootstrap proof (once Phase B is complete): Stage 0 (the
-Python interpreter runs `omnic.om` directly) compiles `omnic.om` into
-Stage 1; Stage 1 recompiles the same source into Stage 2; Stage 1 and
-Stage 2 output must be byte-identical — the fixed point that proves the
-self-hosted compiler is correct.
+The self-hosting bootstrap proof: Stage 0 (the Python interpreter runs
+`omnic.om` directly) compiles `omnic.om` into Stage 1; Stage 1
+recompiles the same source into Stage 2; Stage 1 and Stage 2 output must
+be byte-identical — the fixed point that proves the self-hosted compiler
+is correct.
 
 ## 7. Versioning, contribution, and license
 
@@ -603,8 +851,11 @@ self-hosted compiler is correct.
   SemVer, with a deprecation cycle of at least one minor version before
   removing anything. ADR: `docs/decisions.md` #14.
 - **Security model**: v1 has no sandboxing — `compute(unsafe)`,
-  `read_file`/`write_file`, and (later) `extern` FFI all run with full
+  `read_file`/`write_file` and `extern` FFI all run with full
   host-process privilege, the same trust model Python/Node/Ruby scripts
-  already have. ADR: `docs/decisions.md` #15.
+  already have. ADR: `docs/decisions.md` #15. Note that this is about
+  *privilege*, not memory safety: the FFI boundary admits only scalar
+  types precisely so that calling C cannot corrupt Omni's heap
+  ([§3.12](#312-ffi)).
 - **Contributing**: no formal RFC process yet (single-contributor project
   to date) — revisit once there are external contributors.

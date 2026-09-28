@@ -96,6 +96,35 @@ time:
   implicitly). Needed because a *class field*'s type annotation isn't
   optional the way a `let`/parameter's is — there was previously no way
   to declare a field that can hold more than one type.
+
+  **At runtime an `Any` is a tagged, reference-counted box** (M38, ADR
+  #52) holding one of `Int`, `Float`, `Bool`, `String` or `None`. It
+  retains, releases and is reclaimed like every other managed value, so
+  a `Map<String, Any>` releases its values exactly as a
+  `Map<String, String>` does. A container, class instance or enum
+  *inside* an `Any` is a named scope cut in the native backend — refused
+  at compile time with a message saying so, never a wrong answer.
+
+  **Taking a value back out is checked.** `Any` is assignable in *both*
+  directions (see `assignable()` below), so
+
+  ```
+  let m: Map<String, Any> = {"name": "Aria", "age": 30}
+  let n: Int = m["name"]          // type-checks; panics at runtime
+  ```
+
+  is a program the checker cannot reject. Both runtimes compare the
+  box's tag against the type the slot demands and panic on a mismatch:
+
+  ```
+  error: this Any holds a String, but Int was expected
+  ```
+
+  Omni has no `unsafe`, and an unchecked unbox is precisely the hole
+  `Any` would otherwise open in an otherwise statically typed language —
+  so this follows the same rule as bounds checks, integer overflow and
+  `unowned` reads after death: a static promise that cannot be kept
+  statically is checked, not trusted.
 - **Strings support single-character indexing** (`s[i]` → a length-1
   `String`, matching Python's own string-indexing semantics — Omni has no
   separate `Char` type). Read-only: no `s[i] = "x"` assignment, no
@@ -103,18 +132,91 @@ time:
   and there was previously no way to get one at all (`_read_index` only
   handled `Array`/`Map`).
 
+## Bitwise operations (M41)
+
+`&`, `|`, `^`, `~`, `<<`, `>>` and their compound assignments, on the
+integer types Omni already has — `Int` and `Int8`…`UInt64`. There is
+deliberately **no** separate `Bits` type family: a `UInt64` *is* a
+64-bit pattern, and a second hierarchy would restate what the sized
+types already say while doubling the integer surface. See
+[../docs/decisions.md](../docs/decisions.md) ADR #54 for the full
+argument, including why the code that wants bitwise operators also wants
+arithmetic.
+
+**Typing.** `&`, `|` and `^` want both sides at the *same* integer type
+and produce it. A shift is asymmetric — the value keeps its own type and
+the count may be any integer, because a count is not a second value of
+the same kind. `~` preserves its operand's type.
+
+`Bool` is refused, and the diagnostic names `&&`/`||` rather than
+saying "expects an integer": `ready & done` is almost always a typo, and
+"which integer did you mean" is not a useful thing to make a reader work
+out. `Float` is refused too — a Float has no bit pattern Omni will let
+you take apart.
+
+**They are the only integer operations with no runtime check.** Every
+arithmetic operator panics on overflow (ADR #45/#49) because a wrapped
+sum is a wrong number; `&`, `|`, `^` and `~` cannot produce a result
+that does not fit, because every bit pattern of a given width is a value
+of that width. One instruction, no branch.
+
+**A shift at or past the width is defined**: every bit moves out, so the
+answer is `0`, or the sign fill for an arithmetic `>>`. C leaves this
+undefined and Rust panics; Omni defines it, because truncation to the
+width is what a fixed-width shift *means* — and because
+`hash >> (64 - k)` with `k == 0` is ordinary code that C turns into a
+bug. A **negative** count panics, standing where a negative array index
+does.
+
+`>>` is arithmetic for a signed type and logical for an unsigned one,
+decided by the operand's own type exactly as `<` already is.
+
+**Modular arithmetic** is `wrapping_add`, `wrapping_sub` and
+`wrapping_mul` — named functions, not Swift's `&+`/`&-`/`&*`. Wrapping
+is rare and load-bearing, and a reader should not have to notice that
+one glyph differs from another to see that a multiply is modular.
+
+### An integer literal adopts the other operand's width
+
+`let b: UInt8 = 200; b + 55` compiles, and `55` is a `UInt8`.
+
+M17's rule — that two *different* sized types never implicitly mix —
+stands: `Int8 + Int16` is still an error. But a literal is not a sized
+type. It is a number with no width until the context supplies one,
+exactly as in Rust, where `let x: u8 = 200; x + 55` compiles for the
+same reason. Without this the sized types could not be used for the bit
+manipulation they exist to serve.
+
+The chain reaches through `-` and `~` (`~0xFF` is as much a written-out
+constant as `0xFF`), and the range check comes with it: `b + 300` fails,
+naming `UInt8` rather than `Int`. Applies to the arithmetic operators,
+the bitwise ones, and the `wrapping_*` builtins — never to a shift
+count, and never to a comparison, which is already lenient about mixing
+a sized value with `Int`.
+
 ## User-defined generics (M6b)
 
 `def name<T>(...)` and `class Box<T> { ... }` — a single-bound-optional
 type-parameter list, matching the sketch in
 [decisions.md](../docs/decisions.md)'s open items.
 
-**Type erasure, not a runtime feature.** The interpreter needs zero changes
-for generics — it's already dynamically typed under the hood, so calling a
-generic function with different argument types just works. All the real
-work is in the type checker: a new `TypeVar(name)` type represents an
-unbound type parameter, and a `substitute(type_, bindings)` helper
-recursively resolves them once bindings are known.
+**Type erasure in the interpreter, monomorphization in the native
+backend.** The interpreter needs zero changes for generics — it's already
+dynamically typed under the hood, so calling a generic function with
+different argument types just works. All the real work is in the type
+checker: a new `TypeVar(name)` type represents an unbound type parameter,
+and a `substitute(type_, bindings)` helper recursively resolves them once
+bindings are known.
+
+The **native backend does not erase** (M36): a generic is a template,
+compiled once per distinct concrete instantiation — `identity(5)` and
+`identity("x")` become two functions `identity$Int` and
+`identity$String`, and `Box<Int>` a layout `Box$Int`. Erasing would box
+every generic value and make a generic call pay a dynamic cost, which is
+the opposite of what a systems language promises. Instantiations are
+collected transitively from call sites to a fixed point; the interpreter
+and the backend agree on results, they differ only in whether `T` still
+exists at runtime. See decisions.md ADR #48.
 
 **Inference only — no explicit call-site instantiation.** `identity(5)`
 infers `T = Int` from the argument; there's no `identity<Int>(5)` syntax.
@@ -371,35 +473,27 @@ external format's exact width). `Int` stays exactly what it always was:
 Omni's ordinary, ergonomic, unsized default, with no width tracking and
 no overflow checking, unaffected by this milestone.
 
-**Type-erased at runtime — the same established pattern M6b's
-user-defined generics already use.** A `SizedIntType` value is a plain
-Python `int` underneath, identical in representation to a plain `Int`
-value; zero `interpreter.py` changes were needed. This has one real,
-honestly-documented consequence: **runtime arithmetic overflow is not
-checked.** `let x: UInt8 = 200; let y: UInt8 = 100; println(x + y)`
-prints `300`, not a panic — genuinely catching that would require sized
-ints to carry their width at *runtime* (a new wrapped value
-representation touched by arithmetic, comparison, and stringify alike),
-a much larger change than this milestone's actual scope.
+**A `SizedIntType` value is a plain Python `int` underneath in the
+interpreter, identical in representation to a plain `Int` value** — the
+same erasure M6b's user-defined generics use. But **runtime arithmetic
+is checked at the sized width (M40)**: `+`, `-`, `*`, `/`, `%` and unary
+`-` on a sized integer **panic on overflow** rather than wrap, exactly as
+plain `Int` arithmetic does (M39), in both runtimes.
+`let x: UInt8 = 200; let y: UInt8 = 100; println(x + y)` panics —
+`300` does not fit in a `UInt8`.
 
-This is now the **one** place Omni's integer arithmetic is unchecked.
-M39 made `+`, `-`, `*` and unary `-` on a plain `Int` panic on overflow
-rather than wrap (see
-[09-standard-library.md](./09-standard-library.md)); sized ints keep the
-older behaviour because giving them the same rule needs the reference
-interpreter to know static types at an arithmetic site, and it is handed
-the AST with the checker's results discarded by design. It is also the
-one corner where the two runtimes can still disagree — a `UInt64` above
-`2**63-1` wraps natively and is refused by `omni run` — which is
-recorded rather than hidden.
+The interpreter reaches this without a new value representation: it is
+handed the checker's `TypedProgram`, so at an arithmetic node it reads
+the result's static type and holds the value to that width (`_fit_sized`,
+the sized counterpart of M39's `_fit_int`). The native backend gets the
+same rule from `llvm.{s,u}{add,sub,mul}.with.overflow` at the operand
+width. An **unsigned** sized value also prints and compares unsigned — a
+`UInt64` above `2**63-1` prints as the positive number it is, and
+`byte > 0` on a `UInt8` 200 is true.
 
-**`M40` is the milestone that closes both**, and it closes them together
-because they need the same missing fact: sized-int *printing* is blocked
-on the interpreter knowing static types for exactly the same reason
-sized-int *overflow* is. `TypedProgram` already exists and the native
-backend already consumes it. After M40, no Omni integer arithmetic is
-unchecked and the two runtimes have no known disagreement left. See
-`docs/roadmap.md` M40 and `docs/decisions.md` ADR #46.
+**After M40, no Omni integer arithmetic is unchecked, and the two
+runtimes have no known disagreement left** — the invariant M39 set out to
+reach. See `docs/roadmap.md` M40 and `docs/decisions.md` ADR #49.
 
 What **is** checked, both statically:
 
@@ -603,6 +697,78 @@ These are "static nested classes" (no implicit reference to an
 enclosing instance, unlike Java's non-static inner classes) — a
 standalone, independently-constructed class that merely happens to be
 name-scoped to where it's declared.
+
+## Closures and function values (M35)
+
+A function is a first-class value. There are three ways to get one, and
+all three have the same type — a `FunctionType`, spelled
+`(T1, T2, ...) -> R`:
+
+- an **anonymous function literal**, `def (x: Int) -> Int { return x * 2 }`
+  — the ordinary function syntax with the name omitted, written as an
+  expression (see [02-syntax-grammar.md](./02-syntax-grammar.md));
+- a **top-level function referenced by name**, `map(xs, double)` — the
+  name `double` in value position, rather than called;
+- the **result of another call or index** that returns a function.
+
+Any of them can be stored, passed, returned, put in an `Array` or `Map`,
+and **called** — `f(x)` for a function-valued `f` is an indirect call,
+distinct from a call to a function *declared* with that name.
+
+### Inference
+
+A closure literal's parameter and return types are read **bidirection­ally
+from the expected type** where there is one, so all of these are legal:
+
+```
+let f: (Int) -> Int = def (x) { return x + 1 }   // both inferred
+let g = def (x: Int) -> Int { return x + 1 }     // both explicit
+map([1, 2, 3], def (x: Int) -> Int { return x * x })
+```
+
+Where no expected function type is available (a closure synthesized
+bottom-up with nothing to check it against), every parameter **and** the
+return type must be annotated — the checker says which is missing rather
+than guessing.
+
+### Capture
+
+A closure **captures the enclosing locals its body reads, by value, at
+the moment it is created** — the same rule `spawn` settled on (see
+[04-memory-model-arc.md](./04-memory-model-arc.md) and decisions.md
+ADR #37/#47), so a loop variable captured late is not a bug factory:
+
+```
+var fns: Array<(Int) -> Int> = []
+for i in 0..3 { push(fns, def (x: Int) -> Int { return x + i }) }
+// fns[0](0) == 0, fns[1](0) == 1, fns[2](0) == 2  — each sees its own i
+```
+
+Only **locals** are captured by value. A **global** (a top-level `var`,
+another `def`, a builtin) is referenced live, not copied — a global is
+shared program state by definition, and both runtimes read it the same
+way. A closure that needs to *mutate* an outer local is a design smell
+Omni does not support in v1: capture is read-only copies.
+
+The set of names a closure captures is computed once, in
+`../interpreter/omnilang/freevars.py`, and shared by both runtimes, so
+the tree-walker and the native backend can never disagree about what a
+closure closes over. Natively a function value is a single ARC-managed
+box `{ code, captures... }` reclaimed like every other Omni aggregate;
+see decisions.md ADR #47.
+
+### `map` / `filter` / `reduce`
+
+These take a function value and are the everyday reason to write one:
+
+```
+map([1, 2, 3], def (x: Int) -> Int { return x * x })      // [1, 4, 9]
+filter([1, 2, 3, 4], def (x: Int) -> Bool { return x % 2 == 0 })  // [2, 4]
+reduce([1, 2, 3, 4], def (a: Int, x: Int) -> Int { return a + x }, 0)  // 10
+```
+
+`sort` with a comparator is the one M35-scoped item not yet landed — it
+is rejected with a message pointing at this milestone until then.
 
 ## Diagnostic positions
 

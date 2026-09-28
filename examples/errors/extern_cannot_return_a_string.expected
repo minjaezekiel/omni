@@ -1,0 +1,4 @@
+error: the return type of extern function 'getenv' is 'String', which can't be returned across the FFI boundary — a returned 'char*' carries no ownership: 'strdup' expects the caller to free it and 'getenv' crashes if you do, and the C signature does not say which. A String *parameter* is fine, since nothing is transferred (see spec/11-ffi.md)
+  --> line 5, column 1
+extern def getenv(name: String) -> String from "libc"
+^

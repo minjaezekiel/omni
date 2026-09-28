@@ -1,21 +1,65 @@
-// FFI (M18) — `extern` declarations are parsed and statically validated
-// (signature, argument types at every call site), but not yet
-// linkable: Phase A/B have no native codegen to link against, so
-// *calling* one is a deliberate runtime error rather than a silent
-// no-op (see examples/errors/extern_call_is_a_runtime_error.om). This
-// example only exercises the declaration + type-checking side, which is
-// this milestone's actual scope — real linking arrives in Phase C.
+// FFI (M18 declared it, M38 made it real) — `extern def` now resolves
+// and calls the actual C function, in *both* runtimes: the native
+// backend emits a direct call and links `-lm`/`-lc`, and `omni run`
+// reaches the same symbol through `ctypes`. Neither one simulates the
+// other, which is the only way FFI can exist without the two runtimes
+// drifting apart.
+//
+// What may cross: the register-passed scalars — Int, the sized
+// integers, Float, Bool, `None` as a return type — and a `String`
+// **argument**, which is a borrowed `const char*`. Omni has no
+// `unsafe`, so instead of trusting the programmer with a pointer, the
+// checker refuses every type whose layout or ownership a C function
+// could violate (see spec/11-ffi.md, ADR #51 and #55). That restriction
+// is this feature's whole safety story, and it is enforced at the
+// declaration, not at the call.
 
 extern def sqrt(x: Float) -> Float from "libm"
 extern def pow(base: Float, exponent: Float) -> Float from "libm"
-extern def getpid() -> Int from "libc"
-extern def c_abs(x: Int) -> Int from "libc"
+extern def hypot(x: Float, y: Float) -> Float from "libm"
 
-def describe(name: String, lib: String) -> String {
-    return "${name} — declared from \"${lib}\", not yet linkable (Phase C)"
+// `Int` is Omni's 64-bit integer, so it maps to `int64_t` — not to C's
+// `int`. A C function declared `int` needs `Int32` on the Omni side, and
+// the sized-integer types (M40) exist exactly so you can say so.
+extern def labs(x: Int) -> Int from "libc"
+extern def abs(x: Int32) -> Int32 from "libc"
+extern def getpid() -> Int32 from "libc"
+
+println(sqrt(16.0))
+println(pow(2.0, 10.0))
+println(hypot(3.0, 4.0))
+println(labs(0 - 9000000000))
+println(abs(0 - 42))
+
+// A real pid is different on every run, so the *value* can't be an
+// expected output — that it is a plausible one is the assertion.
+if getpid() > 0 {
+    println("getpid() returned a live pid")
 }
 
+def describe(name: String, lib: String) -> String {
+    return "${name} — linked from \"${lib}\""
+}
+
+// A String argument crosses as a borrowed `const char*` — no copy, no
+// conversion, no check. An Omni String already *is* a NUL-terminated
+// `i8*` with no interior NUL, and nothing is transferred: the bytes are
+// alive for the duration of the call and the callee owns none of them.
+//
+// A String *return* is refused, and that line is the whole design. A
+// returned `char*` carries no ownership: `strdup` expects the caller to
+// free it and `getenv` crashes if you do, and `char *f(void)` does not
+// say which. See examples/errors/.
+
+extern def strlen(s: String) -> Int from "libc"
+extern def atoi(s: String) -> Int32 from "libc"
+
+println(strlen("hello"))
+println(strlen("héllo"))
+println(atoi("  -42 trailing text"))
+
+let greeting = "hello, " + "world"
+println(strlen(greeting))
+
 println(describe("sqrt", "libm"))
-println(describe("pow", "libm"))
 println(describe("getpid", "libc"))
-println(describe("c_abs", "libc"))

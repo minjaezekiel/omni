@@ -1,0 +1,99 @@
+// M37 stress — the regex engine under load, and mixed with the
+// machinery the earlier milestones built (classes, generics, closures,
+// Option/Result, ARC). Run under both runtimes and diff:
+//
+//   omni run stress/regex_engine.om > /tmp/a
+//   omni build stress/regex_engine.om -o /tmp/s && /tmp/s > /tmp/b
+//   diff /tmp/a /tmp/b
+//
+// The native build's leak counters must read alloc == free. The
+// *semantics* are checked elsewhere, against Python's `re`
+// (stress/regex_sweep.py); what this program stresses is the engine
+// running a lot, on long inputs, with its results flowing through the
+// rest of the language.
+
+import "std/regex.om"
+
+def compiled(pattern: String) -> Regex {
+    match regex(pattern) {
+        case Ok(re) => return re
+        case Err(message) => {
+            println(message)
+            panic("the patterns in this stress program are supposed to be valid")
+        }
+    }
+}
+
+// --- one pattern, many subjects --------------------------------------
+let word = compiled("[A-Za-z]+")
+let number = compiled("\\d+\\.?\\d*")
+let spaces = compiled(" +")
+
+var haystack = ""
+var i = 0
+while i < 300 {
+    haystack = haystack + "item${i} costs ${i}.50 "
+    i = i + 1
+}
+
+println("words: ${len(regex_find_all(word, haystack))}")
+println("numbers: ${len(regex_find_all(number, haystack))}")
+println("fields: ${len(regex_split(spaces, haystack))}")
+println("replaced length: ${len(regex_replace(number, haystack, "N"))}")
+
+// --- many patterns, one subject --------------------------------------
+var hits = 0
+var p = 0
+while p < 200 {
+    let re = compiled("a${p}b")
+    if regex_match(re, "xxa${p}byy") { hits = hits + 1 }
+    p = p + 1
+}
+println("compiled-and-matched: ${hits}")
+
+// --- the linear-time guarantee, repeatedly ---------------------------
+//
+// A backtracking engine cannot finish even one of these.
+let bomb = compiled("(a+)+b")
+let alt_bomb = compiled("(a|a)*b")
+var bombed = 0
+var b = 0
+while b < 30 {
+    if !regex_match(bomb, repeat("a", 1000)) { bombed = bombed + 1 }
+    if !regex_match(alt_bomb, repeat("a", 1000)) { bombed = bombed + 1 }
+    b = b + 1
+}
+println("redos survived: ${bombed}")
+
+// --- results flowing through the rest of the language ----------------
+let lines = regex_split(compiled("\n"), "alpha 1\nbeta 22\ngamma 333")
+println(map(lines, def (line: String) -> Int { return len(line) }))
+
+def first_number(re: Regex, s: String) -> Option<Int> {
+    match regex_find(re, s) {
+        case Some(text) => return to_int(text)
+        case none => return none
+    }
+}
+println(first_number(compiled("[0-9]+"), "abc 4242 def"))
+println(first_number(compiled("[0-9]+"), "no digits here"))
+
+class Matcher {
+    name: String
+    pattern: Regex
+}
+var matchers: Array<Matcher> = []
+push(matchers, Matcher { name: "ident", pattern: compiled("^[a-z_][a-z0-9_]*$") })
+push(matchers, Matcher { name: "int", pattern: compiled("^[0-9]+$") })
+push(matchers, Matcher { name: "float", pattern: compiled("^[0-9]+\\.[0-9]+$") })
+
+for candidate in ["user_1", "42", "3.14", "not valid"] {
+    var label = "none"
+    for m in matchers {
+        if regex_match(m.pattern, candidate) {
+            label = m.name
+            break
+        }
+    }
+    println("${candidate} -> ${label}")
+}

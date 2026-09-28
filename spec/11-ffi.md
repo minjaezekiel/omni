@@ -1,73 +1,170 @@
 # 11 — FFI (Foreign Function Interface)
 
-Implemented in `../interpreter/omnilang/{ast_nodes,parser,infer,interpreter}.py`
-(M18, the final milestone of the Phase A2 language-completeness pass —
-see [../docs/roadmap.md](../docs/roadmap.md)). **Parse and statically
-validate only** — the same scope cut `compute(gpu)` used in M9: real
-native linking has no meaning until Phase C's LLVM backend exists to
-produce a linkable binary against. Don't read this milestone as "FFI
-works" — read it as "the syntax and type-checking exist now, so Phase C
-isn't retrofitting grammar onto a compiler that's already generating
-code."
+Implemented in `../interpreter/omnilang/{ast_nodes,parser,infer,ffi,
+interpreter}.py` and `{ir/lower,llvm_from_ir}.py`. The grammar and the
+type check landed in **M18**; **M38** made `extern` link and call the
+real function, in *both* runtimes. See
+[../docs/decisions.md](../docs/decisions.md) ADR #51.
 
 ## Syntax
 
 ```
 extern def sqrt(x: Float) -> Float from "libm"
-extern def getpid() -> Int from "libc"
+extern def labs(x: Int) -> Int from "libc"
+extern def getpid() -> Int32 from "libc"
 ```
 
 `extern def NAME(params) -> ReturnType from "libname"` — a **signature
-only**, no body (there's nothing to type-check the way an ordinary
-`FunctionDecl`'s body is, and nothing to *run* either — see below).
-`ExternFunctionDecl` in `ast_nodes.py`; parsed by `Parser._extern_decl()`.
-Not combinable with `async`/`compute(...)` in v1 — an extern declaration
-has no Omni body for either of those to apply to.
+only**, no body. `ExternFunctionDecl` in `ast_nodes.py`; parsed by
+`Parser._extern_decl()`. Not combinable with `async`/`compute(...)` —
+an extern declaration has no Omni body for either to apply to.
+
+Omitting `-> T` declares a `void` C function.
+
+## What may cross the boundary
+
+**Only scalars passed in a register:**
+
+| Omni | C |
+|---|---|
+| `Int` | `int64_t` |
+| `Int8` / `Int16` / `Int32` / `Int64` | `int8_t` … `int64_t` |
+| `UInt8` / `UInt16` / `UInt32` / `UInt64` | `uint8_t` … `uint64_t` |
+| `Float` | `double` |
+| `Bool` | `_Bool` (passed `zeroext i1`) |
+| `String` (**parameter only**) | `const char*`, borrowed |
+| `None` (return only) | `void` |
+
+Everything else — `Array`, `Map`, classes, enums, `Option`, `Result`,
+function values — is **refused at the declaration**, by
+`TypeChecker._check_ffi_type`, with a message naming the type:
+
+```
+error: parameter 'xs' of extern function 'sum' has type 'Array<Int>',
+which can't cross the FFI boundary — an extern signature may only use
+Int, Int8-Int64, UInt8-UInt64, Float, Bool, String. Omni has no
+'unsafe', so types whose layout or ownership a C function could violate
+are refused rather than trusted (see spec/11-ffi.md)
+```
+
+**This restriction is Omni's FFI safety story.** Every other systems
+language reaches its FFI through an escape hatch — Rust's `unsafe
+extern`, C#'s `unsafe`, Zig's pointer casts — because their boundary
+admits types the callee can misuse. Omni has no `unsafe` and does not
+want one, so it admits only types where there is nothing to misuse: no
+Omni memory reaches foreign code, and no foreign pointer enters the ARC
+graph.
+
+What that costs is real: no arrays, structs, callbacks or opaque
+handles. The way in is a *specific* widening with its own design, earned
+one type at a time — not a general escape. `String` is the one that has
+been earned so far; see below.
+
+### `String` crosses as a borrowed `const char*` — one way
+
+An Omni String **is** a NUL-terminated UTF-8 byte sequence containing no
+NUL byte (spec/09), so at the boundary it already is a valid C string.
+It is passed borrowed — alive for the duration of the call, no copy, no
+conversion, no ownership moving in either direction:
+
+```
+extern def strlen(s: String) -> Int from "libc"
+extern def atoi(s: String) -> Int32 from "libc"
+
+println(strlen("hello"))                // 5
+println(strlen("héllo"))                // 6 — bytes, as `len` also counts
+```
+
+**A String *return* is refused**, and that line is the whole design:
+
+```
+error: the return type of extern function 'getenv' is 'String', which
+can't be returned across the FFI boundary — a returned 'char*' carries
+no ownership: 'strdup' expects the caller to free it and 'getenv'
+crashes if you do, and the C signature does not say which.
+```
+
+Ownership of a returned pointer is simply not expressible in a C
+signature, and there is no rule Omni could apply that is right for both
+`strdup` and `getenv`. Guessing would either leak or put a foreign
+pointer into the ARC graph. So the boundary stays symmetric: nothing
+transfers, in either direction. See ADR #55.
+
+### `Int` is `int64_t`, not C's `int`
+
+This is the mapping most likely to be got wrong, so it is stated twice.
+A C function declared `int` takes 32 bits; declaring it with Omni's
+`Int` would pass 64 and read back garbage. Use `Int32`:
+
+```
+extern def abs(x: Int32) -> Int32 from "libc"     // int abs(int)
+extern def labs(x: Int) -> Int from "libc"        // long labs(long)
+```
+
+The sized integer types (spec/03) exist partly for this. An argument
+that does not fit its declared width is **refused at the call**, in both
+runtimes, rather than truncated — a silently truncated argument is a
+wrong answer, and it is the single most common FFI bug in any language.
 
 ## Type checking
 
 Hoisted into global scope exactly like an ordinary top-level function
-(`TypeChecker._extern_function_type`, registered via the same
-`_define_global_once` collision-checked helper M13's enum variants and
-M14's functions already share one namespace through). A call to an
-extern function — `sqrt(4.0)` — type-checks through the **exact same**
-`CallExpr`/`FunctionType` path an ordinary function call does: arity and
-argument types are validated with zero special-casing, the same as
-calling any other declared function. There is deliberately no new
-checker logic for "this is extern" beyond registering the signature —
-the whole point of routing it through the ordinary `FunctionType`
-machinery is that `omni check` catches a wrong-typed or wrong-arity FFI
-call exactly as confidently as it catches one for a plain Omni function,
-well before Phase C ever has to.
+(`TypeChecker._extern_function_type`, through the same
+`_define_global_once` collision check every other global name uses). A
+call to an extern function type-checks through the **exact same**
+`CallExpr`/`FunctionType` path an ordinary call does: arity and argument
+types validated with zero special-casing.
 
-## Runtime: calling one is a deliberate error, not a silent no-op
+## Linking and calling
 
-This is the one place M18's scope cut is *not* just "quietly do nothing,"
-unlike `compute(gpu)` (M9), which still executes as ordinary Omni code
-in Phase A/B — a GPU intent is just a hint the interpreter currently
-ignores, but there's a real function body underneath it to run either
-way. An `extern` declaration has **no body at all** — there is nothing
-for the interpreter to fall back to executing. `Interpreter._exec_ExternFunctionDecl`
-registers the name as a `NativeFunction` whose implementation
-unconditionally raises:
+**Compiled** (`omni build`): `IRToLLVM._declare_externs` emits one LLVM
+declaration per signature, and the call site is byte-identical to the
+one emitted for an Omni function — no wrapper, no marshalling, no
+trampoline, because the types already agree. `cmd_build` passes one
+`-l<name>` per library named by an `extern def`, with the `lib` prefix
+removed (`"libm"` → `-lm`), derived by `ffi.link_flags`.
+
+Both stdout buffers are drained around every foreign call under
+`omni run`. A compiled program and the C function it calls share one
+stdout; the interpreter has Python's buffer and libc's, and without the
+flush a program mixing `println` with a C `puts` printed the same bytes
+in a different order.
+
+**Interpreted** (`omni run`): `omnilang/ffi.py` resolves the symbol
+through `ctypes` and `ctypes.util.find_library` — the stdlib's own C ABI
+and the same platform library search the linker performs, so `"libm"`
+resolves here exactly as `-lm` resolves there. The interpreter calls the
+**real** function; it does not simulate one. That is what keeps the
+byte-for-byte "native stdout == interpreter stdout" bar meaningful with
+an FFI in the language.
+
+Resolution is **eager**, at the declaration rather than on first call:
 
 ```
-error: 'sqrt' is an extern function (from "libm") — FFI calls aren't
-linkable yet; Phase A/B have no native codegen to link against (see Phase C)
+error: extern function 'nope' was not found in "libc" — the same symbol
+a compiled binary would fail to link
 ```
 
-This is deliberate: a silent no-op or a made-up return value would be
-far more confusing than a clear, immediate "this doesn't work yet, and
-here's why" — consistent with the project's plain-English-diagnostics
-pitch applying to *runtime* errors too, not just type errors. The
-statement declaring the `extern` function, and any code before the call,
-still run normally — only the call itself fails.
+A compiled binary fails at link time, before printing anything. Lazy
+resolution would let `omni run` produce output `omni build` never gets
+far enough to reach.
 
-## What's not here
+## Declaring a symbol Omni's own runtime uses
 
-- Real linking (dlopen/dlsym or static linking against the named
-  library) — Phase C.
-- Calling conventions, struct layout, or any ABI concerns — meaningless
-  before Phase C has a native calling convention to target at all.
-- `extern` on anything other than a free function (no extern class
-  methods, no extern trait methods, no extern fields/constants).
+`strlen`, `strcmp`, `malloc`, `write` and a few others are declared by
+Omni's runtime for its internals. A program may declare one of them
+itself — it is the same function, and a module has only one of it, so
+the declaration is shared. Two *disagreeing* signatures for one symbol
+are refused: that is an ABI mismatch, and it would surface as corrupted
+arguments rather than as anything the linker complains about.
+
+## What's still not here
+
+- Anything but the types in the table above.
+- Returning a `String`, for the ownership reason given above.
+- `extern` on anything other than a free function: no extern class
+  methods, no extern trait methods, no extern fields or constants.
+- Callbacks (passing an Omni function to C), varargs, and structs by
+  value.
+- Loading a library by absolute path, or `dlopen` at runtime. The
+  library is named at the declaration and resolved by the platform.

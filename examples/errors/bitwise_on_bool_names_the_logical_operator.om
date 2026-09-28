@@ -1,0 +1,6 @@
+// `&` on Bool is almost always a typo for `&&`, so the diagnostic says
+// so rather than reporting "expects an integer" and leaving the reader
+// to work out which integer they were supposed to supply.
+let ready = true
+let done = false
+println(ready & done)

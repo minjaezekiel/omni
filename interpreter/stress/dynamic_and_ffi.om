@@ -1,0 +1,109 @@
+// M38 stress — the dynamic box, FFI, file I/O and `args` under load,
+// and mixed with the machinery the earlier milestones built (generics,
+// closures, enums, ARC). Run under both runtimes and diff:
+//
+//   omni run stress/dynamic_and_ffi.om > /tmp/a
+//   omni build stress/dynamic_and_ffi.om -o /tmp/s && /tmp/s > /tmp/b
+//   diff /tmp/a /tmp/b
+//
+// The native build's leak counters must read alloc == free.
+
+extern def sqrt(x: Float) -> Float from "libm"
+extern def pow(base: Float, exponent: Float) -> Float from "libm"
+extern def labs(x: Int) -> Int from "libc"
+extern def abs(x: Int32) -> Int32 from "libc"
+// A borrowed `const char*` — no copy, no conversion, nothing
+// transferred (ADR #55). `strlen` is also declared by Omni's own
+// runtime, so this is the same symbol rather than a second one.
+extern def strlen(s: String) -> Int from "libc"
+extern def atoi(s: String) -> Int32 from "libc"
+
+// --- FFI in a loop, so the call is not a one-off ---------------------
+var total = 0.0
+var i = 0
+while i < 200 {
+    total = total + sqrt(pow(2.0, 2.0))
+    i = i + 1
+}
+println("ffi loop total: ${total}")
+println("labs: ${labs(0 - 9223372036854775807)}")
+println("abs: ${abs(0 - 2147483647)}")
+
+// --- boxes churned through containers --------------------------------
+var boxes: Array<Any> = []
+var n = 0
+while n < 300 {
+    push(boxes, n)
+    push(boxes, "s${n}")
+    push(boxes, n % 2 == 0)
+    push(boxes, 1.5)
+    n = n + 1
+}
+println("boxes: ${len(boxes)}")
+
+// FFI over Strings the program built, in a loop.
+var bytes_seen = 0
+var parsed: Int32 = 0
+var t = 0
+while t < 300 {
+    let text = "value-${t}"
+    bytes_seen = bytes_seen + strlen(text)
+    parsed = parsed + atoi("${t} trailing")
+    t = t + 1
+}
+println("ffi strings: ${bytes_seen} ${parsed}")
+println("utf8 bytes: ${strlen("héllo")} ${len("héllo")}")
+
+var registry: Map<String, Any> = {}
+var k = 0
+while k < 200 {
+    registry["int${k}"] = k
+    registry["str${k}"] = "v${k}"
+    k = k + 1
+}
+println("registry: ${len(registry)}")
+let pulled: Int = registry["int7"]
+let pulledText: String = registry["str7"]
+println("pulled ${pulled} and ${pulledText}")
+
+// removing rebuilds the table, which has to release the boxes it drops
+var r = 0
+while r < 200 {
+    remove(registry, "str${r}")
+    r = r + 1
+}
+println("registry after removal: ${len(registry)}")
+
+// --- a box through a closure and a generic ---------------------------
+def wrap<T>(value: T) -> Array<T> {
+    return [value]
+}
+let wrapped = wrap("boxed through a generic")
+println(wrapped[0])
+
+let describe = def (v: Any) -> String {
+    return "seen"
+}
+println(describe(1) + " " + describe("two"))
+
+// --- file I/O round trips --------------------------------------------
+var written = 0
+var f = 0
+while f < 50 {
+    let w = write_file("/tmp/omni_stress_m38.txt", "line ${f}")
+    if is_ok(w) { written = written + 1 }
+    match read_file("/tmp/omni_stress_m38.txt") {
+        case Ok(text) => { if len(text) > 0 { written = written + 1 } }
+        case Err(e) => println("unexpected: ${e}")
+    }
+    f = f + 1
+}
+println("io ops: ${written}")
+
+match read_file("/tmp/omni_stress_m38_missing.txt") {
+    case Ok(text) => println("unexpected read")
+    case Err(e) => println("missing: ${e}")
+}
+
+// --- args -------------------------------------------------------------
+println("args: ${len(args)}")

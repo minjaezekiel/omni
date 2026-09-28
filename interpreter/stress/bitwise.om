@@ -1,0 +1,188 @@
+// M41 stress — bitwise under load, at every width, mixed with the rest
+// of the language. Run under both runtimes and diff:
+//
+//   omni run stress/bitwise.om > /tmp/a
+//   omni build stress/bitwise.om -o /tmp/s && /tmp/s > /tmp/b
+//   diff /tmp/a /tmp/b
+//
+// Width is the whole risk here. A Python `int` has none, so every
+// result below has to be reinterpreted at the operand's *static* width
+// or the two runtimes part company — which is the same gap M40 closed
+// for arithmetic, reopened by every operator M41 added.
+
+// --- a PRNG, so the operators run millions of times ------------------
+def xorshift(x: UInt64) -> UInt64 {
+    var s = x
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    return s
+}
+
+var state: UInt64 = 0x243F6A8885A308D3
+var checksum: UInt64 = 0
+var i = 0
+while i < 50000 {
+    state = xorshift(state)
+    checksum = checksum ^ state
+    checksum = wrapping_mul(checksum, 0x100000001b3)
+    i = i + 1
+}
+println("prng checksum: ${checksum}")
+
+// --- every shift distance at every width -----------------------------
+//
+// Including the ones at and past the width, which are defined to move
+// every bit out rather than being undefined as in C.
+def sweep64(seed: Int) -> Int {
+    var acc = 0
+    var k = 0
+    while k <= 70 {
+        acc = acc ^ (seed << k)
+        acc = acc ^ (seed >> k)
+        k = k + 1
+    }
+    return acc
+}
+println("signed sweep: ${sweep64(0 - 1)} ${sweep64(1)} ${sweep64(0x5555_5555_5555_5555)}")
+
+def sweep8(seed: UInt8) -> UInt8 {
+    var acc: UInt8 = 0
+    var k = 0
+    while k <= 12 {
+        acc = acc ^ (seed << k)
+        acc = acc ^ (seed >> k)
+        k = k + 1
+    }
+    return acc
+}
+println("u8 sweep: ${sweep8(0b1010_1010)} ${sweep8(255)} ${sweep8(1)}")
+
+def sweep16(seed: Int16) -> Int16 {
+    var acc: Int16 = 0
+    var k = 0
+    while k <= 20 {
+        acc = acc ^ (seed << k)
+        acc = acc ^ (seed >> k)
+        k = k + 1
+    }
+    return acc
+}
+println("i16 sweep: ${sweep16(0 - 1)} ${sweep16(0b0101_0101)}")
+
+// --- a bitset, which is what these operators are usually for ---------
+class BitSet {
+    words: Array<UInt64>
+}
+
+def make_set(word_count: Int) -> BitSet {
+    var words: Array<UInt64> = []
+    var w = 0
+    while w < word_count {
+        push(words, 0)
+        w = w + 1
+    }
+    return BitSet { words: words }
+}
+
+def set_bit(b: BitSet, index: Int) -> Int {
+    let word = index / 64
+    let bit = index % 64
+    let one: UInt64 = 1
+    b.words[word] = b.words[word] | (one << bit)
+    return index
+}
+
+def has_bit(b: BitSet, index: Int) -> Bool {
+    let one: UInt64 = 1
+    return b.words[index / 64] & (one << (index % 64)) != 0
+}
+
+def clear_bit(b: BitSet, index: Int) -> Int {
+    let one: UInt64 = 1
+    b.words[index / 64] = b.words[index / 64] & ~(one << (index % 64))
+    return index
+}
+
+let sieve = make_set(160)
+var n = 2
+var primes = 0
+while n < 10000 {
+    if !has_bit(sieve, n) {
+        primes = primes + 1
+        var multiple = n + n
+        while multiple < 10000 {
+            let m = set_bit(sieve, multiple)
+            multiple = multiple + n
+        }
+    }
+    n = n + 1
+}
+println("primes below 10000: ${primes}")
+
+var still_set = 0
+var q = 0
+while q < 10000 {
+    if has_bit(sieve, q) { still_set = still_set + 1 }
+    q = q + 1
+}
+println("composites marked: ${still_set}")
+
+var cleared = 0
+var c = 0
+while c < 10000 {
+    let x = clear_bit(sieve, c)
+    if !has_bit(sieve, c) { cleared = cleared + 1 }
+    c = c + 1
+}
+println("cleared: ${cleared}")
+
+// --- flags through the rest of the language --------------------------
+let READ = 0b0001
+let WRITE = 0b0010
+let EXEC = 0b0100
+let OWN = 0b1000
+
+def describe(perms: Int) -> String {
+    var parts: Array<String> = []
+    if perms & READ != 0 { push(parts, "read") }
+    if perms & WRITE != 0 { push(parts, "write") }
+    if perms & EXEC != 0 { push(parts, "exec") }
+    if perms & OWN != 0 { push(parts, "own") }
+    if len(parts) == 0 { return "none" }
+    return join(parts, "+")
+}
+
+var mode = 0
+while mode < 16 {
+    println("${mode}: ${describe(mode)}")
+    mode = mode + 1
+}
+
+// Masking through a map and a closure, so the values travel.
+var by_name: Map<String, Int> = {}
+by_name["r"] = READ
+by_name["rw"] = READ | WRITE
+by_name["all"] = READ | WRITE | EXEC | OWN
+for key in keys(by_name) {
+    println("${key} -> ${describe(by_name[key])}")
+}
+
+let masked = map([0b1111, 0b1010, 0b0101], def (p: Int) -> Int { return p & ~EXEC })
+println(masked)
+
+// --- the identities, which must hold at every width -------------------
+var failures = 0
+var t = 0
+while t < 20000 {
+    state = xorshift(state)
+    let v: UInt64 = state
+    if ~(~v) != v { failures = failures + 1 }
+    if v ^ v != 0 { failures = failures + 1 }
+    if v & v != v { failures = failures + 1 }
+    if v | v != v { failures = failures + 1 }
+    if v ^ 0 != v { failures = failures + 1 }
+    if (v & 0xFF) | (v & ~0xFF) != v { failures = failures + 1 }
+    t = t + 1
+}
+println("identity failures: ${failures}")

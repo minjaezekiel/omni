@@ -10,6 +10,14 @@ extended in Phase B (`read_file`, `write_file`, `args`, `is_ok`, `is_err`,
 `unwrap_err` — see [10-self-hosting.md](./10-self-hosting.md)) and M16
 (`exit`).
 
+**Not everything in the standard library is a builtin.** As of M37 it
+also contains Omni source, shipped at `../std/` and reached with an
+ordinary `import` — see [Regular expressions](#regular-expressions-m37)
+below. That is the preferred shape for anything new: a module both
+runtimes execute *as Omni* cannot drift between them, and needs no
+entry in `builtins.py`, `infer.py`, `ir/lower.py` and `llvm_from_ir.py`
+apiece.
+
 ## Everything here is a free function, not a dot-method
 
 `receiver.method()` syntax (`MemberExpr`) is wired exclusively to
@@ -63,16 +71,16 @@ and expressions); a plain string with no `${` is completely unaffected
 
 | Function | Signature | Notes |
 |---|---|---|
-| `push(arr, x)` | `(Array<T>, T) -> nil` | appends, mutates in place |
+| `push(arr, x)` | `(Array<T>, T) -> None` | appends, mutates in place |
 | `pop(arr)` | `(Array<T>) -> T` | removes & returns the last element; runtime error if empty |
 | `len(x)` | `(Array<T> \| Map<K,V> \| String) -> Int` | one polymorphic builtin, shared with Map/String |
 | `map(arr, fn)` | `(Array<T>, (T) -> U) -> Array<U>` | |
 | `filter(arr, fn)` | `(Array<T>, (T) -> Bool) -> Array<T>` | |
 | `reduce(arr, fn, init)` | `(Array<T>, (U, T) -> U, U) -> U` | |
-| `sort(arr)` | `(Array<Int \| Float \| String>) -> nil` | **in place**, ascending. **M34** |
-| `reverse(arr)` | `(Array<T>) -> nil` | **in place**, any element type. **M34** |
+| `sort(arr)` | `(Array<Int \| Float \| String>) -> None` | **in place**, ascending. **M34** |
+| `reverse(arr)` | `(Array<T>) -> None` | **in place**, any element type. **M34** |
 
-`sort` and `reverse` mutate, like `push` and `remove`, and return `nil`.
+`sort` and `reverse` mutate, like `push` and `remove`, and return `None`.
 Sorting by an arbitrary comparator waits for **M35** (function values);
 until then `sort` uses the built-in ordering of the element type.
 
@@ -261,6 +269,13 @@ to improve on.
   x86's `idiv` traps because it computes both at once, but that is a
   fact about the instruction rather than about the arithmetic — Java and
   Go both specify `0` here.
+- **Sized integers (`Int8`..`UInt64`) are checked at their own width**
+  (M40), in both runtimes: `+`/`-`/`*`/`/`/`%` and unary `-` panic on
+  overflow the same way plain `Int` does, `MIN / -1` and division by zero
+  panic, and `MIN % -1` is `0`. An **unsigned** sized value prints and
+  compares unsigned (a `UInt64` above `2**63-1` is positive, `byte > 0`
+  on a `UInt8` 200 is true). After M40 **no** Omni integer arithmetic is
+  unchecked. See 03-types-and-inference.md and decisions.md ADR #49.
 - **`Float` division by zero follows IEEE 754**: `1.0/0.0` is `inf`,
   `-1.0/0.0` is `-inf`, `0.0/0.0` is `nan`. No panic. Every language
   with IEEE floats does this (C, C++, Rust, Java, Go); Python is the
@@ -278,7 +293,7 @@ to improve on.
 | `keys(m)` | `(Map<K,V>) -> Array<K>` | |
 | `values(m)` | `(Map<K,V>) -> Array<V>` | |
 | `has(m, k)` | `(Map<K,V>, K) -> Bool` | |
-| `remove(m, k)` | `(Map<K,V>, K) -> nil` | mutates; no-op if the key isn't present |
+| `remove(m, k)` | `(Map<K,V>, K) -> None` | mutates; no-op if the key isn't present |
 
 ## `in` — membership test operator
 
@@ -363,7 +378,7 @@ spec/10-self-hosting.md for why `omnic`'s own driver code needed this).
 ## `print` / `println` / `assert` / `panic` / `exit`
 
 - `print(...)` / `println(...)` — variadic, any argument types (M3).
-- `assert(cond: Bool, msg: String) -> nil` — runtime error (with `msg`)
+- `assert(cond: Bool, msg: String) -> None` — runtime error (with `msg`)
   if `cond` is `false`. **`msg` is evaluated only when the assertion
   fails.** This is the one builtin that is not an ordinary call: an
   ordinary call evaluates its arguments first, so
@@ -374,12 +389,12 @@ spec/10-self-hosting.md for why `omnic`'s own driver code needed this).
   branch into a block that builds the message — so a `msg` expression
   with side effects runs only on failure. Rust's `assert!`, C's `assert`
   and Java's `assert` all behave the same way. **M31**, ADR #42.
-- `panic(msg: String) -> nil` — unconditional, uncatchable runtime error
+- `panic(msg: String) -> None` — unconditional, uncatchable runtime error
   (there is no `try`/`catch` in Omni — see
   [07-error-handling.md](./07-error-handling.md)). Statically typed as
   `Any` (never returns normally), so `return panic("...")` type-checks
   against any declared return type.
-- `exit(code: Int) -> nil` — a clean, deliberate stop with `code` as the
+- `exit(code: Int) -> None` — a clean, deliberate stop with `code` as the
   real process exit code, no error output. **M16.** Distinct from
   `panic`: not an error, a program ending itself on purpose. Also
   statically typed as `Any` (never returns normally); rejected inside
@@ -397,12 +412,157 @@ write its transpiled output. See `../docs/roadmap.md`'s Phase B section.
 
 - `read_file(path: String) -> Result<String, String>` — the file's
   contents, or an OS error message.
-- `write_file(path: String, contents: String) -> Result<nil, String>` —
+- `write_file(path: String, contents: String) -> Result<None, String>` —
   overwrites the file (creating it if needed).
 - `args: Array<String>` — a plain value, not a callable (it's fixed for
   the whole run): command-line arguments passed after `--` on the CLI,
   e.g. `omni run prog.om -- input.om output.py` → `args ==
-  ["input.om", "output.py"]` inside `prog.om`.
+  ["input.om", "output.py"]` inside `prog.om`. In a compiled binary it
+  is `argv[1:]` — the program's own name is never included, in either
+  runtime.
+
+**The error message is `strerror(errno)`** — "No such file or
+directory", "Permission denied" — and nothing else. M38 gave the native
+backend real file I/O on POSIX descriptors, and Python's
+`[Errno 2] No such file or directory: 'x'` rendering is not something a
+C program can reproduce; `OSError.strerror` *is* `strerror(errno)`, so
+both runtimes report an I/O failure with the same words. The path is
+already something the calling program knows, and can add.
+
+All three compile natively as of **M38** (ADR #51). A partial `write` is
+retried until the buffer is drained: `write(2)` is allowed to stop
+short, and treating one short write as success is the classic way a file
+ends up silently truncated.
+
+## What a String is
+
+A **NUL-terminated UTF-8 byte sequence containing no NUL byte.**
+`len(s)`, `s[i]` and `substring` all count bytes, not characters, which
+is why `len("héllo")` is 6.
+
+The "no NUL byte" half is a real restriction and a deliberate one. A
+compiled Omni String is a bare NUL-terminated `i8*`, so `len` is
+`strlen`; before this was enforced, a file read with an embedded NUL
+made `omni run` answer 3 where a compiled binary answered 1 on the same
+input. `read_file` now returns `Err` for such a file — it reads *text*,
+and a NUL byte means it is not text. Binary data belongs in
+`Array<UInt8>`.
+
+Rust draws the same line, with two types (`String` allows NUL, `CString`
+does not). Omni has one string type and takes `CString`'s rule, because
+that is what lets a String cross the FFI boundary as a `const char*`
+with no copy and no conversion — see [11-ffi.md](./11-ffi.md) and ADR
+#55.
+
+## Modular arithmetic (M41)
+
+```
+wrapping_add(a, b)    wrapping_sub(a, b)    wrapping_mul(a, b)
+```
+
+Both arguments the same integer type, result that type, wrapping at its
+width. Omni's `+`/`-`/`*` panic on overflow (ADR #45/#49) because a
+wrapped sum is a number that is not the answer — but for a hash, a PRNG
+or a checksum, arithmetic mod 2^n *is* the definition. FNV-1a is not a
+computation that overflowed.
+
+Named functions rather than operators on purpose: wrapping is rare and
+load-bearing, and it should read as itself. See
+[03-types-and-inference.md](./03-types-and-inference.md) for the bitwise
+operators these accompany.
+
+## Regular expressions (M37)
+
+`std/regex.om` — **the standard library's first module, and it is
+written in Omni.** Not a builtin in either runtime: the tree-walker and
+a compiled binary execute the same source, so there is no second
+implementation free to disagree with the first. Reached with an ordinary
+import:
+
+```
+import "std/regex.om"
+```
+
+An `import` path that is not explicitly relative (`./` or `../`)
+resolves against the Omni installation rather than against the importing
+file, so a program in any directory reaches the same module.
+
+### The surface
+
+```
+regex(pattern: String) -> Result<Regex, String>
+regex_span(re: Regex, s: String) -> Array<Int>        // [start, end], or []
+regex_match(re: Regex, s: String) -> Bool
+regex_find(re: Regex, s: String) -> Option<String>
+regex_find_all(re: Regex, s: String) -> Array<String>
+regex_replace(re: Regex, s: String, to: String) -> String
+regex_split(re: Regex, s: String) -> Array<String>
+```
+
+**A pattern is compiled once**, by `regex(...)`, and an invalid one is
+an `Err`, never a panic — patterns are often data, and a program that
+reads one from a config file should be able to report the problem rather
+than die. Every other function takes the compiled `Regex`. There is
+deliberately no convenience form that takes a pattern String and caches
+on it: the compile is the expensive step, and a cache keyed on the
+pattern string would be a global the program can neither see nor bound.
+
+Patterns are Strings. There is no `/pattern/` literal, so the lexer is
+unchanged and the escaping rules are the ones you already know.
+
+### Supported syntax
+
+| | |
+|---|---|
+| literals | any character, and `\.` `\*` `\\` … to escape one |
+| `.` | any character except a newline |
+| `*` `+` `?` | greedy repetition, stackable (`a*?` is `(a*)?`) |
+| `\|` | alternation |
+| `( )` | grouping, for precedence only — v1 has no capture groups |
+| `[abc]` `[^abc]` `[a-z]` | character classes, negation, ranges |
+| `\d \w \s \D \W \S` | ASCII shorthands |
+| `\n \t \r` | the characters they name |
+| `^` `$` | start and end of the subject |
+
+`]` first in a class is a literal `]`; `-` first or last is a literal
+`-`. Both as POSIX and every other engine have them.
+
+### Semantics
+
+**Leftmost-first**, the semantics Perl, Python, Go and Rust all give:
+the earliest start wins, and among matches starting there the pattern's
+own alternation order decides. `a|ab` finds `a` in "ab"; `ab|a` finds
+`ab`. This is *not* POSIX leftmost-longest.
+
+An empty match advances the cursor by one, so `regex_find_all` of `a*`
+over `"b"` is two empty matches — before and after the `b` — for the
+same reason Python's `re.findall` gives two. `regex_split` is the one
+deliberate divergence from Python: it **skips** empty matches as
+separators, because splitting on a pattern that can match nothing would
+otherwise return one empty string per character, which is never what was
+meant.
+
+### What is deliberately not here, and why
+
+**No backreferences and no lookaround.** Neither is expressible in a
+finite automaton, and admitting either is exactly what forces an engine
+back into backtracking.
+
+The engine is a Thompson NFA simulated by a Pike VM: it visits each
+program counter at most once per input position, so the work is
+O(len(pattern) × len(input)) on **every** input — including the ones
+that make a Perl-style engine take exponential time. `(a+)+b` against
+2000 `a`s returns immediately here; Python's own `re` needs roughly a
+third of a second for 22 characters. ReDoS is a security bug rather than
+a performance quirk, and Go's `regexp` and Rust's `regex` refuse
+backtracking for the same reason. See ../docs/decisions.md ADR #53.
+
+Also not here, and tracked rather than forgotten: capture groups
+(the VM already carries slot zero per thread; widening it to a slot
+array is the whole change), non-greedy quantifiers, and Unicode-aware
+`\w`/`\d`/`\s` — ASCII today, because doing it properly needs
+character property tables and faking it would be worse than not having
+it.
 
 ## Explicitly out of scope for v1
 

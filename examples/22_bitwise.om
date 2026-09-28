@@ -1,0 +1,112 @@
+// Bitwise operations (M41) — `&`, `|`, `^`, `~`, `<<`, `>>`, their
+// compound assignments, and hex/binary/octal literals.
+//
+// Omni puts these on the integer types it already has rather than
+// behind a separate `Bits` type. A `UInt64` *is* a 64-bit pattern; a
+// second family of bit-bag types would double the integer surface to
+// re-state what the sized types already say. See docs/decisions.md
+// ADR #54.
+//
+// They are also the only integer operations in Omni with **no** runtime
+// check. Every arithmetic operator panics on overflow (ADR #45/#49)
+// because a wrapped sum is a wrong number — but every bit pattern of a
+// given width *is* a value of that width, so `&`, `|`, `^` and `~`
+// cannot produce one that does not fit. One instruction, no branch.
+
+// --- literals ---------------------------------------------------------
+//
+// Bit work is unreadable in decimal. `_` may separate digits anywhere.
+
+println(0xFF)
+println(0b1010_0110)
+println(0o755)
+println(1_000_000)
+
+// --- the operators ----------------------------------------------------
+
+println(0b1100 & 0b1010)
+println(0b1100 | 0b1010)
+println(0b1100 ^ 0b1010)
+println(~0)
+
+// Precedence is Python's and Rust's, **not** C's: bitwise binds tighter
+// than a comparison, so this reads the way it looks. In C the same line
+// means `flags & (MASK == 0)`, which is the language's best-known
+// precedence mistake.
+let FLAG_READ = 0b001
+let FLAG_WRITE = 0b010
+let FLAG_EXEC = 0b100
+
+var perms = 0
+perms |= FLAG_READ
+perms |= FLAG_WRITE
+println(perms & FLAG_WRITE != 0)
+println(perms & FLAG_EXEC != 0)
+perms &= ~FLAG_WRITE
+println(perms)
+
+// --- shifts -----------------------------------------------------------
+//
+// `>>` follows the operand's own type: arithmetic (sign-filling) for a
+// signed type, logical (zero-filling) for an unsigned one — the same
+// rule `<` already uses to decide how to order them.
+
+println(1 << 10)
+println(0 - 16 >> 2)
+
+let byte: UInt8 = 0b1000_0000
+println(byte >> 4)
+
+// **A shift at or past the width is defined, not undefined.** Every bit
+// moves out, so the answer is 0 — or the sign fill for an arithmetic
+// `>>`. C leaves this undefined and Rust panics; Omni defines it,
+// because the answer is correct rather than merely conventional, and
+// because `hash >> (64 - k)` with `k == 0` is ordinary code that C
+// turns into a bug.
+println(1 << 64)
+println(0 - 1 >> 64)
+
+def top_bits(hash: Int, k: Int) -> Int {
+    return hash >> (64 - k)
+}
+println(top_bits(0 - 1, 0))
+println(top_bits(0 - 1, 4))
+
+// A *negative* count has no defined answer at any width, so it panics —
+// the same standing as a negative array index. See examples/errors/.
+
+// --- what this unlocks -------------------------------------------------
+//
+// xorshift64: a real PRNG, in pure Omni, with no wrapping helpers at
+// all — bits shifted out of a fixed width are simply gone, which is
+// what makes shifts total.
+
+def xorshift(x: UInt64) -> UInt64 {
+    var s = x
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    return s
+}
+
+var state: UInt64 = 0x243F6A8885A308D3
+var i = 0
+while i < 3 {
+    state = xorshift(state)
+    println(state)
+    i = i + 1
+}
+
+// Multiplicative hashes need modular arithmetic, which ordinary `*`
+// deliberately refuses. `wrapping_add`/`wrapping_sub`/`wrapping_mul`
+// are named functions rather than Swift's `&+`/`&*` operators: wrapping
+// is rare and load-bearing, and a reader should not have to know that
+// one glyph differs from another to see that this multiply is modular.
+
+let prime: UInt64 = 0x100000001b3
+var h: UInt64 = 0xcbf29ce484222325
+h = h ^ 0b0110_1000
+h = wrapping_mul(h, prime)
+println(h)
+
+println(wrapping_add(9223372036854775807, 1))

@@ -34,19 +34,26 @@ error: unknown compute intent 'wat' — expected one of: gpu, pure, unsafe
 ## `compute(gpu)` and `compute(unsafe)` — recorded, not yet acted on
 
 Both are parsed and stored on the `FunctionDecl` AST node
-(`FunctionDecl.compute: "gpu" | "pure" | "unsafe" | None`), and that's it
-for Phase A/B — the interpreter runs the function exactly like an
-unmarked one. `examples/07_compute_modifiers.om` demonstrates this: both
-modifiers wrap ordinary functions that just run normally.
+(`FunctionDecl.compute: "gpu" | "pure" | "unsafe" | None`), and that is
+still all they do — **in both runtimes**, the native backend included: a
+function carrying either one compiles and runs exactly like an unmarked
+one. `examples/07_compute_modifiers.om` demonstrates this, and it
+compiles natively.
 
-- `compute(gpu)`: intended to target GPU codegen once Phase C exists.
-  Phase C's own plan (see `../docs/roadmap.md`) already scopes this to
-  parse-and-validate-only with a codegen-time error stub — real GPU
-  codegen is explicitly out of scope through Phase C too (tracked as a
-  future Phase D).
+That they are recorded but inert is deliberate rather than unfinished.
+The grammar exists so the eventual implementation is not retrofitting
+syntax onto a compiler that already generates code, and an intent the
+backend ignores is honest in a way a half-implementation would not be.
+
+- `compute(gpu)`: intended to target GPU codegen. A separate backend,
+  not a lowering decision, and tracked in `../docs/roadmap.md`'s Phase D
+  section rather than here.
 - `compute(unsafe)`: intended to unlock manual/arena memory control,
-  bypassing ARC. Meaningless before Phase C has a real memory model to
-  bypass — a no-op today for the same reason `gpu` is.
+  bypassing ARC. The memory model it would bypass exists now, but
+  bypassing it needs an answer to what "unsafe" means in a language
+  whose whole pitch is that the compiler does the proving — and that
+  answer is not written yet. Until it is, the modifier records an intent
+  and changes nothing.
 
 ## `compute(pure)` — enforced
 

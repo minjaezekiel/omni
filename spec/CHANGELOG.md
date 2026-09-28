@@ -1870,3 +1870,418 @@
   use, so they are now **M40** together rather than an M39 footnote and
   an M38 bullet. After it, no Omni integer arithmetic is unchecked and
   the two runtimes have no known disagreement left.
+- M35: **closures and function values.** A function is a first-class
+  value — an anonymous `def (x: Int) -> Int { return x * 2 }` literal, a
+  top-level function passed by name, or the result of another call — with
+  the type `(T, ...) -> R`. `map`/`filter`/`reduce` compile **natively**
+  for the first time, and `examples/09_stdlib_breadth.om` compiles and
+  matches `omni run` byte for byte: the first of the six remaining example
+  cuts, closed. Both runtimes, leak-free (`alloc == free`). See
+  ../docs/decisions.md ADR #47 and the new sections in
+  03-types-and-inference.md and 02-syntax-grammar.md.
+
+  **Capture is by value, at creation time** — the rule `spawn` settled on
+  (ADR #37), so a loop variable captured late is not a bug factory:
+  `for i in 0..3 { push(fns, def (x: Int) -> Int { return x + i }) }`
+  gives three closures that see 0, 1, 2. Enclosing *locals* are captured
+  by value; *globals* are referenced live. The free-variable set both
+  runtimes capture is computed once, in `../interpreter/omnilang/freevars.py`,
+  so the tree-walker and the native backend can never disagree about it.
+
+  **Representation: one managed box, not a `{ code, env }` pair.** ADR #46
+  had recorded the pair; implementing it showed a single ARC-managed box
+  `{ code, captures... }` — a bare managed pointer — reuses the existing
+  header, per-type destructor and leak oracle with no new value kind, so
+  that is what shipped. The calling convention (`code(self, args...)`)
+  never needs revisiting, and a top-level function used as a value is a
+  zero-capture box wrapping a thunk, so even a bare function pointer is a
+  box. See ADR #47.
+
+  **`NoneType` (was `NilType`).** The type of a function or closure with
+  no `-> T`, and of the mutating builtins, now prints as `None` — a
+  naming change requested during the work, distinct from `Option`'s
+  `none` *value*.
+
+  `sort` with a comparator is the one M35-scoped item deferred: the
+  runtime `sort` takes a fixed total order, and a comparator sort has to
+  `closure_call` per comparison with the element-swap ARC hazard that
+  needs its own care — both runtimes reject it with a message pointing at
+  M35 until then. 8 new native tests in `test_llvm_codegen.py`. Full
+  pytest suite: **1061 passing**.
+- M36: **generic functions and classes, natively (monomorphization).**
+  The last whole-declaration scope cut. A generic is a template with no
+  single machine form, so the backend emits one specialization per
+  distinct concrete instantiation — `identity$Int`, `Box$String` — keyed
+  on the substituted type tuple, rather than erasing the way the
+  interpreter does. `examples/10_generics_and_option_sugar.om` compiles
+  natively and matches `omni run` byte for byte, leak-free. Generic
+  functions, generic classes and their methods, multiple type parameters,
+  generics nested in generics (`Box<Box<Int>>`), generics through
+  `map`/closures, and trait-bounded generics (`show<T: Displayable>`) all
+  work. See ../docs/decisions.md ADR #48 and the generics section in
+  03-types-and-inference.md.
+
+  **Monomorphize, do not erase**, because erasure would box every generic
+  value and make a generic call pay a dynamic cost — the opposite of the
+  slogan. Witness tables buy ABI stability Omni does not need (it is a
+  whole-program compiler with no stable ABI), so it would pay Swift's
+  price without Swift's problem. Built by generalizing M29's
+  per-instantiation `Option.Int` machinery, not a third mechanism:
+  instantiations are collected transitively on a worklist to a fixed
+  point (shared with M35's closures, since each can spawn the other),
+  with a depth bound that rejects a non-terminating generic. Code-size —
+  monomorphization's real cost — is not yet measured; polymorphization is
+  the named remedy for when it is. 8 new native tests (including two
+  cross-cutting cases stress-testing found: a closure that references its
+  enclosing generic's `T`, and a generic function whose signature is
+  itself a generic class). Full pytest suite: **1071 passing**.
+- M40: **sized integers, checked at their own width in both runtimes.**
+  M39 left `Int8`..`UInt64` arithmetic wrapping, and wrapping
+  *differently* from `omni run` (a Python `int` with no range): `Int8`
+  100 + 50 was 150 under the interpreter and -106 natively — two
+  different wrong answers, and the last known case where the two runtimes
+  could disagree. M40 applies M39's rule at 8/16/32/64 bits, signed and
+  unsigned: `+`/`-`/`*` through `llvm.{s,u}{add,sub,mul}.with.overflow`,
+  `/`/`%` with the width's zero and (signed) `MIN / -1` checks, and an
+  overflow panics rather than wraps. `examples/15_sized_integers.om`
+  compiles natively and matches `omni run` byte for byte. See
+  ../docs/decisions.md ADR #49.
+
+  **The interpreter now sees the checker's result.** The tree-walker
+  computes in unbounded Python `int`s, so it could not know a value was an
+  `Int8` from the value alone. `TypedProgram` — which already existed and
+  which the native backend already consumed — is now threaded into
+  `Interpreter`, and `_fit_sized` reads an arithmetic node's static type
+  and holds the result to that width. One lookup and one range check at
+  the return of an arithmetic node, the sized counterpart of M39's
+  `_fit_int`; the interpreter keeps its "walk the AST" character.
+
+  **Signedness where it shows.** An unsigned sized value prints unsigned
+  (`%llu`) — `%lld` rendered a `UInt64` above 2^63 negative — and compares
+  unsigned (`byte > 0` on a `UInt8` 200 is true, not the -56 a signed
+  compare would see). **After M40, no Omni integer arithmetic is
+  unchecked, and the two runtimes have no known disagreement left.** 12
+  new native tests. Full pytest suite: **1083 passing**. One named native
+  scope cut: rendering a sized integer *inside a container*
+  (`Array<UInt8>`) is refused — the container renderer is keyed by LLVM
+  type, and `Int8`/`UInt8` are both `i8`, so it cannot see signedness;
+  scalar sized values print, interpolate and compare correctly.
+- M30: **`weak` and `unowned` references, natively.** The object header
+  gains a second count — `{ i32 strong, i32 weak, destroy* }`, Rust's
+  `RcBox`, still 16 bytes so no object grows. A `weak`/`unowned` field
+  stores a raw pointer to its target and bumps the target's *weak* count,
+  never its strong one, so it does not keep the target alive. The
+  destructor runs when `strong` hits zero; the storage is freed only when
+  `weak` also hits zero, so a weak read can observe a dead object's header
+  and answer safely rather than dereferencing freed memory. A weak read is
+  `strong == 0 ? none : Some(retain(p))`; an unowned read panics where a
+  weak read is `none`. `examples/13_weak_and_unowned_references.om`
+  compiles natively and matches `omni run` byte for byte — a weak
+  reference nils to `none` when its target dies, an unowned read after the
+  target dies panics, and a cycle through a weak field is reclaimed — all
+  leak-free. See ../docs/decisions.md ADR #50 and spec/04-memory-model-arc.md.
+
+  Chosen over Objective-C's global weak hash map (a mutex and a hash on
+  every object create/destroy) and Swift's side table (an indirection for
+  weak-referenced objects): packing two `i32`s into the space one `i64`
+  already held means no object grows and none indirects, so neither
+  alternative's savings apply. Vale's generational references were
+  deferred to D9, where the allocator is on the table. The counts stay
+  non-atomic (single-threaded backend; atomic refcounts gate native
+  threads). 4 new native tests. Full pytest suite: **1087 passing**.
+- M38 — **the last four native scope cuts, and the example gate is now
+  empty.** Every example in the repository compiles natively and matches
+  `omni run` byte for byte. Four items, two of which carried real design
+  content and have their own ADR.
+
+  **`extern` links and calls for real, in both runtimes** (ADR #51).
+  M18's declarations were parsed and type-checked; calling one raised
+  "FFI calls aren't linkable yet". Now `omni build` emits a direct LLVM
+  call and passes one `-l` per named library (`"libm"` → `-lm`), and
+  `omni run` reaches the same symbol through `ctypes` and
+  `ctypes.util.find_library` — the stdlib's own C ABI and the same
+  platform library search the linker performs. The interpreter calls the
+  *real* function rather than simulating one, which is what keeps the
+  byte-for-byte bar meaningful with an FFI in the language. Symbol
+  resolution is eager, at the declaration, because that is where a
+  compiled binary fails.
+
+  **The FFI boundary admits only register-passed scalars** — `Int`,
+  `Int8`–`UInt64`, `Float`, `Bool`, and `None` as a return — enforced at
+  the declaration by the type checker. Omni has no `unsafe` and does not
+  want one, so instead of an escape hatch the boundary admits only types
+  where there is nothing to misuse: no Omni memory reaches foreign code
+  and no foreign pointer enters the ARC graph. That restriction *is* the
+  safety story. `Int` maps to `int64_t`, not to C's `int`; a C function
+  declared `int` needs `Int32`, and an argument that does not fit its
+  declared width is refused rather than truncated. spec/11-ffi.md
+  rewritten.
+
+  **`Any` is a tagged, reference-counted box** — `{ i64 tag, i64
+  payload }` behind the standard ARC header (ADR #52). Deliberately not
+  NaN boxing: that pays off when the dynamic representation is the
+  universal one, and in Omni it is an escape hatch reached by
+  `Map<String, Any>` and little else. Adding `Any` to `is_managed` is
+  the single fact that makes a `Map<String, Any>` release its values.
+
+  **And the unbox is checked.** `assignable()` treats `Any` as a
+  wildcard in *both* directions, so `let n: Int = m["name"]`
+  type-checks with nothing static left to catch it. Both runtimes now
+  compare the tag and panic on a mismatch — "this Any holds a String,
+  but Int was expected" — which closed a live soundness hole in the
+  reference interpreter, not just a gap in the backend. Same rule as
+  bounds checks, integer overflow (ADR #45) and unowned reads after
+  death (ADR #50): a static promise that cannot be kept statically is
+  checked, not trusted.
+
+  **`read_file`/`write_file` compile natively**, on POSIX
+  `open`/`read`/`write`/`close` rather than `fopen` — the same choice
+  `panic` made, and for the same reason (a `FILE*` means a platform
+  global). A partial `write` is retried until the buffer is drained.
+  **The error message is now `strerror(errno)` in both runtimes**: the
+  interpreter stopped reporting Python's `[Errno 2] ...: 'path'`
+  rendering, which a C program has no way to reproduce.
+
+  **`args` compiles natively.** `main` gained C's `(argc, argv)`;
+  OmniIR's `main` stays parameterless, because the arguments are a
+  property of the process rather than something an Omni function
+  declares. `argv[0]` is dropped, matching `omni run`, and each element
+  is copied into an ARC string rather than aliasing the C runtime's
+  storage.
+
+  Two named native scope cuts carried forward, both the *same* missing
+  fact: a sized integer inside a container (M40) and an `Array`/`Map`/
+  class/enum inside an `Any` — each needs an element type threaded
+  through the container renderer, and both should be closed together.
+
+  `examples/16` was rewritten to actually call libm and libc, and to
+  demonstrate the `Int` ↔ `int64_t` mapping. 13 new native tests plus a
+  new `stress/dynamic_and_ffi.om` (5242 allocations, zero live, both
+  runtimes byte-identical). Two tests that pinned "which construct is
+  still unsupported" inverted into their positive form, since there is
+  no builtin and no statement left for them to name. Full pytest suite:
+  **1107 passing**.
+- M37 — **regular expressions, and the standard library's first module
+  written in Omni.** `std/regex.om`, reached with `import
+  "std/regex.om"`. The last language-completeness milestone: with it,
+  every milestone on `docs/roadmap.md`'s list has shipped.
+
+  **A Thompson NFA simulated by a Pike VM — never backtracking.** A
+  program counter is visited at most once per input position, so the
+  work is O(len(pattern) × len(input)) on *every* input, including the
+  ones that make a Perl-style engine take exponential time. `(a+)+b`
+  against 2000 `a`s returns immediately; Python's own `re` needs roughly
+  a third of a second for 22 characters. ReDoS is a security bug rather
+  than a performance quirk, which is why Go's `regexp` and Rust's
+  `regex` refuse backtracking too. The consequence is stated rather than
+  discovered: **no backreferences and no lookaround**, because neither
+  is expressible in a finite automaton.
+
+  **Written in Omni, not in either runtime.** The tree-walker and a
+  compiled binary execute the same source, so there is no second
+  implementation free to disagree with the first — and a regex engine is
+  a good-sized proof that the language carries real work, which is Phase
+  E's whole thesis. It needed one language addition: an `import` path
+  that is not explicitly relative resolves against the Omni installation
+  rather than the importing file. Two rules, not a search path with
+  precedence.
+
+  Because two runtimes running the same engine agreeing with each other
+  proves nothing about whether the engine is *right*, it is verified
+  against an independent one: `stress/regex_sweep.py` compares 4836
+  (pattern, subject) cases against Python's `re`, through both runtimes.
+  **Zero disagreements.**
+
+  Matching is **leftmost-first** — Perl, Python, Go and Rust semantics,
+  not POSIX leftmost-longest: `a|ab` finds `a` in "ab". The Pike VM gets
+  it from thread priority. The search is **one pass**, seeding a thread
+  at the current position on every step rather than restarting the
+  simulation per starting offset; the obvious implementation is the
+  latter and it is O(n²·m). A literal-prefix prefilter reuses M33's
+  `find`. The lazy DFA is deliberately not here — performance work
+  behind an unchanged surface, over an NFA already built to be shared.
+
+  Surface: `regex(pattern) -> Result<Regex, String>` compiles once (an
+  invalid pattern is an `Err`, never a panic), then `regex_match`,
+  `regex_find`, `regex_find_all`, `regex_replace`, `regex_split` and
+  `regex_span`. Deliberately **no** convenience form taking a pattern
+  String and caching on it: the compile is the expensive step, and a
+  cache keyed on the pattern is a global the program can neither see nor
+  bound. No `/pattern/` literal either.
+
+  **Two real bugs found by writing it, neither about regex:**
+
+  * **Arrays and maps had value semantics under `omni run` and reference
+    semantics natively.** The interpreter rebuilt the container at
+    *every* annotated slot — `let`/`var`, parameters, returns, class
+    fields — so a function that appended to the array it was passed was
+    invisible to its caller under `omni run` and visible in a compiled
+    binary. spec/04 makes containers reference types, so the backend was
+    right; the widening walk now returns the original object whenever it
+    converted nothing.
+  * **An owned local live at a `panic` was reported as a leak** by the
+    ownership verifier, which did not know what its own cleanup-coverage
+    walk already knew: `exit`, `panic` and `unreachable` end the
+    process, so a value outstanding at one is *abandoned* — which
+    spec/07 makes deliberate. Nothing before M37 had held an owned value
+    across a panic site.
+
+  `examples/21_regex.om` compiles natively and matches `omni run` byte
+  for byte, leak-free across 25,240 allocations. 41 new tests, every one
+  run through both runtimes, plus the differential sweep and
+  `stress/regex_engine.om` (593,968 allocations, zero live, both
+  runtimes byte-identical). See ../docs/decisions.md ADR #53.
+- **Float exponent literals**, closing the last of the two defects the
+  M39 audit tracked. `1.0e300` was `error: expected ')'` — it lexed as
+  `1.0` followed by the identifier `e300`, so Omni had no exponent
+  syntax at all and no way to write a large float literal. `e`/`E` with
+  an optional sign is in the lexer now; the value was already a
+  Python/LLVM double, so nothing downstream changed.
+
+  **The fractional part stays required**, as spec/01 said it would:
+  `1e9` is not a Float literal, `1.0e9` is. C, Rust, Go and Python all
+  accept the bare form and Omni deliberately does not — `Int` and
+  `Float` never implicitly narrow into each other, so a literal that is
+  a Float has to look like one. Since `1e9` is exactly what a newcomer
+  types, it is refused with a message naming the fix rather than left to
+  lex as two tokens. And `1.0e400` is `inf` as an IEEE double, so a
+  literal that cannot be held is refused at compile time the same way an
+  out-of-range Int literal is (ADR #45).
+
+  The M39 audit's other tracked defect — the generic-class refusal not
+  naming its milestone — was closed by M36, which deleted the refusal.
+
+  **`docs/manual.md`, the user-facing manual, was brought current**: it
+  still described Phase C as "not started", `weak`/`unowned` as
+  planned, sized-integer overflow as unchecked, and `extern` as parse-
+  only, and had no section for `Any` or for regular expressions. Full
+  pytest suite: **1163 passing**.
+- M41 — **bitwise operations.** Omni had none: `&`, `|`, `^`, `~`, `<<`
+  and `>>` were all `error: unexpected character`, so a hash, a bitset,
+  a flags word, a checksum and a PRNG were each unwritable. Found by
+  asking what a `Binary`/`Bits` type would have to be.
+
+  **They live on the integer types, not in a separate `Bits` family.** A
+  `UInt64` already *is* a 64-bit pattern, and a second hierarchy would
+  restate what the sized types say while doubling the integer surface —
+  the shape that makes people bounce off a language. The argument that
+  settled it: the code that wants bitwise operators also wants
+  arithmetic, since FNV-1a is `h = (h ^ byte) * prime`, so a
+  no-arithmetic bit type would not be the type hash functions are
+  written in. ADR #54.
+
+  **They are the only integer operations in Omni with no runtime
+  check**, and that is a fact about them rather than a concession: every
+  bit pattern of a given width is a value of that width, so `&`, `|`,
+  `^` and `~` cannot produce a result that does not fit. One
+  instruction, no branch, where every arithmetic operator is an
+  instruction plus a flag test.
+
+  **Precedence is Python's and Rust's, not C's.** All of it binds
+  tighter than a comparison, so `flags & MASK != 0` reads as it looks;
+  in C the same line means `flags & (MASK == 0)`. The shifts sit just
+  above `+`/`-`, so `1 << n - 1` is the mask you meant. That cost one
+  thing: `Box<Box<Int>>` lexes its tail as a single `>>`, and the
+  *parser* splits that token — only the parser knows it is in a type
+  context, and a lexer that special-cased `>>` would break `a >> b`
+  everywhere else. C++11, Rust, Java and C# all answer it the same way.
+
+  **A shift at or past the width is defined**, not undefined: every bit
+  moves out, so the answer is 0 — or the sign fill for an arithmetic
+  `>>`. This is *not* the wrapping ADR #45 refused. Wrapping gives a
+  number that is not the answer; shifting every bit out of a fixed width
+  gives exactly the answer, because truncation to the width is what a
+  fixed-width shift means. It is also the case that matters:
+  `hash >> (64 - k)` with `k == 0` is ordinary bucket-selection code and
+  undefined behaviour in C. A **negative** count panics, standing where
+  a negative array index does. `>>` is arithmetic for a signed type and
+  logical for an unsigned one, decided by the operand's own type exactly
+  as `<` already is.
+
+  **Hex, binary and octal literals with `_` separators** — `0xFF`,
+  `0b1010_0110`, `0o755`, `1_000_000`. The base is notation, not a type.
+
+  **`wrapping_add`/`wrapping_sub`/`wrapping_mul`** for the modular
+  arithmetic hashes and PRNGs need, as named functions rather than
+  Swift's `&+`/`&*`: wrapping is rare and load-bearing, and a reader
+  should not have to notice that one glyph differs from another to see
+  that a multiply is modular.
+
+  **An integer literal now adopts the other operand's width.** Found
+  while writing the example: `let b: UInt8 = 200; b + 55` did *not*
+  compile, which made the sized integers unusable for the bit
+  manipulation they exist to serve — and `docs/manual.md` had claimed it
+  worked since M17. M17's rule stands for two *types* (`Int8 + Int16` is
+  still an error), but a literal is not a type: it is a number with no
+  width until the context supplies one, exactly as in Rust. The chain
+  reaches through `-` and `~`, and the range check comes along — `b +
+  300` now fails naming `UInt8`.
+
+  `examples/22_bitwise.om` compiles natively and matches `omni run` byte
+  for byte. A real xorshift64 PRNG written in Omni matches a reference
+  implementation exactly. 27 new tests, every semantic one run through
+  *both* runtimes, plus `stress/bitwise.om`: a Sieve of Eratosthenes
+  over a `UInt64` bitset (1229 primes below 10000), every shift distance
+  at 8, 16 and 64 bits including the ones past the width, and six
+  bitwise identities over 20,000 random 64-bit values — zero failures,
+  zero leaks, byte-identical.
+- **A String is NUL-terminated, and that is what lets one cross the FFI**
+  (ADR #55). ADR #51 closed the FFI boundary to everything but
+  register-passed scalars and named the cost — "a C API taking a `char*`
+  is out of reach until a specific, designed widening." This is that
+  widening, and finding its right shape turned up a live bug.
+
+  **`len` disagreed between the two runtimes.** A native Omni String is
+  a bare NUL-terminated `i8*`, so `len(s)` is `strlen`; the interpreter
+  holds a Python `str` and counts characters. For every string the
+  language could previously *produce* those agree — but `read_file` can
+  read a file containing a NUL byte, and then `omni run` answered 3
+  where a compiled binary answered 1, on the same input.
+
+  Fixed as a definition rather than a patch: **an Omni String contains
+  no NUL byte.** `read_file` reads *text* and now returns `Err` for a
+  file that holds one, in both runtimes with the same words. Binary data
+  belongs in `Array<UInt8>`. Rust draws the same line with two types
+  (`String` allows NUL, `CString` does not); Omni has one string type
+  and takes `CString`'s rule, because that is what makes a String usable
+  at the C boundary with no copy and no conversion.
+
+  **So a String *parameter* crosses and a String *return* does not.** At
+  the boundary an Omni String already *is* a `const char*`; it is passed
+  borrowed, alive for the duration of the call, with nothing transferred
+  either way. A returned `char*` is refused because ownership of one is
+  not expressible in a C signature: `strdup` expects the caller to free
+  it, `getenv` crashes if you do, and `char *f(void)` does not
+  distinguish them. The boundary stays symmetric.
+
+  Two more things found while implementing, both divergences:
+
+  * **A program declaring a libc symbol the runtime already uses**
+    (`extern def strlen(...)`) crashed the compiler while `omni run`
+    succeeded. A module has one `strlen`: the declaration is now shared
+    when the signatures agree, and refused clearly when they do not,
+    since two disagreeing declarations of one symbol is an ABI mismatch
+    that surfaces as corrupted arguments rather than as a link error.
+  * **A foreign function that prints interleaved wrongly under `omni
+    run`.** A compiled program shares one stdout with the C function it
+    calls; the interpreter has Python's buffer and libc's, flushing at
+    different times. Both are drained around every foreign call now. The
+    bytes were never wrong, but the ordering was, and "byte-for-byte
+    identical stdout" is the bar.
+
+  `examples/16` calls `strlen` and `atoi` on Omni strings, including a
+  concatenated and a multi-byte UTF-8 one (`strlen("héllo")` is 6 —
+  bytes, consistently with `len`). Leak-free and byte-identical.
+
+  **Tracked, not fixed**: `len` being O(n) at all. `strlen` is now
+  provably *correct*, it is just not O(1), so `while i < len(s)` is
+  accidentally quadratic. That is a representation change with a real
+  cost — the shared 16-byte ARC header has nowhere to put a length — so
+  it belongs in Phase D behind a benchmark rather than in a language
+  milestone. Three options and a recommendation are in
+  `../docs/roadmap.md`.
+
+  Full pytest suite after M37, M38, M41 and this: **1205 passing**, plus
+  22 examples and 13 stress programs each diffed byte-for-byte between
+  the two runtimes and each reporting `alloc == free` — 615,000
+  allocations across the stress set, zero live.

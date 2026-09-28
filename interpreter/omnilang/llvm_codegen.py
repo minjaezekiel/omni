@@ -507,6 +507,7 @@ from .ast_nodes import (
     WhileStmt,
 )
 from .llvm_runtime import (  # noqa: F401  (LLVMCodegenError is re-exported)
+    declare_c,
     _F64,
     _I1,
     _I8,
@@ -777,6 +778,13 @@ class LLVMCodegen:
             or self._container_of_type(value_type) is not None
             or self._is_task_type(value_type)
             or self._is_named_pointer(value_type, "Enum.")
+            # M35 — a closure box (`%omni.Closure*`) is ARC-managed too.
+            or self._is_named_pointer(value_type, "omni.Closure")
+            # M38 — and the dynamic box (`%omni.Any*`). Saying so here is
+            # what makes a `Map<String, Any>` release its values: the
+            # container runtime asks this one predicate about its element
+            # and value types, so nothing else had to change.
+            or self._is_named_pointer(value_type, "omni.Any")
         )
 
     @staticmethod
@@ -865,12 +873,22 @@ class LLVMCodegen:
         self.builder.store(value, slot)
         self._emit_release(previous)
 
+    def _non_owning_field_indices(self, class_name: str) -> set[int]:
+        """The `weak`/`unowned` field indices of a class (M30) — overridden
+        by `IRToLLVM`, which is the only backend that has the layout with
+        that information. Here so `_class_destroy` can ask without
+        `llvm_codegen` importing the IR."""
+        return set()
+
     def _class_destroy(self, class_name: str) -> ir.Function:
         """The `destroy` a class instance's header points at: releases
         every field it owns. A class whose fields are all scalars shares
         the no-op destructor rather than getting an empty one of its
-        own."""
+        own. A `weak`/`unowned` field is *weak*-released instead (M30): it
+        never held a strong reference, so it drops the target's weak count,
+        which is what finally frees a target this object outlived."""
         struct_type = self._class_types[class_name]
+        non_owning = self._non_owning_field_indices(class_name)
         managed = [
             index
             for index, element in enumerate(struct_type.elements)
@@ -884,9 +902,13 @@ class LLVMCodegen:
             payload.name = "payload"
             instance = builder.bitcast(payload, struct_type.as_pointer())
             for index in managed:
-                self.runtime.emit_release(
-                    builder, builder.load(self.runtime.struct_field(builder, instance, index))
-                )
+                value = builder.load(self.runtime.struct_field(builder, instance, index))
+                if index in non_owning:
+                    builder.call(
+                        self.runtime.weak_release(), [builder.bitcast(value, _I8_PTR)]
+                    )
+                else:
+                    self.runtime.emit_release(builder, value)
             builder.ret_void()
 
         return self.runtime.define_helper(
@@ -1041,9 +1063,25 @@ class LLVMCodegen:
         if value.type == _I8_PTR:
             self._emit_retain(value)
             return value
+        rendered = self._stringify_dynamic(value)
+        if rendered is not None:
+            return rendered
         rendered = self._stringify_container(value)
         if rendered is not None:
             return rendered
+        if isinstance(value.type, ir.IntType):
+            # M40 — a sized integer prints fine on its own, but rendering
+            # one *inside a container* (`Array<UInt8>`, `Map<_, Int16>`)
+            # would need the element's signedness, which the container
+            # renderer is keyed by LLVM type alone and cannot see (`Int8`
+            # and `UInt8` are both `i8`). A named native scope cut: `omni
+            # run` handles it, so it is a refusal, not a wrong answer. See
+            # docs/roadmap.md M40.
+            raise LLVMCodegenError(
+                "the native backend can't yet render a sized integer inside a "
+                "container (Array/Map of Int8..UInt64) — printing a sized value "
+                "directly works; see docs/roadmap.md M40"
+            )
         raise LLVMCodegenError(
             "string interpolation only supports String, Int, Bool, Float, Array, "
             "and Map values so far"
@@ -1067,6 +1105,17 @@ class LLVMCodegen:
         key_type, value_type = types
         return self.builder.call(self.runtime.map_str(key_type, value_type), [value])
 
+    def _stringify_dynamic(self, value: ir.Value) -> ir.Value | None:
+        """M38 — an `Any` box, rendered by switching on its tag.
+        Overridden by `IRToLLVM`, the only backend that builds one; here
+        so `_stringify_value` can ask without `llvm_codegen` importing
+        the IR (the same seam `_stringify_sum` uses for enums)."""
+        return None
+
+    def _repr_dynamic(self, value: ir.Value) -> ir.Value | None:
+        """`_stringify_dynamic`, with a boxed String quoted."""
+        return None
+
     def _stringify_sum(self, value: ir.Value) -> ir.Value | None:
         """Overridden by `IRToLLVM`, which is the only backend that knows
         about enums (M29). Here so `_stringify_container` can ask without
@@ -1078,6 +1127,9 @@ class LLVMCodegen:
         used *inside* a container, mirroring `interpreter.py`'s `_repr`
         (`[1, "two", 3]`, not `[1, two, 3]`). +1, like
         `_stringify_value`."""
+        rendered = self._repr_dynamic(value)
+        if rendered is not None:
+            return rendered
         if value.type == _I8_PTR:
             quote = self._string_constant('"')
             # `value` is a *borrowed* element of the container being
@@ -1086,6 +1138,16 @@ class LLVMCodegen:
             opened = self._concat_strings(quote, value)
             return self.fold_strings(opened, quote)
         return self._stringify_value(value)
+
+    def emit_retain_for_message(self, builder: ir.IRBuilder, value: ir.Value) -> ir.Value:
+        """A borrowed String handed to `build_message`, which consumes
+        what it folds. One retain, so the borrow survives the fold."""
+        saved, self.builder = self.builder, builder
+        try:
+            self._emit_retain(value)
+        finally:
+            self.builder = saved
+        return value
 
     def build_message(self, *parts: str | ir.Value) -> ir.Value:
         """Folds literal text and already-stringified +1 `i8*` values
@@ -1126,13 +1188,13 @@ class LLVMCodegen:
         # which also always appends exactly one newline for either name.
         if self._puts_fn is None:
             puts_ty = ir.FunctionType(_I32, [_I8_PTR])
-            self._puts_fn = ir.Function(self.module, puts_ty, name="puts")
+            self._puts_fn = declare_c(self.module, "puts", puts_ty)
         return self._puts_fn
 
     def _exit(self) -> ir.Function:
         if self._exit_fn is None:
             exit_ty = ir.FunctionType(ir.VoidType(), [_I32])
-            self._exit_fn = ir.Function(self.module, exit_ty, name="exit")
+            self._exit_fn = declare_c(self.module, "exit", exit_ty)
             # `exit` never returns; telling LLVM so lets it drop the
             # unreachable code that follows a call to it.
             self._exit_fn.attributes.add("noreturn")
@@ -1141,55 +1203,55 @@ class LLVMCodegen:
     def _printf(self) -> ir.Function:
         if self._printf_fn is None:
             printf_ty = ir.FunctionType(_I32, [_I8_PTR], var_arg=True)
-            self._printf_fn = ir.Function(self.module, printf_ty, name="printf")
+            self._printf_fn = declare_c(self.module, "printf", printf_ty)
         return self._printf_fn
 
     def _snprintf(self) -> ir.Function:
         if self._snprintf_fn is None:
             snprintf_ty = ir.FunctionType(_I32, [_I8_PTR, _I64, _I8_PTR], var_arg=True)
-            self._snprintf_fn = ir.Function(self.module, snprintf_ty, name="snprintf")
+            self._snprintf_fn = declare_c(self.module, "snprintf", snprintf_ty)
         return self._snprintf_fn
 
     def _strtod(self) -> ir.Function:
         if self._strtod_fn is None:
             strtod_ty = ir.FunctionType(_F64, [_I8_PTR, _I8_PTR.as_pointer()])
-            self._strtod_fn = ir.Function(self.module, strtod_ty, name="strtod")
+            self._strtod_fn = declare_c(self.module, "strtod", strtod_ty)
         return self._strtod_fn
 
     def _strpbrk(self) -> ir.Function:
         if self._strpbrk_fn is None:
             strpbrk_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
-            self._strpbrk_fn = ir.Function(self.module, strpbrk_ty, name="strpbrk")
+            self._strpbrk_fn = declare_c(self.module, "strpbrk", strpbrk_ty)
         return self._strpbrk_fn
 
     def _strlen(self) -> ir.Function:
         if self._strlen_fn is None:
             strlen_ty = ir.FunctionType(_I64, [_I8_PTR])
-            self._strlen_fn = ir.Function(self.module, strlen_ty, name="strlen")
+            self._strlen_fn = declare_c(self.module, "strlen", strlen_ty)
         return self._strlen_fn
 
     def _fabs(self) -> ir.Function:
         if self._fabs_fn is None:
             fabs_ty = ir.FunctionType(_F64, [_F64])
-            self._fabs_fn = ir.Function(self.module, fabs_ty, name="fabs")
+            self._fabs_fn = declare_c(self.module, "fabs", fabs_ty)
         return self._fabs_fn
 
     def _malloc(self) -> ir.Function:
         if self._malloc_fn is None:
             malloc_ty = ir.FunctionType(_I8_PTR, [_I64])
-            self._malloc_fn = ir.Function(self.module, malloc_ty, name="malloc")
+            self._malloc_fn = declare_c(self.module, "malloc", malloc_ty)
         return self._malloc_fn
 
     def _free(self) -> ir.Function:
         if self._free_fn is None:
             free_ty = ir.FunctionType(ir.VoidType(), [_I8_PTR])
-            self._free_fn = ir.Function(self.module, free_ty, name="free")
+            self._free_fn = declare_c(self.module, "free", free_ty)
         return self._free_fn
 
     def _realloc(self) -> ir.Function:
         if self._realloc_fn is None:
             realloc_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I64])
-            self._realloc_fn = ir.Function(self.module, realloc_ty, name="realloc")
+            self._realloc_fn = declare_c(self.module, "realloc", realloc_ty)
         return self._realloc_fn
 
     def _write(self) -> ir.Function:
@@ -1199,19 +1261,19 @@ class LLVMCodegen:
         # on glibc). See llvm_runtime.RuntimeHelpers.panic.
         if self._write_fn is None:
             write_ty = ir.FunctionType(_I64, [_I32, _I8_PTR, _I64])
-            self._write_fn = ir.Function(self.module, write_ty, name="write")
+            self._write_fn = declare_c(self.module, "write", write_ty)
         return self._write_fn
 
     def _strcpy(self) -> ir.Function:
         if self._strcpy_fn is None:
             strcpy_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
-            self._strcpy_fn = ir.Function(self.module, strcpy_ty, name="strcpy")
+            self._strcpy_fn = declare_c(self.module, "strcpy", strcpy_ty)
         return self._strcpy_fn
 
     def _strcat(self) -> ir.Function:
         if self._strcat_fn is None:
             strcat_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
-            self._strcat_fn = ir.Function(self.module, strcat_ty, name="strcat")
+            self._strcat_fn = declare_c(self.module, "strcat", strcat_ty)
         return self._strcat_fn
 
     def _strstr(self) -> ir.Function:
@@ -1219,13 +1281,13 @@ class LLVMCodegen:
         # means for a String (see interpreter.py's `_contains`).
         if self._strstr_fn is None:
             strstr_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
-            self._strstr_fn = ir.Function(self.module, strstr_ty, name="strstr")
+            self._strstr_fn = declare_c(self.module, "strstr", strstr_ty)
         return self._strstr_fn
 
     def _strcmp(self) -> ir.Function:
         if self._strcmp_fn is None:
             strcmp_ty = ir.FunctionType(_I32, [_I8_PTR, _I8_PTR])
-            self._strcmp_fn = ir.Function(self.module, strcmp_ty, name="strcmp")
+            self._strcmp_fn = declare_c(self.module, "strcmp", strcmp_ty)
         return self._strcmp_fn
 
     def _memcpy(self) -> ir.Function:
@@ -1236,7 +1298,7 @@ class LLVMCodegen:
         # buffer, so the regions never overlap.
         if self._memcpy_fn is None:
             memcpy_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I64])
-            self._memcpy_fn = ir.Function(self.module, memcpy_ty, name="memcpy")
+            self._memcpy_fn = declare_c(self.module, "memcpy", memcpy_ty)
         return self._memcpy_fn
 
     def _memcmp(self) -> ir.Function:
@@ -1246,12 +1308,20 @@ class LLVMCodegen:
         # also stopping at a NUL.
         if self._memcmp_fn is None:
             memcmp_ty = ir.FunctionType(_I32, [_I8_PTR, _I8_PTR, _I64])
-            self._memcmp_fn = ir.Function(self.module, memcmp_ty, name="memcmp")
+            self._memcmp_fn = declare_c(self.module, "memcmp", memcmp_ty)
         return self._memcmp_fn
 
     def _print_int(self, value: ir.Value) -> ir.Value:
         assert self.builder is not None
         fmt_ptr = self._string_constant("%lld\n")
+        return self.builder.call(self._printf(), [fmt_ptr, value])
+
+    def _print_uint(self, value: ir.Value) -> ir.Value:
+        # M40 — an unsigned sized integer prints unsigned: a `UInt64` above
+        # 2**63-1 is a positive value, and `%lld` would render it negative.
+        # The value has already been zero-extended to i64 by the caller.
+        assert self.builder is not None
+        fmt_ptr = self._string_constant("%llu\n")
         return self.builder.call(self._printf(), [fmt_ptr, value])
 
     def _stringify_int(self, value: ir.Value) -> ir.Value:
@@ -1270,6 +1340,16 @@ class LLVMCodegen:
         # header that isn't there. Every one of these was already being
         # copied straight into a `malloc`'d concatenation buffer, so the
         # allocation is a step earlier rather than an extra one.
+        buf = self.runtime.string_alloc(self.builder, ir.Constant(_I64, 24))
+        self.builder.call(self._snprintf(), [buf, ir.Constant(_I64, 24), fmt_ptr, value])
+        return buf
+
+    def _stringify_uint(self, value: ir.Value) -> ir.Value:
+        # M40 — the unsigned counterpart of `_stringify_int`, for rendering
+        # an unsigned sized integer (already zero-extended to i64) in an
+        # overflow message or an interpolation.
+        assert self.builder is not None
+        fmt_ptr = self._string_constant("%llu")
         buf = self.runtime.string_alloc(self.builder, ir.Constant(_I64, 24))
         self.builder.call(self._snprintf(), [buf, ir.Constant(_I64, 24), fmt_ptr, value])
         return buf
@@ -1435,7 +1515,9 @@ class LLVMCodegen:
                     ir.Constant(
                         header_ty,
                         [
-                            ir.Constant(_I64, IMMORTAL_REFCOUNT),
+                            # M30 — { strong = IMMORTAL, weak = 0, destroy }.
+                            ir.Constant(_I32, IMMORTAL_REFCOUNT),
+                            ir.Constant(_I32, 0),
                             self.runtime.no_op_destroy(),
                         ],
                     ),

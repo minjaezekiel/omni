@@ -153,19 +153,51 @@ class Lexer:
             else:
                 self._emit(TokenType.NOT, "!", None, start_line, start_col)
         elif ch == "<":
-            if self._match("="):
+            if self._match("<"):
+                if self._match("="):
+                    self._emit(TokenType.SHL_ASSIGN, "<<=", None, start_line, start_col)
+                else:
+                    self._emit(TokenType.SHL, "<<", None, start_line, start_col)
+            elif self._match("="):
                 self._emit(TokenType.LE, "<=", None, start_line, start_col)
             else:
                 self._emit(TokenType.LT, "<", None, start_line, start_col)
         elif ch == ">":
-            if self._match("="):
+            # `>>` is only ever a shift: Omni writes a generic argument
+            # list as `Box<Int>` and never nests one to `Box<Box<Int>>`
+            # without the parser seeing two separate `>` tokens — type
+            # arguments are parsed with their own `>` handling, so there
+            # is no C++-style `>>` ambiguity to resolve here.
+            if self._match(">"):
+                if self._match("="):
+                    self._emit(TokenType.SHR_ASSIGN, ">>=", None, start_line, start_col)
+                else:
+                    self._emit(TokenType.SHR, ">>", None, start_line, start_col)
+            elif self._match("="):
                 self._emit(TokenType.GE, ">=", None, start_line, start_col)
             else:
                 self._emit(TokenType.GT, ">", None, start_line, start_col)
-        elif ch == "&" and self._match("&"):
-            self._emit(TokenType.AND, "&&", None, start_line, start_col)
-        elif ch == "|" and self._match("|"):
-            self._emit(TokenType.OR, "||", None, start_line, start_col)
+        elif ch == "&":
+            if self._match("&"):
+                self._emit(TokenType.AND, "&&", None, start_line, start_col)
+            elif self._match("="):
+                self._emit(TokenType.AMP_ASSIGN, "&=", None, start_line, start_col)
+            else:
+                self._emit(TokenType.AMP, "&", None, start_line, start_col)
+        elif ch == "|":
+            if self._match("|"):
+                self._emit(TokenType.OR, "||", None, start_line, start_col)
+            elif self._match("="):
+                self._emit(TokenType.PIPE_ASSIGN, "|=", None, start_line, start_col)
+            else:
+                self._emit(TokenType.PIPE, "|", None, start_line, start_col)
+        elif ch == "^":
+            if self._match("="):
+                self._emit(TokenType.CARET_ASSIGN, "^=", None, start_line, start_col)
+            else:
+                self._emit(TokenType.CARET, "^", None, start_line, start_col)
+        elif ch == "~":
+            self._emit(TokenType.TILDE, "~", None, start_line, start_col)
         elif ch == "/":
             if self._match("="):
                 self._emit(TokenType.SLASH_ASSIGN, "/=", None, start_line, start_col)
@@ -203,21 +235,114 @@ class Lexer:
         else:
             self._emit(TokenType.IDENT, text, None, line, col)
 
+    #: M41 — the non-decimal bases, with the digits each admits. Bit
+    #: work is unreadable in decimal: `0xFF` and `0b1010_0110` say what
+    #: they are, and `255` does not.
+    _RADIX_PREFIX = {
+        "x": (16, "0123456789abcdefABCDEF"),
+        "b": (2, "01"),
+        "o": (8, "01234567"),
+    }
+
     def _scan_number(self, line: int, col: int) -> None:
         start = self.pos - 1
+        if self.source[start] == "0" and self._peek().lower() in self._RADIX_PREFIX:
+            self._scan_radix_number(line, col, start)
+            return
         is_float = False
-        while self._peek().isdigit():
+        while self._peek().isdigit() or self._peek() == "_":
             self._advance()
         if self._peek() == "." and self._peek(1).isdigit():
             is_float = True
             self._advance()
-            while self._peek().isdigit():
+            while self._peek().isdigit() or self._peek() == "_":
+                self._advance()
+        # `1.0e300`, `2.5E-8`, `6.02e23`. Scientific notation is the only
+        # way to write a Float outside a few hundred digits, and before
+        # this Omni had no way to write one at all — `1.0e300` lexed as
+        # `1.0` followed by the identifier `e300`, which the parser then
+        # reported as a missing `)`.
+        #
+        # **The fractional part stays required** (spec/01): `1e9` is not
+        # a Float literal, `1.0e9` is. C, Rust, Go and Python all accept
+        # the bare form, and Omni deliberately does not — `Int` and
+        # `Float` are distinct types that never implicitly narrow, so a
+        # literal that is a Float has to *look* like one. Refused with a
+        # message naming the fix rather than left to lex as an
+        # identifier, because `1e9` is exactly what a newcomer types.
+        if self._peek() in ("e", "E") and self._exponent_follows():
+            if not is_float:
+                exponent_col = self.column
+                raise LexError(
+                    "a float literal needs a fractional part before its exponent — "
+                    "write '1.0e9', not '1e9'",
+                    line,
+                    exponent_col,
+                    self._line_text(line),
+                )
+            self._advance()
+            if self._peek() in ("+", "-"):
+                self._advance()
+            while self._peek().isdigit() or self._peek() == "_":
                 self._advance()
         text = self.source[start:self.pos]
+        # `1_000_000` and `0xFF_FF` read better and mean the same thing;
+        # Rust, Go, Java and Python all allow the separator, and `float`
+        # and `int` below both accept it, so it costs nothing to carry.
+        digits = text.replace("_", "")
         if is_float:
-            self._emit(TokenType.FLOAT, text, float(text), line, col)
+            value = float(digits)
+            # `1e400` is `inf` as a Python float and as an IEEE double
+            # alike, so this is not a representation quirk to paper over
+            # — but a literal the source *wrote out* and that cannot be
+            # held is the same class of mistake M39 refused for integers
+            # (ADR #45), and it is refused the same way.
+            if value in (float("inf"), float("-inf")):
+                raise LexError(
+                    f"float literal '{text}' is too large to represent — "
+                    f"the largest Float is about 1.8e308",
+                    line,
+                    col,
+                    self._line_text(line),
+                )
+            self._emit(TokenType.FLOAT, text, value, line, col)
         else:
-            self._emit(TokenType.INT, text, int(text), line, col)
+            self._emit(TokenType.INT, text, int(digits), line, col)
+
+    def _scan_radix_number(self, line: int, col: int, start: int) -> None:
+        """`0xFF`, `0b1010_0110`, `0o755` — always an Int, never a Float.
+
+        The value is the same `Int` a decimal literal produces: the base
+        is notation, not a type, so `0xFF == 255` and there is no second
+        integer family to convert between. Out-of-range is caught by the
+        same literal check every other Int literal goes through.
+        """
+        marker = self._advance().lower()
+        base, allowed = self._RADIX_PREFIX[marker]
+        digit_start = self.pos
+        while self._peek() in allowed or self._peek() == "_":
+            self._advance()
+        text = self.source[start:self.pos]
+        digits = self.source[digit_start:self.pos].replace("_", "")
+        if not digits:
+            raise LexError(
+                f"'0{marker}' needs at least one {'hex' if base == 16 else 'binary' if base == 2 else 'octal'} digit",
+                line,
+                col,
+                self._line_text(line),
+            )
+        self._emit(TokenType.INT, text, int(digits, base), line, col)
+
+    def _exponent_follows(self) -> bool:
+        """Whether the `e`/`E` at the cursor really starts an exponent.
+
+        `1.0e300` does; `1.to_string` would not, and neither does a
+        hypothetical `1exp`. Requiring a digit — after an optional sign —
+        is what keeps a bare identifier starting with `e` from being
+        swallowed into the number."""
+        if self._peek(1) in ("+", "-"):
+            return self._peek(2).isdigit()
+        return self._peek(1).isdigit()
 
     def _scan_string(self, line: int, col: int) -> None:
         """Scans a string literal, possibly containing `${expr}`

@@ -320,3 +320,55 @@ def test_private_tokenizes_as_its_own_keyword():
     assert token_types("private health: Int") == [
         TokenType.PRIVATE, TokenType.IDENT, TokenType.COLON, TokenType.IDENT, TokenType.EOF,
     ]
+
+
+# -- float exponents (the M39 audit's tracked defect) --------------------
+#
+# `1.0e300` was `error: expected ')'` — it lexed as `1.0` followed by the
+# identifier `e300`. Omni had no exponent syntax at all and therefore no
+# way to write a large float literal, which every systems language has.
+
+
+@pytest.mark.parametrize(
+    "source, value",
+    [
+        ("1.0e300", 1.0e300),
+        ("2.5E-8", 2.5e-8),
+        ("1.5e3", 1500.0),
+        ("6.02214076e23", 6.02214076e23),
+        ("1.0e+5", 100000.0),
+        ("0.5e-1", 0.05),
+    ],
+)
+def test_a_float_literal_may_carry_an_exponent(source, value):
+    tokens = tokenize(source)
+    assert tokens[0].type is TokenType.FLOAT
+    assert tokens[0].literal == value
+    assert tokens[0].lexeme == source
+
+
+def test_the_fractional_part_is_still_required_before_an_exponent():
+    """spec/01: `1e9` is not a Float literal, `1.0e9` is. C, Rust, Go and
+    Python all accept the bare form and Omni deliberately does not —
+    `Int` and `Float` never implicitly narrow into each other, so a
+    literal that is a Float has to look like one. Refused with a message
+    naming the fix, because `1e9` is exactly what a newcomer types."""
+    with pytest.raises(LexError, match="write '1.0e9', not '1e9'"):
+        tokenize("let x = 1e9")
+
+
+def test_an_e_that_does_not_start_an_exponent_is_left_alone():
+    """`1.0` followed by a name, not a malformed number: requiring a
+    digit (after an optional sign) is what keeps an identifier beginning
+    with `e` out of the literal."""
+    tokens = tokenize("1.0 eight")
+    assert [t.type for t in tokens[:2]] == [TokenType.FLOAT, TokenType.IDENT]
+    assert tokens[1].lexeme == "eight"
+
+
+def test_a_float_literal_too_large_to_represent_is_refused():
+    """`1.0e400` is `inf` as an IEEE double. A literal the source wrote
+    out and that cannot be held is the same class of mistake M39 refused
+    for integers (ADR #45), and is refused the same way."""
+    with pytest.raises(LexError, match="too large to represent"):
+        tokenize("let x = 1.0e400")

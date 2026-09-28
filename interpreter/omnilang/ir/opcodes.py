@@ -95,6 +95,30 @@ OPCODES: dict[str, OpcodeInfo] = {
         _op("frem", arity=2, ownership="natural"),
         _op("fneg", arity=1, ownership="natural"),
         _op("not", arity=1, ownership="natural"),
+        # -- M41: bitwise -------------------------------------------------
+        # The only integer operations in Omni with **no** check and so no
+        # `effects`: `&`, `|`, `^` and `~` on a fixed-width value cannot
+        # produce a result that does not fit, because every bit pattern
+        # of that width is a value of that type. That is what makes them
+        # a single instruction where `iadd` is an instruction plus a
+        # flag test — and it is the reason bit manipulation belongs on
+        # the integer types rather than behind a checked abstraction.
+        # Modular `+`/`-`/`*`, for hashes, PRNGs and checksums — the
+        # code where wrapping *is* the definition rather than an
+        # overflow. No effects, for the same reason the bitwise ops have
+        # none: every result of that width is a value of that type.
+        _op("wadd", arity=2, ownership="natural"),
+        _op("wsub", arity=2, ownership="natural"),
+        _op("wmul", arity=2, ownership="natural"),
+        _op("band", arity=2, ownership="natural"),
+        _op("bor", arity=2, ownership="natural"),
+        _op("bxor", arity=2, ownership="natural"),
+        _op("bnot", arity=1, ownership="natural"),
+        # The shifts *can* fail — a negative count has no meaning — so
+        # they carry effects. A count at or past the width is not a
+        # failure: it is defined to move every bit out. See ADR #54.
+        _op("shl", arity=2, ownership="natural", effects=True),
+        _op("shr", arity=2, ownership="natural", effects=True),
         # `pred` is one of ==, !=, <, <=, >, >=. Signedness comes from the
         # operand type, not from the predicate.
         _op("icmp", arity=2, ownership="natural", attrs=("pred",)),
@@ -163,6 +187,20 @@ OPCODES: dict[str, OpcodeInfo] = {
             attrs=("class",),
         ),
         _op("field_load", arity=1, ownership="borrowed", attrs=("field",)),
+        # -- weak / unowned fields (M30) ----------------------------------
+        # A `weak`/`unowned` field holds a *non-owning* reference: it stores
+        # a raw pointer to its target and bumps the target's weak count, not
+        # its strong one, so the target's death is not deferred by the
+        # field's existence. `weak_store` **consumes** the value it is given
+        # (an `Option<T>` for a weak field, a `T` for unowned): it takes the
+        # target out, weak-retains it, and drops the strong reference the
+        # value carried, so the field ends up holding the target weakly.
+        _op("weak_store", arity=2, effects=True, consumes=(1,), attrs=("field", "kind")),
+        # A weak read is `strong == 0 ? none : Some(retain(p))`; an unowned
+        # read panics where a weak read is `none`. Ownership natural — the
+        # result (a fresh `Option<T>`, or a retained `T`) is a +1 the reader
+        # owns. `kind` is "weak" or "unowned"; the result type says which.
+        _op("weak_load", arity=1, ownership="natural", effects=True, attrs=("field", "kind")),
         # -- sum types (M29) -----------------------------------------------
         # An enum value is a heap object with the same ARC discipline as a
         # class instance: `enum_new` consumes each payload operand because
@@ -311,10 +349,64 @@ OPCODES: dict[str, OpcodeInfo] = {
         _op("str_to_int", arity=1, ownership="natural"),
         _op("str_is_float", arity=1, ownership="natural"),
         _op("str_to_float", arity=1, ownership="natural"),
+        # -- closures (M35) ----------------------------------------------------
+        # A function value is a managed heap box — `{ i8* code, ...captures }`
+        # — carrying the same ARC header, destructor and leak accounting as
+        # every other Omni aggregate, rather than a second `{ code, env }`
+        # value kind. A closure that captures nothing is still a box, so the
+        # calling convention (`code(self, args...)`) never needs revisiting,
+        # which is exactly the property ADR #47 chose the representation for.
+        #
+        # `make_closure` initializes, so it *consumes* each capture the way
+        # `class_new` and `enum_new` do — the box becomes their owner. The
+        # impl symbol is an attr, not a symbolic operand, because it names a
+        # function whose address is taken, never one that is called here.
+        _op(
+            "make_closure",
+            arity=None,
+            ownership="natural",
+            effects=True,
+            consumes_all=True,
+            attrs=("closure",),
+        ),
+        # A capture read, valid inside the closure's own impl body. Borrowed
+        # like `field_load`/`enum_payload`: the box still owns the +1.
+        _op("closure_capture", arity=1, ownership="borrowed", attrs=("closure", "index")),
+        # -- M38: the dynamic box ----------------------------------------
+        # `Any` is one heap box — `{ i32 tag, i64 payload }` behind the
+        # standard ARC header — and these two are its whole interface.
+        # `any_box` takes a concrete value to `Any`; the tag is an attr
+        # because it is a *static* fact (the checker knows the operand's
+        # type), not something recomputed at runtime.
+        _op("any_box", arity=1, ownership="natural", attrs=("tag",)),
+        # And back: the tag is compared against the one the target type
+        # demands, and a mismatch panics. Checked, not trusted — Omni has
+        # no `unsafe` and an unchecked unbox is exactly the hole `Any`
+        # would otherwise open in an otherwise statically typed language.
+        # `effects` because it can panic. See ADR #52.
+        _op("any_unbox", arity=1, ownership="natural", effects=True, attrs=("tag",)),
+        # -- M38: file I/O -----------------------------------------------
+        # `read_file(path)` -> `Result<String, String>` and
+        # `write_file(path, contents)` -> `Result<None, String>`. The
+        # Result is built by the emitter rather than by a runtime helper
+        # returning one: the enum layout is a backend fact, and a helper
+        # that constructed one would be the second place that knows it.
+        _op("read_file", arity=1, ownership="natural", effects=True),
+        # The program's own arguments, as a fresh `Array<String>`. Zero
+        # operands: `main`'s `argc`/`argv` are a property of the process,
+        # not a value any Omni function was passed.
+        _op("args", arity=0, ownership="natural"),
+        _op("write_file", arity=2, ownership="natural", effects=True),
         # -- calls -------------------------------------------------------------
         # Operand 0 is the callee; the rest are arguments, passed
         # borrowed. A callee that keeps an argument dups it itself.
         _op("call", arity=None, ownership="natural", effects=True, symbolic=(0,)),
+        # An indirect call through a closure value (operand 0), the rest its
+        # arguments. Unlike `call`, operand 0 is an ordinary SSA value, not a
+        # symbolic FuncRef — the code pointer is read out of the box at the
+        # call site. The box itself is passed borrowed (dropping it stays the
+        # holder's job); arguments are borrowed like any other call's.
+        _op("closure_call", arity=None, ownership="natural", effects=True),
         # -- tasks (M28c) --------------------------------------------------------
         # `spawn` has `call`'s operand shape — callee then arguments —
         # because the difference is what happens to the handle, not how

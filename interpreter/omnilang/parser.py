@@ -23,6 +23,7 @@ from .ast_nodes import (
     FloatLiteral,
     ForStmt,
     FunctionDecl,
+    FunctionExpr,
     FunctionTypeExpr,
     Identifier,
     IfStmt,
@@ -58,6 +59,14 @@ from .ast_nodes import (
 from .errors import ParseError
 from .tokens import Token, TokenType
 
+#: The Omni installation root, which a non-relative `import` resolves
+#: against. The standard library is Omni source shipped with the
+#: compiler — M37's regex engine is the first module in it — so it lives
+#: at `std/` next to the spec and the examples rather than inside the
+#: Python package: `omnilang` is one implementation of Omni, not the
+#: home of Omni's own code.
+OMNI_HOME = Path(__file__).resolve().parents[2]
+
 _EQUALITY_OPS = {TokenType.EQ: "==", TokenType.NEQ: "!="}
 _COMPARISON_OPS = {
     TokenType.LT: "<",
@@ -66,6 +75,11 @@ _COMPARISON_OPS = {
     TokenType.GE: ">=",
 }
 _TERM_OPS = {TokenType.PLUS: "+", TokenType.MINUS: "-"}
+# M41 — one tier each, and every one of them binds *tighter* than a
+# comparison. C put `&`/`^`/`|` below `==`, which is why `flags & MASK
+# == 0` silently means `flags & (MASK == 0)` there; Rust, Python and Go
+# all corrected it and so does this. See ADR #54.
+_SHIFT_OPS = {TokenType.SHL: "<<", TokenType.SHR: ">>"}
 _FACTOR_OPS = {TokenType.STAR: "*", TokenType.SLASH: "/", TokenType.PERCENT: "%"}
 _COMPOUND_ASSIGN_OPS = {
     TokenType.PLUS_ASSIGN: "+",
@@ -73,6 +87,11 @@ _COMPOUND_ASSIGN_OPS = {
     TokenType.STAR_ASSIGN: "*",
     TokenType.SLASH_ASSIGN: "/",
     TokenType.PERCENT_ASSIGN: "%",
+    TokenType.AMP_ASSIGN: "&",
+    TokenType.PIPE_ASSIGN: "|",
+    TokenType.CARET_ASSIGN: "^",
+    TokenType.SHL_ASSIGN: "<<",
+    TokenType.SHR_ASSIGN: ">>",
 }
 _COMPUTE_MODIFIERS = {"gpu", "pure", "unsafe"}
 # M14 — `export` may only prefix one of these; see spec/03-types-and-inference.md.
@@ -237,11 +256,21 @@ class Parser:
                 path_tok.column,
                 self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
             )
-        target = (self.file_path.parent / path_tok.literal).resolve()
+        literal = path_tok.literal
+        if literal.startswith("./") or literal.startswith("../"):
+            target = (self.file_path.parent / literal).resolve()
+        else:
+            # M37 — a path that is not explicitly relative resolves
+            # against the Omni installation (`import "std/regex.om"`).
+            # Two rules, not a search path with precedence: `./` means
+            # "next to me" and anything else means "shipped with Omni",
+            # so which file an import names never depends on what
+            # happens to sit in the current directory.
+            target = (OMNI_HOME / literal).resolve()
         if not target.exists():
             verb = "import from" if is_from else "import"
             raise ParseError(
-                f"cannot {verb} '{path_tok.literal}' — no such file: {target}",
+                f"cannot {verb} '{literal}' — no such file: {target}",
                 path_tok.line,
                 path_tok.column,
                 self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
@@ -382,6 +411,38 @@ class Parser:
         if self._check(type_):
             return self._advance()
         raise self._error(message)
+
+    #: The tokens that *begin* with `>` and so can close a generic
+    #: argument list while carrying more `>`-ish characters after it.
+    _SPLIT_GT = {
+        TokenType.SHR: (">", TokenType.GT),
+        TokenType.GE: ("=", TokenType.ASSIGN),
+        TokenType.SHR_ASSIGN: (">=", TokenType.GE),
+    }
+
+    def _consume_type_gt(self) -> Token:
+        """Close a generic argument list, splitting the token if it is
+        one of the compounds that starts with `>`.
+
+        `Box<Box<Int>>` lexes its tail as a single `>>`, which is the
+        C++ ambiguity every language with angle-bracket generics has to
+        answer. C++11, Rust, Java and C# all answer it the same way and
+        this does too: the *parser* splits the token, because only the
+        parser knows it is in a type context — a lexer that special-cased
+        `>>` would break `a >> b` everywhere else.
+
+        The remainder is put back as a fresh token one column along, so
+        a diagnostic after the split still points at the right character.
+        """
+        token = self._peek()
+        split = self._SPLIT_GT.get(token.type)
+        if split is not None:
+            rest, rest_type = split
+            self.tokens[self.pos] = dataclasses.replace(
+                token, type=rest_type, lexeme=rest, column=token.column + 1
+            )
+            return dataclasses.replace(token, type=TokenType.GT, lexeme=">")
+        return self._consume(TokenType.GT, "expected '>' to close generic type arguments")
 
     def _error(self, message: str) -> ParseError:
         tok = self._peek()
@@ -531,6 +592,21 @@ class Parser:
             name, tuple(params), return_type, body, compute_modifier, is_async, type_params, private=private
         )
 
+    def _function_expr(self) -> FunctionExpr:
+        """`def (params) -> Ret { body }` as an expression — the same
+        function syntax with the name omitted (M35). No type parameters,
+        `compute` modifier or `async`: a closure is a plain synchronous
+        value in v1, and a generic or async one is a named `def`."""
+        self._consume(TokenType.DEF, "expected 'def'")
+        self._consume(TokenType.LPAREN, "expected '(' after 'def' in a function expression")
+        params = self._param_list()
+        self._consume(TokenType.RPAREN, "expected ')' after parameter list")
+        return_type = None
+        if self._match(TokenType.ARROW):
+            return_type = self._type_expr()
+        body = self._block()
+        return FunctionExpr(tuple(params), return_type, body)
+
     def _optional_type_param_list(self) -> tuple[TypeParam, ...]:
         """`<T>` or `<T: Trait, U>` after a function/class name — declaration
         position only, so there's no ambiguity with `<`/`>` as comparison
@@ -600,7 +676,7 @@ class Parser:
                         break
                     if self._check(TokenType.GT):  # trailing comma
                         break
-                self._consume(TokenType.GT, "expected '>' to close generic type arguments")
+                self._consume_type_gt()
             result = TypeExpr(name, tuple(args))
         if self._match(TokenType.QUESTION):
             # `T?` sugar for `Option<T>` — desugared entirely here, so the
@@ -812,14 +888,43 @@ class Parser:
         # grouping. Doesn't conflict with `for x in y`'s `in` — that
         # one is consumed directly by `_for_statement()` right after
         # the loop variable, never through expression parsing at all.
-        expr = self._term()
+        expr = self._bit_or()
         while self._peek().type in _COMPARISON_OPS or self._check(TokenType.IN):
             if self._check(TokenType.IN):
                 self._advance()
-                expr = BinaryExpr("in", expr, self._term())
+                expr = BinaryExpr("in", expr, self._bit_or())
             else:
                 op = _COMPARISON_OPS[self._advance().type]
-                expr = BinaryExpr(op, expr, self._term())
+                expr = BinaryExpr(op, expr, self._bit_or())
+        return expr
+
+    # M41 — `|` then `^` then `&` then the shifts, loosest first, which
+    # is Python's and Rust's order. The shifts sit just above `+`/`-`
+    # so `1 << n - 1` is `1 << (n - 1)`: the mask you meant.
+
+    def _bit_or(self) -> Expr:
+        expr = self._bit_xor()
+        while self._match(TokenType.PIPE):
+            expr = BinaryExpr("|", expr, self._bit_xor())
+        return expr
+
+    def _bit_xor(self) -> Expr:
+        expr = self._bit_and()
+        while self._match(TokenType.CARET):
+            expr = BinaryExpr("^", expr, self._bit_and())
+        return expr
+
+    def _bit_and(self) -> Expr:
+        expr = self._shift()
+        while self._match(TokenType.AMP):
+            expr = BinaryExpr("&", expr, self._shift())
+        return expr
+
+    def _shift(self) -> Expr:
+        expr = self._term()
+        while self._peek().type in _SHIFT_OPS:
+            op = _SHIFT_OPS[self._advance().type]
+            expr = BinaryExpr(op, expr, self._term())
         return expr
 
     def _term(self) -> Expr:
@@ -841,8 +946,10 @@ class Parser:
             return AwaitExpr(self._unary())
         if self._match(TokenType.SPAWN):
             return SpawnExpr(self._unary())
-        if self._peek().type in (TokenType.NOT, TokenType.MINUS):
-            op = "!" if self._advance().type is TokenType.NOT else "-"
+        if self._peek().type in (TokenType.NOT, TokenType.MINUS, TokenType.TILDE):
+            op = {TokenType.NOT: "!", TokenType.MINUS: "-", TokenType.TILDE: "~"}[
+                self._advance().type
+            ]
             return UnaryExpr(op, self._unary())
         return self._call()
 
@@ -885,6 +992,13 @@ class Parser:
 
     def _primary(self) -> Expr:
         tok = self._peek()
+        if self._check(TokenType.DEF):
+            # An anonymous function literal — `def (x: Int) -> Int { ... }`
+            # (M35). Only reachable in expression position: a `def` at
+            # statement level is dispatched to `_function_decl` before it
+            # ever gets here, so a named declaration is never ambiguous
+            # with a literal.
+            return self._function_expr()
         if self._match(TokenType.INT):
             return IntLiteral(tok.literal)
         if self._match(TokenType.FLOAT):

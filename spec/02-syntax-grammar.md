@@ -106,10 +106,32 @@ enumVariant    := IDENT ("(" typeExpr ("," typeExpr)* ")")?
 externDecl     := "extern" "def" IDENT "(" paramList? ")" ("->" typeExpr)?
                   "from" STRING ";"?
                   # a signature only — no block, unlike functionDecl.
-                  # Parse + validate only (M18): calling one type-checks
-                  # through the ordinary FunctionType/CallExpr path, but
-                  # is a deliberate runtime error until Phase C has
-                  # native codegen to link against. See 11-ffi.md.
+                  # Parsed and validated in M18; M38 made it link and
+                  # call the real C function, in both runtimes. Only
+                  # register-passed scalars may appear in the signature
+                  # — everything else is refused here rather than
+                  # trusted, since Omni has no `unsafe`. See 11-ffi.md.
+
+# M41 — bitwise, loosest to tightest. Every tier binds *tighter* than a
+# comparison, so `flags & MASK != 0` is `(flags & MASK) != 0`. C put
+# `&`/`^`/`|` below `==` and made that line mean `flags & (MASK == 0)`;
+# Python, Rust and Go all corrected it and so does this. The shifts sit
+# just above `+`/`-`, so `1 << n - 1` is `1 << (n - 1)`.
+#
+#   comparison := bitOr (("<" | ">" | "<=" | ">=" | "in") bitOr)*
+#   bitOr      := bitXor ("|" bitXor)*
+#   bitXor     := bitAnd ("^" bitAnd)*
+#   bitAnd     := shift ("&" shift)*
+#   shift      := term (("<<" | ">>") term)*
+#   unary      := ("!" | "-" | "~") unary | call
+#
+# `&=`, `|=`, `^=`, `<<=` and `>>=` join the compound assignments.
+#
+# `Box<Box<Int>>` lexes its tail as one `>>`. The *parser* splits that
+# token when it is closing a type argument list — only the parser knows
+# it is in a type context, and a lexer that special-cased `>>` would
+# break `a >> b` everywhere else. C++11, Rust, Java and C# answer it the
+# same way.
 
 matchStmt      := "match" expression "{" matchArm* "}"
                   # a statement, not an expression, in v1. "expression"
@@ -159,9 +181,17 @@ call           := primary ( "(" argList? ")" | "[" expression "]" | "." IDENT | 
                   # see 03-types-and-inference.md
 argList        := expression ("," expression)*
 primary        := INT | FLOAT | STRING | interpolatedString | "true" | "false"
+                 | functionExpr                  # M35 — an anonymous function literal
                  | IDENT (classLiteral)?         # classLiteral only if class literals are allowed here
                  | "(" expression ")"
                  | arrayLiteral | mapLiteral
+functionExpr   := "def" "(" paramList? ")" ("->" typeExpr)? block
+                  # M35 — the ordinary function syntax with the name
+                  # omitted, in expression position. A "def" at statement
+                  # level is a named declaration and is dispatched before
+                  # this rule, so the two are never ambiguous. No type
+                  # parameters, `compute` modifier or `async` here: a
+                  # closure is a plain synchronous value in v1.
 classLiteral  := "{" (IDENT ":" expression ("," IDENT ":" expression)*)? "}"
 arrayLiteral   := "[" (expression ("," expression)*)? "]"
 mapLiteral     := "{" (expression ":" expression ("," expression ":" expression)*)? "}"

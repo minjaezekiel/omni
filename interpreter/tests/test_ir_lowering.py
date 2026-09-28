@@ -39,10 +39,20 @@ NATIVE_EXAMPLES = (
     "06_result_and_try.om",  # M29 — Result, `?`
     "07_compute_modifiers.om",
     "08_async_await.om",  # M28c — `async def`, `spawn`, `await`
+    "09_stdlib_breadth.om",  # M35 — map/filter/reduce, function values
+    "10_generics_and_option_sugar.om",  # M36 — generics, generic class, monomorphization
     "11_enums_and_pattern_matching.om",  # M29 — enums, `match`, Option
     "12_modules_export_import.om",
+    "13_weak_and_unowned_references.om",  # M30 — weak/unowned, two-count header
     "14_exit_and_panic_model.om",
+    "15_sized_integers.om",  # M40 — sized-int print + checked width arithmetic
+    "16_ffi_extern_declarations.om",  # M38 — `extern`, linked and called for real
     "17_encapsulation.om",
+    "18_container_literal_inference.om",  # M38 — the boxed `Any`
+    "19_string_library.om",  # M33 — the String library
+    "20_numbers_and_sorting.om",  # M34 — numerics and sorting
+    "21_regex.om",  # M37 — the regex engine, itself written in Omni
+    "22_bitwise.om",  # M41 — bitwise operators, shifts, wrapping arithmetic
 )
 
 
@@ -282,29 +292,35 @@ def test_class_field_types_come_from_the_checker():
     assert [(n, str(t)) for n, t in layout.fields] == [("x", "Int"), ("label", "String")]
 
 
-# -- scope cuts stay exactly where they were --------------------------------------
+# -- the scope cuts, now that there are none --------------------------------------
+#
+# This section held one parametrized case per construct the lowering
+# still refused, so the IR and the LLVM backend could not drift apart
+# about *which* ones. `map`/`filter`/`reduce` and function values left in
+# M35, generics in M36, and `extern` — the last entry — in M38. Every
+# example in the repository now lowers, which is what `NATIVE_EXAMPLES`
+# above asserts; the two tests below pin the constructs that were refused
+# most recently, so a regression names itself instead of showing up as a
+# missing example.
 
 
-@pytest.mark.parametrize(
-    "source, message",
-    [
-        (
-            'extern def c_abs(x: Int) -> Int from "libc"',
-            "doesn't support 'ExternFunctionDecl' yet",
-        ),
-        (
-            """
-            let xs = [1, 2, 3]
-            let doubled = map(xs, double)
-            def double(n: Int) -> Int { return n * 2 }
-            """,
-            "doesn't support calling 'map' yet",
-        ),
-    ],
-)
-def test_unsupported_constructs_report_the_same_gap_as_the_backend(source, message):
-    with pytest.raises(LoweringError, match=message):
-        _lower(source)
+def test_an_extern_declaration_lowers_to_a_foreign_signature():
+    module = _lower('extern def labs(x: Int) -> Int from "libc"\nprintln(labs(0 - 1))\n')
+    extern = module.externs["labs"]
+    assert (str(extern.return_type), [str(t) for t in extern.params]) == ("Int", ["Int"])
+    assert extern.lib == "libc"
+    # An extern is *not* a Function: nothing that walks `module.functions`
+    # (verification, definition, the leak oracle) should see a body-less
+    # entry. See `ExternFunction` in ir/core.py.
+    assert "labs" not in module.functions
+
+
+def test_a_dynamic_value_lowers_to_a_tagged_box():
+    text = _text('let m: Map<String, Any> = {"a": 1}\nprintln(m)\n')
+    assert "any_box" in text, text
+    # The tag is a static fact carried on the instruction, not something
+    # recomputed at runtime.
+    assert "tag" in text and "Int" in text
 
 
 # -- M29: sum types ---------------------------------------------------------------

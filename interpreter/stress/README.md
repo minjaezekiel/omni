@@ -14,13 +14,23 @@ diff <(/tmp/dsa) <(python3 -m omnilang.cli run stress/dsa.om)
 leaks --atExit -- /tmp/dsa
 ```
 
-One thing in here is not a program: `arithmetic_sweep.py` drives the same
-two-runtime comparison over every `(operand, operator, operand)` triple
-at `Int`'s boundaries — 1445 cases, too slow for `pytest`, and the
-harness M39 was verified with.
+Two things in here are not programs:
+
+`arithmetic_sweep.py` drives the same two-runtime comparison over every
+`(operand, operator, operand)` triple at `Int`'s boundaries — 1445
+cases, too slow for `pytest`, and the harness M39 was verified with.
+
+`regex_sweep.py` compares M37's engine against **Python's `re`** over
+4836 (pattern, subject) cases, through both runtimes. That reference is
+deliberately not the other Omni runtime: `std/regex.om` is Omni source,
+so both runtimes execute the same engine and agreeing with each other
+would prove nothing about whether the engine is *right*.
 
 ```
-cd interpreter && python3 stress/arithmetic_sweep.py
+cd interpreter
+python3 stress/arithmetic_sweep.py
+python3 stress/regex_sweep.py            # omni run
+python3 stress/regex_sweep.py --native   # a compiled binary
 ```
 
 | Program | Covers |
@@ -34,6 +44,9 @@ cd interpreter && python3 stress/arithmetic_sweep.py
 | `text_processing.om` | M33 — a CSV filter and a tokenizer, which is the shape Phase E's own lexer takes: `split`/`trim`/`to_int` composed into a pipeline, byte-at-a-time scanning through `substring`/`starts_with`/`find`, text built up with `+=` in a nested loop, the strict number grammars including the ones that must fail, and a non-ASCII string indexed and sliced to hold both runtimes to byte semantics |
 | `failure_model.om` | M31/M32 — `assert` guarding every loop body (including three levels deep, with an interpolated message that must never be built), `is_some`/`is_ok` deciding control flow, and `unwrap`/`unwrap_err` pulling managed payloads — Strings, Arrays and class instances — out of both wrappers, then pushing them into containers. Deliberately does not panic: the failing paths cannot satisfy this directory's two gates, so they are covered by dedicated tests instead |
 | `boundaries.om` | M39 — arithmetic that lives just inside `Int`'s range without leaving it, so every `+`/`-`/`*` goes through the checked path: a checksum kept under the boundary by hand, `3037000499 * 3037000498` (the last product that fits), a three-deep accumulation, and the Float cases where `<` decides nothing — `min`/`max` over `nan` and `-0.0`. Cannot overflow on purpose; the failing paths are tests, and the exhaustive sweep is `arithmetic_sweep.py` |
+| `dynamic_and_ffi.om` | M38 — `extern` calls in a loop (so the call is not a one-off) and at both `Int` widths, boxed `Any` churned through arrays and maps including the rehash that `remove` forces, a box through a closure and through a generic, 50 file-I/O round trips, and `args`. 5242 allocations, zero live |
+| `regex_engine.om` | M37 — one pattern over a long subject, 200 patterns compiled and matched, the results flowing through `map`, `Option`, classes and `for`, and 60 ReDoS bombs of 1000 characters each, which a backtracking engine could not finish even one of. 593,968 allocations, zero live |
+| `bitwise.om` | M41 — an xorshift64 PRNG run 50,000 times, every shift distance at 8, 16 and 64 bits *including the ones at and past the width*, a Sieve of Eratosthenes over a `UInt64` bitset (1229 primes below 10000, then every bit cleared again), flags travelling through a `Map`, a closure and string interpolation, and six bitwise identities checked over 20,000 random 64-bit values. Width is the whole risk: a Python `int` has none, so every result has to be reinterpreted at the operand's *static* width or the two runtimes part company |
 | `nested_scan.om` | three levels of nesting, everywhere — every loop in it is the innermost of three, and every layer owns a heap value. `break` out of the middle loop, `continue` in the innermost, an early `return` past three live iterables, `?` propagating from the innermost body, `spawn`/`await` at the third level, `??`/`.?`, and the degenerate zero-trip nests |
 
 ## What they found
