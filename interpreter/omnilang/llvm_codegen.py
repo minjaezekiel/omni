@@ -1020,8 +1020,11 @@ class LLVMCodegen:
         whoever ends up owning it can release it like any other object.
         """
         assert self.builder is not None
-        left_len = self.builder.call(self._strlen(), [left])
-        right_len = self.builder.call(self._strlen(), [right])
+        # M42 — cached lengths. Both operands are String *values*, so
+        # both carry the prefix, and concatenation stops rescanning what
+        # it is about to copy.
+        left_len = self.runtime.string_length(self.builder, left)
+        right_len = self.runtime.string_length(self.builder, right)
         total_len = self.builder.add(self.builder.add(left_len, right_len), ir.Constant(_I64, 1))
         buf = self.runtime.string_alloc(self.builder, total_len)
         self.builder.call(self._strcpy(), [buf, left])
@@ -1499,10 +1502,16 @@ class LLVMCodegen:
         """
         global_var = self._string_constants.get(text)
         if global_var is None:
-            data = bytearray(text.encode("utf-8")) + b"\x00"
+            encoded = text.encode("utf-8")
+            data = bytearray(encoded) + b"\x00"
             arr_ty = ir.ArrayType(_I8, len(data))
             header_ty = self.runtime.header_type()
-            literal_ty = ir.LiteralStructType([header_ty, arr_ty])
+            # M42 — `{ i64 len, header, bytes }`, matching what
+            # `string_alloc` lays out. A literal's length is known right
+            # here, at compile time, so it is written in rather than
+            # left as the "not measured yet" sentinel: `len` on a
+            # literal never calls `strlen` at all.
+            literal_ty = ir.LiteralStructType([_I64, header_ty, arr_ty])
             name = f".str.{self._string_counter}"
             self._string_counter += 1
             global_var = ir.GlobalVariable(self.module, literal_ty, name=name)
@@ -1512,13 +1521,20 @@ class LLVMCodegen:
             global_var.initializer = ir.Constant(
                 literal_ty,
                 [
+                    ir.Constant(_I64, len(encoded)),
                     ir.Constant(
                         header_ty,
                         [
                             # M30 — { strong = IMMORTAL, weak = 0, destroy }.
                             ir.Constant(_I32, IMMORTAL_REFCOUNT),
                             ir.Constant(_I32, 0),
-                            self.runtime.no_op_destroy(),
+                            # M42 — the String tag, so the free path
+                            # would find the right base. A literal is
+                            # immortal and never reaches it; the tag is
+                            # written anyway, because a layout and its
+                            # tag disagreeing is the one way this design
+                            # could corrupt a heap.
+                            self.runtime.string_destroy(),
                         ],
                     ),
                     ir.Constant(arr_ty, data),
@@ -1530,13 +1546,14 @@ class LLVMCodegen:
     def _string_constant(self, text: str) -> ir.Value:
         # Instruction form (a real `getelementptr` in the current
         # block) — for use inside a function/`main` body, where a
-        # builder position exists. Field 1 is the character data; field
-        # 0 is the ARC header nothing outside retain/release ever names.
+        # builder position exists. Field 2 is the character data; fields
+        # 0 and 1 are the cached length and the ARC header, neither of
+        # which anything outside this file names.
         assert self.builder is not None
         global_var = self._get_or_create_string_global(text)
         zero = ir.Constant(_I32, 0)
         return self.builder.gep(
-            global_var, [zero, ir.Constant(_I32, 1), zero], inbounds=True
+            global_var, [zero, ir.Constant(_I32, 2), zero], inbounds=True
         )
 
 def compile_to_object(

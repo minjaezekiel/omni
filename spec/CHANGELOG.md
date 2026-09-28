@@ -2285,3 +2285,72 @@
   22 examples and 13 stress programs each diffed byte-for-byte between
   the two runtimes and each reporting `alloc == free` — 615,000
   allocations across the stress set, zero live.
+- M42 — **an O(1) String length** (ADR #56). `len(s)` was `strlen`, so
+  the most ordinary loop in the language was quadratic:
+
+  ```
+  while i < len(s) { ... s[i] ... }
+  ```
+
+  The string was rescanned once per iteration to evaluate the bound, and
+  again inside `s[i]`'s bounds check — two `strlen`s per character.
+  `std/regex.om` contains that shape, and so does
+  `benchmarks/programs/word_frequency.om`, which had been in the suite
+  since M25 without anyone noticing what it paid.
+
+  A String allocation now carries one word in front of its ARC header:
+
+  ```
+  [ i64 len_cache ][ header(16) ][ bytes... NUL ]
+                                   ^ the i8* Omni holds
+  ```
+
+  The header still sits immediately behind the characters, so
+  `retain`, `release`'s counting and every weak operation are untouched,
+  and the pointer is still an ordinary `i8*` that `strlen`, `strcmp`,
+  `puts` and `printf("%s")` accept. Only the *base* moves, which matters
+  in exactly one place: `free`. `release` recognises a String by its
+  destructor pointer — already in a register there — and hands back
+  `p - 24` instead of `p - 16`.
+
+  **Rejected: widening the shared header**, which would have cost +8
+  bytes on *every* heap object to serve one type — with malloc's
+  16-byte granularity, a 32-byte `Any` box becomes 48, a permanent 50%
+  tax on every class, enum and closure. **Also rejected: leaving it to
+  Phase D loop hoisting**, which does nothing when the string is
+  reassigned inside the loop and nothing at all for the bounds check
+  inside `s[i]`.
+
+  **The cache is lazy, and that is the safety argument.** Seventeen
+  places allocate a String and several do not know the final length when
+  they ask for the memory — `snprintf` into a fixed 24-byte buffer,
+  `read` into a file-sized one that may come up short. A design where
+  each producer reported its own length would be seventeen chances to
+  report it wrongly, and a wrong length here is a silently truncated
+  string rather than a crash. Measuring on demand means a new producer
+  needs to know nothing about the cache at all, and it is sound because
+  an Omni String is immutable. Literals are the exception: their length
+  is known while compiling them, so `len` on a literal never calls
+  `strlen` at all.
+
+  **Measured**, in the new `benchmarks/programs/string_scan.om` —
+  deliberately larger than the rest of that directory, because the
+  existing programs run in 20–140 ms and the suite's noise floor at that
+  size is wider than most effects (`matrix` swings between −3.9% and
+  +17.5% across identical runs). Before: 6.93s / 7.11s / 7.08s. After:
+  0.07s / 0.07s / 0.07s. **~100×**, on identical output, and the factor
+  grows with the input because it is a complexity change.
+
+  Allocation counts are unchanged across every example and stress
+  program, which is the check that the accounting moved with the layout;
+  `leaks --atExit` reports zero leaks and no malloc error, which is the
+  check that the shifted base is freed correctly — a wrong base would
+  abort there rather than show as a leak.
+
+  **Carried forward, and named**: several runtime helpers still call
+  `strlen` on an **interior** pointer (`text + offset`, inside `split`,
+  `trim`, `find`), which has no header and no prefix, so reading a cache
+  there would read adjacent bytes as a length. Only the two hot,
+  provably-whole-String sites were converted — `s[i]`'s bounds check and
+  `+`'s operand lengths. The rest are each O(n) once per operation
+  rather than once per character.

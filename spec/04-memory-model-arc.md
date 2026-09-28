@@ -78,6 +78,35 @@ pointer, and there is no copy anywhere on that path.
 > its instruction array to the functions that fill it — the first
 > program in the project to depend on the aliasing. See ADR #53.
 
+## A String carries one extra word (M42)
+
+```
+ordinary object:  [ header(16) ][ payload ]
+                                 ^ the pointer Omni holds
+
+String:           [ i64 len ][ header(16) ][ bytes... NUL ]
+                                             ^ the pointer Omni holds
+```
+
+The header still sits immediately behind the payload in both cases, so
+`retain`, `release`'s counting, and every `weak`/`unowned` operation are
+identical for a String and for anything else — and a String is still one
+pointer wide, still accepted by `strlen`, `strcmp`, `puts` and
+`printf("%s")`, and still a valid `const char*` at the FFI boundary.
+
+Only the **base of the allocation** differs, which matters in exactly
+one place: `free`. `release` recognises a String by its destructor
+pointer — a distinct `omni.destroy.string` whose body is empty and which
+exists only as that tag — and hands back `p - 24` rather than `p - 16`.
+The pointer is already in a register there, three instructions after
+`release` loads it to call the destructor, so recognising one costs a
+compare and a `select` on the path that runs once per object.
+
+The alternative was widening the shared header for everyone, which would
+have cost +8 bytes on every class, enum, array and closure to give one
+type an O(1) length. See ADR #56 for the measurement and for the one
+invariant this layout could corrupt a heap by violating.
+
 ## The ownership convention
 
 Four rules, and everything below is a consequence of them.

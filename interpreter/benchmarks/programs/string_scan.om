@@ -1,0 +1,57 @@
+// A scan whose loop bound is `len(s)`, over a string long enough that
+// the difference between an O(1) and an O(n) `len` is a difference in
+// *complexity* rather than in constant factor.
+//
+// This is the benchmark M42 exists for, and it is deliberately larger
+// than the rest of this directory: the others run in 20-140ms, which is
+// inside this suite's noise floor, and a complexity change has to be
+// measured somewhere the complexity shows. Before M42 this program took
+// ~2.7s; after, ~0.01s, and the gap widens with the input.
+//
+// Three shapes, all ordinary:
+//   - `while i < len(s)` with `s[i]`   — the scan
+//   - `substring` in a loop            — the tokenizer
+//   - `+` accumulating                 — the builder
+
+let text = repeat("abcdefghix", 20000)
+
+def count_char(s: String, target: String) -> Int {
+    var i = 0
+    var hits = 0
+    while i < len(s) {
+        if s[i] == target { hits = hits + 1 }
+        i = i + 1
+    }
+    return hits
+}
+
+def longest_run(s: String) -> Int {
+    var i = 1
+    var best = 1
+    var current = 1
+    while i < len(s) {
+        if s[i] == s[i - 1] {
+            current = current + 1
+            if current > best { best = current }
+        } else {
+            current = 1
+        }
+        i = i + 1
+    }
+    return best
+}
+
+def window_checksum(s: String, width: Int) -> Int {
+    var i = 0
+    var total = 0
+    while i + width < len(s) {
+        total = total + len(substring(s, i, i + width))
+        i = i + width
+    }
+    return total
+}
+
+println(len(text))
+println(count_char(text, "x"))
+println(longest_run(text))
+println(window_checksum(text, 40))

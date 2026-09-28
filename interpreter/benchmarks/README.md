@@ -25,6 +25,12 @@ interpreter needs minutes for workloads the native binary finishes in
 milliseconds. Run it whenever a benchmark program is added or edited —
 a benchmark that is not a correct program measures nothing.
 
+`string_scan.om` is large enough that `--check` will not finish in
+reasonable time; it was verified by scaling its input down by ~130x and
+diffing that against `omni run` byte for byte. A benchmark whose *size*
+is the point needs its correctness checked at a size it can be checked
+at.
+
 ## What is measured, and why each metric exists
 
 | Metric | Why it is here |
@@ -61,6 +67,7 @@ Two properties this deliberately preserves:
 | `containers.om` | array growth, indexing, hash-map insert/lookup — the M25 runtime and the allocator (**D9**) |
 | `sieve.om` | near-pure arithmetic plus array indexing, isolating bounds-check cost from allocation cost |
 | `matrix.om` | nested containers and repeated indexing, where per-element checks and pointer chasing cost most |
+| `string_scan.om` | `while i < len(s)` with `s[i]`, over 200,000 characters — the shape **M42** made linear. Deliberately larger than everything else here: the others run in 20-140 ms, which is inside this suite's noise floor, and a *complexity* change has to be measured where the complexity shows. 7.08s before M42, 0.07s after |
 | `word_frequency.om` | realistic mixed workload: string scanning, array growth, map counting, hand-written sort |
 
 ## Reading the baseline

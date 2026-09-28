@@ -1790,7 +1790,10 @@ class IRToLLVM(LLVMCodegen):
         return self.builder.icmp_signed(inst.attrs["pred"], comparison, ir.Constant(_I32, 0))
 
     def _emit_str_len(self, inst: omniir.Inst) -> ir.Value:
-        return self.builder.call(self._strlen(), [self._operands(inst)[0]])
+        # M42 — the cached byte length, measured once. Not `strlen`:
+        # `while i < len(s)` rescanned the whole string every iteration
+        # and made an ordinary loop accidentally O(n²).
+        return self.runtime.string_length(self.builder, self._operands(inst)[0])
 
     def _emit_str_contains(self, inst: omniir.Inst) -> ir.Value:
         haystack, needle = self._operands(inst)

@@ -440,6 +440,14 @@ A **NUL-terminated UTF-8 byte sequence containing no NUL byte.**
 `len(s)`, `s[i]` and `substring` all count bytes, not characters, which
 is why `len("héllo")` is 6.
 
+**`len(s)` is O(1)** (M42). It was `strlen` until then, which made
+`while i < len(s)` quadratic — the bound rescanned the string every
+iteration, and so did `s[i]`'s bounds check. A String allocation now
+carries its byte length in a word ahead of its ARC header, measured on
+first ask and remembered; a literal's length is written in at compile
+time. The value is still one pointer wide and still an ordinary C
+string. See ADR #56.
+
 The "no NUL byte" half is a real restriction and a deliberate one. A
 compiled Omni String is a bare NUL-terminated `i8*`, so `len` is
 `strlen`; before this was enforced, a file read with an embedded NUL

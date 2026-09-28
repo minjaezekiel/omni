@@ -748,6 +748,8 @@ Everything below is a **free function** — `push(arr, x)`, never
   nestable. A String is a NUL-terminated UTF-8 byte sequence containing
   no NUL byte, and `len`/`s[i]`/`substring` all count **bytes**, so
   `len("héllo")` is 6. Binary data belongs in `Array<UInt8>`.
+  **`len(s)` is O(1)**, so `while i < len(s)` is a linear loop rather
+  than a quadratic one.
 - **`Array<T>`**: `push`, `pop`, `len`, `map`, `filter`, `reduce`,
   `sort`, `reverse`.
 - **`Map<K,V>`**: `keys`, `values`, `has`, `remove`, plus `len`.

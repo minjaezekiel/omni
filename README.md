@@ -200,11 +200,15 @@ decision. Nothing ships on the strength of an argument alone:
   [interpreter/benchmarks/](./interpreter/benchmarks/) records wall
   time, peak RSS, allocations, RC operations *per allocation*, bounds
   checks executed, and emitted call sites, so "this is faster" is a
-  measurement rather than a claim.
+  measurement rather than a claim. It also says when a measurement
+  cannot be trusted: the suite's noise floor at 20-140ms is wider than
+  most effects, which is why `string_scan.om` is two orders of
+  magnitude larger than the rest — a complexity change has to be
+  measured where the complexity shows.
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 55 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 56 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone

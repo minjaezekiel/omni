@@ -9,7 +9,7 @@ See [decisions.md](./decisions.md) for the locked design decisions this
 roadmap builds on.
 
 > **Status: the language is feature-complete.** Every
-> language-completeness milestone has shipped (M0–M41, ADR #1–#55), all
+> language-completeness milestone has shipped (M0–M42, ADR #1–#56), all
 > 22 `examples/*.om` compile natively and match `omni run` byte for
 > byte, every one leak-free, and the two runtimes have no known
 > disagreement left. What remains adds no language surface: **Phase D**
@@ -2534,40 +2534,67 @@ each (`fshl`, `ctpop`, `ctlz`, `cttz`), the obvious next increment. And
 `byte_at(s, i)`, which is what a *string* hash needs: `chars` plus
 `to_int` covers digits only.
 
-### Tracked — an O(1) String length
+### M42 — An O(1) String length ✅
 
-Not a defect and not blocking, but it is the one representation choice
-with a measurable cost still on the table, so it is written down rather
-than rediscovered.
+**Complete — see ADR #56.** `len(s)` was `strlen`, so the most ordinary
+loop in the language —
 
-A native Omni String is a bare NUL-terminated `i8*`, so `len(s)` is
-`strlen` — **O(n)**. `while i < len(s)` is therefore accidentally
-quadratic, and `std/regex.om` contains exactly that shape. Rust's
-`str::len()` is O(1); for a language aiming at Rust-class performance
-this is a real trap rather than a micro-optimization.
+```
+while i < len(s) { ... s[i] ... }
+```
 
-The obvious fix is blocked by a good decision. The ARC header sits
-*behind* the payload precisely so every `strlen`, `strcmp`, `puts` and
-`printf("%s")` keeps working on an ordinary `i8*` (M26b-2), which means
-a length word cannot go between the header and the bytes without
-breaking the one type-erased `release` every object shares. The real
-options are:
+— was **O(n²)**: the string rescanned once per iteration for the bound,
+and again inside `s[i]`'s bounds check. `std/regex.om` contains that
+shape, and so does `benchmarks/programs/word_frequency.om`, which had
+been in the suite since M25 without anyone noticing what it paid.
 
-1. **Widen the shared header** to carry a length. +8 bytes on *every*
-   heap object to serve one type — a cost paid by every class, enum and
-   closure.
-2. **A String-specific release path**, keeping the header at 16 bytes.
-   Every release site already knows the static type (`is_managed` is
-   asked per LLVM type), so this is mechanical rather than deep — it
-   just ends the "one retain/release for everything" property.
-3. **Leave it**, and let Phase D hoist `len(s)` out of loops where it
-   can prove the string unchanged. Cheapest, and it does nothing for the
-   case where the string *is* reassigned.
+The three options this entry recorded before the work, and what
+happened to each:
 
-**Recommended: (2)**, measured first. It is the only one that buys O(1)
-`len` without taxing every other type, and D3's cursor inference is
-already going to make release sites type-aware. Belongs in Phase D with
-a benchmark, not in a language milestone — the semantics do not change.
+1. ~~**Widen the shared header**~~ — rejected. +8 bytes on *every* heap
+   object to serve one type, and with malloc's 16-byte granularity a
+   32-byte `Any` box becomes 48: a permanent 50% tax on every class,
+   enum and closure.
+2. **A length word in front of the header** — **taken.** 8 bytes per
+   *string*, and one compare on the free path, where `release` already
+   holds the destructor pointer it uses as the tag. The header still
+   sits immediately behind the characters, so `retain`, `release`'s
+   counting and every weak operation are untouched and the pointer is
+   still an ordinary C string.
+3. ~~**Leave it to Phase D hoisting**~~ — rejected. Does nothing when
+   the string is reassigned inside the loop, and nothing at all for the
+   bounds check inside `s[i]`, which is half the problem.
+
+**The cache is lazy, and that is the safety argument.** Seventeen places
+allocate a String and several do not know the final length when they ask
+for the memory (`snprintf` into a fixed buffer, `read` into a
+file-sized one that may come up short). A design where each producer
+reported its own length would be seventeen chances to report it wrongly,
+and a wrong length here is a silently truncated string rather than a
+crash. Sound because an Omni String is immutable. Literals are the
+exception and are born knowing their length.
+
+**Measured, in `benchmarks/programs/string_scan.om`** — new, and
+deliberately larger than the rest of that directory, because the
+existing programs run in 20–140 ms and this suite's noise floor at that
+size is wider than most effects (`matrix` swings between −3.9% and
++17.5% across identical runs). A complexity change has to be measured
+where the complexity shows:
+
+| | |
+|---|---|
+| before, O(n) `len` | 6.93s / 7.11s / 7.08s |
+| after, O(1) `len` | 0.07s / 0.07s / 0.07s |
+
+**~100×**, identical output, and the factor grows with the input.
+
+**Carried forward, and named**: several runtime helpers still call
+`strlen` on an **interior** pointer (`text + offset`, inside `split`,
+`trim`, `find`), which has no header and no prefix — reading a cache
+there would read adjacent bytes as a length. Only the two hot,
+provably-whole-String sites were converted. The rest are each O(n) once
+per operation rather than once per character, and converting them needs
+a per-site argument about whether the pointer is a start.
 
 ### D3 — Reference-count elision
 

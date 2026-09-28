@@ -443,7 +443,13 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(free_block)
-            builder.call(self.cg._free(), [builder.bitcast(header, _I8_PTR)])
+            # M42 — a String's allocation starts 8 bytes before its
+            # header, where its cached length lives. `destroy` is already
+            # in a register from the block above, so recognising one
+            # costs a compare on the path that runs once per object.
+            builder.call(
+                self.cg._free(), [self._allocation_base(builder, payload, destroy)]
+            )
             # Counted here and nowhere else: this is the *only* place an
             # ARC-managed object's storage goes back, so `alloc - free`
             # at exit is exactly the number still live. See STAT_NAMES.
@@ -527,7 +533,20 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(free_block)
-            builder.call(self.cg._free(), [builder.bitcast(header, _I8_PTR)])
+            # The same base calculation `release` does. A String can
+            # never be a weak target — the checker restricts `weak`/
+            # `unowned` to class types — so this branch is never taken
+            # for one; it is written the same way regardless, because an
+            # invariant held only by a *different* module is the kind
+            # that quietly stops being true.
+            builder.call(
+                self.cg._free(),
+                [
+                    self._allocation_base(
+                        builder, payload, builder.load(self._field(builder, header, 2))
+                    )
+                ],
+            )
             self.bump_stat(builder, "free")
             builder.branch(done_block)
 
@@ -628,6 +647,67 @@ class RuntimeHelpers:
             "omni.destroy.noop", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
         )
 
+    #: M42 — a String allocation carries one extra word *in front of*
+    #: its ARC header:
+    #:
+    #:     [ i64 len_cache ][ header(16) ][ bytes... NUL ]
+    #:                                      ^ the i8* Omni holds
+    #:
+    #: The header still sits immediately behind the characters, so
+    #: `_header_of`, `retain`, `release`'s counting and every weak
+    #: operation are untouched — and the pointer is still an ordinary
+    #: `i8*` that `strlen`, `strcmp`, `puts` and `printf("%s")` accept.
+    #: Only the *base* of the allocation moves, which matters in exactly
+    #: one place: `free`.
+    STRING_PREFIX_SIZE = 8
+
+    #: The sentinel meaning "not measured yet". `len(s)` fills it on
+    #: first ask and reads it thereafter, which is what turns
+    #: `while i < len(s)` from quadratic into linear.
+    STRING_LEN_UNKNOWN = -1
+
+    def string_destroy(self) -> ir.Function:
+        """The destructor a String carries — and, more importantly, the
+        **tag** that tells `release` its allocation started 8 bytes
+        earlier than everyone else's.
+
+        A String owns nothing, so the body is empty exactly as
+        `omni.destroy.noop` is. It is a separate function only so the
+        free path can recognise one by pointer identity, which costs a
+        compare against a value that is already in a register there.
+
+        Nothing chooses this tag at a call site: `string_alloc` writes
+        the prefix and this pointer together, so the layout and the tag
+        cannot disagree. Literals are the other producer, and they are
+        immortal — never freed — so their tag only ever matters for
+        finding the cached length.
+        """
+
+        def build(fn, builder):
+            fn.args[0].name = "payload"
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.destroy.string", ir.FunctionType(ir.VoidType(), [_I8_PTR]), build
+        )
+
+    def _allocation_base(
+        self, builder: ir.IRBuilder, payload: ir.Value, destroy: ir.Value
+    ) -> ir.Value:
+        """The pointer `malloc` handed out for `payload` — `p - 16` for
+        every object, and `p - 24` for a String, whose length cache sits
+        in front of its header. One compare, on the free path only."""
+        header = builder.bitcast(self._header_of(builder, payload), _I8_PTR)
+        is_string = builder.icmp_unsigned(
+            "==",
+            builder.bitcast(destroy, _I8_PTR),
+            builder.bitcast(self.string_destroy(), _I8_PTR),
+        )
+        shifted = builder.gep(
+            header, [ir.Constant(_I64, -self.STRING_PREFIX_SIZE)], inbounds=True
+        )
+        return builder.select(is_string, shifted, header)
+
     def emit_retain(self, builder: ir.IRBuilder, value: ir.Value) -> None:
         builder.call(self.retain(), [builder.bitcast(value, _I8_PTR)])
 
@@ -646,11 +726,78 @@ class RuntimeHelpers:
         backend keeps working on it untouched, and a String stays one
         pointer wide.
 
-        A string owns nothing, so it shares `omni.destroy.noop` rather
-        than getting a destructor of its own — freeing the allocation is
-        all that reclaiming one ever means.
+        M42 — and one word in front of the header holds the **cached
+        byte length**, born as `STRING_LEN_UNKNOWN`. `len(s)` measures
+        once with `strlen` and remembers; every ask after that is a
+        load. An Omni String is immutable, so the cache can never go
+        stale.
+
+        Deliberately lazy rather than written by each producer. There
+        are seventeen places that allocate a String, and several of them
+        — `snprintf` into a fixed 24-byte buffer, `read` into a
+        file-sized one — do not know the final length when they ask for
+        the memory. A design where each call site reports its own length
+        would be seventeen chances to report it wrongly, and a wrong
+        length here is a silently truncated string rather than a crash.
+        Measuring on demand means a new producer needs to know nothing
+        about the cache at all.
         """
-        return builder.call(self.alloc(), [byte_count, self.no_op_destroy()])
+        prefix = ir.Constant(_I64, self.STRING_PREFIX_SIZE)
+        header_size = self._sizeof(builder, self.header_type())
+        self.bump_stat(builder, "alloc")
+        base = builder.call(
+            self.cg._malloc(),
+            [builder.add(builder.add(prefix, header_size), byte_count)],
+        )
+        builder.store(
+            ir.Constant(_I64, self.STRING_LEN_UNKNOWN),
+            builder.bitcast(base, _I64.as_pointer()),
+        )
+        header = builder.bitcast(
+            builder.gep(base, [prefix], inbounds=True), self.header_type().as_pointer()
+        )
+        builder.store(ir.Constant(_I32, 1), self._field(builder, header, 0))
+        builder.store(ir.Constant(_I32, 0), self._field(builder, header, 1))
+        builder.store(self.string_destroy(), self._field(builder, header, 2))
+        return builder.gep(
+            base, [builder.add(prefix, header_size)], inbounds=True
+        )
+
+    def string_length(self, builder: ir.IRBuilder, payload: ir.Value) -> ir.Value:
+        """`len(s)` — O(1) after the first ask.
+
+        Before M42 this was a bare `strlen`, so `while i < len(s)`
+        rescanned the whole string every iteration and an ordinary loop
+        was accidentally O(n²). The cache makes the first call O(n) and
+        every one after it a load.
+        """
+        return builder.call(self._string_length_fn(), [payload])
+
+    def _string_length_fn(self) -> ir.Function:
+        def build(fn, builder):
+            payload = fn.args[0]
+            payload.name = "s"
+            slot = builder.gep(
+                builder.bitcast(payload, _I64.as_pointer()), [ir.Constant(_I64, -3)]
+            )
+            cached = builder.load(slot)
+            measure = fn.append_basic_block("len.measure")
+            done = fn.append_basic_block("len.done")
+            builder.cbranch(
+                builder.icmp_signed(">=", cached, ir.Constant(_I64, 0)), done, measure
+            )
+
+            builder.position_at_end(measure)
+            measured = builder.call(self.cg._strlen(), [payload])
+            builder.store(measured, slot)
+            builder.ret(measured)
+
+            builder.position_at_end(done)
+            builder.ret(cached)
+
+        return self._get_or_define(
+            "omni.string.len", ir.FunctionType(_I64, [_I8_PTR]), build
+        )
 
     def heap_alloc(self, builder: ir.IRBuilder, ptr_type: ir.Type, destroy: ir.Value) -> ir.Value:
         """One ARC-managed heap cell sized for `ptr_type`'s pointee,
@@ -2348,7 +2495,12 @@ class RuntimeHelpers:
         def build(fn, builder):
             text, index = fn.args
             text.name, index.name = "text", "index"
-            length = builder.call(self.cg._strlen(), [text])
+            # M42 — the cached length, not `strlen`. `text` is a String
+            # *value*, so it has the prefix; this is the other half of
+            # the quadratic that `len` was, because a scan over `s[i]`
+            # bounds-checked by rescanning the whole string every
+            # iteration.
+            length = self.string_length(builder, text)
             out_of_range = builder.or_(
                 builder.icmp_signed("<", index, ir.Constant(_I64, 0)),
                 builder.icmp_signed(">=", index, length),

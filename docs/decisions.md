@@ -4386,6 +4386,143 @@ down there.
 
 ---
 
+## 56. M42 — an O(1) String length, without taxing every other object
+
+**Status**: accepted and implemented.
+
+**Context**: `len(s)` was `strlen`. A native Omni String is a bare
+NUL-terminated `i8*` with no length beside it (M26b-2), so the most
+ordinary loop in the language —
+
+```
+while i < len(s) { ... s[i] ... }
+```
+
+— was **O(n²)**: the whole string rescanned once per iteration to
+evaluate the bound, and again inside `s[i]`'s bounds check. Two
+`strlen`s per character. `std/regex.om` contains exactly that shape, and
+so does `benchmarks/programs/word_frequency.om`, which had been in the
+suite since M25 without anyone noticing what it was paying.
+
+Rust's `str::len()` is O(1). For a language whose pitch is Rust-class
+performance this is not a micro-optimization; it is a complexity bug
+hiding in the representation.
+
+### Why it was not simply fixed
+
+The obvious move — put a length word between the header and the bytes —
+is blocked by a decision that was right. The ARC header sits *behind*
+the payload precisely so every `strlen`, `strcmp`, `strstr`, `puts` and
+`printf("%s")` keeps working on an ordinary `i8*`, and so a String stays
+one pointer wide. A length word between them would push the header away
+from the payload and break the one type-erased `release` every object
+shares.
+
+Three real options, and the roadmap recorded them before this milestone
+rather than after:
+
+1. **Widen the shared header** to carry a length. Simple, uniform, no
+   branches — and **+8 bytes on every heap object** to serve one type.
+   With malloc's 16-byte granularity a 32-byte Any box becomes 48: a
+   permanent 50% tax on every class, enum and closure, paid to fix
+   strings.
+2. **A length word in front of the header**, with the free path
+   recognising a String. Costs 8 bytes per *string* and one compare,
+   on the free path only.
+3. **Leave it**, and let Phase D hoist `len(s)` out of loops. Cheapest,
+   and it does nothing when the string is reassigned inside the loop —
+   nor for the bounds check inside `s[i]`, which is half the problem.
+
+**Decided: (2).**
+
+```
+[ i64 len_cache ][ header(16) ][ bytes... NUL ]
+                                 ^ the i8* Omni holds
+```
+
+The header still sits immediately behind the characters, so
+`_header_of`, `retain`, `release`'s counting and every weak operation
+are **untouched**, and the pointer is still an ordinary C string. Only
+the base of the allocation moves, and that matters in exactly one
+place: `free`.
+
+`release` recognises a String by its **destructor pointer** — a
+distinct `omni.destroy.string` whose body is empty, existing only as a
+tag — and hands back `p - 24` instead of `p - 16`. That pointer is
+already in a register three instructions earlier, where `release` loads
+it to call the destructor, so the cost is a compare and a `select` on
+the path that runs once per object.
+
+### The cache is lazy, and that is the safety argument
+
+The length is **not** written by whoever allocates the string. It is
+born as a negative sentinel; `len` measures once with `strlen` and
+stores the answer.
+
+That is deliberate and it is the part worth defending. There are
+seventeen places that allocate a String, and several of them do not
+know the final length when they ask for the memory: `snprintf` into a
+fixed 24-byte buffer, `read` into a file-sized one that may come up
+short. A design where each producer reports its own length would be
+seventeen opportunities to report it wrongly, and a wrong length here is
+not a crash — it is a **silently truncated string**, the exact failure
+class this project refuses everywhere else.
+
+Measuring on demand means a new String producer needs to know nothing
+about the cache at all. It is sound because an Omni String is
+immutable: there is no `s[i] = x`, and concatenation builds a fresh
+buffer, so a measured length can never go stale.
+
+String *literals* are the one case where the length **is** known at
+compile time, so it is written into the global and `len` on a literal
+never calls `strlen` at all.
+
+### The hazard, named
+
+This design has exactly one way to corrupt a heap: a value tagged
+`omni.destroy.string` that does *not* have the prefix, or the reverse.
+Both producers write the layout and the tag in the same breath —
+`string_alloc` in one function, and the literal emitter in one
+initializer — so they cannot drift, and a test asserts it directly
+because nothing else can.
+
+The other hazard is subtler and is why this change stopped where it
+did. Several runtime helpers call `strlen` on an **interior** pointer
+(`text + offset`, inside `split`, `trim`, `find`), and such a pointer
+has no header and no prefix — reading a "cache" there would read
+adjacent bytes as a length. Only two call sites were converted, both
+provably whole-String values and both the hot ones: `s[i]`'s bounds
+check and `+`'s operand lengths. The remaining `strlen` calls are each
+O(n) once per operation rather than once per character, and converting
+them needs a per-site argument about whether the pointer is a start.
+Tracked, not guessed at.
+
+### Measured, not claimed
+
+`benchmarks/programs/string_scan.om` is new, and it is deliberately
+larger than the rest of that directory: the existing programs run in
+20–140 ms, and this suite's noise floor at that size is wider than most
+effects — measured here as `matrix` swinging between −3.9% and +17.5%
+across identical runs. A complexity change has to be measured where the
+complexity shows.
+
+```
+before (O(n) len):  6.93s  7.11s  7.08s
+after  (O(1) len):  0.07s  0.07s  0.07s
+```
+
+**~100×**, on identical output, and the factor grows with the input
+because it is a complexity change rather than a constant-factor one.
+
+Allocation counts are unchanged across every example and stress program
+— `19_string_library` 91, `21_regex` 25,240, `stress/regex_engine`
+593,968 — which is the check that the accounting moved with the layout.
+`leaks --atExit` reports zero leaks and, more to the point, no malloc
+error: freeing the wrong base would abort there rather than show up as
+a leak.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

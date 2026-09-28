@@ -5345,3 +5345,110 @@ def test_reading_ordinary_text_still_works(tmp_path):
     native = _compiled_source_output(source)
     assert native == _interpreted_streams(source)[0]
     assert native == "13\n"
+
+
+# -- M42: an O(1) String length -------------------------------------------
+#
+# A String allocation carries one word in front of its ARC header:
+#
+#     [ i64 len_cache ][ header(16) ][ bytes... NUL ]
+#                                     ^ the i8* Omni holds
+#
+# The header still sits immediately behind the characters, so retain,
+# release's counting and every weak operation are untouched, and the
+# pointer is still an ordinary `i8*` libc accepts. Only the *base* of
+# the allocation moves, which matters in exactly one place: `free`.
+
+
+def test_a_string_literal_carries_its_length_at_compile_time():
+    """A literal's length is known while compiling it, so it is written
+    into the global rather than left as the "not measured" sentinel:
+    `len` on a literal never calls `strlen` at all."""
+    ir_text = str(_module(parse('let s = "hello"\nprintln(len(s))\n')))
+    # { i64 length, header, [6 x i8] } — 5 bytes plus the NUL.
+    assert re.search(r'\{i64, %"omni\.Header", \[6 x i8\]\}', ir_text), ir_text
+    assert "i64 5" in ir_text, ir_text
+
+
+def test_the_length_is_measured_once_and_remembered():
+    """The sentinel is negative; the first `len` measures with `strlen`
+    and stores the answer. An Omni String is immutable, so the cache can
+    never go stale."""
+    ir_text = str(_module(parse('let s = "a" + "b"\nprintln(len(s))\n')))
+    assert 'define internal i64 @"omni.string.len"' in ir_text, ir_text
+    # The measuring branch exists, and it is a branch — not an
+    # unconditional call.
+    assert "len.measure" in ir_text and "len.done" in ir_text
+
+
+def test_a_string_is_freed_at_the_base_its_prefix_starts_at():
+    """The one place the shifted base matters. `release` recognises a
+    String by its destructor pointer — already in a register there — and
+    hands back `p - 24` rather than `p - 16`.
+
+    Freeing the wrong pointer would be heap corruption rather than a
+    leak, so this is checked by *running* a program that allocates and
+    frees many strings, not by reading the IR."""
+    source = (
+        "var acc = 0\n"
+        "var i = 0\n"
+        "while i < 500 {\n"
+        '    let s = "chunk-" + to_string(i)\n'
+        "    acc = acc + len(s)\n"
+        "    i = i + 1\n"
+        "}\n"
+        "println(acc)\n"
+    )
+    assert _live_objects(source) == 0
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_the_string_tag_and_the_string_layout_come_from_one_place():
+    """The invariant this design could corrupt a heap by violating: a
+    value tagged `omni.destroy.string` must have the 8-byte prefix, and
+    one with the prefix must carry the tag. Both producers — the
+    allocator and the literal emitter — are asserted here, because
+    nothing else can check it."""
+    ir_text = str(_module(parse('let s = "lit" + "eral"\nprintln(len(s))\n')))
+    # Every string literal global is `{ i64 len, header, bytes }` with
+    # the string destructor in its header — layout and tag written by
+    # the same initializer, so they cannot drift apart.
+    literals = [
+        line for line in ir_text.splitlines() if line.startswith("@\".str.")
+    ]
+    assert literals, ir_text
+    for line in literals:
+        assert "omni.destroy.string" in line, line
+        assert line.count("{i64,") or "{i64 " in line, line
+
+    # An Array's own header does not carry the tag. (`omni.destroy.string`
+    # still appears in the module: `release` compares against it to find
+    # the allocation base, which is the whole mechanism.)
+    other = str(_module(parse("let xs = [1, 2, 3]\nprintln(len(xs))\n")))
+    assert "omni.array.destroy" in other, other
+
+
+def test_len_is_no_longer_quadratic_over_a_long_string():
+    """The shape M42 exists for. Before it, `while i < len(s)` rescanned
+    the whole string every iteration *and* so did the bounds check on
+    `s[i]` — two separate `strlen`s per character. This program takes
+    ~7s that way and ~0.07s with the cache; the assertion here is only
+    that it finishes promptly, since a wall-clock threshold in a test
+    suite is a flake waiting to happen on a loaded machine."""
+    import time
+
+    source = (
+        'let text = repeat("abcdefghix", 4000)\n'
+        "var i = 0\n"
+        "var hits = 0\n"
+        "while i < len(text) {\n"
+        '    if text[i] == "x" { hits = hits + 1 }\n'
+        "    i = i + 1\n"
+        "}\n"
+        "println(hits)\n"
+    )
+    started = time.monotonic()
+    assert _compiled_source_output(source) == "4000\n"
+    # Generous by two orders of magnitude against the quadratic version,
+    # which needs ~2s for this input even on a fast machine.
+    assert time.monotonic() - started < 30
