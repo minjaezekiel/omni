@@ -125,7 +125,7 @@ def fail(c: Cursor, message: String) -> Node {
 def parse_alt(c: Cursor) -> Node {
     var branches: Array<Node> = [parse_concat(c)]
     while peek(c) == "|" {
-        let ignored = advance(c)
+        advance(c)
         push(branches, parse_concat(c))
     }
     if len(branches) == 1 { return branches[0] }
@@ -159,15 +159,15 @@ def parse_repeat(c: Cursor) -> Node {
     while c.error == "" {
         let ch = peek(c)
         if ch == "*" {
-            let i1 = advance(c)
+            advance(c)
             node = Node { kind: N_STAR, ch: "", cls: 0, kids: [node] }
         } else {
             if ch == "+" {
-                let i2 = advance(c)
+                advance(c)
                 node = Node { kind: N_PLUS, ch: "", cls: 0, kids: [node] }
             } else {
                 if ch == "?" {
-                    let i3 = advance(c)
+                    advance(c)
                     node = Node { kind: N_QUEST, ch: "", cls: 0, kids: [node] }
                 } else {
                     break
@@ -191,7 +191,7 @@ def parse_atom(c: Cursor) -> Node {
         if peek(c) != ")" {
             return fail(c, "missing ')'")
         }
-        let close = advance(c)
+        advance(c)
         return inner
     }
     if ch == ")" {
@@ -231,23 +231,23 @@ def add_range(cls: CharClass, lo: String, hi: String) -> Int {
 // separate piece of work and not one to fake.
 def fill_shorthand(cls: CharClass, kind: String) -> Bool {
     if kind == "d" || kind == "D" {
-        let r1 = add_range(cls, "0", "9")
+        add_range(cls, "0", "9")
         cls.negated = kind == "D"
         return true
     }
     if kind == "w" || kind == "W" {
-        let r2 = add_range(cls, "a", "z")
-        let r3 = add_range(cls, "A", "Z")
-        let r4 = add_range(cls, "0", "9")
-        let r5 = add_range(cls, "_", "_")
+        add_range(cls, "a", "z")
+        add_range(cls, "A", "Z")
+        add_range(cls, "0", "9")
+        add_range(cls, "_", "_")
         cls.negated = kind == "W"
         return true
     }
     if kind == "s" || kind == "S" {
-        let r6 = add_range(cls, " ", " ")
-        let r7 = add_range(cls, "\t", "\t")
-        let r8 = add_range(cls, "\n", "\n")
-        let r9 = add_range(cls, "\r", "\r")
+        add_range(cls, " ", " ")
+        add_range(cls, "\t", "\t")
+        add_range(cls, "\n", "\n")
+        add_range(cls, "\r", "\r")
         cls.negated = kind == "S"
         return true
     }
@@ -283,7 +283,7 @@ def parse_escape(c: Cursor) -> Node {
 def parse_class(c: Cursor) -> Node {
     var cls = CharClass { negated: false, lo: [], hi: [] }
     if peek(c) == "^" {
-        let neg = advance(c)
+        advance(c)
         cls.negated = true
     }
     var first = true
@@ -293,7 +293,7 @@ def parse_class(c: Cursor) -> Node {
             return fail(c, "missing ']'")
         }
         if ch == "]" && !first {
-            let close = advance(c)
+            advance(c)
             return intern_class(c, cls)
         }
         first = false
@@ -310,7 +310,7 @@ def parse_class(c: Cursor) -> Node {
                 }
                 var k = 0
                 while k < len(shorthand.lo) {
-                    let r = add_range(cls, shorthand.lo[k], shorthand.hi[k])
+                    add_range(cls, shorthand.lo[k], shorthand.hi[k])
                     k = k + 1
                 }
                 continue
@@ -323,7 +323,7 @@ def parse_class(c: Cursor) -> Node {
         // A `-` is a range only between two members; `[a-]` and `[-a]`
         // are a literal hyphen.
         if peek(c) == "-" && c.pos + 1 < len(c.pattern) && c.pattern[c.pos + 1] != "]" {
-            let dash = advance(c)
+            advance(c)
             var hi = advance(c)
             if hi == "\\" {
                 let esc2 = advance(c)
@@ -335,9 +335,9 @@ def parse_class(c: Cursor) -> Node {
             if hi < lo {
                 return fail(c, "character range '${lo}-${hi}' is out of order")
             }
-            let r2 = add_range(cls, lo, hi)
+            add_range(cls, lo, hi)
         } else {
-            let r3 = add_range(cls, lo, lo)
+            add_range(cls, lo, lo)
         }
     }
     return fail(c, "missing ']'")
@@ -381,7 +381,7 @@ def compile_node(code: Array<Inst>, node: Node) -> Int {
     if kind == N_CONCAT {
         var i = 0
         while i < len(node.kids) {
-            let at = compile_node(code, node.kids[i])
+            compile_node(code, node.kids[i])
             i = i + 1
         }
         return len(code)
@@ -398,13 +398,13 @@ def compile_node(code: Array<Inst>, node: Node) -> Int {
             let split = emit(code, OP_SPLIT, "", 0, 0)
             let s1 = code[split]
             s1.x = len(code)
-            let branch = compile_node(code, node.kids[i])
+            compile_node(code, node.kids[i])
             push(jumps, emit(code, OP_JMP, "", 0, 0))
             let s2 = code[split]
             s2.y = len(code)
             i = i + 1
         }
-        let last = compile_node(code, node.kids[len(node.kids) - 1])
+        compile_node(code, node.kids[len(node.kids) - 1])
         var j = 0
         while j < len(jumps) {
             let target = code[jumps[j]]
@@ -419,8 +419,8 @@ def compile_node(code: Array<Inst>, node: Node) -> Int {
         let split = emit(code, OP_SPLIT, "", 0, 0)
         let s1 = code[split]
         s1.x = len(code)
-        let body = compile_node(code, node.kids[0])
-        let back = emit(code, OP_JMP, "", top, 0)
+        compile_node(code, node.kids[0])
+        emit(code, OP_JMP, "", top, 0)
         let s2 = code[split]
         s2.y = len(code)
         return len(code)
@@ -428,7 +428,7 @@ def compile_node(code: Array<Inst>, node: Node) -> Int {
 
     if kind == N_PLUS {
         let top = len(code)
-        let body = compile_node(code, node.kids[0])
+        compile_node(code, node.kids[0])
         let split = emit(code, OP_SPLIT, "", top, 0)
         let s = code[split]
         s.y = len(code)
@@ -439,7 +439,7 @@ def compile_node(code: Array<Inst>, node: Node) -> Int {
         let split = emit(code, OP_SPLIT, "", 0, 0)
         let s1 = code[split]
         s1.x = len(code)
-        let body = compile_node(code, node.kids[0])
+        compile_node(code, node.kids[0])
         let s2 = code[split]
         s2.y = len(code)
         return len(code)
@@ -491,8 +491,8 @@ export def regex(pattern: String) -> Result<Regex, String> {
         return Err("invalid pattern \"${pattern}\": unexpected '${pattern[c.pos]}'")
     }
     var code: Array<Inst> = []
-    let end = compile_node(code, tree)
-    let done = emit(code, OP_MATCH, "", 0, 0)
+    compile_node(code, tree)
+    emit(code, OP_MATCH, "", 0, 0)
     return Ok(Regex {
         source: pattern,
         code: code,
@@ -607,14 +607,14 @@ def search(re: Regex, s: String, begin: Int) -> Array<Int> {
     var step = 0
     var at = begin
 
-    let r0 = reset(clist, step)
+    reset(clist, step)
     while true {
         if found_start < 0 {
-            let seeded = add_thread(re, clist, 0, at, length, at)
+            add_thread(re, clist, 0, at, length, at)
         }
         if len(clist.pc) == 0 { break }
         step = step + 1
-        let r1 = reset(nlist, step)
+        reset(nlist, step)
         var i = 0
         while i < len(clist.pc) {
             let pc = clist.pc[i]
@@ -633,7 +633,7 @@ def search(re: Regex, s: String, begin: Int) -> Array<Int> {
                 if ins.op == OP_ANY { takes = ch != "\n" }
                 if ins.op == OP_CLASS { takes = class_matches(re.classes[ins.x], ch) }
                 if takes {
-                    let added = add_thread(re, nlist, pc + 1, at + 1, length, clist.from_at[i])
+                    add_thread(re, nlist, pc + 1, at + 1, length, clist.from_at[i])
                 }
             }
             i = i + 1

@@ -146,6 +146,50 @@ def cmd_check(path: str) -> int:
     return 0
 
 
+def cmd_lint(path: str) -> int:
+    """`omni lint file.om` — warnings for legal Omni that is probably a
+    mistake. See `lint.py` for what is checked and what deliberately is
+    not.
+
+    **Deliberately does not type-check first.** A linter is most useful
+    on code that is mid-edit, and refusing to say anything until the
+    types resolve would withhold it exactly when it is wanted. Parsing
+    has to succeed — there is no AST to walk otherwise — so a parse
+    error is reported and nothing else is attempted.
+
+    **Exits 1 when it finds something**, so a CI job can gate on it.
+    That is not the same as a warning being an error: `omni run` and
+    `omni build` are unaffected and still compile the program, which is
+    the whole distinction between this and `omni check`.
+    """
+    from .lint import lint_program
+
+    source = _read_source(path)
+    try:
+        parser = Parser(tokenize(source), source, file_path=Path(path))
+        program = parser.parse_program()
+    except OmniError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    diagnostics = lint_program(
+        program, source, parser.positions, parser.imports, filename=path
+    )
+    for diagnostic in diagnostics:
+        print(diagnostic.render())
+        print()
+    if not diagnostics:
+        print(f"{path}: no warnings")
+        return 0
+    counts: dict[str, int] = {}
+    for diagnostic in diagnostics:
+        counts[diagnostic.code] = counts.get(diagnostic.code, 0) + 1
+    summary = ", ".join(f"{count} {code}" for code, count in sorted(counts.items()))
+    plural = "" if len(diagnostics) == 1 else "s"
+    print(f"{path}: {len(diagnostics)} warning{plural} ({summary})")
+    return 1
+
+
 def cmd_tokens(path: str) -> int:
     source = _read_source(path)
     try:
@@ -245,6 +289,12 @@ def main(argv: list[str] | None = None) -> int:
     check_p = sub.add_parser("check", help="type-check an Omni program without running it")
     check_p.add_argument("file")
 
+    lint_p = sub.add_parser(
+        "lint",
+        help="report legal-but-probably-wrong code (unused bindings, unreachable code, shadowing)",
+    )
+    lint_p.add_argument("file")
+
     build_p = sub.add_parser(
         "build", help="type-check, then compile to a native binary (Phase C, M19 — a minimal subset only)"
     )
@@ -270,6 +320,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "check":
         return cmd_check(args.file)
+    if args.command == "lint":
+        return cmd_lint(args.file)
     if args.command == "build":
         return cmd_build(args.file, args.out)
     if args.command == "tokens":

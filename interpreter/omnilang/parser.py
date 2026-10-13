@@ -119,6 +119,40 @@ def _decl_name(stmt: Stmt) -> str | None:
     return None
 
 
+def _top_level_names(statements: "list[Stmt]") -> tuple[str, ...]:
+    """The names a spliced file contributes to the importing program.
+
+    Methods are deliberately not included: a method is reached through
+    its class, so a program that uses `Widget` uses the file that
+    declared it, and counting method names would make an import look
+    used because of a name collision with an unrelated local function.
+    """
+    return tuple(name for name in (_decl_name(s) for s in statements) if name is not None)
+
+
+@dataclasses.dataclass(frozen=True)
+class ImportRecord:
+    """One `import` or `from ... import` as it was written.
+
+    Exists because the AST cannot hold this: Omni's import is a textual
+    include (ADR #12) and the import statement is gone by the time
+    anything downstream sees the program. `Parser.imports` is the side
+    table, in the same spirit as `Parser.positions`.
+    """
+
+    path: str
+    line: int
+    column: int
+    #: The names a `from "./x.om" import a, b` asked for, or None for a
+    #: plain `import "./x.om"`, which asks for everything.
+    names: tuple[str, ...] | None
+    #: The top-level names the splice actually contributed here.
+    contributed: tuple[str, ...]
+    #: True when the target had already been spliced by another import,
+    #: so this one contributed nothing at all.
+    duplicate: bool = False
+
+
 class Parser:
     def __init__(
         self,
@@ -142,6 +176,17 @@ class Parser:
         # *statement* containing the error, not sub-expression-precise —
         # a deliberate scope cut, see spec/03-types-and-inference.md.
         self.positions: dict[int, tuple[int, int]] = {}
+        # **Imports, recorded because they do not survive into the AST.**
+        # `import "./x.om"` is a *textual include* (ADR #12): the target's
+        # statements are spliced in and the import statement itself never
+        # becomes a node. So nothing downstream could tell that an import
+        # had been written, let alone whether anything from it was used —
+        # which made `omni lint`'s unused-import check impossible rather
+        # than merely unimplemented. One record per import, holding what
+        # the linter needs and nothing else: where it was written, which
+        # names were explicitly asked for (a `from ... import a, b`), and
+        # which top-level names the target actually contributed.
+        self.imports: list[ImportRecord] = []
         # `import "./other.om"` support (Phase B prerequisite — see
         # spec/10-self-hosting.md): file_path is needed to resolve a
         # relative import path. import_stack is a single *mutable* set
@@ -290,6 +335,9 @@ class Parser:
         )
         sub_program = sub_parser.parse_program()
         self.positions.update(sub_parser.positions)
+        # A nested import is an import of this program too — the splice is
+        # transitive, so the names it contributed are in scope here.
+        self.imports.extend(sub_parser.imports)
         return list(sub_program.statements)
 
     def _resolve_import(self) -> list[Stmt]:
@@ -308,9 +356,33 @@ class Parser:
         self._skip_optional_semicolon()
         target = self._resolve_target_path(path_tok, is_from=False)
         if target in self.import_stack:
+            # Already spliced elsewhere, so this import contributes
+            # nothing — but it was still *written*, and an import that
+            # contributes nothing is exactly what the linter should say
+            # so. Recorded with no contributed names.
+            self.imports.append(
+                ImportRecord(
+                    path=str(path_tok.literal),
+                    line=path_tok.line,
+                    column=path_tok.column,
+                    names=None,
+                    contributed=(),
+                    duplicate=True,
+                )
+            )
             return []  # already imported (dedupes diamonds, breaks cycles)
         self.import_stack.add(target)  # mark before recursing — visible to every parser sharing this set
-        return self._parse_target(target)
+        spliced = self._parse_target(target)
+        self.imports.append(
+            ImportRecord(
+                path=str(path_tok.literal),
+                line=path_tok.line,
+                column=path_tok.column,
+                names=None,
+                contributed=_top_level_names(spliced),
+            )
+        )
+        return spliced
 
     def _resolve_from_import(self) -> list[Stmt]:
         """`from "./math.om" import add, subtract` — like plain `import`,
@@ -380,6 +452,16 @@ class Parser:
                 self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
             )
 
+        self.imports.append(
+            ImportRecord(
+                path=str(path_tok.literal),
+                line=path_tok.line,
+                column=path_tok.column,
+                names=tuple(names),
+                contributed=() if already_spliced else _top_level_names(sub_statements),
+                duplicate=already_spliced,
+            )
+        )
         return [] if already_spliced else sub_statements
 
     # -- token helpers ----------------------------------------------------

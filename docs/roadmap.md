@@ -454,7 +454,7 @@ crash is a real bug, fixed with a regression test, not documented and
 left. Full pytest suite: 484 passing (453 before this pass, plus 22
 fuzz + 9 ARC-stress tests).
 
-## Tooling — Linter (planned, after Phase B's `codegen.om`)
+## Tooling — Linter ✅ (shipped — `omni lint`)
 
 Shares its LSP groundwork with the "IDE auto-import suggestions" item
 under Ecosystem & Process above — both are future consumers of the same
@@ -469,22 +469,97 @@ The linter is that payoff: distinct from the type checker (which only
 ever reports hard errors) — warnings, not failures, for things that are
 legal Omni but probably mistakes.
 
-- [ ] Unused `let`/`var` bindings, unused function parameters, unused
-  imports (`import "./x.om"` where nothing from `x.om` is referenced).
-- [ ] Unreachable code (statements after an unconditional `return`).
-- [ ] Shadowing warnings (a `let`/param reusing a name already bound in
-  an enclosing scope — currently silent).
-- [ ] Suggested fixes / quick-fixes, not just messages — reusing
-  `Diagnostic`'s `related-info` field, which was built for exactly this
-  and has sat unused since M6.
-- [ ] `omni lint file.om` CLI command.
+- [x] Unused `let`/`var` bindings, unused function parameters, unused
+  imports (`import "./x.om"` where nothing from `x.om` is referenced),
+  and a duplicate import that contributes nothing. Also unused loop
+  variables and `match` payload bindings, which this list did not ask
+  for and which turned out to be where most real findings are.
+- [x] Unreachable code (statements after an unconditional `return`,
+  `break`, `continue`, `panic` or `exit`, and after an `if` whose
+  branches all exit or a `match` whose arms all do).
+- [x] Shadowing warnings, stopping at a function boundary — the same
+  parameter name in two functions is not shadowing, and a linter that
+  said so would be unusable.
+- [x] Suggested fixes, through `Diagnostic.notes` — each finding carries
+  the *other* location where one is relevant (the binding being
+  shadowed) and the replacement text a quick-fix would insert. A test
+  requires every finding to have at least one, so a future lint cannot
+  ship as a complaint without a fix.
+- [x] `omni lint file.om`. Exits 1 on any finding so CI can gate on it,
+  which is **not** the same as a warning being an error: `omni run` and
+  `omni build` are unaffected and still compile the program. It also
+  does **not** type-check first — a linter is most useful on code that
+  is mid-edit, so withholding it until the types resolve would withhold
+  it exactly when it is wanted.
 
-Deliberately sequenced *after* Phase B's `codegen.om` lands, not before:
-a linter's value is highest once there's a real end-to-end compile
-pipeline people are writing programs against — right now that's still
-just the Python reference interpreter, and priorities may shift once
-`omnic` can actually produce output. Revisit this ordering once Phase B
-is further along.
+**Two things the plan above assumed were in place, and were not.**
+
+- **`errors.py` had no `Diagnostic`.** This section, and ADR's open
+  items, described it as "built as a structured object — span, severity,
+  message, related-info — from M6 onward so it pays off for a future
+  LSP". It was never built: `errors.py` held `OmniError`, an exception
+  with a message, a line and a column — no severity (an exception is
+  always fatal), no code, no related information. That is enough for a
+  compiler that refuses bad programs and not enough for a tool whose
+  entire output is non-fatal and whose value is the suggested fix. So
+  `Diagnostic`, `Span`, `Note` and `Severity` are part of this
+  milestone. `OmniError` is unchanged and still renders byte-identically
+  — every error string in the suite is pinned to its exact text — and
+  now converts, so a future language server has one type to serve.
+- **An unused import was not checkable at all.** Omni's `import` is a
+  *textual include* (ADR #12): the target's statements are spliced in
+  and the import statement never becomes an AST node, so nothing
+  downstream could tell an import had been written. `Parser.imports`
+  (an `ImportRecord` side table, in the same spirit as
+  `Parser.positions`) is what makes the check possible rather than
+  merely unimplemented.
+
+**Suppression is a leading underscore**, as in Rust, Go and Python. It
+is deliberately a *linter* convention and not a language one: the type
+checker gives `_x` no special meaning, nothing in codegen looks at it,
+and no program's behaviour can depend on it. A lint-silencing mechanism
+that changed what a program does would be a worse bug than the lints it
+silences. A lint nobody can silence gets ignored wholesale, and then so
+do the real ones.
+
+**Scope resolution is duplicated, and that is a named cost.** The type
+checker resolves names already (`infer.TypeEnv`) but does not record
+*uses*, which is this tool's only input — so `lint.py` is a second walk,
+and a second walk can disagree with the first. The guard is a test that
+pins the linter's output over **all 38 real Omni programs in the
+repository** (22 examples, 13 stress programs, `std/regex.om`, the
+benchmarks): 29 lint completely clean and the other 9 were each read and
+confirmed to be true findings. A linter's failure mode is not a crash,
+it is a false positive — one wrong warning on working code and people
+stop reading the output, which costs more than the lint was worth.
+
+**What it found, and what was then fixed with it: 114 findings across 9
+of 44 programs, now down to 14.** `std/regex.om` alone had 33 — every
+one a call whose return value was bound to a name only because it had to
+go somewhere (`let ignored = advance(c)`). A bare call statement is
+legal Omni and discards its result, so each became one, which *removes*
+the binding rather than renaming it to `_ignored`. That cleared
+`examples/21` and `stress/regex_engine.om` too: both `import` the
+library, so the findings were never in them.
+
+**A linter whose own standard library fails it is not credible**, which
+is why that was fixed first. It is also the largest Omni program here
+being edited on the strength of a brand-new tool, so it was verified as
+such: **4836 differential regex cases against Python's `re`, through
+both runtimes, zero disagreements**, plus byte-identical output,
+`alloc == free`, zero leaks, ASan and the scribbling allocator.
+
+The remaining 14 are in stress programs and are left on purpose —
+`nested_scan.om`'s degenerate loops exist to compile a loop whose body
+never runs, so loop variables nothing reads *are* the fixture, and
+`examples/14`'s unreachable `println` is described as unreachable by its
+own comment.
+
+79 new tests, **1379 passing.**
+
+Still not built, and still tracked under "Ecosystem & Process": the
+long-running language-server process both this and the IDE auto-import
+item want. `Diagnostic` is now the thing it would serve.
 
 ## Phase C — LLVM native backend
 

@@ -217,7 +217,9 @@ omni run ../examples/19_string_library.om
 ```
 
 Also available: `omni check file.om` (type-check without running),
-`omni tokens file.om` / `omni ast file.om` (debug dumps), and
+`omni lint file.om` (warnings for legal-but-probably-wrong code — unused
+bindings, unreachable code, shadowing; a leading underscore silences
+one), `omni tokens file.om` / `omni ast file.om` (debug dumps), and
 `omni run --trace-arc file.om` (print simulated retain/release events).
 
 ## How this repository is built
@@ -248,7 +250,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 59 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 60 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone

@@ -94,6 +94,7 @@ The `omni` CLI (implemented in `interpreter/omnilang/cli.py`):
 | `omni run file.om` | Type-check, then execute (the reference interpreter) |
 | `omni build file.om -o prog` | Type-check, compile to a native binary, and link it |
 | `omni check file.om` | Type-check only, no execution |
+| `omni lint file.om` | Report legal-but-probably-wrong code (exit 1 if any) |
 | `omni tokens file.om` | Dump the lexer's token stream (debugging) |
 | `omni ast file.om` | Dump the parsed AST (debugging) |
 | `omni run --trace-arc file.om` | Execute, printing every retain/release event |
@@ -785,7 +786,7 @@ Everything below is a **free function** — `push(arr, x)`, never
 | `omni check` | shipped | Type-check only |
 | `omni run --trace-arc` | shipped | Execute, printing every retain/release |
 | `omni tokens` / `omni ast` | shipped | Debug dumps |
-| `omni lint` | **PLANNED** | Warnings for legal-but-probably-wrong code: unused bindings, unreachable code, shadowing — see `docs/roadmap.md`'s Linter section |
+| `omni lint` | shipped | Warnings for legal-but-probably-wrong code: unused bindings and parameters, unused and duplicate imports, unreachable code, shadowing. Exits 1 on any finding so CI can gate; never affects `omni run`/`omni build`. A leading underscore (`_unused`) silences a binding — a *linter* convention only, with no meaning to the type checker or codegen |
 | `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
 | `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |
 | `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |

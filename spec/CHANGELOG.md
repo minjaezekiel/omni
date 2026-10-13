@@ -2490,3 +2490,43 @@
   command the benchmarks README tells you to run when adding a benchmark
   had never completed; it now says why it is skipping that program and
   checks the other seven.
+
+- **Tooling: `omni lint` ships.** Warnings for legal Omni that is probably
+  a mistake — an unused `let`/`var`, parameter, loop variable or `match`
+  payload binding; an unused or duplicate import; code after an
+  unconditional `return`/`break`/`continue`/`panic`/`exit`; and a binding
+  shadowing one from an enclosing scope. Every finding carries a stable
+  kebab-case code and at least one suggested fix. Exits 1 on any finding
+  so CI can gate on it, which is not the same as a warning being an
+  error: `omni run` and `omni build` are unaffected. It does not
+  type-check first, because a linter is most useful on code that is
+  mid-edit.
+
+  **Suppression is a leading underscore** (`_unused`), as in Rust, Go and
+  Python — and deliberately a *linter* convention only. The type checker
+  gives `_x` no special meaning, nothing in codegen looks at it, and no
+  program's behaviour can depend on it: a lint-silencing mechanism that
+  changed what a program does would be a worse bug than the lints it
+  silences.
+
+  Deliberately **not** reported: an unused top-level `def`, `class`,
+  `trait` or `enum`, or any `export`ed binding. `import` splices a whole
+  file (ADR #12), so a helper module's every declaration lands in the
+  importing program whether used or not.
+
+- **`errors.py` gained the `Diagnostic` the docs had described since M6.**
+  It did not exist: `errors.py` held `OmniError`, an exception with a
+  message, a line and a column — no severity (an exception is always
+  fatal), no code, no related information. `Diagnostic`, `Span`, `Note`
+  and `Severity` are now real, and are what a future language server
+  would serve. `OmniError` is unchanged and still renders byte-identically
+  — every error string in the suite is pinned to its exact text — and now
+  converts with `to_diagnostic()` rather than delegating.
+
+- **`Parser.imports` records imports, because they do not survive into the
+  AST.** Omni's `import` is a textual include (ADR #12): the target's
+  statements are spliced in and the import statement never becomes a node,
+  so nothing downstream could tell an import had been written. That made
+  the unused-import check impossible rather than unimplemented. One
+  `ImportRecord` per import, in the same spirit as `Parser.positions`.
+  See ADR #60.

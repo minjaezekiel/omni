@@ -5085,6 +5085,174 @@ gate, in one sweep.
 
 ---
 
+## 60. `omni lint`, and the `Diagnostic` that was documented but never built
+
+**Status**: accepted and implemented.
+
+**Context**: the roadmap has had a Linter section since Phase B,
+described as the payoff for work already done:
+
+> `errors.py`'s `Diagnostic` structured object (span, severity, message,
+> related-info), built from M6 onward, is what all of these build on.
+
+Two of the five planned checks turned out to rest on things that did not
+exist.
+
+**`errors.py` had no `Diagnostic`.** It held `OmniError` — an exception
+carrying a message, a line and a column. No severity, because an
+exception is always fatal; no code; no related information. That is
+exactly right for a compiler that refuses bad programs, and it is not
+enough for a tool whose entire output is non-fatal and whose value is
+the suggested fix. So `Diagnostic`, `Span`, `Note` and `Severity` are
+part of this milestone rather than a prerequisite of it.
+
+`OmniError` is unchanged. It keeps its own `render()` rather than
+delegating to the new formatter, and converts with `to_diagnostic()`
+instead — because every error string in the test suite is pinned to its
+exact text, and routing them through a second formatter would be a
+chance to change one by accident. `Severity` has two levels, not five:
+LSP's "info" and "hint" exist because editors wanted them, and inventing
+them before anything emits one would be guessing at a consumer.
+
+**An unused import was not checkable at all.** Omni's `import` is a
+textual include (ADR #12): the target's statements are spliced into the
+importing program and the import statement *never becomes an AST node*.
+So nothing downstream could tell that an import had been written, let
+alone whether anything from it was used. That check was impossible, not
+unimplemented. `Parser.imports` — a list of `ImportRecord`, in the same
+spirit as `Parser.positions` — is the fix: where the import was written,
+which names a `from ... import` asked for, which top-level names the
+splice actually contributed, and whether another import had already
+spliced the same file.
+
+### The decision: what is checked, and what deliberately is not
+
+Reported: an unused `let`/`var`, an unused parameter, an unused loop
+variable or `match` payload binding, an unused import, an import of an
+already-imported file, code after an unconditional exit, and a binding
+shadowing one from an enclosing scope.
+
+**Not reported: an unused top-level `def`, `class`, `trait` or `enum`.**
+Because `import` splices a whole file, a helper module's every
+declaration lands in the importing program whether used or not —
+warning on those would fire on `std/regex.om` for every function the
+calling program happens not to call, which is noise in direct
+proportion to how good the library is. An `export`ed binding is
+likewise never reported: `export` *declares* something to be public
+surface, and public surface is used from outside by definition.
+
+Three judgement calls worth recording, each chosen so that being wrong
+costs a missed warning rather than a wrong one:
+
+- **A bare assignment is not a use.** `var x = 0; x = 5` leaves `x`
+  never read, and saying so is the finding. A compound assignment reads
+  it and that falls out for free — `x = x + 1`'s value expression
+  contains the read — and a `MemberExpr`/`IndexExpr` target *is* a use,
+  because storing through one dereferences the object.
+- **Shadowing stops at a function boundary.** The same parameter name in
+  two functions is not hiding anything, and a linter that said so would
+  be unusable. A *use* still crosses the boundary, because a closure
+  body may read an outer binding.
+- **Unreachable code is conservative.** An `if` counts only with an
+  `else` where both sides exit; a `match` only when every arm does,
+  which is sound because the checker already proved it exhaustive. One
+  warning per block, not one per statement, so a misplaced `return` does
+  not bury the output in repeats of one finding.
+
+### Suppression is a leading underscore, and only the linter knows it
+
+As in Rust, Go's convention and Python's. It is deliberately a *linter*
+convention and not a language one: the type checker gives `_x` no
+special meaning, nothing in codegen looks at it, and no program's
+behaviour can depend on it. **A lint-silencing mechanism that changed
+what a program does would be a worse bug than the lints it silences.**
+And a lint nobody can silence gets ignored wholesale — and then so do
+the real ones.
+
+`omni lint` exits 1 on any finding, so a CI job can gate on it. That is
+not the same as a warning being an error: `omni run` and `omni build`
+are unaffected and still compile the program, which is the whole
+distinction between this and `omni check`. It also does **not**
+type-check first — a linter is most useful on code that is mid-edit, so
+withholding it until the types resolve would withhold it exactly when it
+is wanted. Parsing has to succeed; there is no AST to walk otherwise.
+
+### The duplicated scope resolution, and what guards it
+
+`infer.TypeEnv` already resolves names. It does not record *uses*, which
+is this tool's only input, so `lint.py` is a second walk — and a second
+walk can disagree with the first. This project's own rule is that a
+second answer free to disagree with the first is a bug waiting to
+happen, so the cost is named rather than hidden, and the guard is
+empirical:
+
+**The linter's output is pinned over all 38 real Omni programs in the
+repository** — 22 examples, 13 stress programs, `std/regex.om` and the
+benchmark programs. 29 lint completely clean; the other 9 were each read
+and confirmed to be true findings. A disagreement with the checker shows
+up there as a false positive on code that demonstrably works, and 38
+real programs is a stronger statement about a name resolver than any set
+of unit tests about one.
+
+**A linter's failure mode is not a crash, it is a false positive.** One
+wrong warning on working code and people stop reading the output, which
+costs more than the lint was worth. That is why the corpus number is the
+headline test and why `_child_nodes` walks dataclass fields rather than
+switching on node type: `TryExpr`, `AwaitExpr`, `SpawnExpr`,
+`OptionalChainExpr` and `NilCoalesceExpr` all arrived after this kind of
+walk existed elsewhere here, and each would have been a silent hole in a
+hand-written dispatch — a hole that reads nothing and so reports every
+binding it touches as unused.
+
+### What it found, and what was then fixed with it
+
+**114 findings across 9 of the 44 programs, all genuine. The linter was
+then used on its own corpus, and that is now down to 14.**
+
+| Program | Was | Now | What |
+|---|---|---|---|
+| `std/regex.om` | 33 | **0** | a call's return value bound to a name only because it had to go somewhere — `let ignored = advance(c)`, `let r1 = add_range(...)`, and 31 more |
+| `examples/21_regex.om` | 34 | **0** | 33 of them were the spliced library; the last was a `case Ok(re) =>` that never names `re` |
+| `stress/regex_engine.om` | 33 | **0** | all from the spliced library |
+| `nested_scan.om` | 7 | 7 | loop variables in bodies that only count iterations |
+| `bitwise.om`, `dynamic_and_ffi.om` | 2 each | 2 each | a closure parameter never read, a `case Ok(text) =>` that ignores its payload |
+| `failure_model.om` | 1 | 1 | a parameter shadowing a top-level `let records` |
+| `async_pipeline.om` | 1 | 1 | a `var i = 0` left over after a rewrite to `spawn` |
+| `examples/14` | 1 | 1 | a deliberately unreachable `println` |
+
+**A linter whose own standard library fails it is not credible**, so
+`std/regex.om` was fixed first — and the fix was better than the
+suggestion. A bare call statement is legal Omni and discards its result,
+so each `let ignored = advance(c)` became `advance(c)`: the binding is
+*removed* rather than renamed to `_ignored`. That it also cleared
+`examples/21` and `stress/regex_engine.om` is the textual-include model
+showing through — both `import` the library, so the findings were never
+in them.
+
+This is the largest Omni program in the repository being edited on the
+strength of a brand-new tool, so it was verified as such rather than on
+the test suite alone: **4836 differential regex cases against Python's
+`re`, through `omni run` and through a compiled binary, zero
+disagreements** — plus byte-identical output, `alloc == free`, zero
+leaks, ASan and the scribbling allocator on every regex program.
+
+What remains is in the stress programs and is left on purpose.
+`nested_scan.om`'s degenerate loops exist to compile a loop whose body
+never runs, so loop variables nothing reads *are* the fixture.
+`failure_model.om`'s shadowed parameter is realistic code and the
+finding is the linter earning its keep. `examples/14`'s unreachable
+`println` is described as unreachable by its own comment, so the linter
+agreeing with the comment is the check working.
+
+79 new tests, **1379 passing.**
+
+Still not built, and still tracked: the long-running language-server
+process both this and the IDE auto-import item want. `Diagnostic` is now
+the thing it would serve, which is what the roadmap claimed in M6 and is
+true as of this milestone.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

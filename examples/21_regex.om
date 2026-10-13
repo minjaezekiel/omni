@@ -49,7 +49,7 @@ println(regex_find(compiled("ab|a"), "ab"))
 
 // An invalid pattern reports rather than panics.
 match regex("[unterminated") {
-    case Ok(re) => println("unexpected")
+    case Ok(_re) => println("unexpected")
     case Err(message) => println(message)
 }
 
