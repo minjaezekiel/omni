@@ -1,0 +1,26 @@
+// Fixed-size array literals built, read and thrown away in a tight
+// loop — the shape D4b (ADR #59) exists to make free, and the shape no
+// benchmark here covered before it.
+//
+// Every array in this file has a length the compiler knows, is never
+// pushed to, and never leaves the iteration that built it. Before D4b
+// each iteration was two allocations (the `%Array.Int` handle plus its
+// data buffer), two frees, and the reference-count traffic for a
+// managed object. After it, the whole thing is a stack frame.
+//
+// `containers.om` is the deliberate opposite: it pushes, so its array
+// must stay on the heap. Both shapes need to be in the suite, because
+// the useful measurement is that one moved and the other did not.
+def sum3(xs: Array<Int>) -> Int {
+    return xs[0] + xs[1] + xs[2]
+}
+
+var total = 0
+let SCALE = 300000
+var i = 0
+while i < SCALE {
+    let row = [i, i + 1, i + 2]
+    total = total + sum3(row)
+    i = i + 1
+}
+println(total)

@@ -141,6 +141,28 @@ then elision by lifetime analysis, then reuse analysis. The success
 metric is *reference-count operations per allocation*, tracked as a
 benchmark number rather than asserted.
 
+**Where that stands (D3a, ADR #57).** The first elision pass is in
+`interpreter/omnilang/ir/opt.py` and implements Perceus's central claim:
+a last use that is a `drop` is a *move*, not a copy. Where a value's
+only uses are `dup`s and one `drop`, both are deleted and the consuming
+instruction takes over the original's +1. `rc_churn` went from 3.000
+reference-count operations per allocation to **1.667**, with every
+retain in the program gone.
+
+Two constraints fell out of doing it, and both are normative for the
+steps that follow:
+
+- **Taking ownership and letting go of it are different operations.** A
+  consumer that stores a +1 somewhere outliving it (`class_new`, `ret`,
+  an owned block argument) can be forwarded into; one that releases it
+  (`drop`, `weak_store`) cannot, because forwarding moves the object's
+  death earlier. `OpcodeInfo.releases` records which is which.
+- **A `weak` reference observes an object's liveness without naming it.**
+  So no elision may move a release earlier than the program wrote it
+  unless it can show that release never freed anything. Counting uses
+  proves a count stays off zero; it says nothing about *when* it reaches
+  zero, and the two are separate obligations.
+
 ### 3.2 The cheapest object is the one never heap-allocated
 
 Every class instance, array and map is currently a `malloc`. Most of
@@ -158,6 +180,28 @@ them do not escape the function that built them.
   separately.
 
 A non-escaping object should cost *zero*.
+
+**Where that stands (D4a, ADR #58).** A `class_new` whose result
+provably never leaves its frame is an `alloca` rather than a `malloc`,
+and where nothing inside it is managed it carries no reference count
+either. `escape_locals` — half a million objects built, read and
+discarded in a loop — went from 500,000 allocations and 500,000
+reference-count operations to **zero of each**, and ran 69% faster. The
+sentence above is met literally for that shape, not approached.
+
+Two rules this establishes, both normative for the rest of the phase:
+
+- **A promoted object is still a reference-counted object.** Its header
+  is born `{ strong = 1, weak = 1 }`, so the destructor runs on time and
+  the storage is never handed to the allocator — M30's zombie-allocation
+  path, reused rather than a second discipline. An object whose fields
+  own anything must therefore keep its count; only one with nothing
+  managed inside it may lose it.
+- **Escape is decided conservatively by the instruction set, never by
+  the absence of evidence.** An operand position is non-escaping only
+  where the opcode table says the instruction reads through it. An
+  unclassified instruction captures. A `dup` captures, because it hands
+  out a reference whose lifetime no local analysis can see.
 
 ### 3.3 Cycles must never be the programmer's problem
 

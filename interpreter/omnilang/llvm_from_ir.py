@@ -1508,8 +1508,50 @@ class IRToLLVM(LLVMCodegen):
 
     def _emit_class_new(self, inst: omniir.Inst) -> ir.Value:
         class_name = inst.attrs["class"]
-        instance = self._allocate_instance(class_name)
-        for index, value in enumerate(self._operands(inst)):
+        # D4 — `ir/opt.py` proved this object never leaves the frame, so
+        # it is an `alloca` rather than a `malloc`. Everything below is
+        # identical either way: a promoted instance carries the same ARC
+        # header at the same offset.
+        instance = (
+            self._stack_allocate_instance(class_name)
+            if inst.attrs.get("stack")
+            else self._allocate_instance(class_name)
+        )
+        operands = self._operands(inst)
+        struct_type = self._class_types[class_name]
+        if len(operands) < len(struct_type.elements):
+            # **A class with `__init__` is constructed in two steps**, and
+            # this is the gap between them. `class_new` here carries *no*
+            # field operands — `Player("Aria", 100)` lowers to an empty
+            # `class_new` followed by `call @Player.__init__` — so the
+            # payload is whatever the allocator last left there, and
+            # `__init__`'s `field_store` releases the previous occupant of
+            # every slot it writes. Releasing uninitialized memory
+            # decrements a reference count at a garbage address.
+            #
+            # It is not theoretical and it is not an ASan artifact:
+            # `examples/17` segfaults under
+            # `MallocNanoZone=0 MallocPreScribble=1`, which is macOS's
+            # own allocator filling fresh blocks rather than a sanitizer
+            # instrumenting the program. It survived until now only
+            # because a fresh page reads as zero and
+            # `omni.release(null)` returns immediately — so the bug was
+            # invisible to the output diff, to `alloc - free`, and to
+            # `leaks`, all three of which pass on it.
+            #
+            # **Zero the payload, which is Java's model** — fields hold
+            # their type's zero before the constructor body runs — and
+            # the model `examples/17`'s own comments say Omni's
+            # encapsulation follows. One `store zeroinitializer` that
+            # LLVM lowers to the best sequence for the layout, on a line
+            # the allocation just touched. It is also why this is not
+            # "make `__init__`'s stores initializing": a constructor that
+            # assigns a field twice on one path *must* release the first
+            # value, and only a zeroed slot makes both the first store
+            # and the second correct without a definite-assignment
+            # analysis to tell them apart.
+            self.builder.store(ir.Constant(struct_type, None), instance)
+        for index, value in enumerate(operands):
             self.builder.store(
                 value, self.runtime.struct_field(self.builder, instance, index)
             )
@@ -1692,6 +1734,14 @@ class IRToLLVM(LLVMCodegen):
         element_type = self._llvm_type(inst.attrs["element"])
         operands = self._operands(inst)
         length = operands[0] if operands else ir.Constant(_I64, 0)
+        if inst.attrs.get("stack"):
+            # D4 — `ir/opt.py` proved the length is a compile-time
+            # constant, that nothing grows this array, and that the
+            # handle never leaves the frame. Both the handle and the data
+            # buffer become entry-block allocas; everything downstream
+            # reads the same `{ len, cap, data }`.
+            count = inst.operands[0].value if inst.operands else 0
+            return self._stack_allocate_array(element_type, int(count))
         return self.builder.call(self.runtime.array_new(element_type), [length])
 
     def _emit_array_init(self, inst: omniir.Inst) -> None:
@@ -2201,9 +2251,22 @@ class IRToLLVM(LLVMCodegen):
 
 
 def compile_typed_program(
-    typed: TypedProgram, module_name: str = "omni_module", instrument: bool = False
+    typed: TypedProgram,
+    module_name: str = "omni_module",
+    instrument: bool = False,
+    optimize: bool = True,
 ) -> ir.Module:
-    """Type-checked program -> OmniIR -> LLVM module."""
+    """Type-checked program -> OmniIR -> LLVM module.
+
+    **Verified on both sides of the optimiser.** The first
+    `verify_module` is about the lowering; the second is about D3, and
+    the two are separate so that a ownership mistake is attributed to
+    whichever produced it rather than reported against the lowering that
+    had already got it right. `optimize=False` exists for the same
+    reason — a miscompile has to be bisectable to the pass, and ADR #30
+    requires before-and-after numbers, which means a "before" that can
+    still be built.
+    """
     try:
         omni_module = lower_program(typed, module_name)
     except LoweringError as exc:
@@ -2212,4 +2275,7 @@ def compile_typed_program(
         # unchanged rather than wrapped.
         raise LLVMCodegenError(str(exc)) from None
     omniir.verify_module(omni_module)
+    if optimize:
+        omniir.optimize_module(omni_module)
+        omniir.verify_module(omni_module)
     return IRToLLVM(module_name=module_name, instrument=instrument).compile_ir_module(omni_module)

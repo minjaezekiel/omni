@@ -1623,3 +1623,77 @@ def test_pathologically_deep_recursion_inside_async_fails_cleanly(tmp_path, caps
     )
     assert cmd_run(str(path)) == 1
     assert "recursed too deeply" in capsys.readouterr().err
+
+
+# -- file I/O carries bytes, not text ------------------------------------
+#
+# Found by running `compiler/bootstrap.sh` — Phase B's self-hosting
+# fixed-point proof — which could not complete at all. `omnic` reads its
+# own source, slices it bytewise (`s[i]` indexes bytes, spec/09), and
+# writes the result with `write_file`; a slice that cut a multi-byte
+# character in half holds surrogate escapes, and Python's text layer
+# refuses to encode those. The native `write_file` is a `write(2)` of the
+# String's bytes and never had the problem, so this was a divergence
+# between the two runtimes of exactly the `len("Ω")` kind (ADR #43).
+
+
+def test_write_file_carries_bytes_that_are_not_valid_utf8(tmp_path, capsys):
+    """The crash that stopped the self-hosting proof.
+
+    `substring(text, 1, ...)` cuts the two-byte `Ω` in half, which is
+    what the native backend does to any multi-byte character because
+    bytes are what it has. The resulting String is not valid UTF-8, and
+    writing it has to work anyway.
+    """
+    target = tmp_path / "halved.bin"
+    source = f'''
+let text = "Ω ohms"
+let half = substring(text, 1, len(text))
+match write_file("{target}", half) {{
+    case Ok(_) => println("wrote ${{len(half)}}")
+    case Err(e) => println("failed: ${{e}}")
+}}
+'''
+    run(source)
+    assert capsys.readouterr().out == "wrote 6\n"
+    # The bytes on disk are the String's bytes: the second byte of `Ω`
+    # (0xA9) followed by " ohms". Six bytes, not the seven `Ω ohms` has
+    # — which is the point: `substring` cut a character in half.
+    assert target.read_bytes() == b"\xa9 ohms"
+
+
+def test_read_file_accepts_a_file_that_is_not_valid_utf8(tmp_path, capsys):
+    """The other half of the same divergence.
+
+    A compiled binary's `read_file` is a `read(2)` into an `i8*`, so it
+    reads any file at all. The text layer raised an uncaught
+    `UnicodeDecodeError` rather than returning an `Err` or the bytes —
+    so a program that worked compiled crashed under `omni run`.
+    """
+    target = tmp_path / "raw.bin"
+    target.write_bytes(b"\xff\xfe ohms")
+    source = f'''
+match read_file("{target}") {{
+    case Ok(text) => println("read ${{len(text)}}")
+    case Err(e) => println("failed: ${{e}}")
+}}
+'''
+    run(source)
+    assert capsys.readouterr().out == "read 7\n"
+
+
+def test_a_byte_sliced_string_survives_a_file_round_trip(tmp_path, capsys):
+    target = tmp_path / "trip.bin"
+    source = f'''
+let text = "Ω — ohms"
+let half = substring(text, 1, len(text))
+match write_file("{target}", half) {{
+    case Ok(_) => match read_file("{target}") {{
+        case Ok(back) => println("${{len(back)}} ${{back == half}}")
+        case Err(e) => println("read failed: ${{e}}")
+    }}
+    case Err(e) => println("write failed: ${{e}}")
+}}
+'''
+    run(source)
+    assert capsys.readouterr().out == "10 true\n"

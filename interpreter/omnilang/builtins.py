@@ -657,9 +657,18 @@ def _read_file(path: Any) -> Any:
     # it's compiling. See spec/09-standard-library.md.
     if not isinstance(path, str):
         raise OmniRuntimeError(f"'read_file' expects a String path, got {_type_name(path)}")
+    # **Binary mode, because an Omni String is a byte array** (spec/09,
+    # and `values.as_bytes`). A compiled binary's `read_file` is a
+    # `read(2)` into an `i8*` and so reads any file at all; the text
+    # layer here refused a file that is not valid UTF-8, with an
+    # uncaught `UnicodeDecodeError` rather than an `Err`. Same bug class
+    # as `len("Ω")` (ADR #43): the interpreter carrying a String as a
+    # Python `str` is an implementation detail that must not change what
+    # a program can do. `from_bytes` uses `surrogateescape`, so the
+    # round trip is total.
     try:
-        with open(path, "r") as f:
-            text = f.read()
+        with open(path, "rb") as f:
+            text = from_bytes(f.read())
     except OSError as e:
         return ErrValue(_os_error(e))
     # **An Omni String contains no NUL byte** (spec/09). A compiled
@@ -683,9 +692,23 @@ def _write_file(path: Any, contents: Any) -> Any:
         raise OmniRuntimeError(f"'write_file' expects a String path, got {_type_name(path)}")
     if not isinstance(contents, str):
         raise OmniRuntimeError(f"'write_file' expects String contents, got {_type_name(contents)}")
+    # Binary mode, for the reason `read_file` above uses it — and this
+    # half was load-bearing: **`compiler/bootstrap.sh`, Phase B's
+    # self-hosting fixed-point proof, could not run at all.** `omnic`
+    # reads its own source, slices it bytewise (`s[i]` indexes bytes),
+    # and writes the result; a slice that cut a multi-byte character in
+    # half holds surrogate escapes, and Python's text layer refuses to
+    # encode those — `UnicodeEncodeError`, uncaught, mid-proof. The
+    # native `write_file` is a `write(2)` of the String's bytes and has
+    # never had the problem.
+    #
+    # `print` already does exactly this, catching the same error and
+    # writing raw bytes (interpreter.py's `_print`) so that both
+    # runtimes put the same bytes on stdout. This is that fix applied to
+    # the other place a String leaves the process.
     try:
-        with open(path, "w") as f:
-            f.write(contents)
+        with open(path, "wb") as f:
+            f.write(as_bytes(contents))
         return OkValue(None)
     except OSError as e:
         return ErrValue(_os_error(e))

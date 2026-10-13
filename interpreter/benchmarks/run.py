@@ -198,7 +198,17 @@ def measure(path: Path, check_against_interpreter: bool) -> dict:
         if instrumented_stdout != stdout:
             raise RuntimeError(f"{path.name}: instrumentation changed stdout")
 
-        if check_against_interpreter:
+        if check_against_interpreter and not SCALE_PATTERN.search(source):
+            # **`string_scan.om` has no `SCALE` line on purpose** — its
+            # *size* is the point, and the README records that it was
+            # verified by scaling its input down by hand instead. Raising
+            # here aborted the whole run, so `--check` never finished on
+            # this suite and the one command the README tells you to run
+            # when adding a benchmark had never completed. Say so and
+            # carry on: a check that cannot run on one program is not a
+            # reason to skip it on the other seven.
+            print(f"  {path.name}: skipping --check (no `let SCALE = N`; see README)")
+        elif check_against_interpreter:
             # Compared at reduced scale, and *both* sides are built from
             # the reduced source — so this compares backends, not loop
             # counts.

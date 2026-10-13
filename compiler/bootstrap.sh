@@ -232,9 +232,21 @@ for i in range(n_classes):
     lines.append("}")
 
 lines.append("")
+# **The accumulator is kept in range, and that is not cosmetic.**
+# `total = total + compute_i(total)` *doubles* `total` on every step,
+# and there are 86 of them -- so the generated program overflowed an
+# Int. That was harmless while Int arithmetic wrapped; **M39 made
+# overflow stop the program** (ADR #45), so from M39 onward this stage
+# aborted with "overflow in '+'" and `bootstrap.sh` could not complete.
+#
+# The chained data dependency is the point of the stage -- each call
+# consuming the previous result is what makes this a real program rather
+# than a list of calls whose results are discarded -- so it is kept, and
+# bounded with a modulus instead of being broken up. A prime keeps the
+# values mixed rather than collapsing onto a few residues.
 lines.append("var total = 0")
 for i in range(0, n_funcs, 7):
-    lines.append(f"total = total + compute_{i}(total)")
+    lines.append(f"total = (total + compute_{i}(total)) % 1000003")
 lines.append("println(total)")
 
 lines.append("var ok_count = 0")

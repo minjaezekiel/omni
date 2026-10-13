@@ -4523,6 +4523,568 @@ a leak.
 
 ---
 
+## 57. D3a — ownership forwarding, and the step that turned out to be unreachable
+
+**Status**: accepted and implemented.
+
+**Context**: D1 made ARC's cost falsifiable and the number was bad.
+`rc_churn` executed three reference-count operations per allocation and
+every one of them was written down by the lowering rather than asked for
+by the program. D2 put `dup` and `drop` in the IR precisely so that
+something could delete them; this is the first pass that does.
+
+The roadmap's D3 had four steps, in order. **Step 1 does not exist**,
+and finding that out is the first result of the milestone:
+
+> Delete `dup` whose result is unused, and `drop` of a `TRIVIAL` value.
+> Pure bookkeeping, and the largest single win available.
+
+A `dup` produces an *owned* value, and D2e's verifier refuses a function
+where an owned value is never consumed. A dead `dup` is therefore not IR
+this compiler can hold — the rule written to end the leak bug class
+(ADR #33) had already made the first optimisation a no-op rather than
+enabling it. `tests/test_ir_opt.py` asserts the rejection, so the
+absence of a pass is pinned by a test rather than left as an
+implementer's note. The same applies to `drop` of a trivial value: the
+lowering gates every drop on `is_managed`, so there are none to delete.
+Two of the four planned mechanisms turned out to be already paid for.
+
+### The decision
+
+Step 2, and only step 2: **a last use that is a `drop` is a move, not a
+copy** — Perceus's central claim, applied where it needs no dataflow
+framework. Where a value's only uses are `dup`s and one `drop`, the
+`drop` is handing a +1 back to the allocator while a `dup` next door is
+asking for one, and pairing them off deletes both.
+
+```
+%4 = call @makeNode, %3 : Node [owned]        %4 = call @makeNode, %3
+%8 = dup %4 : Node [owned]                =>
+%10 = class_new %8, ... : Pair                %10 = class_new %4, ...
+drop %4
+```
+
+**Counting uses is the whole analysis, and that is the point.** Between
+the deleted `dup` and the deleted `drop` the object's count is one lower
+than it was, so soundness turns on the count not reaching zero there.
+The value's own +1 keeps it off zero and survives to the forwarding
+instruction — *provided* nothing in between borrows the value, because a
+borrow outliving a count that reached zero is a use-after-free rather
+than a leak. A borrow is a use, so "no third kind of use" rules it out
+with no aliasing reasoning and none of the verifier's dominance
+machinery. Restricting to one basic block is what makes "before" and
+"after" mean what they look like: a block has no internal control flow,
+so a `dup` and a `drop` inside one execute exactly as often as each
+other.
+
+### The bug this found, and the field it added to the opcode table
+
+The first version of the pass was wrong, and `examples/13` said so
+within one test run: a live `weak` reference read back as `none`.
+
+`weak_store` **consumes its value by releasing it** — it weak-retains
+the target, stores it, and drops the strong reference the value carried.
+So forwarding a +1 into a `weak_store` does not merely avoid a retain;
+it moves the object's death earlier than the program wrote it. A `weak`
+reference observes an object's liveness *without naming it as an
+operand*, which is why no amount of use-counting sees this coming, and
+why the count-based argument above is necessary but not sufficient.
+
+The fix is a new field on `OpcodeInfo`:
+
+```
+releases: tuple[int, ...] = ()     # drop=(0,), weak_store=(1,), panic=(0,)
+```
+
+`consumes` had been treated as one thing and is two: a consumer that
+**keeps** the +1 (a field, an enum payload, the caller's frame, a block
+argument) and one that **lets go** of it. Putting the distinction in the
+table rather than in the pass is the same bet `opcodes.py` was built on
+— the next instruction that consumes-and-releases has to declare itself,
+and a test asserts `releases ⊆ consumes` so the question cannot be
+inherited by default.
+
+With that in hand the condition splits by position, and one half needs
+no guard at all:
+
+- **The consumer is *after* the `drop`** — the shape a function
+  returning a local has (`%1 = dup %0; drop %0; ret %1`). That `drop`
+  provably frees nothing, because the `dup`'s +1 is outstanding when it
+  runs, so deleting the pair moves no destructor. Sound unconditionally,
+  whatever the consumer does.
+- **The consumer is *before* the `drop`** — the shape a constructor call
+  has. The +1 the `drop` would have released goes to the consumer
+  instead, so a releasing consumer is refused and a keeping one is not.
+
+### The numbers
+
+`rc_churn`, 400,000 iterations, two `Node`s into a `Pair` each time:
+
+| | allocations | retains | releases | rc ops | **rc/alloc** | retain sites | release sites |
+|---|---|---|---|---|---|---|---|
+| before | 1,200,000 | 800,000 | 2,800,000 | 3,600,000 | 3.000 | 2 | 15 |
+| after | 1,200,000 | **0** | 2,000,000 | **2,000,000** | **1.667** | **0** | 13 |
+
+**−44.4% of the reference-count traffic, and every retain in the
+program.** Not a sampled improvement: there is no `dup` left in
+`rc_churn` at all, which is why the *static* retain-site count goes to
+zero as well as the dynamic one. Allocations are untouched, as they
+should be — that is D4's number, not D3's.
+
+Wall time moved −11.5% on the same machine, and that figure is reported
+rather than claimed: the committed baseline was recorded on different
+hardware, every benchmark in the suite (including the ones this pass
+does not touch) came back 10–28% faster, and the suite's own README
+already says its 20–140 ms programs have a noise floor wider than most
+effects. The counters are exact; the clock is not.
+
+### What it deliberately does not do, and what the corpus says to do next
+
+Across every example, benchmark, stress program and `std/regex.om` —
+the largest Omni program that exists — the pass fires 11 times and
+leaves 220 `dup`s standing. Classified, because the classification is
+the design input for the rest of D3:
+
+| remaining | why | the step that covers it |
+|---|---|---|
+| 130 | the duplicated value is **borrowed** (`array_get`, `enum_payload`, `array_at`, `field_load`, a `Param`) | D3 step 3 — Nim-style cursor inference |
+| 85 | the value's uses **span blocks** | D3 step 2's remainder — Lobster-style ownership matching at joins |
+| 5 | a third kind of use, or a releasing consumer | correctly refused |
+
+**And none of the 220 are in a measured hot loop.** `matrix` and
+`word_frequency` have two apiece; the other 216 are in the regex
+*parser*, which runs once per pattern. So the next step is not chosen by
+counting static sites: it waits for a benchmark that shows the cost,
+per ADR #30's rule that an optimisation milestone lands with numbers.
+The 130 borrowed cases are the `for x in someArray` traversal and are
+the largest bucket, but they are also the one bucket where the analysis
+stops being local — a borrowed element is valid only while its container
+holds it, so cursor inference has to prove the container is neither
+mutated nor dropped before the last use, which is a different kind of
+argument from counting uses.
+
+**Verified three ways**, per the standing bar: 1265 tests pass (54 new);
+all 22 examples and all 13 stress programs compile natively, print
+byte-identically to `omni run`, and report zero leaks under
+`leaks --atExit`; `alloc == free` everywhere. The two new end-to-end
+tests read the before-and-after counters off two real binaries rather
+than off the IR, because "the pass fired" and "the program got cheaper"
+are different claims — `compile_to_object(..., optimize=False)` exists
+for exactly that, and so that a future miscompile can be bisected to
+the pass in one command.
+
+**And the pass is verified on its own output.** `compile_typed_program`
+runs `verify_module` after optimising as well as before, so an
+ownership mistake made by a pass is a compile-time error on the next
+program compiled rather than a leak found later. The two calls are
+separate on purpose: it attributes the failure to whichever stage
+produced it instead of reporting it against a lowering that had already
+got it right.
+
+---
+
+## 58. D4a — stack promotion, paid for by a mechanism M30 already shipped
+
+**Status**: accepted and implemented.
+
+**Context**: spec/12 §3.2 states the goal as a sentence — *a non-escaping
+object should cost zero* — and D1 measured how far off that was.
+`escape_locals` heap-allocated 500,000 `Point`s that never leave the
+iteration that built them, and `rc_churn` another 400,000 `Pair`s whose
+only uses are a borrowing call and a `drop`. Every one is a `malloc`, a
+`free`, and reference-count traffic for an object whose whole life fits
+in a stack frame.
+
+### The decision, and the part that made it cheap
+
+A `class_new` whose result provably never escapes its frame becomes an
+`alloca` of `{ %omni.Header, payload }` in the entry block. The header
+sits immediately behind the payload exactly as `omni.alloc` lays one
+out, so `_header_of`, `retain`, `release`, `field_load` and the class
+destructor all work on the result without knowing where it came from.
+
+**The header is born `{ strong = 1, weak = 1 }`, and that `weak = 1` is
+the whole mechanism.** M30 (ADR #50) made `release` run the destructor
+at `strong == 0` and hand the storage back only at `strong == 0 && weak
+== 0`, so that a live `weak` reference can outlive its target — a
+deliberate zombie allocation. **A stack object is that situation
+exactly**: storage owned by something other than the reference count. So
+its fields are released on time and `free` is never reached, with
+
+- no new branch in `retain` or `release` — which matters, because ADR
+  #32 A/B-timed a branch there at +10.9% on `word_frequency` and
+  rejected it;
+- no second destructor per class;
+- no change to `weak_retain`, `weak_release`, or any existing
+  destructor;
+- no change to the `alloc - free` leak oracle, which stays exact
+  because a promoted object contributes zero to both sides.
+
+The alternative considered was an immortal refcount, reusing the
+`IMMORTAL_REFCOUNT` literals already carry. It was rejected because an
+immortal count never reaches zero, so the destructor never runs, so a
+promoted object holding a `String` would leak it. The weak count gets
+the destructor *and* skips the free, which is what was actually wanted.
+
+**And the inert case takes it to literally zero.** A promoted object
+whose fields are all trivial has a destructor with no work and a count
+nobody reads, so its `drop`s are deleted and `result_ownership` reports
+`TRIVIAL` — the same move `Const` makes for an immortal string literal,
+and what lets the verifier accept the absence of a `drop` rather than
+report it as a leak.
+
+### Escape is decided by the opcode table, default-deny
+
+`OpcodeInfo` gained `reads_only`: operand positions the instruction
+merely reads through, leaving the value unreachable from anywhere that
+outlives it. `field_load`'s object, `field_store`'s object (**not** its
+value), `weak_load`, `drop`. Every unlisted position captures, including
+every opcode nobody has classified, so adding an instruction cannot
+silently widen the transform. It is independent of `consumes` — `drop`
+consumes its operand and captures nothing.
+
+That makes `ret`, `global_store`, `array_push`, `class_new`, `enum_new`,
+a `br` into an owned block argument, and `dup` all escaping, which is
+correct and is three of the four cases that matter:
+
+- **`dup` escapes** because it hands out a reference whose lifetime this
+  analysis cannot see. This is why D3 runs first: forwarding deletes
+  `dup`s, and `rc_churn`'s `Pair` is promotable only after D3 has
+  removed the `dup`s around it. The two passes compose in one direction
+  only.
+- **A `br` into an owned block argument escapes**, and that is what
+  makes reusing one entry-block `alloca` across loop iterations sound.
+  A promoted object inside a loop is one stack slot; reuse is only
+  correct if the previous occupant is dead, and a value surviving into
+  the next iteration crosses the back edge as a block argument, which
+  the branch consumes. So it stays on the heap. The `alloca` has to be
+  hoisted regardless — left where the `class_new` is, it would extend
+  the frame once per iteration and turn a working program into a stack
+  overflow, which is the one way an optimisation here could be worse
+  than useless.
+- **`weak_store`'s value escapes**, and this is the hazard that would
+  have been a crash rather than a leak. `weak_release` is what finally
+  frees a target whose strong count already reached zero; against a
+  frame-allocated target that is `free` on a stack pointer. The
+  *holder* of a weak field is a different question and is fine to
+  promote — nothing holds a weak reference to it, and its destructor
+  still runs, so it still weak-releases its target on time.
+  `examples/13` promotes its `Badge` and not its `Owner`, which is
+  exactly right.
+
+**A call argument is the case the whole interprocedural half exists
+for**, because in `escape_locals` the one use that is not a field read
+is `magSq(p)`. An argument is non-escaping when the callee's matching
+parameter is, computed as a fixpoint over the call graph: start by
+assuming every parameter is non-escaping and shrink on evidence.
+Optimistic is the right direction because escape is evidence-driven —
+two mutually recursive functions that each only pass the value to the
+other genuinely never store it, and a pessimistic start would never
+recover that. The summary is per *parameter*, not per function, so one
+capturing argument does not disqualify the others. A callee this module
+cannot see — an `extern`, or a call through a value — captures.
+
+**Nothing inside a coroutine is promoted.** A coroutine's stack frame
+does not survive its own suspension. LLVM's `CoroSplit` does move an
+`alloca` live across a suspend point into the heap frame, but relying on
+it to do so for an object whose header another function may be reading
+is a bet with a use-after-free on the losing side, and there is no
+benchmark asking for it.
+
+### The numbers
+
+| Benchmark | allocations | rc ops | wall time |
+|---|---|---|---|
+| `escape_locals` | 500,000 -> **0** (−100%) | 500,000 -> **0** (−100%) | −69.1% |
+| `rc_churn` | 1,200,000 -> 800,000 (−33.3%) | 2,000,000 (unchanged) | −31.9% |
+
+`escape_locals` now costs **nothing at all** — no allocations, no
+reference counting — which is spec/12 §3.2's sentence met literally
+rather than approached. `rc_churn`'s `Pair` is promoted but keeps its
+count, because its fields are `Node`s that still need releasing.
+
+Both wall-time figures are outside the noise: every other benchmark in
+the suite moved within ±8.4% across the same runs, and the two that
+changed moved 4 to 8 times that. Compare D3a's −11.5%, which was
+reported with a caveat for exactly this reason.
+
+**`rc_per_alloc` goes *up* on `rc_churn`, from 1.667 to 2.5, and the
+program is a third faster.** That is not a regression and it is worth
+recording why: `rc_per_alloc` is D3's metric, and D4 changes its
+denominator. The two have to be read together, or the headline number
+for one milestone will keep reporting the other milestone's success as a
+failure. The benchmark runner is right to fail only on raw counter
+regressions.
+
+### Scope, and what the corpus says next
+
+11 promotions across every example, benchmark, stress program and
+`std/regex.om`. Deliberately `class_new` only: **259 of the corpus's 465
+constructor sites are array literals**, and an array owns a second,
+growable buffer that is reallocated as it fills, so promoting one means
+promoting a size the `alloca` does not know. That is where the next
+increment is, and it is a different mechanism rather than a wider
+predicate — most likely a small-size-optimised inline buffer with a heap
+spill, which is a representation change to `Array` and deserves its own
+milestone. Scalar replacement (the object never existing at all, only
+its fields in registers) is the other half of D4 and is now much
+cheaper: an inert promoted object is already one `alloca` with no
+reference counting, which is one `mem2reg` away.
+
+**Verified four ways**: 1279 tests pass (74 new across D3a and D4a); all
+22 examples and all 13 stress programs compile natively, print
+byte-identically to `omni run`, report `alloc == free`, and report zero
+leaks under `leaks --atExit`. Two tests exist specifically because this
+transform's failure modes are not leaks — one runs a promoted object
+through a million iterations to show the frame does not grow, and one
+drives the `weak`-reference hazard above through a real binary and
+`leaks` rather than asserting that the pass declined to fire.
+
+---
+
+## 59. D4b — fixed-size arrays on the stack, and the `__init__` bug that looking for them found
+
+**Status**: accepted and implemented.
+
+**Context**: D4a promoted non-escaping class instances and stopped at
+`class_new`, with a written reason: an array owns a second, growable
+buffer that is `realloc`ed as it fills, and `realloc` of a frame pointer
+corrupts the heap. That reason was correct about the hazard and wrong
+about the conclusion — **259 of the corpus's 465 constructor sites are
+array literals**, so stopping there left most of the opportunity on the
+table.
+
+### The rule is the one production compilers already use
+
+The literature and the shipping implementations agree, and they agree on
+something narrower than "do escape analysis on arrays": **a fixed size,
+or the heap.** Go's own allocation-optimizations documentation says the
+compiler can put a slice's backing store in the stack frame *because it
+knows what size it needs to be*, and that a non-constant size "means the
+compiler can no longer allocate the backing store on the stack". Go also
+*caps* the size, because a frame is not unbounded.
+
+That maps onto OmniIR exactly, with no new analysis:
+
+- `array_new` carries its length as an operand, so **a `Const` there is
+  the constant-size condition**. An `array_new` with no operand is the
+  empty literal `[]`, whose length is the constant zero.
+- Growth is a property of the *instruction set*, so it belongs in the
+  opcode table. `OpcodeInfo` gained **`reallocates`**, set only for
+  `array_push`'s array operand — the one instruction that can grow an
+  array. It is deliberately separate from `reads_only`: `array_push`
+  does *not* capture the array handle it is given, so conflating the two
+  would wrongly mark an array parameter as escaping and block
+  promotions elsewhere. Two predicates, each meaning one thing.
+- **`_MAX_STACK_ELEMENTS = 128`.** A cap is not optional — an unbounded
+  one turns a working program into a stack overflow, which is the one
+  way this optimisation could be worse than doing nothing. Go caps
+  implicit stack allocation at 64KB and has *growable* stacks; Omni runs
+  on the C stack, which does not grow, so the bound here is far tighter.
+  Every Omni array element is at most 8 bytes — scalars are 8 or fewer,
+  a managed element is a pointer — so 128 elements is at most 1KB of
+  frame, and the figure is in elements rather than bytes so the analysis
+  needs no target data layout.
+
+A promoted array is **two** entry-block `alloca`s, the `%Array.<T>`
+handle and its data buffer, reserved at the same
+`max(count, _MIN_ARRAY_CAPACITY)` the heap path uses — so `len`, `cap`
+and `data` hold exactly what `omni.array.new` would have written, and
+every array operation works on the result unchanged.
+
+`array_destroy` gained a `free_data=False` variant for them: a promoted
+array's elements still have to be released on time, and only the
+storage handling differs. A separate function rather than a runtime
+flag, because the header's `destroy` pointer already *is* the per-type
+dispatch this needs and the hot path stays branch-free. A map is left
+out, and that is the same decision rather than an omission: a hash table
+rehashes, so its size is never fixed by its construction.
+
+**Result: 40 promotions across the corpus, up from 11.**
+
+### The benchmark suite could not see it, so the suite was wrong
+
+With all 40 promotions live, **not one benchmark counter moved.** That
+is not a disappointing result, it is a defect in the measurement:
+`containers.om` pushes (so its array must stay on the heap, correctly),
+and every other array in the suite is built at a size discovered at run
+time. **No benchmark covered the shape at all**, which means D4b could
+have been written, shipped and silently broken without a number
+changing.
+
+So `benchmarks/programs/array_locals.om` is part of this milestone, not
+an afterthought: fixed-size array literals built, read through a
+borrowing call and discarded in a tight loop. It is deliberately the
+mirror of `containers.om`, and the useful measurement is that one moved
+and the other did not — a suite where every benchmark improves cannot
+tell an optimisation from a miscompilation.
+
+| Benchmark | allocations | rc ops | wall time |
+|---|---|---|---|
+| `array_locals` (new) | 300,000 -> **0** | 300,000 -> **0** | see below |
+| `containers` (pushes — must not move) | unchanged | unchanged | unchanged |
+
+Verified against `omni run` at full size rather than scaled down:
+`135000450000` from both, which is also independently checkable as
+`Σ(3i+3)` for `i < 300000`.
+
+### What this milestone actually found: a memory-safety bug in shipped code
+
+Running **AddressSanitizer** across the corpus — which the verification
+bar has always named and which nothing automated was doing —
+`examples/17` **segfaulted**, with `omni.release` called on
+`0xbebebebebebebebe`. That is ASan's fill pattern for freshly allocated,
+uninitialized memory.
+
+The bug is not D4's and not new. **A class with `__init__` is
+constructed in two steps:**
+
+```
+%1 = class_new {class="Player"} : Player      ; no field operands at all
+%3 = call @Player.__init__, %1, "Aria", %2
+```
+
+`__init__` then does `field_store %self, %name`, and a `field_store`
+**releases the previous occupant of the slot** — which, on the first
+store, is whatever the allocator last left there. Every class with
+`__init__` in the language has been decrementing a reference count at a
+garbage address since M22.
+
+**It survived every oracle this project has.** The output diff passes.
+`alloc - free` passes. `leaks --atExit` reports zero. All three, on
+`examples/17`, in CI, for months — because a fresh page reads as zero
+and `omni.release(null)` returns immediately. It is still a real crash
+on a real allocator: under `MallocNanoZone=0 MallocPreScribble=1`,
+macOS's own allocator filling fresh blocks with **no sanitizer and no
+instrumentation of the program**, `examples/17` exits 139.
+
+And the silent case is worse than the crash. As soon as a program has
+freed anything of the same size class, the stale slot holds a pointer to
+a *previously valid* object, and the release decrements a count inside
+memory that is either freed or in use by something else. That is heap
+corruption with no diagnostic — "a wrong answer that looks like a right
+one", which this project's own M28d note calls the worst outcome
+available.
+
+**The fix is to zero the payload**, which is Java's model — fields hold
+their type's zero before the constructor body runs — and the model
+`examples/17`'s own comments say Omni's encapsulation follows. One
+`store zeroinitializer` that LLVM lowers to the best sequence for the
+layout, on a cache line the allocation just touched, and only on the
+`__init__` path: a `class_new` that initialises every field already
+stores over every slot.
+
+**Why not the alternative**, which looked faster and is what Swift's
+SIL does with `store [init]` versus `store [assign]`: making `__init__`'s
+stores initializing is only correct for the *first* store to each field
+on each path, and a constructor that assigns a field twice —
+
+```
+def __init__(t: String) {
+    self.tag = "first"
+    self.tag = t          // must release "first"
+}
+```
+
+— needs the second store to release. Telling them apart is a
+definite-assignment dataflow analysis; a zeroed slot makes both correct
+with none. The second case is a parametrized test for exactly this
+reason.
+
+### The verification bar gained two oracles, and they are not redundant
+
+The existing three are a leak oracle, a leak oracle, and an equality
+oracle. None of them looks at *reads of uninitialized memory* or at
+*frees of pointers the allocator never gave out*, which are precisely
+the failure modes stack promotion introduces and precisely what the
+`__init__` bug was.
+
+- **ASan, linked.** llvmlite exposes no AddressSanitizer pass, so Omni's
+  generated code cannot be ASan-*instrumented*; linking against the
+  runtime still interposes the heap API, which catches invalid free,
+  double free and heap overflow — and, as it turned out, a release of a
+  fill pattern. Worth recording that this limits it: `detect_stack_use_
+  after_return` needs instrumentation Omni cannot currently emit, so
+  ASan is not the oracle for a stack-promotion escape bug.
+- **The scribbling allocator.** `MallocNanoZone=0 MallocPreScribble=1
+  MallocScribble=1` needs no instrumentation at all, so it runs against
+  the same object file an ordinary `omni build` produces. It is the
+  oracle that turned "ASan says something" into "this program
+  segfaults", and it is the one that belongs in the ordinary pass. Note
+  `MallocNanoZone=0` is load-bearing: macOS's nano zone serves small
+  allocations and ignores the scribble flags, so without it the bug does
+  not reproduce.
+
+All 22 examples and all 13 stress programs are clean under both, and the
+four new regression tests all fail with the zeroing removed and pass
+with it — checked by removing it, not assumed.
+
+### Three more things that running the documented commands found
+
+The `__init__` bug was found by running an oracle the bar *named* and
+nothing executed. Finishing the sweep turned up three more of the same
+kind — tooling that is documented, is part of the verification story,
+and had stopped working. None is a Phase D bug; all three are recorded
+here because the pattern is the point.
+
+**1. `write_file` could not write an Omni String.** `compiler/
+bootstrap.sh` — Phase B's self-hosting fixed-point proof — aborted with
+an uncaught `UnicodeEncodeError`. An Omni String is a byte array
+(spec/09): `len` counts bytes, `s[i]` indexes bytes, and the interpreter
+carries one as a Python `str` through `values.as_bytes`'s
+`surrogateescape` round trip precisely so a slice that cuts a multi-byte
+character in half still works. `omnic` reads its own source, slices it,
+and writes the result — and Python's text layer refuses to encode a
+surrogate. The native `write_file` is a `write(2)` of the String's bytes
+and never had the problem, so this was a **divergence between the two
+runtimes of exactly the `len("Ω")` kind** (ADR #43).
+
+`print` already had the fix: catch the error and write raw bytes, so
+both runtimes put the same bytes on stdout (interpreter.py's `_print`).
+Both file builtins now go through `as_bytes`/`from_bytes` in binary
+mode, which also fixes the symmetric half — `read_file` raised an
+uncaught `UnicodeDecodeError` on a file that is not valid UTF-8, where a
+compiled binary reads it fine.
+
+**2. The synthetic-stress stage generated a program that overflows.**
+With `write_file` fixed, `bootstrap.sh` got further and then aborted
+again: `overflow in '+': 8070450532247928818 + 8070450532247928832`. The
+generator chains `total = total + compute_i(total)`, which **doubles
+`total` on every step**, 86 times. That was harmless while Int
+arithmetic wrapped; **M39 made overflow stop the program** (ADR #45), so
+from M39 onward this stage could not complete and nobody had run it.
+
+Fixed by bounding the accumulator with a modulus rather than by breaking
+up the chain: the chained data dependency is the point of the stage —
+each call consuming the previous result is what makes it a real program
+rather than a list of calls whose results are discarded.
+
+**`bootstrap.sh` now runs end to end: stage 1 and stage 2 byte-identical,
+all seven example sweeps passing, and the 11,897-line synthetic stress
+file matching the reference interpreter.** That is the Phase B proof
+working again for the first time since M39.
+
+**3. `benchmarks/run.py --check` aborted the whole run.** The benchmarks
+README says to run it "whenever a benchmark program is added or edited",
+and it raised on `string_scan.om`, which has **no `let SCALE = N` line
+on purpose** — its size is the point, and the README records that it was
+verified by scaling its input down by hand. So the one command the
+documentation tells you to run when adding a benchmark had never
+completed. It now prints why it is skipping that program and carries on:
+a check that cannot run on one program is not a reason to skip it on the
+other seven.
+
+**The common thread, and the thing to take from this milestone.** Every
+one of these four was in a verification step that was written down,
+believed in, and cited in the README — and not run. The bar was not too
+weak; it was not executed. A documented oracle that nothing runs is
+weaker than an undocumented one that does, because it also buys false
+confidence. Running them is cheap, and it found a memory-safety bug in
+shipped code, a broken self-hosting proof, and a broken correctness
+gate, in one sweep.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

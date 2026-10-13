@@ -2354,3 +2354,139 @@
   provably-whole-String sites were converted — `s[i]`'s bounds check and
   `+`'s operand lengths. The rest are each O(n) once per operation
   rather than once per character.
+
+- D3a: **reference-count elision begins** — `interpreter/omnilang/ir/opt.py`,
+  a pass over OmniIR that implements Perceus's central claim where it needs
+  no dataflow framework: *a last use that is a `drop` is a move, not a
+  copy*. Where a value's only uses are `dup`s and one `drop`, both are
+  deleted and the consuming instruction takes over the original's +1. No
+  language-visible change: this is an optimisation behind unchanged
+  semantics, and every example and stress program still prints
+  byte-identically to `omni run`.
+
+  **`rc_churn`: rc ops 3,600,000 -> 2,000,000 (−44.4%), rc/alloc 3.000 ->
+  1.667, retains 800,000 -> 0, static retain sites 2 -> 0.** Allocations
+  unchanged — that is D4's number, not this one.
+
+  Two findings worth recording. **D3's planned first step does not exist**:
+  deleting an unused `dup` is unreachable, because a `dup` produces an
+  owned value and D2e's verifier refuses a function where an owned value
+  is never consumed — the rule written to end the leak bug class had
+  already paid for the optimisation. And `OpcodeInfo` gained a `releases`
+  field, because `consumes` had been treated as one thing and is two: a
+  consumer that *keeps* a +1 (`class_new`, `ret`) can be forwarded into,
+  and one that *lets go* of it (`drop`, `weak_store`, `panic`) cannot,
+  since forwarding would move the object's death earlier. `examples/13`
+  printed `none` for a live `weak` reference the first time the pass ran
+  — a `weak` read observes liveness without naming the object as an
+  operand, which is why counting uses is necessary but not sufficient.
+  See ADR #57.
+
+- D4a: **escape analysis, and the first object that costs nothing** — a
+  `class_new` whose result provably never leaves its frame becomes an
+  `alloca` of `{ %omni.Header, payload }` in the entry block instead of a
+  `malloc`, and where nothing inside it is managed it carries no reference
+  count either. No language-visible change; every example and stress
+  program still prints byte-identically to `omni run`.
+
+  **`escape_locals`: allocations 500,000 -> 0, reference-count operations
+  500,000 -> 0, wall time −69.1%. `rc_churn`: allocations 1,200,000 ->
+  800,000 (−33.3%), wall time −31.9%.** spec/12 §3.2's "a non-escaping
+  object should cost zero" is now met literally for that shape.
+
+  **It needed no new runtime machinery**, which is the decision worth
+  recording. The promoted header is born `{ strong = 1, weak = 1 }`, and
+  M30 already made `release` run the destructor at `strong == 0` and hand
+  the storage back only at `strong == 0 && weak == 0` so that a live
+  `weak` reference could outlive its target. A stack object is that
+  situation exactly — storage owned by something other than the count —
+  so fields are released on time and `free` is never reached, with no
+  branch added to `retain`/`release` (ADR #32 measured one at +10.9% on
+  `word_frequency`) and no second destructor per class.
+
+  `OpcodeInfo` gained `reads_only`, default-deny: a use is non-escaping
+  only where the table says the instruction reads through that operand.
+  `weak_store`'s value captures, and that one is a crash rather than a
+  leak if it were wrong — `weak_release` is what finally frees a target
+  whose strong count already reached zero, so a frame-allocated target
+  would mean `free` on a stack pointer. Note also that `rc_per_alloc`
+  rises on `rc_churn` (1.667 -> 2.5) while the program gets a third
+  faster: it is D3's metric and D4 changes its denominator. See ADR #58.
+
+- D4b: **fixed-size arrays join stack promotion** — an `array_new` whose
+  length is a compile-time constant, which nothing grows and whose handle
+  never leaves the frame, becomes two entry-block `alloca`s (the
+  `%Array.<T>` handle and its data buffer) instead of an `omni.alloc` plus
+  a `malloc`. No language-visible change. 40 promotions across the corpus,
+  up from D4a's 11.
+
+  The rule is the one production compilers use — Go's documentation says
+  the compiler can put a slice's backing store in the frame *because it
+  knows what size it needs to be*, and a non-constant size means it no
+  longer can. `OpcodeInfo` gained `reallocates` (set only for
+  `array_push`, the one instruction that can grow an array) and a
+  `_MAX_STACK_ELEMENTS` cap, because an unbounded one would turn a
+  working program into a stack overflow. A map is left out: a hash table
+  rehashes, so its size is never fixed by its construction.
+
+  `benchmarks/programs/array_locals.om` is part of the milestone rather
+  than an afterthought: **no existing benchmark covered this shape**, so
+  all 40 promotions moved not one counter and D4b could have shipped
+  broken without a number changing. 300,000 allocations -> 0, 300,000
+  reference-count operations -> 0.
+
+- **Fixed: a class with `__init__` released uninitialized memory.** Not a
+  Phase D bug — present since M22. A class with a constructor is built in
+  two steps, an empty `class_new` followed by `call @C.__init__`, and
+  `field_store` releases the slot's previous occupant, which on the first
+  store is whatever the allocator last left there.
+
+  It passed every existing oracle on `examples/17` for months — output
+  diff, `alloc - free`, and `leaks --atExit` all green — because a fresh
+  page reads as zero and `omni.release(null)` returns immediately. Under
+  `MallocNanoZone=0 MallocPreScribble=1`, macOS's own allocator filling
+  fresh blocks with no sanitizer involved, `examples/17` exited 139. The
+  silent case is worse: once the program has freed anything of that size
+  class, the release corrupts a live reference count with no diagnostic.
+
+  Fixed by zeroing the payload before `__init__` runs, which is Java's
+  model and the one `examples/17`'s own comments cite. Deliberately not
+  by making `__init__`'s stores initializing: a constructor that assigns
+  a field twice must release the first value, and telling the two apart
+  needs a definite-assignment analysis a zeroed slot makes unnecessary.
+
+  Two oracles joined the verification bar, neither redundant with the
+  existing three: **AddressSanitizer** (linked — llvmlite exposes no ASan
+  pass, so Omni's code cannot be instrumented and
+  `detect_stack_use_after_return` is unavailable) and **the scribbling
+  allocator** (`MallocNanoZone=0 MallocPreScribble=1 MallocScribble=1`,
+  which needs no instrumentation and so runs against the same object file
+  an ordinary `omni build` produces). See ADR #59.
+
+- **Fixed: `write_file` could not write an Omni String, and `read_file`
+  could not read a file that is not valid UTF-8.** An Omni String is a
+  byte array (spec/09), and the interpreter carries one as a Python `str`
+  through `values.as_bytes`'s `surrogateescape` round trip so that a slice
+  cutting a multi-byte character in half still works. Both file builtins
+  used the text layer, which refuses to encode a surrogate — so
+  `compiler/bootstrap.sh`, Phase B's self-hosting fixed-point proof,
+  aborted with an uncaught `UnicodeEncodeError` where a compiled binary
+  (a plain `write(2)` of the String's bytes) had never had the problem.
+  A divergence between the two runtimes of exactly the `len("Ω")` kind.
+  `print` already had the fix; both builtins now use binary mode.
+
+- **Fixed: `bootstrap.sh`'s synthetic-stress stage generated a program
+  that overflows an Int.** It chains `total = total + compute_i(total)`,
+  doubling `total` 86 times — harmless while Int arithmetic wrapped, and
+  a hard stop since M39 made overflow stop the program. Bounded with a
+  modulus rather than by breaking the chain, since the chained data
+  dependency is what makes the stage a real program. **`bootstrap.sh` now
+  runs end to end** — stage 1 and stage 2 byte-identical, all seven
+  example sweeps passing, and the 11,897-line synthetic stress file
+  matching the reference interpreter — for the first time since M39.
+
+- **Fixed: `benchmarks/run.py --check` aborted the whole run** on
+  `string_scan.om`, which has no `let SCALE = N` line on purpose. The one
+  command the benchmarks README tells you to run when adding a benchmark
+  had never completed; it now says why it is skipping that program and
+  checks the other seven.

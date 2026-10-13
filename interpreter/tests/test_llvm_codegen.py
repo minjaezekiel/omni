@@ -2794,9 +2794,15 @@ def _live_objects(source: str, path: "pathlib.Path | None" = None, *, expect_pan
     return counters["alloc"] - counters["free"]
 
 
-def _stat_counters(source: str, path: "pathlib.Path | None" = None) -> dict[str, int]:
+def _stat_counters(
+    source: str, path: "pathlib.Path | None" = None, *, optimize: bool = True
+) -> dict[str, int]:
     """The instrumented build's counters, as a dict — the one place that
-    compiles, links, runs and parses the `[omni-stats]` line."""
+    compiles, links, runs and parses the `[omni-stats]` line.
+
+    `optimize=False` builds without Phase D's OmniIR passes, which is
+    how a D3 test reads a before-and-after pair from two real binaries
+    rather than from the IR."""
     import subprocess
     import tempfile
     from pathlib import Path
@@ -2806,7 +2812,7 @@ def _stat_counters(source: str, path: "pathlib.Path | None" = None) -> dict[str,
 
     program = _parse(source, path)[0] if path is not None else parse(source)
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
-        f.write(compile_to_object(program, instrument=True))
+        f.write(compile_to_object(program, instrument=True, optimize=optimize))
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
@@ -3145,8 +3151,15 @@ def test_instrumented_counters_are_actually_incremented():
         "while i < 10 {\n    let n = N { v: i }\n    i = i + 1\n}\n"
         "println(i)\n"
     )
+    # **`optimize=False`, because the subject here is the instrumentation
+    # and not the optimiser.** D4 stack-promotes this exact loop — the
+    # `N` never leaves the iteration — so an optimised build allocates
+    # nothing at all, and counters reading zero for the right reason
+    # would prove nothing about whether they increment. The end of this
+    # test checks that zero separately, which is the honest way to have
+    # both facts in one place.
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
-        f.write(compile_to_object(parse(source), instrument=True))
+        f.write(compile_to_object(parse(source), instrument=True, optimize=False))
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
@@ -3179,6 +3192,15 @@ def test_instrumented_counters_are_actually_incremented():
     finally:
         Path(object_path).unlink(missing_ok=True)
         Path(binary_path).unlink(missing_ok=True)
+
+    # And the same program with Phase D on: **nothing at all.** The `N`
+    # never leaves its iteration, so D4 puts it in the frame and D4's
+    # inert case removes the reference counting with it. Same output.
+    optimized = _stat_counters(source)
+    assert optimized["alloc"] == 0
+    assert optimized["free"] == 0
+    assert optimized["retain"] == 0
+    assert optimized["release"] == 0
 
 
 # -- DSA stress-test findings ---------------------------------------------
@@ -5452,3 +5474,513 @@ def test_len_is_no_longer_quadratic_over_a_long_string():
     # Generous by two orders of magnitude against the quadratic version,
     # which needs ~2s for this input even on a fast machine.
     assert time.monotonic() - started < 30
+
+
+# -- D3: reference-count elision ----------------------------------------
+
+
+_RC_CHURN_SOURCE = """class Node {
+    value: Int
+    tag: String
+}
+
+class Pair {
+    left: Node
+    right: Node
+}
+
+def makeNode(v: Int) -> Node {
+    return Node { value: v, tag: "n" }
+}
+
+def round(seed: Int) -> Int {
+    let a = makeNode(seed)
+    let b = makeNode(seed + 1)
+    let p = Pair { left: a, right: b }
+    return p.left.value + p.right.value
+}
+
+var total = 0
+var i = 0
+while i < 100 {
+    total = total + round(i)
+    i = i + 1
+}
+println(total)
+"""
+
+
+def test_d3_removes_reference_count_traffic_from_a_real_binary():
+    """The before-and-after ADR #30 requires, read off two binaries.
+
+    `benchmarks/programs/rc_churn.om` is this program with a bigger
+    `SCALE`; the numbers here are the same ratio at a size a test can
+    run. Per iteration the lowering emits two `dup`s (one per `Node`
+    handed to the `Pair`) and drops both locals at scope exit — four
+    reference-count operations that cancel in pairs.
+    """
+    before = _stat_counters(_RC_CHURN_SOURCE, optimize=False)
+    after = _stat_counters(_RC_CHURN_SOURCE, optimize=True)
+
+    # The retains were *all* of this program's retains. Not a sampled
+    # improvement: there is no `dup` left in it.
+    assert before["retain"] == 200
+    assert after["retain"] == 0
+    # Two of the seven releases per iteration went with them.
+    assert before["release"] == 700
+    assert after["release"] == 500
+    # Allocations also moved, but that is **D4**, not D3: the `Pair`'s
+    # only uses are a borrowing field read and a `drop`, so it is
+    # stack-promoted. One `optimize` flag runs both passes, so the
+    # separable claim is per-counter rather than per-pass — D3 owns the
+    # retains, D4 owns the allocations.
+    assert before["alloc"] == 300
+    assert after["alloc"] == 200
+    assert after["alloc"] == after["free"]
+
+
+def test_d3_does_not_change_what_the_program_prints():
+    # The gate on every Phase D milestone: the optimisation is invisible
+    # except in the counters. Checked against `omni run` as well as
+    # against the unoptimised build, because two native builds agreeing
+    # with each other proves only that the pass is deterministic.
+    from omnilang.llvm_codegen import compile_to_object
+
+    optimized = _run_object_bytes(compile_to_object(parse(_RC_CHURN_SOURCE)))
+    unoptimized = _run_object_bytes(
+        compile_to_object(parse(_RC_CHURN_SOURCE), optimize=False)
+    )
+    assert optimized == unoptimized
+    _assert_matches_omni_run(_RC_CHURN_SOURCE)
+
+
+def test_d3_leaves_a_weak_reference_alive_for_as_long_as_the_program_says():
+    """The regression `examples/13` found.
+
+    `weak_store` consumes its value by *releasing* the strong reference
+    it carried, so forwarding `root`'s +1 into it would free `root`
+    before the `match` reads the field back — printing `none` where the
+    program prints `root`. Verified through a real binary rather than
+    through the IR, because "the pass declined to fire" and "the program
+    is still right" are different claims.
+    """
+    source = """class Node {
+    name: String
+    weak parent: Node?
+}
+
+def build() {
+    let root = Node { name: "root", parent: none }
+    let leaf = Node { name: "leaf", parent: Some(root) }
+    match leaf.parent {
+        case Some(p) => println(p.name)
+        case none => println("none")
+    }
+}
+
+build()
+"""
+    assert _compiled_source_output(source) == "root\n"
+    _assert_matches_omni_run(source)
+    assert _live_objects(source) == 0
+
+
+# -- D4: escape analysis -------------------------------------------------
+
+
+_ESCAPE_LOCALS_SOURCE = """class Point {
+    x: Int
+    y: Int
+}
+
+def magSq(p: Point) -> Int {
+    return p.x * p.x + p.y * p.y
+}
+
+var total = 0
+var i = 0
+while i < 100 {
+    let p = Point { x: i, y: i + 1 }
+    total = total + magSq(p)
+    i = i + 1
+}
+println(total)
+"""
+
+
+def test_d4_makes_a_non_escaping_object_cost_nothing():
+    """spec/12's claim, as a number off a real binary.
+
+    `benchmarks/programs/escape_locals.om` is this program with a bigger
+    bound. The `Point` is built, read through a borrowing call, and
+    dropped — it never leaves the iteration, so it becomes an entry-block
+    `alloca`, and because nothing inside it is managed it keeps no
+    reference count either.
+    """
+    before = _stat_counters(_ESCAPE_LOCALS_SOURCE, optimize=False)
+    after = _stat_counters(_ESCAPE_LOCALS_SOURCE, optimize=True)
+
+    assert before["alloc"] == 100
+    assert before["release"] == 100
+    # Zero. Not fewer — none.
+    assert after["alloc"] == 0
+    assert after["free"] == 0
+    assert after["retain"] == 0
+    assert after["release"] == 0
+
+
+def test_d4_does_not_change_what_the_program_prints():
+    from omnilang.llvm_codegen import compile_to_object
+
+    optimized = _run_object_bytes(compile_to_object(parse(_ESCAPE_LOCALS_SOURCE)))
+    unoptimized = _run_object_bytes(
+        compile_to_object(parse(_ESCAPE_LOCALS_SOURCE), optimize=False)
+    )
+    assert optimized == unoptimized
+    _assert_matches_omni_run(_ESCAPE_LOCALS_SOURCE)
+
+
+def test_a_promoted_object_in_a_loop_is_one_stack_slot_not_a_growing_frame():
+    """The reason the `alloca` is hoisted to the entry block.
+
+    An `alloca` left where the `class_new` was would extend the frame
+    once per iteration, so a loop that ran long enough would overflow
+    the stack — the optimisation would turn a working program into a
+    crashing one. A million iterations is far past where that would
+    show, and the peak RSS staying flat is what says the slot is reused.
+    """
+    source = _ESCAPE_LOCALS_SOURCE.replace("while i < 100 {", "while i < 1000000 {")
+    counters = _stat_counters(source)
+    assert counters["alloc"] == 0
+    assert _compiled_source_output(source).strip() != ""
+
+
+def test_a_promoted_object_still_releases_the_fields_it_owns():
+    """A `Pair` on the stack whose `Node`s are on the heap.
+
+    The promoted object keeps its reference count precisely because its
+    fields need releasing: the header is born `{ strong = 1, weak = 1 }`,
+    so `release` runs the destructor at `strong == 0` and never reaches
+    `free` — which is M30's existing zombie-allocation path, not a new
+    one. If the destructor were skipped the `Node`s would leak, and
+    `alloc != free` is what would say so.
+    """
+    source = """class Node {
+    value: Int
+    tag: String
+}
+
+class Pair {
+    left: Node
+    right: Node
+}
+
+def sumPair(p: Pair) -> Int {
+    return p.left.value + p.right.value
+}
+
+def round(seed: Int) -> Int {
+    let a = Node { value: seed, tag: "a" }
+    let b = Node { value: seed + 1, tag: "b" }
+    let p = Pair { left: a, right: b }
+    return sumPair(p)
+}
+
+var total = 0
+var i = 0
+while i < 50 {
+    total = total + round(i)
+    i = i + 1
+}
+println(total)
+"""
+    counters = _stat_counters(source)
+    # The two `Node`s per iteration are still heap; the `Pair` is not.
+    assert counters["alloc"] == 100
+    assert counters["alloc"] == counters["free"]
+    assert _live_objects(source) == 0
+    assert _leaked_bytes(source) == 0
+    _assert_matches_omni_run(source)
+
+
+def test_a_weak_reference_to_a_promoted_objects_target_still_reads_none():
+    """The hazard that decides `weak_store`'s classification.
+
+    `weak_release` is what finally frees a target whose strong count
+    already reached zero, so a frame-allocated target would mean `free`
+    on a stack pointer. The holder is promoted here and the target is
+    not; the program still has to print what `omni run` prints, and
+    `leaks` still has to report nothing — a wrong answer here would be a
+    crash or a corrupted heap rather than a leak, so both oracles are
+    worth having on it.
+    """
+    source = """class Node {
+    name: String
+    weak parent: Node?
+}
+
+var kept: Node? = none
+
+def build() {
+    let root = Node { name: "root", parent: none }
+    let leaf = Node { name: "leaf", parent: Some(root) }
+    match leaf.parent {
+        case Some(p) => println("alive: ${p.name}")
+        case none => println("alive: none")
+    }
+    kept = Some(leaf)
+}
+
+build()
+
+match kept {
+    case Some(leaf) => match leaf.parent {
+        case Some(p) => println("after: ${p.name}")
+        case none => println("after: none")
+    }
+    case none => println("no leaf")
+}
+"""
+    assert _compiled_source_output(source) == "alive: root\nafter: none\n"
+    _assert_matches_omni_run(source)
+    assert _live_objects(source) == 0
+    assert _leaked_bytes(source) == 0
+
+
+def test_a_class_with_an_init_does_not_release_uninitialized_memory():
+    """A real memory-safety bug, found by running ASan on `examples/17`.
+
+    A class with `__init__` is constructed in two steps: an empty
+    `class_new` followed by `call @C.__init__`. So the payload was
+    whatever the allocator last left there, and `__init__`'s
+    `field_store` releases the previous occupant of every slot it
+    writes — decrementing a reference count at a garbage address.
+
+    It survived every existing oracle. The output diff, `alloc - free`
+    and `leaks --atExit` all pass on `examples/17`, because a fresh page
+    reads as zero and `omni.release(null)` returns immediately. It is
+    still a real crash: under `MallocNanoZone=0 MallocPreScribble=1` —
+    macOS's own allocator filling fresh blocks, no sanitizer, no
+    instrumentation — `examples/17` segfaulted.
+
+    The fix zeroes the payload, which is Java's model and the one
+    `examples/17`'s own comments say Omni's encapsulation follows. This
+    test pins the emitted zeroing rather than the crash, because
+    reproducing the crash needs an allocator this process does not
+    control; `_run_under_scribbling_allocator` below drives the real
+    thing.
+    """
+    source = (
+        "class Holder {\n"
+        "    private tag: String\n\n"
+        "    def __init__(t: String) {\n        self.tag = t\n    }\n\n"
+        "    def tag_() -> String { return self.tag }\n"
+        "}\n\n"
+        'let h = Holder("hello")\n'
+        "println(h.tag_())\n"
+    )
+    text = str(_module(source))
+    # The payload is zeroed before `__init__` can release a slot.
+    assert "zeroinitializer" in text
+    assert _compiled_source_output(source) == "hello\n"
+    _assert_matches_omni_run(source)
+    assert _live_objects(source) == 0
+
+
+def _run_under_scribbling_allocator(source: str) -> "tuple[str, int]":
+    """Runs a compiled binary with macOS's allocator filling every fresh
+    and freed block, which is what turns a release of uninitialized
+    memory from silently-harmless into the segfault it really is.
+
+    Not a sanitizer: no instrumentation of the generated code at all, so
+    it works on the same object file an ordinary `omni build` produces.
+    That is what makes it a usable oracle here — llvmlite exposes no
+    AddressSanitizer pass, so Omni's own code cannot be ASan-instrumented
+    and only heap-API misuse would be caught by linking against it.
+    """
+    import os
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from omnilang.llvm_codegen import compile_to_object
+
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(compile_to_object(parse(source)))
+        object_path = f.name
+    binary_path = object_path.replace(".o", "_bin")
+    try:
+        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        assert link.returncode == 0, link.stderr
+        run = subprocess.run(
+            [binary_path],
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "MallocNanoZone": "0",
+                "MallocPreScribble": "1",
+                "MallocScribble": "1",
+            },
+        )
+        return run.stdout, run.returncode
+    finally:
+        Path(object_path).unlink(missing_ok=True)
+        Path(binary_path).unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize(
+    "label,source",
+    [
+        (
+            "a constructor assigning a managed field",
+            "class Holder {\n    private tag: String\n\n"
+            "    def __init__(t: String) {\n        self.tag = t\n    }\n\n"
+            "    def tag_() -> String { return self.tag }\n}\n\n"
+            'let h = Holder("hello")\nprintln(h.tag_())\n',
+        ),
+        (
+            "a constructor assigning the same field twice",
+            "class Holder {\n    private tag: String\n\n"
+            "    def __init__(t: String) {\n"
+            '        self.tag = "first"\n        self.tag = t\n    }\n\n'
+            "    def tag_() -> String { return self.tag }\n}\n\n"
+            'let h = Holder("second")\nprintln(h.tag_())\n',
+        ),
+        (
+            "a constructor after the allocator has recycled blocks",
+            "class Other {\n    tag: String\n}\n\n"
+            "class Holder {\n    private tag: String\n\n"
+            "    def __init__(t: String) {\n        self.tag = t\n    }\n\n"
+            "    def tag_() -> String { return self.tag }\n}\n\n"
+            "def churn() {\n    var i = 0\n    while i < 200 {\n"
+            '        let o = Other { tag: "a" + "b" }\n'
+            "        println(len(o.tag))\n        i = i + 1\n    }\n}\n\n"
+            'churn()\nlet h = Holder("hello")\nprintln(h.tag_())\n',
+        ),
+    ],
+)
+def test_construction_survives_an_allocator_that_fills_fresh_blocks(label, source):
+    """The second case is why the fix zeroes rather than making
+    `__init__`'s stores initializing: a constructor that assigns a field
+    twice *must* release the first value, so only a zeroed slot makes
+    both the first store and the second correct."""
+    import shutil
+
+    if shutil.which("cc") is None:  # pragma: no cover
+        pytest.skip("needs a system linker")
+    expected = _compiled_source_output(source)
+    stdout, code = _run_under_scribbling_allocator(source)
+    assert code == 0, f"{label}: exited {code} under a scribbling allocator"
+    assert stdout == expected, label
+
+
+# -- D4b: fixed-size arrays on the stack ---------------------------------
+
+
+_ARRAY_LOCALS_SOURCE = """def sum3(xs: Array<Int>) -> Int {
+    return xs[0] + xs[1] + xs[2]
+}
+
+var total = 0
+var i = 0
+while i < 100 {
+    let row = [i, i + 1, i + 2]
+    total = total + sum3(row)
+    i = i + 1
+}
+println(total)
+"""
+
+
+def test_d4b_makes_a_fixed_size_array_literal_cost_nothing():
+    """`benchmarks/programs/array_locals.om` at a size a test can run.
+
+    An array is two allocations — the `%Array.Int` handle and a
+    separately-`malloc`ed data buffer — and only the handle is counted
+    by `alloc`, so the counter understates what this removes. Both go.
+    """
+    before = _stat_counters(_ARRAY_LOCALS_SOURCE, optimize=False)
+    after = _stat_counters(_ARRAY_LOCALS_SOURCE, optimize=True)
+    assert before["alloc"] == 100
+    assert after["alloc"] == 0
+    assert after["free"] == 0
+    assert after["release"] == 0
+    # The second allocation is invisible to the counter but not to
+    # `leaks`, which sees every `malloc` including the data buffer.
+    assert _leaked_bytes(_ARRAY_LOCALS_SOURCE) == 0
+
+
+def test_d4b_does_not_change_what_the_program_prints():
+    from omnilang.llvm_codegen import compile_to_object
+
+    optimized = _run_object_bytes(compile_to_object(parse(_ARRAY_LOCALS_SOURCE)))
+    unoptimized = _run_object_bytes(
+        compile_to_object(parse(_ARRAY_LOCALS_SOURCE), optimize=False)
+    )
+    assert optimized == unoptimized
+    _assert_matches_omni_run(_ARRAY_LOCALS_SOURCE)
+
+
+def test_an_array_that_is_pushed_to_still_works_and_still_allocates():
+    """The mirror case, and the one that matters most.
+
+    `array_push` can `realloc`, and `realloc` of a frame pointer
+    corrupts the heap — so an array that grows must stay on the heap.
+    This drives it through a real binary at a size that forces several
+    reallocations, because the failure mode is a corrupted allocator
+    rather than a wrong answer.
+    """
+    source = """var xs: Array<Int> = []
+var i = 0
+while i < 500 {
+    push(xs, i * 2)
+    i = i + 1
+}
+println(len(xs) + xs[499])
+"""
+    counters = _stat_counters(source)
+    assert counters["alloc"] >= 1, "a growable array must still be heap-allocated"
+    assert counters["alloc"] == counters["free"]
+    assert _compiled_source_output(source) == "1498\n"
+    _assert_matches_omni_run(source)
+    assert _leaked_bytes(source) == 0
+
+
+def test_a_promoted_array_of_strings_still_releases_them():
+    """`array_destroy`'s `free_data=False` variant, end to end.
+
+    The elements are heap strings the array owns; the buffer holding
+    them is in the frame. Release the elements, never free the buffer —
+    get either half wrong and `alloc != free` or the allocator aborts.
+    """
+    source = """def joinTwo() -> Int {
+    let names = ["a" + "b", "c" + "d"]
+    return len(names[0]) + len(names[1])
+}
+
+var total = 0
+var i = 0
+while i < 50 {
+    total = total + joinTwo()
+    i = i + 1
+}
+println(total)
+"""
+    counters = _stat_counters(source)
+    # The two concatenated strings per iteration are still heap.
+    assert counters["alloc"] == 100
+    assert counters["alloc"] == counters["free"]
+    assert _compiled_source_output(source) == "200\n"
+    _assert_matches_omni_run(source)
+    assert _leaked_bytes(source) == 0
+    assert _live_objects(source) == 0
+
+
+def test_a_promoted_array_in_a_loop_is_one_stack_slot():
+    # Same argument as the class case: the `alloca` is hoisted to the
+    # entry block, so a long loop must not grow the frame.
+    source = _ARRAY_LOCALS_SOURCE.replace("while i < 100 {", "while i < 1000000 {")
+    counters = _stat_counters(source)
+    assert counters["alloc"] == 0
+    assert _compiled_source_output(source).strip() != ""

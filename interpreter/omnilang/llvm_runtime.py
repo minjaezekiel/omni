@@ -1201,11 +1201,21 @@ class RuntimeHelpers:
     def array_data(self, builder: ir.IRBuilder, array: ir.Value) -> ir.Value:
         return builder.load(self._field(builder, array, 2), name="data")
 
-    def array_destroy(self, elem_type: ir.Type) -> ir.Function:
+    def array_destroy(self, elem_type: ir.Type, free_data: bool = True) -> ir.Function:
         """The `destroy` an array's header points at: releases every
         element it owns (only if the element type is itself ARC-managed),
         then frees the `data` buffer — which the array owns outright and
-        which therefore needs no refcount of its own."""
+        which therefore needs no refcount of its own.
+
+        **`free_data=False` is D4's stack-promoted array** (ADR #59). A
+        promoted array's buffer is an `alloca` in the frame, so handing
+        it to `free` would abort; its elements still have to be released
+        on time, which is the half of the destructor that is not about
+        storage. A separate function rather than a runtime flag, so the
+        hot path stays branch-free and the two cannot be confused at a
+        call site — the header's `destroy` pointer already is the
+        per-type dispatch this needs.
+        """
 
         def build(fn, builder):
             payload = fn.args[0]
@@ -1233,11 +1243,13 @@ class RuntimeHelpers:
                 builder.branch(cond_block)
 
                 builder.position_at_end(done_block)
-            builder.call(self.cg._free(), [builder.bitcast(data, _I8_PTR)])
+            if free_data:
+                builder.call(self.cg._free(), [builder.bitcast(data, _I8_PTR)])
             builder.ret_void()
 
+        suffix = "" if free_data else ".stack"
         return self._get_or_define(
-            f"omni.array.destroy.{mangle_type(elem_type)}",
+            f"omni.array.destroy{suffix}.{mangle_type(elem_type)}",
             ir.FunctionType(ir.VoidType(), [_I8_PTR]),
             build,
         )

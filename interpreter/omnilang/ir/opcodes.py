@@ -58,6 +58,48 @@ class OpcodeInfo:
     #: initializer — since a fixed index tuple cannot express it.
     consumes_all: bool = False
 
+    #: Operand indices this instruction consumes by **releasing** the +1
+    #: rather than by storing it somewhere that outlives the
+    #: instruction. `class_new` consumes a field initializer and the
+    #: object keeps it; `drop` and `weak_store` consume and let go, so
+    #: the object can die right there.
+    #:
+    #: The distinction exists because D3's ownership forwarding moves a
+    #: consumption *earlier*, and that is only unobservable when the
+    #: consumer keeps what it takes. A `weak` reference observes an
+    #: object's liveness without naming it as an operand, so forwarding
+    #: into a releasing consumer turns a live weak read into `none` —
+    #: which is what `examples/13` reported the first time this pass ran.
+    #: See `opt.py`.
+    releases: tuple[int, ...] = ()
+
+    #: Operand indices this instruction only **reads through**: the
+    #: value does not become reachable from anywhere that outlives the
+    #: instruction. `field_load`'s object is read; `field_store`'s
+    #: *value* is not — it is stored, and whoever holds the object can
+    #: reach it afterwards.
+    #:
+    #: Every position not listed here is assumed to capture, because the
+    #: conservative answer is the safe one: D4 promotes an object to the
+    #: stack on the strength of this field, and a wrongly-permissive
+    #: entry is a use-after-return rather than a missed optimisation.
+    #: Note that it is independent of `consumes` — `drop` consumes its
+    #: operand and captures nothing.
+    reads_only: tuple[int, ...] = ()
+
+    #: Operand indices whose object may have its backing store
+    #: **reallocated** by this instruction. Distinct from `reads_only`,
+    #: which is about the handle: `array_push` does not capture the array
+    #: it is given, but it may `realloc` the array's data buffer, and a
+    #: `realloc` of a frame-allocated buffer corrupts the heap.
+    #:
+    #: This is the field that keeps D4's array promotion to the case
+    #: every production compiler restricts it to — a *fixed-size* array.
+    #: Go's own escape analysis stack-allocates a slice's backing store
+    #: only when the size is a compile-time constant, and moves it to the
+    #: heap the moment it is not.
+    reallocates: tuple[int, ...] = ()
+
     #: Operand indices that must be an lvalue-ish reference (a GlobalRef
     #: or FuncRef) rather than an ordinary SSA value.
     symbolic: tuple[int, ...] = ()
@@ -174,7 +216,7 @@ OPCODES: dict[str, OpcodeInfo] = {
         # one is never plain dead-code elimination but a deliberate
         # ownership argument.
         _op("dup", arity=1, ownership="natural"),
-        _op("drop", arity=1, effects=True, consumes=(0,)),
+        _op("drop", arity=1, effects=True, consumes=(0,), releases=(0,), reads_only=(0,)),
         # -- objects ------------------------------------------------------
         # Variadic: one operand per field, in layout order. Each is
         # consumed, because the new object's field becomes the owner.
@@ -186,7 +228,7 @@ OPCODES: dict[str, OpcodeInfo] = {
             consumes_all=True,
             attrs=("class",),
         ),
-        _op("field_load", arity=1, ownership="borrowed", attrs=("field",)),
+        _op("field_load", arity=1, ownership="borrowed", reads_only=(0,), attrs=("field",)),
         # -- weak / unowned fields (M30) ----------------------------------
         # A `weak`/`unowned` field holds a *non-owning* reference: it stores
         # a raw pointer to its target and bumps the target's weak count, not
@@ -195,12 +237,27 @@ OPCODES: dict[str, OpcodeInfo] = {
         # (an `Option<T>` for a weak field, a `T` for unowned): it takes the
         # target out, weak-retains it, and drops the strong reference the
         # value carried, so the field ends up holding the target weakly.
-        _op("weak_store", arity=2, effects=True, consumes=(1,), attrs=("field", "kind")),
+        _op(
+            "weak_store",
+            arity=2,
+            effects=True,
+            consumes=(1,),
+            releases=(1,),
+            reads_only=(0,),
+            attrs=("field", "kind"),
+        ),
         # A weak read is `strong == 0 ? none : Some(retain(p))`; an unowned
         # read panics where a weak read is `none`. Ownership natural — the
         # result (a fresh `Option<T>`, or a retained `T`) is a +1 the reader
         # owns. `kind` is "weak" or "unowned"; the result type says which.
-        _op("weak_load", arity=1, ownership="natural", effects=True, attrs=("field", "kind")),
+        _op(
+            "weak_load",
+            arity=1,
+            ownership="natural",
+            effects=True,
+            reads_only=(0,),
+            attrs=("field", "kind"),
+        ),
         # -- sum types (M29) -----------------------------------------------
         # An enum value is a heap object with the same ARC discipline as a
         # class instance: `enum_new` consumes each payload operand because
@@ -244,7 +301,7 @@ OPCODES: dict[str, OpcodeInfo] = {
         # `array_init` are the exceptions and they consume, because they
         # *initialize*: there is no previous occupant to release and no
         # reason to pay for a retain the caller already paid for.
-        _op("field_store", arity=2, effects=True, attrs=("field",)),
+        _op("field_store", arity=2, effects=True, reads_only=(0,), attrs=("field",)),
         # -- module-level slots -------------------------------------------
         _op("global_load", arity=1, ownership="borrowed", symbolic=(0,)),
         _op("global_store", arity=2, effects=True, symbolic=(0,)),
@@ -261,9 +318,9 @@ OPCODES: dict[str, OpcodeInfo] = {
         # literal below a length the same instruction chose. D9 would
         # eventually derive this from `array_set` via ABCD, but there is
         # no reason to regress today's code and wait.
-        _op("array_init", arity=3, effects=True, consumes=(2,)),  # initializes: consumes
-        _op("array_push", arity=2, effects=True),
-        _op("array_get", arity=2, ownership="borrowed", effects=True),
+        _op("array_init", arity=3, effects=True, consumes=(2,), reads_only=(0,)),  # initializes: consumes
+        _op("array_push", arity=2, effects=True, reads_only=(0,), reallocates=(0,)),
+        _op("array_get", arity=2, ownership="borrowed", effects=True, reads_only=(0,)),
         # The unchecked read, for an index already known to be in range.
         # Emitted for a `for x in someArray` element, where the loop's
         # own condition established `index < len` on the line above; a
@@ -271,11 +328,11 @@ OPCODES: dict[str, OpcodeInfo] = {
         # `array_init` is its write-side counterpart. Neither is a safety
         # hole, and D9's ABCD is what will let ordinary `array_get`s be
         # rewritten into these wherever the same proof holds.
-        _op("array_at", arity=2, ownership="borrowed"),
-        _op("array_set", arity=3, effects=True),
-        _op("array_len", arity=1, ownership="natural"),
-        _op("array_pop", arity=1, ownership="natural", effects=True),
-        _op("array_contains", arity=2, ownership="natural"),
+        _op("array_at", arity=2, ownership="borrowed", reads_only=(0,)),
+        _op("array_set", arity=3, effects=True, reads_only=(0,)),
+        _op("array_len", arity=1, ownership="natural", reads_only=(0,)),
+        _op("array_pop", arity=1, ownership="natural", effects=True, reads_only=(0,)),
+        _op("array_contains", arity=2, ownership="natural", reads_only=(0,)),
         # -- maps -----------------------------------------------------------
         _op("map_new", arity=0, ownership="natural", effects=True, attrs=("key", "value")),
         _op("map_set", arity=3, effects=True),
@@ -288,8 +345,8 @@ OPCODES: dict[str, OpcodeInfo] = {
         # In place, like `push` and `map_remove`, so they mutate rather
         # than produce. `array_sort` carries the element ordering to use;
         # `array_reverse` is a permutation and needs none.
-        _op("array_sort", arity=1, effects=True, attrs=("order",)),
-        _op("array_reverse", arity=1, effects=True),
+        _op("array_sort", arity=1, effects=True, reads_only=(0,), attrs=("order",)),
+        _op("array_reverse", arity=1, effects=True, reads_only=(0,)),
         # -- strings ---------------------------------------------------------
         # Managed since M26b-2, so the ones that produce a String
         # produce an owned one. `str_concat` has no effects: an unused
@@ -454,7 +511,7 @@ OPCODES: dict[str, OpcodeInfo] = {
         # honest — a message built by `str_concat` is a real allocation,
         # and a rule that ignored it would have to ignore every other
         # operand of a terminator too.
-        _op("panic", arity=1, terminator=True, effects=True, consumes=(0,)),
+        _op("panic", arity=1, terminator=True, effects=True, consumes=(0,), releases=(0,)),
         _op("unreachable", arity=0, terminator=True),
     )
 }
@@ -471,6 +528,14 @@ def result_ownership(inst: "Inst") -> Ownership:
     if info.ownership == "void" or isinstance(inst.type, VoidType):
         return Ownership.TRIVIAL
     if not is_managed(inst.type):
+        return Ownership.TRIVIAL
+    # D4 — a stack-promoted object with nothing managed inside it owes
+    # nothing and is owed nothing: its storage belongs to the frame and
+    # its destructor has no work, so there is no count for anyone to
+    # read. Saying so here is what lets the verifier accept the absence
+    # of a `drop` rather than report it as a leak, and it is the same
+    # move `Const` makes for an immortal string literal.
+    if inst.attrs.get("stack") and inst.attrs.get("inert"):
         return Ownership.TRIVIAL
     if info.ownership == "borrowed":
         return Ownership.BORROWED
@@ -528,3 +593,42 @@ def consumes_operand(inst: "Inst", index: int) -> bool:
         destination = branch_destination(inst, index)
         return destination is not None and destination.ownership is Ownership.OWNED
     return info.consumes_all or index in info.consumes
+
+
+def releases_operand(inst: "Inst", index: int) -> bool:
+    """Whether `inst` consumes operand `index` by releasing it.
+
+    True for `drop`, `weak_store`'s value, and `panic`'s message. False
+    for every consumer that stores the +1 into something outliving the
+    instruction — a field, a payload, the caller's frame, a block
+    argument.
+    """
+    info = OPCODES[inst.op]
+    return index < len(inst.operands) and index in info.releases
+
+
+def reads_only_operand(inst: "Inst", index: int) -> bool:
+    """Whether `inst` merely reads through operand `index`, leaving the
+    value unreachable from anywhere once the instruction is done.
+
+    False by default, including for every opcode that has not been
+    classified. That is the point: D4's stack promotion is sound only
+    while this answers "no" for anything that might store the value, and
+    a new opcode is unclassified until someone looks at it.
+    """
+    info = OPCODES[inst.op]
+    return index < len(inst.operands) and index in info.reads_only
+
+
+def reallocates_operand(inst: "Inst", index: int) -> bool:
+    """Whether `inst` may reallocate the backing store of operand
+    `index`. True only for `array_push`, which is the only instruction
+    that can grow an array.
+
+    A promoted array's data buffer lives in the frame, and `realloc` on
+    a frame pointer corrupts the heap, so this is checked separately from
+    whether the handle escapes — `array_push` does not capture the array
+    it is handed.
+    """
+    info = OPCODES[inst.op]
+    return index < len(inst.operands) and index in info.reallocates

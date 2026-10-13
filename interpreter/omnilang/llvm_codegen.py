@@ -507,6 +507,7 @@ from .ast_nodes import (
     WhileStmt,
 )
 from .llvm_runtime import (  # noqa: F401  (LLVMCodegenError is re-exported)
+    _MIN_ARRAY_CAPACITY,
     declare_c,
     _F64,
     _I1,
@@ -932,6 +933,113 @@ class LLVMCodegen:
             self._class_types[class_name].as_pointer(),
             self._class_destroy(class_name),
         )
+
+    def _stack_allocate_instance(self, class_name: str) -> ir.Value:
+        """D4 — the same object, in the frame instead of the heap.
+
+        `{ %omni.Header, %Class.X }` as one `alloca`, so the header sits
+        immediately behind the payload exactly as `omni.alloc` lays it
+        out, and `_header_of`, `retain`, `release`, `field_load` and the
+        class destructor all work on the result without knowing where it
+        came from. The header is 16 bytes with 8-byte alignment and no
+        trailing padding, so the payload starts at offset 16 — which is
+        what `_header_of`'s `payload - 1 header` arithmetic assumes.
+
+        **The header is born `{ strong = 1, weak = 1 }`, and the `weak`
+        is the whole mechanism.** M30 made `release` run the destructor
+        at `strong == 0` and hand the storage back only at
+        `strong == 0 && weak == 0`, so that a live `weak` reference can
+        outlive its target. A stack object is that situation exactly —
+        storage owned by something other than the reference count — so
+        its fields are released on time and `free` is never reached.
+        Nothing in `retain`, `release`, `weak_retain`, `weak_release` or
+        any class destructor changes, and no branch is added to the hot
+        path that ADR #32 measured as too expensive to branch in.
+
+        **The `alloca` goes in the entry block**, so a promoted object
+        inside a loop is one stack slot reused rather than a frame that
+        grows per iteration. Reuse is sound because the object provably
+        does not outlive the iteration: a value crossing a loop back
+        edge is consumed by the branch, which `ir/opt.py` counts as
+        escaping. The header is re-initialised at each execution of the
+        `class_new`, which is what makes the slot reusable after a
+        previous occupant's count has already reached zero.
+        """
+        assert self.builder is not None
+        assert self._entry_builder is not None, "a stack promotion needs an entry block"
+        struct_type = self._class_types[class_name]
+        header_type = self.runtime.header_type()
+        cell = self._entry_builder.alloca(
+            ir.LiteralStructType([header_type, struct_type]),
+            name=f"{class_name}.cell",
+        )
+        cell.align = 8
+        header = self.runtime.struct_field(self.builder, cell, 0)
+        self.builder.store(ir.Constant(_I32, 1), self.runtime.struct_field(self.builder, header, 0))
+        self.builder.store(ir.Constant(_I32, 1), self.runtime.struct_field(self.builder, header, 1))
+        self.builder.store(
+            self._class_destroy(class_name),
+            self.runtime.struct_field(self.builder, header, 2),
+        )
+        return self.runtime.struct_field(self.builder, cell, 1)
+
+    def _stack_allocate_array(self, elem_type: ir.Type, count: int) -> ir.Value:
+        """D4 — a fixed-size array, handle and buffer both in the frame.
+
+        An array is two allocations: the `%Array.<T>` handle, which
+        carries the ARC header, and a separately-`malloc`ed data buffer.
+        Both become entry-block `alloca`s, so a promoted array literal
+        costs zero allocations rather than one fewer. The buffer is
+        reserved at the same `max(count, _MIN_ARRAY_CAPACITY)` the heap
+        path uses, so `len`, `cap` and `data` hold exactly what
+        `omni.array.new` would have written and every array operation
+        works on the result unchanged.
+
+        **The destructor is the `.stack` variant**, which releases the
+        elements and does not free the buffer. A promoted array of
+        managed elements therefore still releases them on time; only the
+        storage handling differs, and only because the storage is not
+        the allocator's.
+
+        **Why a constant `count` is required** rather than merely
+        preferred: a frame cannot hold a size discovered at run time, and
+        `array_push` can `realloc`. Both conditions are checked in
+        `ir/opt.py` before this is reached — this method asserts the
+        first rather than deciding it, because by here it is too late to
+        choose the heap.
+        """
+        assert self.builder is not None
+        assert self._entry_builder is not None, "a stack promotion needs an entry block"
+        capacity = max(count, _MIN_ARRAY_CAPACITY)
+        array_struct = self.runtime.array_type(elem_type)
+        header_type = self.runtime.header_type()
+        cell = self._entry_builder.alloca(
+            ir.LiteralStructType([header_type, array_struct]), name="array.cell"
+        )
+        cell.align = 8
+        buffer = self._entry_builder.alloca(
+            ir.ArrayType(elem_type, capacity), name="array.buf"
+        )
+        buffer.align = 8
+
+        header = self.runtime.struct_field(self.builder, cell, 0)
+        self.builder.store(ir.Constant(_I32, 1), self.runtime.struct_field(self.builder, header, 0))
+        self.builder.store(ir.Constant(_I32, 1), self.runtime.struct_field(self.builder, header, 1))
+        self.builder.store(
+            self.runtime.array_destroy(elem_type, free_data=False),
+            self.runtime.struct_field(self.builder, header, 2),
+        )
+
+        array = self.runtime.struct_field(self.builder, cell, 1)
+        data = self.builder.gep(
+            buffer, [ir.Constant(_I32, 0), ir.Constant(_I32, 0)], inbounds=True
+        )
+        self.builder.store(ir.Constant(_I64, count), self.runtime.struct_field(self.builder, array, 0))
+        self.builder.store(
+            ir.Constant(_I64, capacity), self.runtime.struct_field(self.builder, array, 1)
+        )
+        self.builder.store(data, self.runtime.struct_field(self.builder, array, 2))
+        return array
 
     def _class_str(self, class_name: str) -> ir.Function:
         """`Player { name: "Aria", health: 100 }` — matching
@@ -1560,6 +1668,7 @@ def compile_to_object(
     program: Program,
     module_name: str = "omni_module",
     instrument: bool = False,
+    optimize: bool = True,
 ) -> bytes:
     """AST -> verified LLVM module -> native object-file bytes, all via
     llvmlite's own bundled LLVM. No system LLVM/clang involved for this
@@ -1577,7 +1686,7 @@ def compile_to_object(
     # called directly, and OmniIR is typed — so the checker runs here
     # rather than the IR guessing.
     typed = TypeChecker().check_program(program, {}, "")
-    module = compile_typed_program(typed, module_name, instrument=instrument)
+    module = compile_typed_program(typed, module_name, instrument=instrument, optimize=optimize)
 
     llvm_binding.initialize_native_target()
     llvm_binding.initialize_native_asmprinter()

@@ -31,7 +31,16 @@ from .core import (
     is_managed,
     natural_ownership,
 )
-from .opcodes import OPCODES, OpcodeInfo, consumes_operand, result_ownership
+from .opcodes import (
+    OPCODES,
+    OpcodeInfo,
+    consumes_operand,
+    reads_only_operand,
+    reallocates_operand,
+    releases_operand,
+    result_ownership,
+)
+from .opt import optimize_function, optimize_module, promote_non_escaping
 from .printer import format_function, format_inst, format_module
 from .verify import (
     VerificationError,
@@ -77,7 +86,13 @@ __all__ = [
     "format_module",
     "is_managed",
     "natural_ownership",
+    "optimize_function",
+    "optimize_module",
+    "promote_non_escaping",
     "reachable_blocks",
+    "reads_only_operand",
+    "reallocates_operand",
+    "releases_operand",
     "result_ownership",
     "verify_function",
     "verify_module",

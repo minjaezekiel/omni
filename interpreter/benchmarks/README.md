@@ -29,7 +29,10 @@ a benchmark that is not a correct program measures nothing.
 reasonable time; it was verified by scaling its input down by ~130x and
 diffing that against `omni run` byte for byte. A benchmark whose *size*
 is the point needs its correctness checked at a size it can be checked
-at.
+at. It therefore has no `let SCALE = N` line, and `--check` **skips it
+with a printed note** — it used to raise there, which aborted the whole
+run, so the one command this file tells you to run when adding a
+benchmark had never completed. See ADR #59.
 
 ## What is measured, and why each metric exists
 
@@ -37,9 +40,9 @@ at.
 |---|---|
 | `seconds` | median wall time of the native binary |
 | `peak_rss_kb` | high-water resident set, from `/usr/bin/time` |
-| `allocations` | dynamic `omni.alloc` calls — the target of **D4** (escape analysis). A non-escaping object should cost zero |
+| `allocations` | dynamic `omni.alloc` calls — the target of **D4** (escape analysis). A non-escaping object should cost zero, and for `escape_locals` and `array_locals` it now does. Note this counts only the ARC handle: a promoted array also removes a separate `malloc` for its data buffer, which `leaks` sees and this column does not |
 | `retains` / `releases` / `rc_ops` | dynamic reference-count traffic |
-| **`rc_per_alloc`** | the headline number for **D3** (reference-count elision). Lobster reports ~95% of RC operations removed at compile time; Perceus drives it further with reuse analysis |
+| **`rc_per_alloc`** | the headline number for **D3** (reference-count elision). Lobster reports ~95% of RC operations removed at compile time; Perceus drives it further with reuse analysis. **Read it together with `allocations`:** D4 changes its denominator, so `rc_churn` went from 1.667 to 2.5 while getting a third faster. The runner is right to fail only on raw counter regressions |
 | `bounds_checks` | checks actually executed — the target of **D9** (ABCD). Bounds checks are never removed for safety's sake; they are removed where they provably cannot fail |
 | `static_*_sites` | how many retain/release/alloc sites the compiler *emitted*, as opposed to how many ran. Eliding a retain removes a site; hoisting one out of a loop only reduces how often it runs. Tracking both says which kind of win a change actually was |
 

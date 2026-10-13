@@ -50,7 +50,7 @@ for how this is being carried out, and
 | **A / A2** | Python-hosted reference interpreter, covering the whole language design | complete |
 | **B** | `omnic`, an Omni compiler written in Omni, transpiling to Python | complete |
 | **C** | LLVM native backend — `omni build` produces a real binary | **complete — the language is feature-complete (M0–M41)** |
-| **D** | Efficiency, memory safety, concurrency safety | D1–D2e complete; D3–D11 designed |
+| **D** | Efficiency, memory safety, concurrency safety | D1–D2e, D3a, D4a and D4b complete; the rest designed |
 | **E** | `omnic` gains the native backend; Python leaves the shipping toolchain | after Phase D |
 
 **Every example in this repository compiles to a native binary and
@@ -73,9 +73,31 @@ missing fact — rendering a *sized* integer or a container *inside*
 another container needs an element type threaded through the container
 renderer. `omni run` handles both, so each is a compile-time refusal.
 
-Next is [Phase D](./docs/roadmap.md) — optimization behind unchanged
-semantics, with **atomic refcounts as the gate before anything
-concurrent** — and Phase E, self-hosting.
+Phase D is underway — optimization behind unchanged semantics, with
+**atomic refcounts as the gate before anything concurrent** — and then
+Phase E, self-hosting. Two optimisations have landed, and neither
+changes a byte of any program's output:
+
+- **D3a** deletes a reference count and its matching release where the
+  two provably cancel. `rc_churn`: reference-count operations −44%, and
+  every retain in the program gone.
+- **D4a/D4b** put an object that provably never leaves its frame on the
+  stack — class instances, and arrays whose size the compiler knows and
+  which nothing grows — and drop the reference count entirely when
+  nothing inside is managed. **`escape_locals` and `array_locals` — each
+  building, reading and discarding hundreds of thousands of objects in a
+  loop — now cost nothing at all: zero allocations, zero reference-count
+  operations.** `escape_locals` is 69% faster; `rc_churn` has a third
+  fewer allocations and is 32% faster.
+
+See [docs/decisions.md](./docs/decisions.md) ADR #57–#59 — including the
+bug D3a caused, the opcode-table fields that fixed it, why stack
+promotion needed no new runtime machinery, and **the memory-safety bug
+in shipped code that looking for arrays turned up**: every class with
+`__init__` had been releasing uninitialized memory since M22, invisible
+to all three of this project's oracles, and a real segfault under an
+allocator that fills fresh blocks. Two oracles joined the bar as a
+result.
 
 ## Arithmetic
 
@@ -112,8 +134,9 @@ Ownership is explicit in **OmniIR** as `dup`/`drop` instructions rather
 than buried in the backend, which is what lets a verifier check it and
 what makes reference-count elision (D3) a pass rather than a rewrite.
 
-Three independent leak oracles run in CI, and they catch disjoint
-classes of bug:
+Five independent oracles run against every example and stress program,
+and they catch disjoint classes of bug — which is the point, not
+redundancy. The first three are about leaks:
 
 - the **IR verifier** refuses to compile a function where a `+1`
   reference is not consumed on *every* path out of its definition;
@@ -122,7 +145,24 @@ classes of bug:
 - macOS **`leaks --atExit`**, which also sees allocations Omni's own
   runtime makes below the IR.
 
-Every example and stress program reports `alloc == free` and zero leaks.
+The last two are about the opposite failure — memory freed or read too
+early, which a leak oracle is blind to by construction:
+
+- **AddressSanitizer**, linked, which interposes the heap API and so
+  catches an invalid free, a double free, or a release of a fill
+  pattern;
+- **a scribbling allocator** — `MallocNanoZone=0 MallocPreScribble=1
+  MallocScribble=1` — which needs no instrumentation at all and so runs
+  against the same object file an ordinary `omni build` produces.
+
+Every example and stress program reports `alloc == free`, zero leaks,
+and identical output under all five.
+
+Those last two were added because they immediately found something the
+first three had passed for months: every class with an `__init__`
+constructor was releasing uninitialized memory, which is a segfault on
+an allocator that fills fresh blocks and silent heap corruption on one
+that recycles them. See ADR #59.
 
 ## Regular expressions, written in Omni
 
@@ -208,7 +248,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 56 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 59 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone
