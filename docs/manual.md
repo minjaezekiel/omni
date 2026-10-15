@@ -92,7 +92,8 @@ The `omni` CLI (implemented in `interpreter/omnilang/cli.py`):
 | Command | What it does |
 |---|---|
 | `omni run file.om` | Type-check, then execute (the reference interpreter) |
-| `omni build file.om -o prog` | Type-check, compile to a native binary, and link it |
+| `omni exec file.om` | Compile to a native binary and run it — one command |
+| `omni build file.om [-o prog]` | Compile and link; `-o` defaults to the source's name |
 | `omni check file.om` | Type-check only, no execution |
 | `omni lint file.om` | Report legal-but-probably-wrong code (exit 1 if any) |
 | `omni analyze file.om` | Every error and warning as LSP JSON (what an editor runs) |
@@ -792,7 +793,8 @@ Everything below is a **free function** — `push(arr, x)`, never
 | `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
 | `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |
 | `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |
-| `omni build` | shipped | Compile to a native binary and link it |
+| `omni build` | shipped | Compile and link; `-o` is optional and defaults to the source's name |
+| `omni exec` | shipped | Compile natively and run, forwarding arguments and exit status (`go run`'s shape) |
 | `omni add` | **PLANNED** | Package manager, reads `omni.toml` |
 | `omni analyze` / `omni symbols` | shipped | LSP-shaped JSON for editors; `--json` is also on `check` and `lint` |
 | VS Code extension | shipped | `editors/vscode/` — highlighting, diagnostics, outline, snippets. Zero dependencies, no build step |

@@ -5538,6 +5538,66 @@ identical. The other three targets are built by CI and unverified by
 hand, which `packaging/README.md` states per platform rather than
 implying.
 
+### Addendum: the packaging was 45x too slow, and one command was missing
+
+Written after the fact, because both were found by measuring the thing
+that had just been built rather than by designing it.
+
+**A onefile bundle is 45x slower per invocation.** PyInstaller's onefile
+mode appends the archive to the executable and extracts it to a
+temporary directory *every time the program starts*. With LLVM inside:
+
+| | `omni --help` | `omni lint` |
+|---|---|---|
+| onefile | 8407 ms | 7404 ms |
+| directory | 187 ms | 151 ms |
+| a plain virtualenv | 187 ms | 126 ms |
+
+**It would have made the editor worse than no packaging at all** — the
+VS Code extension runs `omni analyze` on every keystroke, so a 7-second
+start is not a slow compiler, it is a broken editor. Switched to
+`COLLECT` (a directory) with `install.sh` unpacking a tarball into
+`~/.omni/toolchain` and symlinking `~/.omni/bin/omni`.
+
+And **it is not what Rust does either**. `rustup` installs a directory
+tree and `rustc` finds its sysroot relative to the binary. The claim
+that mattered was "one download, no prerequisites"; "one file" was never
+the claim, and chasing it cost two orders of magnitude. The installer is
+staged and swapped, so an interrupted install cannot leave a
+half-replaced toolchain — tested by running it twice and by feeding it a
+404 page, which it refuses on the gzip magic before touching anything.
+
+**The remaining 126–151 ms is Python startup plus imports**, and ~35 ms
+of it was being paid for nothing: `omnilang.interpreter` pulls in
+`asyncio` and `omnilang.ffi` pulls in `ctypes.util`, neither of which
+`check`, `lint`, `analyze`, `symbols`, `tokens` or `ast` touch. Deferred
+to their call sites, matching what `llvm_codegen` already did.
+`omni lint` 180 -> 122 ms, `omni analyze` 181 -> 146 ms. Driving it to
+zero for the editor needs a long-running server rather than a faster
+start, which is the tracked item.
+
+**And producing a runnable binary took two commands and an invented
+filename.** `omni build` required `-o`; it now defaults to the source's
+stem beside the source, which is `rustc file.rs` producing `./file`. New
+`omni exec file.om` compiles natively and runs in one command — `go
+run`'s shape — forwarding the program's arguments and its exit status
+(negative returncodes, which mean a signal, become 128 + N) and keeping
+nothing, because a command that silently drops an executable beside your
+source fills the directory with them.
+
+**`omni run` deliberately did not change.** It is the reference
+interpreter and a permanent differential oracle (ADR #1); making it
+compile would have retired the thing nearly every bug in this repository
+was caught by. The cost of that choice is now visible rather than
+implied: `examples/21_regex.om` is 4.1 s interpreted against 1.2 s
+including compilation under `omni exec`, and that is an argument for
+`exec` existing, not for `run` changing.
+
+Both commands share one `_compile_and_link`, because a second copy would
+be a second answer free to disagree about link flags — and a missing
+linker now names the package that provides it (`xcode-select --install`,
+`build-essential`) rather than saying only that it is absent.
+
 ---
 
 ## Open items (recommended defaults, revisit before the milestone that needs them)

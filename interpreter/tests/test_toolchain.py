@@ -18,6 +18,7 @@ arrive because a resolver preferred a newer wheel.
 from __future__ import annotations
 
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -177,14 +178,12 @@ def test_the_installer_is_posix_sh_and_handles_both_platforms():
         assert token in text, token
 
 
-def test_the_installer_refuses_a_download_that_is_not_an_executable():
-    """A 404 page is not a compiler. A truncated or HTML-filled "binary"
-    that exits 126 is far more confusing than a failed download."""
+def test_the_installer_refuses_a_download_that_is_not_an_archive():
+    """A 404 page is not a toolchain, and a download that fails later is
+    far more confusing than one that fails here."""
     text = (PACKAGING / "install.sh").read_text()
-    # ELF, and the Mach-O / universal magics.
-    for magic in ("7f454c46", "cffaedfe", "feedfacf", "cafebabe"):
-        assert magic in text, magic
-    assert "-s \"$TMP\"" in text  # and rejects an empty file
+    assert "1f8b" in text, "gzip magic"
+    assert '-s "$TMP"' in text, "and rejects an empty file"
 
 
 def test_the_bundler_spec_collects_llvm_and_ships_the_standard_library():
@@ -241,3 +240,155 @@ def test_the_oracle_runner_covers_both_platforms_leak_detectors():
     assert "MallocPreScribble" in runner and "MALLOC_PERTURB_" in runner
     assert "MallocNanoZone" in runner, "the nano zone ignores the scribble flags"
     assert "leaks" in runner and "detect_leaks=1" in runner
+
+
+# -- one command from source to a running native program ----------------
+
+
+def _run_cli(*args: str, cwd=None) -> "subprocess.CompletedProcess":
+    import subprocess
+
+    return subprocess.run(
+        [sys.executable, "-m", "omnilang.cli", *args],
+        capture_output=True,
+        text=True,
+        cwd=str(cwd or (REPO / "interpreter")),
+    )
+
+
+def test_build_without_o_names_the_binary_after_the_source(tmp_path):
+    """`rustc file.rs` produces `./file`. Requiring `-o` meant the
+    shortest path from source to a running program was two commands and
+    an invented filename."""
+    pytest.importorskip("llvmlite")
+    program = tmp_path / "greet.om"
+    program.write_text('println("hi from greet")\n')
+    result = _run_cli("build", str(program))
+    assert result.returncode == 0, result.stderr
+    binary = tmp_path / "greet"
+    assert binary.exists() and binary.stat().st_mode & 0o111
+
+    import subprocess
+
+    assert subprocess.run([str(binary)], capture_output=True, text=True).stdout == "hi from greet\n"
+
+
+def test_exec_compiles_natively_and_runs_in_one_command(tmp_path):
+    pytest.importorskip("llvmlite")
+    program = tmp_path / "p.om"
+    program.write_text('println("one command")\n')
+    result = _run_cli("exec", str(program))
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "one command\n"
+    # And it leaves nothing behind — a command that silently drops an
+    # executable beside your source fills the directory with them.
+    assert [p.name for p in tmp_path.iterdir()] == ["p.om"]
+
+
+def test_exec_is_the_native_path_not_the_interpreter(tmp_path):
+    """The reason this is a separate verb from `omni run`.
+
+    `omni run` is the reference *interpreter* — a tree-walker that is a
+    permanent differential oracle (ADR #1) and deliberately slow.
+    Changing what it means would have broken the oracle every other
+    check here is built on. So `exec` compiles.
+    """
+    pytest.importorskip("llvmlite")
+    # A loop the tree-walker is measurably bad at, small enough for a
+    # test: the compiled form finishes in the noise, interpreted does
+    # not.
+    program = tmp_path / "loop.om"
+    program.write_text(
+        "var total = 0\nvar i = 0\nwhile i < 300000 {\n    total = total + i\n    i = i + 1\n}\nprintln(total)\n"
+    )
+    import time
+
+    start = time.monotonic()
+    native = _run_cli("exec", str(program))
+    native_seconds = time.monotonic() - start
+    assert native.returncode == 0, native.stderr
+    assert native.stdout == "44999850000\n"
+
+    start = time.monotonic()
+    interpreted = _run_cli("run", str(program))
+    interpreted_seconds = time.monotonic() - start
+    assert interpreted.stdout == native.stdout, "and they must agree"
+    # Compiling and running is faster than interpreting, *including* the
+    # compile. Not a tight bound — this runs on CI hardware — but the
+    # direction is the claim.
+    assert native_seconds < interpreted_seconds, (
+        f"exec {native_seconds:.2f}s vs run {interpreted_seconds:.2f}s — "
+        "`omni exec` must be the compiled path"
+    )
+
+
+def test_exec_forwards_the_programs_exit_status(tmp_path):
+    """So it is usable in a shell conditional and a pipeline, not only
+    interactively."""
+    pytest.importorskip("llvmlite")
+    program = tmp_path / "e.om"
+    program.write_text("exit(3)\n")
+    assert _run_cli("exec", str(program)).returncode == 3
+
+
+def test_exec_forwards_arguments_to_the_program(tmp_path):
+    pytest.importorskip("llvmlite")
+    program = tmp_path / "a.om"
+    program.write_text("println(len(args))\nfor a in args { println(a) }\n")
+    result = _run_cli("exec", str(program), "--", "one", "two")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == "2\none\ntwo\n"
+
+
+def test_build_and_exec_share_one_compile_and_link_path():
+    """A second copy would be a second answer free to disagree about
+    link flags, which is the class of mistake this project avoids
+    everywhere else."""
+    source = (REPO / "interpreter" / "omnilang" / "cli.py").read_text()
+    assert source.count("def _compile_and_link(") == 1
+    assert source.count('"cc", object_path') == 1, "the linker is invoked in one place"
+    assert source.count("_compile_and_link(") == 3  # the def plus two callers
+
+
+def test_a_missing_linker_is_explained_rather_than_raised():
+    """`omni build` needs a system linker, as `rustc` does on most
+    targets. Saying which package provides it is the difference between
+    a usable error and a puzzle."""
+    source = (REPO / "interpreter" / "omnilang" / "cli.py").read_text()
+    assert "xcode-select --install" in source
+    assert "build-essential" in source
+
+
+# -- the distribution is a directory, for a measured reason -------------
+
+
+def test_the_bundle_is_a_directory_not_a_onefile():
+    """45x. A onefile bundle extracts its whole archive to a temporary
+    directory on every invocation: 8.4 seconds per run with LLVM inside,
+    against 187 ms unpacked. `rustup` ships a directory tree for the
+    same reason."""
+    spec = (PACKAGING / "omni.spec").read_text()
+    assert "COLLECT(" in spec, "must produce a directory distribution"
+    assert "exclude_binaries=True" in spec, "or EXE re-embeds everything"
+
+
+def test_the_installer_unpacks_a_tarball_into_a_rustup_like_layout():
+    text = (PACKAGING / "install.sh").read_text()
+    assert "tar xzf" in text
+    assert "1f8b" in text, "gzip magic — a 404 page is not a toolchain"
+    assert "TOOLCHAIN_DIR" in text and "ln -sf" in text
+    # Staged and swapped, so an interrupted install cannot leave a
+    # half-replaced toolchain that mostly works.
+    assert "mktemp -d" in text
+
+
+def test_the_cli_defers_imports_that_most_commands_do_not_need():
+    """`interpreter` pulls in `asyncio` (27 ms of a 187 ms startup) and
+    `ffi` pulls in `ctypes.util` (16 ms). `omni analyze` runs on every
+    keystroke from the editor, so an unconditional import is paid
+    thousands of times a session."""
+    source = (REPO / "interpreter" / "omnilang" / "cli.py").read_text()
+    header = source.split("def _read_source")[0]
+    assert "from .interpreter import" not in header
+    assert "from .ffi import" not in header
+    assert "from .llvm_codegen import" not in header

@@ -202,24 +202,41 @@ against Python's `re`, through both runtimes, zero disagreements.
 curl -LsSf https://raw.githubusercontent.com/minjaezekiel/omni/main/packaging/install.sh | sh
 ```
 
-That lands one self-contained `omni` in `~/.omni/bin`. It carries a
-frozen CPython **and LLVM 22**, so it needs no Python, no pip, no
-virtualenv and no LLVM on the machine that runs it — `rustup` downloads
-a prebuilt toolchain and nobody compiles `rustc` to use Rust. About
-50 MB. See [packaging/](./packaging/).
+That unpacks a self-contained toolchain into `~/.omni/toolchain` and
+puts `omni` in `~/.omni/bin` — `rustup`'s layout, one entry to add to
+PATH. It carries a frozen CPython **and LLVM 22**, so it needs no
+Python, no pip, no virtualenv and no LLVM on the machine that runs it;
+`rustup` downloads a prebuilt toolchain and nobody compiles `rustc` to
+use Rust. A 50 MB download, 149 MB unpacked.
+
+A *directory* rather than a single file, and that is a measured
+decision: a one-file bundle re-extracts its whole archive on every
+invocation, which with LLVM inside is **8.4 seconds per run against
+187 ms unpacked**. "One download, no prerequisites" is the property
+that matters. See [packaging/](./packaging/).
 
 **No release is cut yet**, so until the first `v*` tag, build the bundle
 yourself (`packaging/README.md`) or work from source:
 
 ```
 cd interpreter
-pip install -e .            # omni run / check / lint / analyze / symbols
-pip install -e ".[native]"  # adds omni build
+pip install -e ".[native]"   # omitting [native] skips `omni build`/`exec`
 
-omni run ../examples/01_hello.om          # type-check, then interpret
-omni build ../examples/01_hello.om -o hi  # type-check, then compile
-./hi
+omni exec ../examples/01_hello.om    # compile natively and run — one command
+omni build ../examples/01_hello.om   # ...or keep the binary: ./01_hello
+omni run ../examples/01_hello.om     # ...or interpret it (the oracle)
 ```
+
+**`omni exec` is the one-command path**, `go run`'s shape: compile to a
+native binary, run it, forward its arguments and its exit status, keep
+nothing. `omni build` keeps the binary and names it after the source
+(`rustc file.rs` producing `./file`), so `-o` is optional.
+
+`omni run` stays the **reference interpreter** and is deliberately not
+the fast path: it is a permanent differential oracle (ADR #1), and
+`examples/21_regex.om` takes 4.1 seconds there against 1.2 including
+compilation under `omni exec`. Changing what `omni run` means would
+break the oracle every other check here is built on.
 
 **The interpreter is pure Python and installs anywhere Python does.**
 LLVM is the `native` extra rather than a hard dependency, because

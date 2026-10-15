@@ -11,9 +11,48 @@ downloads a prebuilt toolchain and nobody compiles `rustc` to use Rust.
 curl -LsSf https://raw.githubusercontent.com/minjaezekiel/omni/main/packaging/install.sh | sh
 ```
 
-One self-contained file lands in `~/.omni/bin/omni`. It carries a frozen
-CPython **and LLVM 22**, so it needs no Python, no pip, no virtualenv and
-no LLVM on the machine that runs it. About 50 MB.
+A self-contained toolchain unpacks into `~/.omni/toolchain` and `omni`
+lands in `~/.omni/bin` — `rustup`'s layout, so one entry goes on PATH
+and the toolchain beside it can be replaced wholesale. It carries a
+frozen CPython **and LLVM 22**, so it needs no Python, no pip, no
+virtualenv and no LLVM on the machine that runs it. A 50 MB download,
+149 MB unpacked.
+
+Then one command gets you from source to a running program:
+
+```
+omni exec hello.om          # compile natively and run
+omni build hello.om         # ...or keep ./hello
+```
+
+## Why a directory and not one file: 45x
+
+PyInstaller's onefile mode appends the whole archive to the executable
+and extracts it to a temporary directory **on every invocation**. With
+LLVM inside that measured:
+
+| | `omni --help` | `omni lint` |
+|---|---|---|
+| onefile | 8407 ms | 7404 ms |
+| directory | 187 ms | 151 ms |
+| a plain virtualenv | 187 ms | 126 ms |
+
+For a compiler you invoke constantly it is bad; for the VS Code
+extension, which runs `omni analyze` on every keystroke, it is
+unusable — the packaging would have made the editor worse than no
+packaging at all.
+
+It is also not what Rust does. `rustup` installs a directory tree and
+`rustc` finds its sysroot relative to the binary. **"One download, no
+prerequisites" is the property that matters; "one file" was never the
+property**, and chasing it cost two orders of magnitude.
+
+The remaining 126-151 ms is Python interpreter startup plus imports.
+`omnilang.interpreter` (which pulls in `asyncio`) and `omnilang.ffi`
+(`ctypes.util`) are imported lazily so that `check`, `lint`, `analyze`
+and `symbols` do not pay for them — worth ~35 ms. Driving it to zero for
+the editor needs a long-running server rather than a faster start, which
+is tracked.
 
 ## What it still needs, and why that is not a gap against Rust
 

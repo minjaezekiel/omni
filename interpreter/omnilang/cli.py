@@ -7,11 +7,23 @@ from pathlib import Path
 from . import ast_nodes as ast
 from .ast_nodes import Program
 from .errors import OmniError, OmniRuntimeError
-from .ffi import link_flags
 from .infer import TypeChecker
-from .interpreter import ExitSignal, Interpreter
 from .lexer import tokenize
 from .parser import Parser
+
+# **`interpreter` and `ffi` are imported where they are used, not here.**
+# `interpreter` pulls in `asyncio` (27 ms of a 187 ms startup) and `ffi`
+# pulls in `ctypes.util` (16 ms), and neither is touched by `check`,
+# `lint`, `analyze`, `symbols`, `tokens` or `ast`. `llvm_codegen` was
+# already lazy for the same reason; this extends that to everything a
+# command does not need.
+#
+# It matters because of how these are called. `omni analyze` runs on
+# **every keystroke** from the VS Code extension, so a module imported
+# unconditionally is imported thousands of times a session. The real fix
+# for that path is a long-running server rather than a faster start —
+# see spec/13 and the roadmap — but not paying for `asyncio` in a linter
+# is free.
 
 
 def _read_source(path: str) -> str:
@@ -62,6 +74,11 @@ def cmd_run(
     check_leaks: bool = False,
     program_args: list[str] | None = None,
 ) -> int:
+    # Deferred: `interpreter` pulls in `asyncio`, which `lint`, `check`
+    # and `analyze` have no use for. See the note at the top of this
+    # module.
+    from .interpreter import ExitSignal, Interpreter
+
     source = _read_source(path)
     old_limit = sys.getrecursionlimit()
     # 50000, not a smaller round number: measured empirically (not
@@ -107,7 +124,7 @@ def cmd_run(
     return 0
 
 
-def _report_leaks(interpreter: Interpreter) -> int:
+def _report_leaks(interpreter: "Interpreter") -> int:
     """Print what survived the program, and fail if anything did.
 
     The interpreter's half of the leak story, and the portable half:
@@ -158,6 +175,127 @@ def cmd_check(path: str, as_json: bool = False) -> int:
         return 1
     print(f"{path}: OK")
     return 0
+
+
+def _compile_and_link(path: str, program: "Program", out_path: str) -> int:
+    """Type-checked AST -> object file -> linked native binary.
+
+    Shared by `omni build` and `omni exec`, which differ only in where
+    the binary goes and whether it is then run. A second copy of this
+    would be a second answer free to disagree with the first about
+    link flags, which is the class of mistake this project avoids
+    everywhere else.
+    """
+    import subprocess
+    import tempfile
+
+    try:
+        from .llvm_codegen import LLVMCodegenError, compile_to_object
+    except ImportError as exc:
+        if "llvmlite" not in str(exc):
+            raise
+        print(
+            "error: compiling to a native binary needs the native backend, which is an\n"
+            "optional extra.\n"
+            "  --> install it with:  pip install 'omnilang[native]'\n"
+            "\n"
+            "'omni run', 'omni check', 'omni lint' and 'omni analyze' do not need it.\n"
+            "If pip cannot find a wheel for your platform (there is none for macOS\n"
+            "x86_64), see interpreter/pyproject.toml for building llvmlite against a\n"
+            "local LLVM 22.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        object_bytes = compile_to_object(program, module_name=Path(path).stem)
+    except LLVMCodegenError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
+        f.write(object_bytes)
+        object_path = f.name
+    try:
+        # M38 — one `-l` per library named by an `extern def`. `"libm"`
+        # is the source spelling and `-lm` is the linker's, which is the
+        # same transformation `ctypes.util.find_library` performs for
+        # `omni run` (omnilang/ffi.py) — both runtimes resolve the same
+        # library from the same declaration.
+        from .ffi import link_flags
+
+        result = subprocess.run(
+            ["cc", object_path, "-o", out_path, *link_flags(program)],
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError:
+        print(
+            "error: no system linker ('cc') found — required to link the native binary.\n"
+            "  --> macOS:  xcode-select --install\n"
+            "  --> Debian/Ubuntu:  sudo apt install build-essential\n"
+            "\n"
+            "Rust needs a system linker on most targets too. 'omni run', 'omni check'\n"
+            "and 'omni lint' work without one.",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        Path(object_path).unlink(missing_ok=True)
+
+    if result.returncode != 0:
+        print("error: linking failed:", file=sys.stderr)
+        print(result.stderr, file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_exec(path: str, program_args: list[str] | None = None) -> int:
+    """`omni exec file.om [args...]` — compile natively, then run it.
+
+    **One command from source to a running native program**, which is
+    what `go run` is and what `omni run` is not: `omni run` is the
+    reference *interpreter*, a tree-walker that is a permanent
+    differential oracle (ADR #1) and is deliberately slow —
+    `examples/21_regex.om` takes 4.2 seconds there and 8 milliseconds
+    compiled. Changing what `omni run` means would have broken the
+    oracle every other check in this repository is built on, so this is
+    a separate verb.
+
+    The binary goes to a temporary directory and is removed afterwards,
+    because a command that silently drops an executable beside your
+    source is a command that fills a directory with them. Use
+    `omni build` when you want to keep it.
+
+    **The program's exit status is this command's exit status**, and its
+    arguments are forwarded, so `omni exec` is usable in a pipeline and
+    in a shell conditional rather than only interactively.
+    """
+    import subprocess
+    import tempfile
+
+    source = _read_source(path)
+    try:
+        program, positions = _parse(source, Path(path))
+        TypeChecker().check_program(program, positions, source)
+    except OmniError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="omni-exec-") as workspace:
+        binary = str(Path(workspace) / Path(path).stem)
+        status = _compile_and_link(path, program, binary)
+        if status != 0:
+            return status
+        # `check=False` and the child's own status returned: a program
+        # that exits 3 must make this exit 3, and one that is killed by
+        # a signal must not look like a clean exit. Python reports a
+        # signal as a negative returncode, which shells render as
+        # 128 + N.
+        completed = subprocess.run([binary, *(program_args or [])], check=False)
+        if completed.returncode < 0:
+            return 128 - completed.returncode
+        return completed.returncode
 
 
 def cmd_analyze(path: str) -> int:
@@ -276,12 +414,31 @@ def cmd_tokens(path: str) -> int:
     return 0
 
 
-def cmd_build(path: str, out_path: str) -> int:
+def _default_output(path: str) -> str:
+    """Where `omni build file.om` puts its binary when not told.
+
+    The source's stem, beside the source — `rustc file.rs` producing
+    `./file`. Making `-o` mandatory meant the shortest path from source
+    to a running program was two commands and an invented filename;
+    this is the one-command version, and `omni exec` below is the
+    no-filename version.
+
+    A `.om` file whose stem would collide with itself cannot happen
+    (the extension is always stripped), but a file *named* `omni` would
+    produce a binary named `omni`, which is fine and is what every
+    other compiler does.
+    """
+    source = Path(path)
+    return str(source.with_suffix(""))
+
+
+def cmd_build(path: str, out_path: str | None = None) -> int:
     """Phase C, M19: type-check, then compile to a real native binary
     via the LLVM backend (`llvm_codegen.py`) — `llvmlite` is imported
     lazily here, not at module load, so `run`/`check`/`tokens`/`ast`
     keep working even on a setup that never installed the native
     toolchain (see interpreter/pyproject.toml's llvmlite comment)."""
+    out_path = out_path or _default_output(path)
     source = _read_source(path)
     try:
         program, positions = _parse(source, Path(path))
@@ -290,65 +447,9 @@ def cmd_build(path: str, out_path: str) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    try:
-        from .llvm_codegen import LLVMCodegenError, compile_to_object
-    except ImportError as exc:
-        # **A plain-English error, because this one is reachable.**
-        # llvmlite is an optional extra (upstream ships no macOS x86_64
-        # wheel), so a perfectly good install can lack it — and the
-        # person who hits this wants the command to run, not a traceback
-        # through a third-party package. Omni's pitch includes
-        # plain-English compiler errors; an install problem deserves the
-        # same treatment as a type error.
-        if "llvmlite" not in str(exc):
-            raise
-        print(
-            "error: 'omni build' needs the native backend, which is an optional extra.\n"
-            "  --> install it with:  pip install 'omnilang[native]'\n"
-            "\n"
-            "'omni run', 'omni check', 'omni lint' and 'omni analyze' do not need it.\n"
-            "If pip cannot find a wheel for your platform (there is none for macOS\n"
-            "x86_64), see interpreter/pyproject.toml for building llvmlite against a\n"
-            "local LLVM 22.",
-            file=sys.stderr,
-        )
-        return 1
-
-    try:
-        object_bytes = compile_to_object(program, module_name=Path(path).stem)
-    except LLVMCodegenError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-
-    import subprocess
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
-        f.write(object_bytes)
-        object_path = f.name
-    try:
-        # M38 — one `-l` per library named by an `extern def`. `"libm"`
-        # is the source spelling and `-lm` is the linker's, which is the
-        # same transformation `ctypes.util.find_library` performs for
-        # `omni run` (omnilang/ffi.py) — both runtimes resolve the same
-        # library from the same declaration.
-        link_libs = link_flags(program)
-        result = subprocess.run(
-            ["cc", object_path, "-o", out_path, *link_libs],
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        print("error: no system linker ('cc') found — required to link the native binary", file=sys.stderr)
-        return 1
-    finally:
-        Path(object_path).unlink(missing_ok=True)
-
-    if result.returncode != 0:
-        print("error: linking failed:", file=sys.stderr)
-        print(result.stderr, file=sys.stderr)
-        return 1
-
+    status = _compile_and_link(path, program, out_path)
+    if status != 0:
+        return status
     print(f"wrote {out_path}")
     return 0
 
@@ -399,6 +500,17 @@ def main(argv: list[str] | None = None) -> int:
         "--json", action="store_true", help="emit findings as LSP JSON (for editors and CI)"
     )
 
+    exec_p = sub.add_parser(
+        "exec",
+        help="compile to a native binary and run it, in one command (like `go run`)",
+    )
+    exec_p.add_argument("file")
+    exec_p.add_argument(
+        "program_args",
+        nargs=argparse.REMAINDER,
+        help="arguments passed to the Omni program, available via `args`",
+    )
+
     analyze_p = sub.add_parser(
         "analyze",
         help="every error and warning as LSP JSON, in one pass — the command an editor runs",
@@ -414,7 +526,11 @@ def main(argv: list[str] | None = None) -> int:
         "build", help="type-check, then compile to a native binary (Phase C, M19 — a minimal subset only)"
     )
     build_p.add_argument("file")
-    build_p.add_argument("-o", dest="out", required=True, help="output binary path")
+    build_p.add_argument(
+        "-o",
+        dest="out",
+        help="output binary path (default: the source's name without '.om', beside it)",
+    )
 
     tokens_p = sub.add_parser("tokens", help="print the token stream for a file (debug)")
     tokens_p.add_argument("file")
@@ -443,6 +559,11 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_symbols(args.file)
     if args.command == "build":
         return cmd_build(args.file, args.out)
+    if args.command == "exec":
+        forwarded = args.program_args
+        if forwarded and forwarded[0] == "--":
+            forwarded = forwarded[1:]
+        return cmd_exec(args.file, forwarded)
     if args.command == "tokens":
         return cmd_tokens(args.file)
     if args.command == "ast":

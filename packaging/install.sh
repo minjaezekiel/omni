@@ -3,9 +3,17 @@
 #
 #   curl -LsSf https://raw.githubusercontent.com/minjaezekiel/omni/main/packaging/install.sh | sh
 #
-# Downloads one self-contained `omni` for this platform and puts it on
-# your PATH. No Python, no pip, no virtualenv, no LLVM — the binary
-# carries all three, the way `rustc` carries LLVM.
+# Downloads a self-contained Omni toolchain for this platform and puts
+# `omni` on your PATH. No Python, no pip, no virtualenv, no LLVM — the
+# toolchain carries all three, the way `rustc` carries LLVM.
+#
+# **A directory, not a single file, and that is a 45x decision.** A
+# one-file bundle has to extract its whole archive to a temporary
+# directory on every invocation: measured at 8.4 *seconds* per run with
+# LLVM inside, against 187 ms for the same code unpacked. `rustup`
+# installs a directory tree for the same reason. The layout mirrors it —
+# the toolchain in `~/.omni/toolchain`, one symlink in `~/.omni/bin` —
+# so a single entry on PATH is all you add.
 #
 # POSIX `sh`, deliberately: this is piped into whatever `/bin/sh` is,
 # which on Debian is dash and on Alpine is busybox. A bashism here fails
@@ -18,7 +26,9 @@
 set -eu
 
 REPO="minjaezekiel/omni"
-INSTALL_DIR="${OMNI_INSTALL_DIR:-$HOME/.omni/bin}"
+OMNI_ROOT="${OMNI_ROOT:-$HOME/.omni}"
+INSTALL_DIR="${OMNI_INSTALL_DIR:-$OMNI_ROOT/bin}"
+TOOLCHAIN_DIR="$OMNI_ROOT/toolchain"
 VERSION="${OMNI_VERSION:-latest}"
 
 say() { printf '%s\n' "$*"; }
@@ -31,6 +41,7 @@ need() {
 need uname
 need mkdir
 need chmod
+need tar
 
 # One of the two is enough; both are on essentially every system.
 if command -v curl >/dev/null 2>&1; then
@@ -60,7 +71,7 @@ target() {
 }
 
 TARGET="$(target)"
-ASSET="omni-$TARGET"
+ASSET="omni-$TARGET.tar.gz"
 
 if [ "$VERSION" = "latest" ]; then
     URL="https://github.com/$REPO/releases/latest/download/$ASSET"
@@ -68,37 +79,58 @@ else
     URL="https://github.com/$REPO/releases/download/$VERSION/$ASSET"
 fi
 
-say "installing omni ($TARGET) into $INSTALL_DIR"
-mkdir -p "$INSTALL_DIR"
+say "installing the omni toolchain ($TARGET) into $TOOLCHAIN_DIR"
+mkdir -p "$INSTALL_DIR" "$TOOLCHAIN_DIR"
 
 TMP="$(mktemp)" || err "could not create a temporary file"
-# No `trap ... EXIT` with a bare `rm -f` on a variable that may be unset
-# under `set -u`; TMP is set by here.
+# TMP is set by here, so `set -u` is satisfied inside the trap.
 trap 'rm -f "$TMP"' EXIT INT TERM
 
 fetch "$URL" "$TMP" || err "could not download $URL
   If this is a fresh checkout with no release published yet, build it
   yourself: see packaging/README.md"
 
-# A 404 page is not a compiler. Checked before it lands on PATH, because
-# a truncated or HTML-filled 'binary' that exits 126 is far more
-# confusing than a failed download.
+# **A 404 page is not a compiler.** Checked before anything lands on
+# PATH, because a truncated or HTML-filled download that fails later is
+# far more confusing than one that fails here.
 if [ ! -s "$TMP" ]; then
     err "the download was empty — no release asset named '$ASSET'"
 fi
-case "$(head -c 4 "$TMP" | od -An -tx1 | tr -d ' \n')" in
-    7f454c46|cffaedfe|cefaedfe|feedface|feedfacf|cafebabe) ;;
-    *) err "the download is not an executable — no release asset named '$ASSET'?" ;;
+case "$(head -c 2 "$TMP" | od -An -tx1 | tr -d ' \n')" in
+    1f8b) ;;  # gzip
+    *) err "the download is not a gzip archive — no release asset named '$ASSET'?" ;;
 esac
 
-mv "$TMP" "$INSTALL_DIR/omni"
+# Unpacked into a fresh directory and swapped in, so an interrupted
+# install cannot leave a half-replaced toolchain that mostly works.
+STAGING="$(mktemp -d)" || err "could not create a temporary directory"
+trap 'rm -rf "$TMP" "$STAGING"' EXIT INT TERM
+tar xzf "$TMP" -C "$STAGING" || err "could not unpack $ASSET"
+[ -x "$STAGING/omni/omni" ] || err "the archive does not contain omni/omni"
+
+rm -rf "$TOOLCHAIN_DIR.old"
+if [ -d "$TOOLCHAIN_DIR/omni" ]; then
+    mv "$TOOLCHAIN_DIR" "$TOOLCHAIN_DIR.old"
+    mkdir -p "$TOOLCHAIN_DIR"
+fi
+mv "$STAGING/omni" "$TOOLCHAIN_DIR/omni"
+rm -rf "$TOOLCHAIN_DIR.old"
 trap - EXIT INT TERM
-chmod +x "$INSTALL_DIR/omni"
+rm -f "$TMP"
+rm -rf "$STAGING"
+
+chmod +x "$TOOLCHAIN_DIR/omni/omni"
+# A symlink rather than a copy, so `~/.omni/bin` stays the one thing on
+# PATH while the toolchain beside it can be replaced wholesale.
+ln -sf "$TOOLCHAIN_DIR/omni/omni" "$INSTALL_DIR/omni"
 
 say ""
+# Installed means runnable. Checked here rather than left for the user
+# to discover, because a toolchain that unpacked but cannot start is the
+# one failure an installer should never hand over silently.
 "$INSTALL_DIR/omni" --help >/dev/null 2>&1 \
-    || err "installed, but '$INSTALL_DIR/omni --help' did not run"
-say "installed: $INSTALL_DIR/omni"
+    || err "unpacked, but '$INSTALL_DIR/omni --help' did not run"
+say "installed: $INSTALL_DIR/omni -> $TOOLCHAIN_DIR/omni/omni"
 
 # `omni build` shells out to the platform linker, exactly as rustc does
 # on most targets. Said as a note rather than a failure, because

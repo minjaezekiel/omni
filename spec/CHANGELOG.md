@@ -2649,3 +2649,41 @@
   `pip install -e .` took the interpreter, type checker and linter down
   with it. `omni build` without it now names the fix in one line.
   See ADR #62.
+
+- **`omni exec file.om` — one command from source to a running native
+  program**, `go run`'s shape: compile, run, forward the program's
+  arguments and its exit status, keep nothing. And **`-o` is now optional
+  on `omni build`**, defaulting to the source's name beside it, which is
+  `rustc file.rs` producing `./file`. Requiring it meant the shortest path
+  from source to a running program was two commands and an invented
+  filename.
+
+  `omni run` deliberately stays the reference *interpreter*: it is a
+  permanent differential oracle (ADR #1) and changing what it means would
+  break every other check here. `examples/21_regex.om` takes 4.1 s
+  interpreted against 1.2 s including compilation under `omni exec`.
+
+  Both share one `_compile_and_link`, because a second copy would be a
+  second answer free to disagree about link flags. A missing linker now
+  names the package that provides it.
+
+- **The distribution is a directory, not one file — a 45x fix.**
+  PyInstaller's onefile mode re-extracts its whole archive on every
+  invocation: with LLVM inside, **8407 ms per run against 187 ms
+  unpacked**. For the VS Code extension, which runs `omni analyze` on
+  every keystroke, the onefile bundle would have been unusable. `rustup`
+  ships a directory tree for the same reason, and `install.sh` now
+  unpacks a tarball into `~/.omni/toolchain` with `~/.omni/bin/omni` as
+  the symlink — staged and swapped, so an interrupted install cannot
+  leave a half-replaced toolchain.
+
+  **"One download, no prerequisites" is the property that matters; "one
+  file" was never the property.**
+
+- **Startup: `omnilang.interpreter` and `omnilang.ffi` are imported where
+  they are used.** The first pulls in `asyncio` (27 ms of a 187 ms
+  startup) and the second `ctypes.util` (16 ms), and neither is touched by
+  `check`, `lint`, `analyze`, `symbols`, `tokens` or `ast`. `omni lint`
+  went 180 ms -> 122 ms and `omni analyze` 181 ms -> 146 ms. It matters
+  because `omni analyze` runs on every keystroke from the editor. See
+  ADR #62.
