@@ -5600,6 +5600,112 @@ linker now names the package that provides it (`xcode-select --install`,
 
 ---
 
+## 63. Linux was untested, so it was run — three bugs, one of them in the oracle
+
+**Status**: accepted and implemented.
+
+**Context**: ADR #62 added Linux to CI and said its first run was the
+experiment, since everything in this repository had been developed on
+macOS. That framing was right and the waiting was not: Docker was
+already installed on the development machine, so the experiment could be
+run in ten minutes instead of being deferred to a push. It was, and
+Linux failed in three different ways.
+
+The method matters as much as the findings. A container running
+`python:3.13` (Debian trixie, gcc 14) with the repository piped in as a
+tar stream, then exactly what CI's jobs do: install, the five commands
+that need no LLVM, the native extra, `omni exec` against `omni run` for
+every program, the full test suite, and `verify.py`.
+
+### 1. The native backend did not link at all
+
+Six of the twenty-two examples died with `undefined reference to 'fabs'`
+— also `pow`, `floor`, `ceil`, `round`.
+
+Omni's float builtins call libm, and **on macOS that linked by
+accident**: libm is part of libSystem, so `cc` resolves those symbols
+with no flag whatsoever. On glibc it is a separate library and the link
+fails. The only example that worked was `examples/16`, and only because
+it *declares* `extern … from "libm"`, so `link_flags` happened to emit
+`-lm` for an unrelated reason.
+
+libm is now in `ffi._RUNTIME_LIBRARIES`, as a dependency of **Omni's
+runtime** rather than something inferred from an `extern def`. That
+distinction is the fix rather than an implementation detail: a program
+that never mentions libm still reaches it through `sqrt(x)` or
+`round(x)`, and `examples/20` declares no externs at all. `-lm` on macOS
+is a no-op, so one list serves both platforms and there is no platform
+switch to get wrong.
+
+### 2. `nan` printed as `-nan`
+
+With linking fixed, 21 of 22 examples matched. The last was
+`20_numbers_and_sorting`, and the diff was `nan` against `-nan`.
+
+glibc's `printf` honours a nan's sign bit; Darwin's libc prints `nan`
+either way. x86 produces a **negative** quiet nan for `0.0 / 0.0`. So
+the same program printed different text on the two platforms — a
+two-runtime divergence of exactly the kind ADR #45 exists to prevent,
+and one that no amount of testing on one platform could have found.
+
+`_format_float` now folds every nan to the canonical positive quiet nan
+before formatting. **This is a decision this project had already made
+once**: the *sort* path folds every nan to one key because IEEE 754
+leaves a nan's sign unspecified (`stress/numerics.om` caught that). The
+printing path had not been given the same treatment. Normalised by bit
+pattern rather than by `fabs`, because `fabs` on a nan is unspecified in
+the same way, while `0x7FF8000000000000` is canonical by construction.
+
+### 3. The oracle itself had drifted — and this is the one worth keeping
+
+With both fixed, the examples agreed, and **35 tests still failed**.
+
+Not an output difference: `omni exec` and `omni run` matched each other
+*and* matched the committed macOS expected files exactly. The failures
+were in the **test harness**, which links its own binaries — and
+`_run_object_bytes(object_bytes, link_libs=[])` defaulted to no
+libraries at all. Seven more places in that file invoked `cc` with no
+flags either.
+
+So the link line was decided in **three** places: `omni build` (via
+`link_flags`), `verify.py` (via `link_flags`), and the test harness
+(hard-coded, empty). The one that drifted was the one whose job is to
+catch drift. `ffi.runtime_link_flags()` is now the single place that
+knows, and the mutable `= []` default — a latent bug of its own — went
+with it.
+
+**The lesson is the same one this session keeps producing**, and it is
+sharper here: a verification harness that reimplements part of what it
+verifies is not a verification harness. It passed on macOS for the same
+accidental reason the compiler did, which means it was never testing
+the thing it appeared to test.
+
+### Result
+
+**Linux passes in full.** 1427 tests (27 skipped, all macOS-only tools
+like `leaks`), and all 35 examples and stress programs pass every oracle
+— including **LeakSanitizer**, which `docs/roadmap.md`'s D11 item asked
+for by name and which had never run, and glibc's **`MALLOC_PERTURB_`**.
+macOS is unchanged at 1453 tests and 35/35.
+
+One measurement artifact worth recording, because it cost a diagnosis:
+the first Linux run reported **308** failures. Most were `._*` files —
+macOS AppleDouble resource forks that `tar` had included and that the
+test suite's `*.om` globs picked up as if they were programs.
+`COPYFILE_DISABLE=1` removed them and the real number was 35. A test
+harness that globs a directory will test whatever is in the directory.
+
+### Windows is not supported, and that is a port
+
+Docker Desktop on macOS runs a Linux VM, so Windows could not be tested
+here. It would not have passed: the linker is invoked as `cc`, and the
+`errno` thunk picks between Darwin's `__error` and glibc's
+`__errno_location` with no third branch. Calling it "untested" would
+overstate it — it is unimplemented, and `packaging/README.md` says so
+rather than leaving it to a release to discover.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

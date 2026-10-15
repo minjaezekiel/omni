@@ -334,15 +334,43 @@ def test_printing_a_float_declares_the_s6b_externs():
         assert f'declare' in ir_text and f'@"{name}"' in ir_text
 
 
-def _run_object_bytes(object_bytes: bytes, link_libs: "list[str]" = []) -> str:
+def _runtime_libs() -> "list[str]":
+    """Omni's own `-l` flags, for the many places in this file that link
+    a binary directly.
+
+    They all passed nothing, which worked on macOS (libm is inside
+    libSystem) and failed on Linux with `undefined reference to 'fabs'`.
+    `ffi.runtime_link_flags` is the single place that knows which
+    libraries the runtime needs.
+    """
+    from omnilang.ffi import runtime_link_flags
+
+    return runtime_link_flags()
+
+
+def _run_object_bytes(object_bytes: bytes, link_libs: "list[str] | None" = None) -> str:
     """Links `object_bytes` into a real native binary, runs it, and
     returns its stdout -- the only way to actually prove S6b's
     formatting logic is correct (a static IR-text check can't verify
     what a runtime string-formatting loop actually produces). Mirrors
-    the manual verification pattern established for S3/S4."""
+    the manual verification pattern established for S3/S4.
+
+    **Defaults to the runtime's own libraries, not to nothing.** This
+    defaulted to `[]`, which was a third place the link line was decided
+    besides `omni build` and `verify.py` -- and the one that drifted. It
+    worked on macOS, where libm lives inside libSystem and `cc` resolves
+    `fabs` with no flag, and failed on Linux with `undefined reference
+    to 'fabs'` across 35 tests. `ffi.runtime_link_flags` is the one
+    place that knows.
+    """
     import subprocess
     import tempfile
     from pathlib import Path
+
+    from omnilang.ffi import runtime_link_flags
+
+    if link_libs is None:
+        link_libs = runtime_link_flags()
 
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(object_bytes)
@@ -1994,7 +2022,7 @@ def _compiled_source_streams(source: str):
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
         return run.stdout, run.stderr, run.returncode
@@ -2859,7 +2887,7 @@ def _leaked_bytes(source: str) -> int:
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
         assert link.returncode == 0, link.stderr
         run = subprocess.run(
             ["leaks", "--atExit", "--", binary_path], capture_output=True, text=True
@@ -3091,7 +3119,7 @@ def test_memory_stays_flat_as_allocation_count_grows():
             object_path = f.name
         binary_path = object_path.replace(".o", "_bin")
         try:
-            link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True)
+            link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True)
             assert link.returncode == 0, link.stderr
             before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
             subprocess.run([binary_path], capture_output=True, check=True)
@@ -3176,7 +3204,7 @@ def test_instrumented_counters_are_actually_incremented():
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True)
+        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True)
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
         assert run.stdout == "10\n"
@@ -5260,7 +5288,7 @@ def test_args_is_argv_without_the_program_name():
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path, "alpha", "beta"], capture_output=True, text=True)
         assert run.stdout == "2\narg: alpha\narg: beta\n"
@@ -5823,7 +5851,7 @@ def _run_under_scribbling_allocator(source: str) -> "tuple[str, int]":
         object_path = f.name
     binary_path = object_path.replace(".o", "_bin")
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path], capture_output=True, text=True)
+        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
         assert link.returncode == 0, link.stderr
         run = subprocess.run(
             [binary_path],

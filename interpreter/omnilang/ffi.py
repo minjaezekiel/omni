@@ -172,17 +172,48 @@ def library_stem(lib: str) -> str:
     return lib[3:] if lib.startswith("lib") else lib
 
 
+#: Libraries **Omni's own runtime** needs, regardless of what the
+#: program declares.
+#:
+#: `libm`, because the float builtins call `fabs`, `pow`, `floor`,
+#: `ceil`, `round` and `fmod`. On macOS that linked by accident: libm is
+#: part of libSystem, so `cc` resolves those symbols with no flag at
+#: all. On glibc it is a separate library and the link fails with
+#: `undefined reference to 'fabs'` — which is what six of the
+#: twenty-two examples did the first time they were built on Linux.
+#:
+#: **This is a runtime dependency, not an FFI-declared one.** It belongs
+#: here rather than being inferred from an `extern def`, because a
+#: program that never mentions `libm` still reaches it through
+#: `sqrt(x)` or `round(x)` — `examples/20` declares no externs at all.
+#: Passing `-lm` on macOS is a no-op (libm.dylib is a stub for
+#: libSystem), so one list serves both platforms and there is no
+#: platform switch to get wrong.
+_RUNTIME_LIBRARIES = ("m",)
+
+
+def runtime_link_flags() -> list[str]:
+    """The `-l` flags Omni's runtime needs for *any* program.
+
+    Exported so that nothing has to hard-code them. The test harness
+    linked with no libraries at all, which was a third place the link
+    line was decided and the one that drifted: it worked on macOS, where
+    libm is inside libSystem, and failed on Linux with `undefined
+    reference to 'fabs'` across 35 tests. One function, three callers.
+    """
+    return [f"-l{stem}" for stem in _RUNTIME_LIBRARIES]
+
+
 def link_flags(program: ast.Program) -> list[str]:
-    """The `-l` flags a compiled `program` needs, one per library named
-    by an `extern def`. Shared by `omni build` and by the tests, so the
-    two can't disagree about what a program links against."""
-    return [
-        f"-l{stem}"
-        for stem in sorted(
-            {
-                library_stem(s.lib)
-                for s in program.statements
-                if isinstance(s, ast.ExternFunctionDecl)
-            }
-        )
-    ]
+    """The `-l` flags a compiled `program` needs: Omni's own runtime
+    dependencies, plus one per library named by an `extern def`.
+
+    Shared by `omni build`, `omni exec` and the tests, so none of them
+    can disagree about what a program links against.
+    """
+    declared = {
+        library_stem(s.lib)
+        for s in program.statements
+        if isinstance(s, ast.ExternFunctionDecl)
+    }
+    return [f"-l{stem}" for stem in sorted(declared | set(_RUNTIME_LIBRARIES))]

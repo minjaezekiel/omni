@@ -2687,3 +2687,41 @@
   went 180 ms -> 122 ms and `omni analyze` 181 ms -> 146 ms. It matters
   because `omni analyze` runs on every keystroke from the editor. See
   ADR #62.
+
+- **Fixed: the native backend did not link on Linux.** Six of the
+  twenty-two examples failed with `undefined reference to 'fabs'`,
+  `'pow'`, `'floor'`, `'ceil'`, `'round'`. Omni's float builtins call
+  libm, and on macOS that linked *by accident* — libm is part of
+  libSystem, so `cc` resolves those symbols with no flag at all. On glibc
+  it is a separate library.
+
+  libm is now declared in `ffi._RUNTIME_LIBRARIES` as a dependency of
+  **Omni's runtime**, not inferred from an `extern def`: a program that
+  never mentions libm still reaches it through `sqrt(x)` or `round(x)`,
+  and `examples/20` declares no externs at all. `-lm` on macOS is a no-op,
+  so one list serves both platforms with no platform switch to get wrong.
+
+- **Fixed: `nan` printed as `-nan` on Linux.** glibc's `printf` honours a
+  nan's sign bit and x86 produces a *negative* quiet nan for `0.0 / 0.0`;
+  Darwin's libc prints `nan` either way. So the same program printed
+  different text on the two platforms — a two-runtime divergence of
+  exactly the kind ADR #45 exists to prevent.
+
+  `_format_float` now folds every nan to the canonical positive quiet nan
+  before formatting, by bit pattern rather than by `fabs` (which is
+  equally unspecified on a nan). This is the same decision the *sort* path
+  already made for the same reason — IEEE 754 leaves a nan's sign
+  unspecified — applied to the *printing* path.
+
+- **Fixed: the test harness linked without the runtime's libraries.**
+  Seven places in `tests/test_llvm_codegen.py` invoked `cc` with no `-l`
+  flags, which was a third place the link line was decided besides
+  `omni build` and `verify.py`, and the one that drifted. 35 tests passed
+  on macOS and failed on Linux. `ffi.runtime_link_flags()` is now the one
+  place that knows, and `_run_object_bytes`'s mutable `= []` default is
+  gone with it.
+
+  **All three were found by running the Linux half of CI in a container**
+  rather than waiting for CI to report it. Linux now passes in full:
+  1427 tests, and all 35 examples and stress programs pass every oracle
+  including LeakSanitizer and glibc's `MALLOC_PERTURB_`.

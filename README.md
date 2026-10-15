@@ -262,11 +262,22 @@ act and `tests/test_toolchain.py` fails if the installed LLVM is not the
 pinned one.
 
 **Where it is verified.** [CI](./.github/workflows/ci.yml) runs every
-oracle on macOS *and* Linux. Everything here was developed on macOS; the
-code distinguishes Darwin from glibc/musl where it must (the `errno`
-thunk, the stderr `FILE*`), and Linux's first CI run is what turns
-"untested" into an answer. Windows is neither tested nor supported —
-nothing handles `.exe` or a linker that is not `cc`.
+oracle on macOS *and* Linux, and both pass in full: 1453 tests on macOS,
+1427 on Linux (the difference is macOS-only tools like `leaks`), and all
+35 examples and stress programs clean on every oracle on both — output
+against `omni run`, `alloc == free`, a leak detector, AddressSanitizer,
+and a scribbling allocator.
+
+Linux was *untested* until it was run, and running it found three real
+bugs: the native backend did not link at all (`undefined reference to
+'fabs'` — libm is inside libSystem on macOS and separate on glibc),
+`nan` printed as `-nan` (glibc honours the sign bit that x86 sets), and
+the test harness had its own link line that had drifted. See
+[docs/decisions.md](./docs/decisions.md) ADR #63.
+
+**Windows is not supported**, and that is a port rather than a packaging
+gap: the linker is invoked as `cc`, and the `errno` thunk picks between
+Darwin's `__error` and glibc's `__errno_location` with no third branch.
 
 Nineteen example programs live in [examples/](./examples/), each paired
 with its expected output in `examples/expected/`. A good tour:
@@ -339,7 +350,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 62 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 63 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone

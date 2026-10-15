@@ -101,13 +101,21 @@ discipline as `rustc` locating `../lib/rustlib`.
 |---|---|---|---|
 | macOS arm64 | yes | yes | no |
 | macOS x86_64 | **no** — built from Homebrew `llvm@22` | yes | **yes** |
-| Linux x86_64 | yes | yes | no |
+| Linux x86_64 | yes | yes | **yes** — in a container |
 | Linux aarch64 | yes | yes | no |
 | Windows | wheel exists | **no** | no |
 
-Windows is not in the matrix: nothing in the backend handles `.exe` or a
-linker that is not `cc`, so a bundle would build and then fail at
-`omni build`. That is a real port, not a packaging target.
+Linux x86_64 was verified by running CI's jobs in a `python:3.13`
+container: install, all five no-LLVM commands, the native extra,
+`omni exec` against `omni run` for all 35 programs, the full test suite
+(1427 passing), and `verify.py` with LeakSanitizer and
+`MALLOC_PERTURB_`. It found three real bugs first — see ADR #63.
+
+Windows is not in the matrix, and it is **unimplemented rather than
+untested**: the linker is invoked as `cc`, and the `errno` thunk picks
+between Darwin's `__error` and glibc's `__errno_location` with no third
+branch. A bundle would build and then fail at `omni build`. That is a
+port.
 
 **No release has been cut yet**, so `install.sh` will report that it
 cannot find an asset until the first `v*` tag. Build one locally with

@@ -1533,6 +1533,31 @@ class LLVMCodegen:
 
     def _format_float(self, value: ir.Value, buf: ir.Value) -> ir.Value:
         assert self.builder is not None
+
+        # **Every `nan` is rendered as a *positive* one**, because the
+        # platform's `printf` is not a renderer this language can
+        # delegate to. glibc honours a nan's sign bit and prints
+        # `-nan`; Darwin's libc prints `nan` either way. x86 produces a
+        # *negative* quiet nan for `0.0 / 0.0`, so the same program
+        # printed `nan` on macOS and `-nan` on Linux — a two-runtime
+        # divergence of exactly the kind ADR #45 exists to prevent,
+        # found by building the examples in a Linux container.
+        #
+        # IEEE 754 leaves a nan's sign unspecified, which is why the
+        # *sort* path (`llvm_runtime`'s total order) already folds every
+        # nan to one key. This is the same decision for the *printing*
+        # path, and the two now agree with each other and with the
+        # interpreter, whose Python `repr` prints `nan`.
+        #
+        # Normalised by bit pattern rather than by `fabs`: `fabs` on a
+        # nan is unspecified in the same way, while 0x7FF8000000000000
+        # is the canonical positive quiet nan by construction.
+        canonical_nan = self.builder.bitcast(
+            ir.Constant(_I64, 0x7FF8000000000000), _F64
+        )
+        is_nan = self.builder.fcmp_unordered("uno", value, value)
+        value = self.builder.select(is_nan, canonical_nan, value, name="nan.normalised")
+
         f_fmt_ptr = self._string_constant("%.*f")
         e_fmt_ptr = self._string_constant("%.*e")
         dot_set_ptr = self._string_constant(".eEni")
