@@ -17,3 +17,7 @@ __pycache__/
 
 # macOS directory metadata.
 .DS_Store
+
+# PyInstaller output from `pyinstaller packaging/omni.spec`.
+build/
+dist/

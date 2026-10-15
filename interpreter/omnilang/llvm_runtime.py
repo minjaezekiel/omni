@@ -390,9 +390,14 @@ class RuntimeHelpers:
 
             builder.position_at_end(bump_block)
             count_slot = self._field(builder, self._header_of(builder, payload), 0)
-            builder.store(
-                builder.add(builder.load(count_slot), ir.Constant(_I32, 1)), count_slot
-            )
+            # **`monotonic`, which is LLVM's spelling of relaxed, and
+            # that is the correct ordering rather than a cheap one.** A
+            # retain publishes nothing: the caller already holds a
+            # reference, so the object is already reachable and already
+            # visible to it. All that is needed is that no two increments
+            # lose each other. This is exactly `Arc::clone`'s
+            # `Relaxed`.
+            builder.atomic_rmw("add", count_slot, ir.Constant(_I32, 1), "monotonic")
             builder.branch(done_block)
 
             builder.position_at_end(done_block)
@@ -416,8 +421,15 @@ class RuntimeHelpers:
             builder.position_at_end(drop_block)
             header = self._header_of(builder, payload)
             count_slot = self._field(builder, header, 0)
-            remaining = builder.sub(builder.load(count_slot), ir.Constant(_I32, 1))
-            builder.store(remaining, count_slot)
+            # **`release` on the decrement.** Everything this thread
+            # wrote to the object must be visible to whichever thread
+            # ends up running the destructor — which may be another one.
+            # `atomic_rmw` returns the value *before* the operation, so
+            # the test is against `previous - 1`.
+            previous = builder.atomic_rmw(
+                "sub", count_slot, ir.Constant(_I32, 1), "release"
+            )
+            remaining = builder.sub(previous, ir.Constant(_I32, 1))
             builder.cbranch(
                 builder.icmp_signed("<=", remaining, ir.Constant(_I32, 0)),
                 destroy_block,
@@ -432,11 +444,24 @@ class RuntimeHelpers:
             # dereferencing freed memory. When a weak reference does
             # outlive the object, `weak_release` is what finally frees it.
             builder.position_at_end(destroy_block)
+            # **An acquire fence before the destructor runs**, pairing
+            # with the `release` above. Without it this thread could run
+            # a destructor that reads fields another thread wrote before
+            # dropping *its* reference, and not see those writes. Rust's
+            # `Arc::drop` has the same fence for the same reason, and
+            # RustBelt found a real data race in `Arc` that everyone
+            # believed correct — so this is the one place in the runtime
+            # where the ordering is load-bearing rather than defensive.
+            builder.fence("acquire")
             destroy = builder.load(self._field(builder, header, 2))
             builder.call(destroy, [payload])
             builder.cbranch(
                 builder.icmp_signed(
-                    "<=", builder.load(self._field(builder, header, 1)), ir.Constant(_I32, 0)
+                    "<=",
+                    builder.load_atomic(
+                        self._field(builder, header, 1), "monotonic", 4
+                    ),
+                    ir.Constant(_I32, 0),
                 ),
                 free_block,
                 done_block,
@@ -485,9 +510,7 @@ class RuntimeHelpers:
             builder.cbranch(self._is_null(builder, payload), done_block, bump_block)
             builder.position_at_end(bump_block)
             weak_slot = self._field(builder, self._header_of(builder, payload), 1)
-            builder.store(
-                builder.add(builder.load(weak_slot), ir.Constant(_I32, 1)), weak_slot
-            )
+            builder.atomic_rmw("add", weak_slot, ir.Constant(_I32, 1), "monotonic")
             builder.branch(done_block)
             builder.position_at_end(done_block)
             builder.ret_void()
@@ -515,8 +538,10 @@ class RuntimeHelpers:
             builder.position_at_end(drop_block)
             header = self._header_of(builder, payload)
             weak_slot = self._field(builder, header, 1)
-            remaining = builder.sub(builder.load(weak_slot), ir.Constant(_I32, 1))
-            builder.store(remaining, weak_slot)
+            previous = builder.atomic_rmw(
+                "sub", weak_slot, ir.Constant(_I32, 1), "release"
+            )
+            remaining = builder.sub(previous, ir.Constant(_I32, 1))
             builder.cbranch(
                 builder.icmp_signed("<=", remaining, ir.Constant(_I32, 0)),
                 maybe_free,
@@ -524,9 +549,14 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(maybe_free)
+            builder.fence("acquire")
             builder.cbranch(
                 builder.icmp_signed(
-                    "<=", builder.load(self._field(builder, header, 0)), ir.Constant(_I32, 0)
+                    "<=",
+                    builder.load_atomic(
+                        self._field(builder, header, 0), "monotonic", 4
+                    ),
+                    ir.Constant(_I32, 0),
                 ),
                 free_block,
                 done_block,

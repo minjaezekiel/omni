@@ -1,0 +1,122 @@
+# Build the self-contained `omni` for each platform and attach it to a
+# GitHub Release.
+#
+# **The Rust model.** `rustup` downloads prebuilt toolchains; nobody
+# compiles rustc to use Rust. These artifacts are the same idea: one
+# file, carrying a frozen CPython and LLVM 22, needing no Python, no pip,
+# no virtualenv and no LLVM on the machine that runs it.
+#
+# What it still needs, and what Rust also needs, is a **system linker**:
+# `omni build` hands its object file to `cc` exactly as `rustc` hands
+# its object files to the platform linker on most targets. That is a
+# prerequisite shared with Rust, not a gap against it. `packaging/
+# install.sh` says so when `cc` is missing.
+#
+# Triggered by a tag, or by hand (`workflow_dispatch`) to check that the
+# build still works without cutting a release — which matters, because
+# a release pipeline that is only exercised at release time is a
+# pipeline that breaks at release time.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest        # arm64 runners
+            target: macos-aarch64
+          - os: macos-13            # the last x86_64 macOS runner
+            target: macos-x86_64
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: linux-aarch64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: install omni and the bundler
+        run: pip install -e "./interpreter[native]" pyinstaller
+
+      # llvmlite ships no macOS x86_64 wheel, so that one target builds
+      # it from source against Homebrew's LLVM 22. Stated here rather
+      # than discovered at release time.
+      - name: LLVM 22 for the target with no wheel
+        if: matrix.target == 'macos-x86_64'
+        run: |
+          brew install llvm@22
+          LLVM_CONFIG="$(brew --prefix llvm@22)/bin/llvm-config" \
+            pip install --no-binary :all: "llvmlite>=0.48,<0.49"
+
+      - name: build the bundle
+        run: pyinstaller --noconfirm packaging/omni.spec
+
+      # **The artifact is tested before it is published.** A release
+      # nobody ran is a release that does not work, and the one thing
+      # that broke the first time this was built by hand was
+      # `import "std/regex.om"` — the bundled standard library. So the
+      # smoke test compiles a program that imports it, from outside the
+      # repository, with a stripped environment.
+      - name: the artifact must actually work
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$PWD/dist/omni"
+          test -x "$BIN"
+          cp examples/21_regex.om "$RUNNER_TEMP/standalone.om"
+          cd "$RUNNER_TEMP"
+          env -i PATH=/usr/bin:/bin HOME="$HOME" "$BIN" run standalone.om
+          env -i PATH=/usr/bin:/bin HOME="$HOME" "$BIN" check standalone.om
+          env -i PATH=/usr/bin:/bin HOME="$HOME" "$BIN" lint standalone.om
+          env -i PATH="/usr/bin:/bin:$(dirname "$(command -v cc)")" HOME="$HOME" \
+            "$BIN" build standalone.om -o ./standalone
+          ./standalone > got.txt
+          cd "$GITHUB_WORKSPACE"
+          diff -u examples/expected/21_regex.expected "$RUNNER_TEMP/got.txt"
+
+      - name: name it for its target
+        run: mv dist/omni "dist/omni-${{ matrix.target }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omni-${{ matrix.target }}
+          path: dist/omni-${{ matrix.target }}
+          if-no-files-found: error
+
+  publish:
+    name: attach to the release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: checksums
+        run: |
+          cd artifacts
+          ls -la
+          shasum -a 256 omni-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/omni-*
+            artifacts/SHA256SUMS
+          generate_release_notes: true

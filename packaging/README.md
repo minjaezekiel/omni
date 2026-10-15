@@ -1,0 +1,75 @@
+# Shipping Omni
+
+The goal, stated in [docs/roadmap.md](../docs/roadmap.md)'s
+toolchain-distribution section: Omni should install without the person
+installing it facing developer-level setup. **Rust's model** — `rustup`
+downloads a prebuilt toolchain and nobody compiles `rustc` to use Rust.
+
+## What a user does
+
+```
+curl -LsSf https://raw.githubusercontent.com/minjaezekiel/omni/main/packaging/install.sh | sh
+```
+
+One self-contained file lands in `~/.omni/bin/omni`. It carries a frozen
+CPython **and LLVM 22**, so it needs no Python, no pip, no virtualenv and
+no LLVM on the machine that runs it. About 50 MB.
+
+## What it still needs, and why that is not a gap against Rust
+
+**A system linker.** `omni build` hands its object file to `cc`, exactly
+as `rustc` hands its object files to the platform linker on most
+targets. Xcode Command Line Tools on macOS (`xcode-select --install`),
+`build-essential` on Debian/Ubuntu. Rust documents the same
+prerequisite; `install.sh` says so when `cc` is missing.
+
+`omni run`, `omni check`, `omni lint`, `omni analyze` and `omni symbols`
+need no linker at all.
+
+## Building one
+
+```
+pip install -e "./interpreter[native]" pyinstaller
+pyinstaller --noconfirm packaging/omni.spec
+```
+
+`dist/omni` is the artifact. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+does this for four targets on a `v*` tag and attaches them to a GitHub
+Release with checksums.
+
+## Two things only a real packaging attempt found
+
+Both are in [`omni.spec`](./omni.spec) with the reasoning, and both are
+pinned by tests in `interpreter/tests/test_toolchain.py`.
+
+**LLVM has to be collected explicitly.** llvmlite's payload is a single
+~117 MB shared library with LLVM 22 statically linked in. Without
+`collect_all("llvmlite")` the bundle builds happily, weighs 8 MB, and
+fails on the first `omni build`.
+
+**The standard library has to travel with the executable.** A frozen
+build has no source tree, so `OMNI_HOME` derived from `__file__` pointed
+inside a temporary extraction directory and `import "std/regex.om"`
+looked for `/private/tmp/std/regex.om`. This is the
+standard-library-location problem every shipped compiler has, and
+`parser._omni_home` now answers it the way every shipped compiler does:
+`$OMNI_HOME` if set, else the bundle, else the source tree — the same
+discipline as `rustc` locating `../lib/rustlib`.
+
+## Per-platform state
+
+| Target | Prebuilt llvmlite wheel | Built by CI | Verified by hand |
+|---|---|---|---|
+| macOS arm64 | yes | yes | no |
+| macOS x86_64 | **no** — built from Homebrew `llvm@22` | yes | **yes** |
+| Linux x86_64 | yes | yes | no |
+| Linux aarch64 | yes | yes | no |
+| Windows | wheel exists | **no** | no |
+
+Windows is not in the matrix: nothing in the backend handles `.exe` or a
+linker that is not `cc`, so a bundle would build and then fail at
+`omni build`. That is a real port, not a packaging target.
+
+**No release has been cut yet**, so `install.sh` will report that it
+cannot find an asset until the first `v*` tag. Build one locally with
+the commands above in the meantime.

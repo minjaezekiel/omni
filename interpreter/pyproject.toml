@@ -34,11 +34,33 @@ requires-python = ">=3.11"
 # installed LLVM is not the pinned one, so the bump cannot happen by
 # accident.
 #
+# **An extra, not a hard dependency, and this file was wrong about it.**
+# `cmd_build`'s own docstring says llvmlite is imported lazily "so
+# run/check/tokens/ast keep working even on a setup that never installed
+# the native toolchain" -- and then this file required it, which made
+# that impossible: pip fails before any of those commands can run.
+#
+# It matters because **upstream ships no macOS x86_64 wheel for 0.48.0**
+# (arm64, manylinux x86_64/aarch64 and win_amd64 only), so on an Intel
+# Mac `pip install -e .` tried a source build and failed -- taking the
+# interpreter, the type checker and the linter down with it, none of
+# which need LLVM at all. The interpreter is pure Python and should
+# install anywhere Python does.
+#
+#   pip install -e .              # omni run / check / lint / analyze
+#   pip install -e ".[native]"    # adds omni build
+#
+# `omni build` without it is a plain-English error naming that command,
+# not an ImportError traceback.
+#
 # If no wheel exists for your platform: `brew install llvm@22` (macOS)
 # or your distro's llvm-22-dev, then
 #   LLVM_CONFIG=<path>/llvm-config LLVM_DIR=<path>/lib/cmake/llvm \
 #       pip install "llvmlite>=0.48,<0.49"
-dependencies = ["llvmlite>=0.48,<0.49"]
+dependencies = []
+
+[project.optional-dependencies]
+native = ["llvmlite>=0.48,<0.49"]
 
 [project.scripts]
 omni = "omnilang.cli:main"

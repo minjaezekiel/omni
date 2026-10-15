@@ -290,7 +290,29 @@ def cmd_build(path: str, out_path: str) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    from .llvm_codegen import LLVMCodegenError, compile_to_object
+    try:
+        from .llvm_codegen import LLVMCodegenError, compile_to_object
+    except ImportError as exc:
+        # **A plain-English error, because this one is reachable.**
+        # llvmlite is an optional extra (upstream ships no macOS x86_64
+        # wheel), so a perfectly good install can lack it — and the
+        # person who hits this wants the command to run, not a traceback
+        # through a third-party package. Omni's pitch includes
+        # plain-English compiler errors; an install problem deserves the
+        # same treatment as a type error.
+        if "llvmlite" not in str(exc):
+            raise
+        print(
+            "error: 'omni build' needs the native backend, which is an optional extra.\n"
+            "  --> install it with:  pip install 'omnilang[native]'\n"
+            "\n"
+            "'omni run', 'omni check', 'omni lint' and 'omni analyze' do not need it.\n"
+            "If pip cannot find a wheel for your platform (there is none for macOS\n"
+            "x86_64), see interpreter/pyproject.toml for building llvmlite against a\n"
+            "local LLVM 22.",
+            file=sys.stderr,
+        )
+        return 1
 
     try:
         object_bytes = compile_to_object(program, module_name=Path(path).stem)

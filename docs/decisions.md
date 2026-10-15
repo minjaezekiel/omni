@@ -5392,6 +5392,154 @@ snippet is expanded and run through the real parser.
 
 ---
 
+## 62. CI, atomic refcounts, a written memory model, and shipping the way Rust does
+
+**Status**: accepted and implemented.
+
+Four things, and they belong together: the first makes the other three
+checkable, and the fourth is what the first three were for.
+
+### CI — the oracles, as a gate
+
+The verification bar has been named in the README since Phase C and was
+run by hand. Running it in one sitting found four defects a green test
+suite had passed for months: every class with `__init__` released
+uninitialized memory, `bootstrap.sh` could not complete,
+`benchmarks/run.py --check` aborted on its first program, and
+`pip install -e .` failed outright. **All four were documented, believed
+in, and not executed.** A documented oracle nothing runs is weaker than
+an undocumented one that does, because it also buys false confidence.
+
+`interpreter/verify.py` is the oracle runner, and the decision that
+matters is that **CI calls the same entry point a developer calls** —
+`verify.py`, `benchmarks/run.py`, `bootstrap.sh`, `regex_sweep.py`.
+Nothing is reimplemented in YAML, so "it passes on my machine" and "it
+passes in CI" mean the same thing. Seven jobs: clean install, tests,
+oracles, benchmarks, self-hosting, regex, lint.
+
+**The gate was proved, not assumed.** Reintroducing the `__init__` bug
+makes `verify.py` fail with `scribbling allocator: DIFFER rc=-11` and
+`asan: AddressSanitizer:DEADLYSIGNAL`, and removing it again makes it
+pass. A gate nobody has seen fail is a gate nobody knows works.
+
+**Linux is in the matrix and is the experiment.** Everything here was
+developed on macOS. The code distinguishes Darwin from glibc/musl where
+it must, so Linux is untested rather than unsupported, and the only way
+to learn which is to run it — a red Linux job on the first run is a
+finding, not a misconfiguration. Two platform-specific oracles had to be
+paired rather than skipped: the leak detector is `leaks --atExit` on
+macOS and **LeakSanitizer** on Linux (which the roadmap's D11 item asks
+for by name, because Apple's bundled ASan runtime refuses
+`detect_leaks=1` on x86_64 macOS), and the scribbling allocator is
+`MallocPreScribble` there and **glibc's `MALLOC_PERTURB_`** here — from
+`mallopt(3)`, which fills allocated memory with the complement of a byte
+and freed memory with the byte. Exactly the same oracle.
+
+### Atomic refcounts
+
+ADR #16 locked this in; ADR #29 deferred it on one condition — that it
+land before native threads. All four counter sites are now atomic:
+
+| | ordering | why |
+|---|---|---|
+| `retain`, `weak_retain` | `atomicrmw add … monotonic` | A retain **publishes nothing**: the caller already holds a reference, so the object is already visible to it. `Arc::clone` uses `Relaxed` for the same reason. |
+| `release`, `weak_release` | `atomicrmw sub … release` | Everything this thread wrote must be visible to whichever thread runs the destructor. |
+| destructor entry | `fence acquire` | Pairs with that release. **The one load-bearing ordering in the runtime** — everything else would be merely slower if stronger; this is where getting it wrong reads memory this thread has no edge to. `Arc::drop` has the same fence, and RustBelt found a real data race in `Arc` that everyone believed correct. |
+
+**The cost, measured across repeated runs**: `rc_churn` — 2,000,000
+reference-count operations and almost nothing else — is **11–21%**
+slower. `escape_locals` and `array_locals`, whose RC traffic D4 already
+removed to zero, pay **nothing**. That contrast is the argument for what
+comes next: the cheapest atomic is the one not executed, and D4a's
+escape analysis already proves which objects cannot be reached by
+another thread.
+
+### The memory model — and the race that is still open
+
+`spec/13-memory-model.md`. Normative for what exists, a design for what
+does not.
+
+Writing it found that **making the counters atomic is necessary and not
+sufficient**. Storage is freed when *both* counts reach zero and each
+path reads the other count independently, so:
+
+```
+Thread A — release                 Thread B — weak_release
+atomicrmw sub strong -> 0
+                                   atomicrmw sub weak -> 0
+destroy(payload)
+load atomic weak  ==> 0  -> free
+                                   load atomic strong ==> 0  -> free
+                                                     DOUBLE FREE
+```
+
+No ordering fixes it: it is not a visibility problem but two decisions
+made from two reads where exactly one decision must be made. **The fix
+is `Arc`'s structure** — the strong references collectively hold one
+weak reference, so only `weak_release` ever frees and only one decrement
+can take that count to zero. Not applied yet because it moves a value
+two shipped milestones depend on: M30 gives a new object `weak = 0`, and
+D4a uses `weak = 1` as "this storage belongs to the frame". That is a
+deliberate change with its own verification.
+
+**Writing it down in full is the point.** RustBelt found its `Arc` race
+in code thousands had reviewed; a memory model that summarised this hole
+instead of drawing it would let a later proof attempt prove the wrong
+theorem. **Omni must not spawn an OS thread until it is closed**, and
+now there is one place that says so.
+
+### Shipping the way Rust does
+
+`rustup` downloads a prebuilt toolchain; nobody compiles `rustc` to use
+Rust. `packaging/` does the same: one self-contained `omni` carrying a
+frozen CPython **and LLVM 22**, needing no Python, pip, virtualenv or
+LLVM on the machine that runs it. ~50 MB, from
+`curl -LsSf …/install.sh | sh`.
+
+**What it still needs is a system linker, and that is not a gap against
+Rust.** `omni build` hands its object file to `cc` exactly as `rustc`
+hands its object files to the platform linker on most targets. Rust
+documents the same prerequisite. Everything except `omni build` needs no
+linker.
+
+**Two things only a real packaging attempt would have found**, both now
+pinned by tests:
+
+1. **LLVM must be collected explicitly.** llvmlite's payload is one
+   ~117 MB shared library with LLVM 22 linked in. Without
+   `collect_all("llvmlite")` the bundle builds happily, weighs 8 MB, and
+   fails on the first `omni build`.
+2. **The standard library must travel with the executable.** A frozen
+   build has no source tree, so `OMNI_HOME` derived from `__file__`
+   pointed into a temporary extraction directory and
+   `import "std/regex.om"` looked for `/private/tmp/std/regex.om`. This
+   is the standard-library-location problem every shipped compiler has;
+   `parser._omni_home` now answers it the way they all do — `$OMNI_HOME`
+   if set, else the bundle, else the source tree — which is `rustc`
+   locating `../lib/rustlib`.
+
+**And `llvmlite` stopped being a hard dependency.** `cmd_build`'s own
+docstring said it is imported lazily "so run/check/tokens/ast keep
+working even on a setup that never installed the native toolchain" — and
+`pyproject.toml` then required it, which made that impossible, because
+pip fails before any of those can run. It matters because upstream ships
+**no macOS x86_64 wheel**: on an Intel Mac `pip install -e .` took the
+interpreter, the type checker and the linter down with it, none of which
+need LLVM. It is the `native` extra now, and `omni build` without it is
+a plain-English line naming the fix rather than an ImportError through a
+third-party package.
+
+**The artifact is tested before it is published.** The release workflow
+compiles `examples/21_regex.om` — chosen because it imports the bundled
+standard library, which is the thing that broke — from outside the
+repository with a stripped environment, and diffs the output against the
+committed expected file. Verified locally on macOS x86_64: byte
+identical. The other three targets are built by CI and unverified by
+hand, which `packaging/README.md` states per platform rather than
+implying.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

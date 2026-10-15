@@ -196,40 +196,60 @@ against Python's `re`, through both runtimes, zero disagreements.
 
 ## Quickstart
 
+**Rust's model: one download, no prerequisites.**
+
+```
+curl -LsSf https://raw.githubusercontent.com/minjaezekiel/omni/main/packaging/install.sh | sh
+```
+
+That lands one self-contained `omni` in `~/.omni/bin`. It carries a
+frozen CPython **and LLVM 22**, so it needs no Python, no pip, no
+virtualenv and no LLVM on the machine that runs it — `rustup` downloads
+a prebuilt toolchain and nobody compiles `rustc` to use Rust. About
+50 MB. See [packaging/](./packaging/).
+
+**No release is cut yet**, so until the first `v*` tag, build the bundle
+yourself (`packaging/README.md`) or work from source:
+
 ```
 cd interpreter
-pip install -e .
+pip install -e .            # omni run / check / lint / analyze / symbols
+pip install -e ".[native]"  # adds omni build
 
 omni run ../examples/01_hello.om          # type-check, then interpret
 omni build ../examples/01_hello.om -o hi  # type-check, then compile
 ./hi
 ```
 
-That is the whole install, and it is checked by a test rather than
-remembered: `pip install -e .` pulls the one dependency (`llvmlite`,
-pinned — see below) and defines the `omni` command.
+**The interpreter is pure Python and installs anywhere Python does.**
+LLVM is the `native` extra rather than a hard dependency, because
+upstream ships no macOS x86_64 wheel — and requiring it there took the
+interpreter, the type checker and the linter down with it, none of which
+need LLVM. `omni build` without the extra says so in one line and names
+the fix.
 
-**What it needs from your machine.** Python 3.11+, and a C compiler on
-`PATH` for `omni build`, which links the object file with `cc` (Xcode
-Command Line Tools on macOS, `gcc`/`clang` on Linux). `omni run`,
-`omni check` and `omni lint` need neither.
+**What it needs from your machine.** Python 3.11+ for the source
+install (the bundle needs none), and **a C compiler on `PATH` for
+`omni build`**, which links with `cc`. Rust needs a system linker on
+most targets too, so that is a prerequisite shared with Rust rather than
+a gap against it. Everything except `omni build` works without one.
 
 **llvmlite is pinned to 0.48.x, deliberately.** It bundles LLVM 22.1.8,
-which is the version every measurement in
+the version every measurement in
 [docs/decisions.md](./docs/decisions.md) was taken against — and this
-backend is written against *observed* LLVM 22 behaviour, not against a
+backend is written against *observed* LLVM 22 behaviour, not a
 specification (ADR #37: `llvm.coro.end` returns `void` there where the
 documentation shows `i1`). For a compiler an unpinned toolchain is a
 correctness risk, not just an install risk, so a bump is a deliberate
 act and `tests/test_toolchain.py` fails if the installed LLVM is not the
 pinned one.
 
-**Verified on macOS.** The code distinguishes Darwin from glibc/musl
-where it must (the `errno` thunk, the stderr `FILE*`), but there is no
-CI, so Linux is untested rather than unsupported. Windows is neither —
-nothing handles `.exe` or a non-`cc` linker. See
-[docs/roadmap.md](./docs/roadmap.md)'s toolchain-distribution section
-for what a real release would need.
+**Where it is verified.** [CI](./.github/workflows/ci.yml) runs every
+oracle on macOS *and* Linux. Everything here was developed on macOS; the
+code distinguishes Darwin from glibc/musl where it must (the `errno`
+thunk, the stderr `FILE*`), and Linux's first CI run is what turns
+"untested" into an answer. Windows is neither tested nor supported —
+nothing handles `.exe` or a linker that is not `cc`.
 
 Nineteen example programs live in [examples/](./examples/), each paired
 with its expected output in `examples/expected/`. A good tour:
@@ -302,7 +322,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 61 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 62 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone
@@ -311,6 +331,10 @@ decision. Nothing ships on the strength of an argument alone:
 - [editors/vscode/](./editors/vscode/) — the VS Code extension:
   highlighting, diagnostics, outline, snippets. No dependencies, no
   build step
+- [packaging/](./packaging/) — the self-contained `omni` bundle and its
+  installer, Rust's model: one download, no prerequisites
+- [.github/workflows/](./.github/workflows/) — CI, which runs every
+  oracle below on macOS and Linux
 - [compiler/](./compiler/) — `omnic`, the self-hosted compiler
 - [std/](./std/) — the standard library's Omni-source modules
 - [examples/](./examples/) — example programs with expected output

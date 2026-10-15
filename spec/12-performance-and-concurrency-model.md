@@ -357,6 +357,12 @@ Two mechanisms make it affordable:
 
 ### 4.5 The memory model itself
 
+**Written: see [13-memory-model.md](./13-memory-model.md)** (D6, ADR #62).
+It is normative for what exists — every reference count is atomic now,
+with the orderings stated — and it names the one race that is still
+open, which must be closed before Omni spawns an OS thread.
+
+
 Before threads land, this file must additionally specify, in normative
 terms:
 

@@ -2885,10 +2885,23 @@ def test_managed_objects_are_allocated_through_the_arc_allocator():
     assert '@"omni.alloc"' in ir_text
     assert '@"omni.retain"' in ir_text
     assert '@"omni.release"' in ir_text
-    # The refcount is bumped with a plain add, not an `atomicrmw`: this
-    # backend is single-threaded, so non-atomic is both correct and
-    # fastest. See ADR #29 -- this becomes atomic before native threads.
-    assert "atomicrmw" not in ir_text
+    # **The refcount is atomic, and the orderings are the point.** ADR
+    # #16 locked this in and ADR #29 deferred it on one condition: that
+    # it land before native threads. A retain is `monotonic` (LLVM's
+    # relaxed) because it publishes nothing -- the caller already holds
+    # a reference, so the object is already visible to it. A release is
+    # `release`, because everything this thread wrote must be visible to
+    # whichever thread runs the destructor.
+    assert 'atomicrmw add' in ir_text
+    assert 'atomicrmw sub' in ir_text
+    assert 'monotonic' in ir_text
+    assert 'release' in ir_text
+    # And an acquire fence before the destructor, pairing with that
+    # release. Rust's `Arc::drop` has the same fence for the same
+    # reason, and RustBelt found a real data race in `Arc` that everyone
+    # believed correct -- so this is the one ordering in the runtime that
+    # is load-bearing rather than defensive.
+    assert 'fence acquire' in ir_text
 
 
 def test_scalars_are_never_retained_or_released():

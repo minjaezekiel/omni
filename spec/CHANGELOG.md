@@ -2589,3 +2589,63 @@
   clean virtualenv with one command and compiling a native binary from it.
   The README now also states what the install needs from the machine
   (Python 3.11+, and `cc` for `omni build`) and that only macOS is tested.
+
+- **CI: the oracles are a gate.** `.github/workflows/ci.yml`, seven jobs on
+  macOS *and* Linux. `interpreter/verify.py` is the oracle runner, and CI
+  calls the same entry points a developer calls — `verify.py`,
+  `benchmarks/run.py`, `bootstrap.sh`, `regex_sweep.py` — so nothing is
+  reimplemented in YAML. The gate was proved rather than assumed:
+  reintroducing the `__init__` bug makes it fail on both the scribbling
+  allocator and ASan, and removing it makes it pass.
+
+  Two platform-specific oracles are paired rather than skipped: the leak
+  detector is `leaks --atExit` on macOS and **LeakSanitizer** on Linux
+  (the roadmap's D11 item, since Apple's ASan runtime refuses
+  `detect_leaks=1` on x86_64 macOS), and the scribbling allocator is
+  `MallocPreScribble` there and **glibc's `MALLOC_PERTURB_`** here.
+  **Linux is new and is the experiment** — the code distinguishes Darwin
+  from glibc/musl where it must, so it is untested rather than
+  unsupported.
+
+- **Every reference count is atomic** (ADR #16's condition, met).
+  `retain`/`weak_retain` are `atomicrmw add … monotonic` — a retain
+  publishes nothing — and `release`/`weak_release` are
+  `atomicrmw sub … release` with an **acquire fence before the
+  destructor**, which is the one load-bearing ordering in the runtime.
+  Measured cost: `rc_churn` 11–21% slower; `escape_locals` and
+  `array_locals`, whose RC traffic D4 removed to zero, pay nothing.
+
+- **The memory model is written**: `spec/13-memory-model.md` (D6).
+  Normative on what is atomic and with what ordering, the happens-before
+  edges `spawn`/`await` guarantee, publication safety, and what
+  `compute(unsafe)` suspends (nothing, deliberately, until it says).
+
+  Writing it found that atomic counters are **necessary and not
+  sufficient**: storage is freed when both counts reach zero and each path
+  reads the other independently, so a concurrent `release` and
+  `weak_release` can both free. The fix is `Arc`'s structure — the strong
+  references collectively hold one weak reference — and it is not applied
+  yet because it moves a value M30 and D4a both depend on. **Omni must not
+  spawn an OS thread until it is closed**, and now one document says so.
+
+- **Omni ships the way Rust does.** `packaging/` builds one
+  self-contained `omni` carrying a frozen CPython and LLVM 22 — no Python,
+  pip, virtualenv or LLVM needed on the machine that runs it, ~50 MB, from
+  `curl -LsSf …/install.sh | sh`. It still needs a system linker for
+  `omni build`, exactly as `rustc` does on most targets.
+
+  Two things only a real packaging attempt found: LLVM must be collected
+  explicitly (without it the bundle weighs 8 MB and fails on the first
+  `omni build`), and **the standard library must travel with the
+  executable** — a frozen build has no source tree, so `import
+  "std/regex.om"` looked for `/private/tmp/std/regex.om`.
+  `parser._omni_home` now resolves `$OMNI_HOME`, then the bundle, then the
+  source tree, which is `rustc` locating `../lib/rustlib`.
+
+- **`llvmlite` is the `native` extra, not a hard dependency.** `cmd_build`
+  imports it lazily "so run/check/tokens/ast keep working even on a setup
+  that never installed the native toolchain", and requiring it made that
+  impossible. Upstream ships no macOS x86_64 wheel, so on an Intel Mac
+  `pip install -e .` took the interpreter, type checker and linter down
+  with it. `omni build` without it now names the fix in one line.
+  See ADR #62.

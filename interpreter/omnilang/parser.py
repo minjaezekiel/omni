@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import sys
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -65,7 +67,35 @@ from .tokens import Token, TokenType
 #: at `std/` next to the spec and the examples rather than inside the
 #: Python package: `omnilang` is one implementation of Omni, not the
 #: home of Omni's own code.
-OMNI_HOME = Path(__file__).resolve().parents[2]
+def _omni_home() -> Path:
+    """Where Omni's own standard library lives — its *sysroot*.
+
+    Three sources, in order, and the order is the design:
+
+    1. **`$OMNI_HOME`**, so a user can point at a checkout without
+       reinstalling. Rust has the same escape hatch for the same reason.
+    2. **The bundle**, when running as a self-contained binary. A frozen
+       build has no source tree: `__file__` points inside a temporary
+       extraction directory, so deriving the sysroot from it finds
+       `/private/tmp/std/regex.om` and fails. This is the
+       standard-library-location problem every shipped compiler has, and
+       the answer is every shipped compiler's: **the standard library
+       travels with the executable and is found relative to it**, the way
+       `rustc` locates `../lib/rustlib`. Found by actually building a
+       bundle and running it — `import "std/regex.om"` was the first
+       thing that broke.
+    3. **The source tree**, for a development checkout.
+    """
+    override = os.environ.get("OMNI_HOME")
+    if override:
+        return Path(override).resolve()
+    bundled = getattr(sys, "_MEIPASS", None)
+    if bundled is not None:
+        return Path(bundled).resolve()
+    return Path(__file__).resolve().parents[2]
+
+
+OMNI_HOME = _omni_home()
 
 _EQUALITY_OPS = {TokenType.EQ: "==", TokenType.NEQ: "!="}
 _COMPARISON_OPS = {

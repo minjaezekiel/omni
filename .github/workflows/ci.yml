@@ -1,0 +1,230 @@
+# Omni CI — the oracles, as a gate.
+#
+# This project's verification bar has been written down since Phase C and
+# was run by hand. In one sitting, actually running it found four defects
+# a green test suite had passed for months: every class with `__init__`
+# released uninitialized memory, `compiler/bootstrap.sh` could not
+# complete, `benchmarks/run.py --check` aborted on its first program, and
+# `pip install -e .` failed outright. All four were documented, believed
+# in, and not executed. A documented oracle nothing runs is weaker than
+# an undocumented one that does, because it also buys false confidence.
+#
+# Every job here invokes the **same entry point a developer invokes** —
+# `interpreter/verify.py`, `benchmarks/run.py`, `compiler/bootstrap.sh`,
+# `stress/regex_sweep.py`. Nothing is reimplemented in YAML, so "it
+# passes on my machine" and "it passes in CI" mean the same thing.
+#
+# **Linux is new here and is the experiment.** Everything in this
+# repository was verified on macOS. The code distinguishes Darwin from
+# glibc/musl where it must (the `errno` thunk, the stderr `FILE*`), so
+# Linux is untested rather than unsupported — and the only way to learn
+# which is to run it. A red Linux job on the first run is a finding, not
+# a misconfiguration.
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A superseded run tells you nothing you want, and these jobs are not
+# cheap — `bootstrap.sh` interprets 3,844 lines of Omni compiling itself.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  # The failure that made this file exist. Checked *before* anything
+  # else, because every other job starts by installing.
+  install:
+    name: clean install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # `--no-cache-dir` on purpose: a locally-built wheel in pip's cache
+      # is exactly what hid this problem the first time. The interpreter
+      # is pure Python and must install anywhere Python does.
+      - name: pip install -e . (no native extra, no cache)
+        run: pip install --no-cache-dir -e ./interpreter
+
+      - name: the commands that need no LLVM must work
+        run: |
+          omni run examples/01_hello.om
+          omni check examples/05_classes_and_traits.om
+          omni lint std/regex.om
+          omni analyze examples/01_hello.om > /dev/null
+          omni symbols examples/17_encapsulation.om > /dev/null
+
+      # Without the extra, `omni build` must explain itself rather than
+      # raise an ImportError through a third-party package.
+      - name: omni build without the extra explains itself
+        run: |
+          if omni build examples/01_hello.om -o /tmp/should-not-exist; then
+            echo "expected 'omni build' to fail without the native extra"; exit 1
+          fi
+          omni build examples/01_hello.om -o /tmp/x 2>&1 \
+            | grep -q "omnilang\[native\]" || {
+              echo "the error does not name the fix"; exit 1; }
+
+      - name: the native extra installs and builds a real binary
+        run: |
+          pip install --no-cache-dir -e "./interpreter[native]"
+          omni build examples/05_classes_and_traits.om -o /tmp/omni-ci-bin
+          /tmp/omni-ci-bin
+
+  tests:
+    name: tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.13"]
+        include:
+          # One older interpreter, because `requires-python = ">=3.11"`
+          # is a claim and an untested claim is a guess.
+          - os: ubuntu-latest
+            python: "3.11"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - run: pip install -e "./interpreter[native]" pytest
+      - name: pytest
+        working-directory: interpreter
+        run: python -m pytest -q
+
+  # The five-oracle sweep over every example and stress program.
+  oracles:
+    name: oracles (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e "./interpreter[native]"
+      # On macOS the leak oracle is `leaks --atExit`; on Linux it is
+      # LeakSanitizer, which `docs/roadmap.md`'s D11 item asks for by
+      # name because Apple's bundled ASan runtime refuses
+      # `detect_leaks=1` on x86_64 macOS. The scribbling allocator is
+      # `MallocPreScribble` there and glibc's `MALLOC_PERTURB_` here.
+      # `verify.py` picks per platform; neither is skipped.
+      - name: verify.py (output, opt/no-opt, alloc==free, leaks, ASan, scribble)
+        working-directory: interpreter
+        run: python verify.py
+
+  benchmarks:
+    name: benchmarks
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e "./interpreter[native]"
+      # `--compare` fails on a **counter** regression (allocations, RC
+      # operations, bounds checks — these are exact) and only *reports*
+      # wall time and RSS, which are noisy. Treating jitter as a
+      # regression trains people to ignore the tool, and a CI runner is
+      # the jitteriest machine there is.
+      - name: counters must not regress
+        working-directory: interpreter
+        run: python benchmarks/run.py --compare
+      # Every benchmark is also a program, and a benchmark that is not a
+      # correct program measures nothing.
+      - name: each benchmark still matches omni run
+        working-directory: interpreter
+        run: python benchmarks/run.py --check
+
+  self-hosting:
+    name: self-hosting fixed point
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e ./interpreter
+      # Stage 1 and Stage 2 must be byte-identical: the Python
+      # interpreter running omnic.om, and omnic's own compiled output
+      # running natively, agreeing exactly on how to compile the same
+      # source. This could not complete at all until recently.
+      - name: bootstrap.sh
+        working-directory: compiler
+        run: bash bootstrap.sh
+
+  regex:
+    name: regex vs Python's re
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e "./interpreter[native]"
+      # std/regex.om is written in Omni, so the two Omni runtimes
+      # agreeing proves nothing about whether the engine is right. The
+      # reference is an independent, mature implementation.
+      - name: 4836 cases through omni run
+        working-directory: interpreter
+        run: python stress/regex_sweep.py
+      - name: 4836 cases through a native binary
+        working-directory: interpreter
+        run: python stress/regex_sweep.py --native
+
+  lint:
+    name: the standard library lints clean
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e ./interpreter
+      # A linter whose own standard library fails it is not credible.
+      - name: omni lint std/
+        run: |
+          for file in std/*.om; do omni lint "$file"; done
+      # The examples are the language's shop window; they stay clean
+      # except where the finding is the point (examples/14's unreachable
+      # `println`, which its own comment describes).
+      - name: the examples lint clean, bar the one deliberate finding
+        run: |
+          failures=0
+          for file in examples/*.om; do
+            case "$file" in *14_exit_and_panic_model.om) continue;; esac
+            omni lint "$file" || failures=1
+          done
+          exit $failures
