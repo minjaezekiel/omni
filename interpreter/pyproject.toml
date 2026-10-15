@@ -4,17 +4,41 @@ version = "0.1.0"
 description = "Reference tree-walking interpreter for the Omni language"
 requires-python = ">=3.11"
 # llvmlite: Phase C's (M19+) LLVM native-codegen backend (`omni build`).
-# The project's first native (non-pure-Python) dependency. Needs an LLVM
-# matching whatever llvmlite itself was built against to build from
-# source (llvmlite 0.48.0 -> LLVM 22; check `pip show llvmlite` and
-# llvmlite's own release notes if this ever needs bumping) -- if no
-# prebuilt wheel exists for your platform, `brew install llvm` (macOS)
-# or your distro's llvm-22-dev package, then:
+# The project's first native (non-pure-Python) dependency.
+#
+# **Pinned to one minor version, and that is the policy rather than
+# caution.** docs/roadmap.md's toolchain-distribution section says
+# stability means "a deliberate, pinned-LLVM-version-per-release policy
+# (Rust's model), not 'whatever the developer's machine happens to
+# have'". That was written about shipping Omni and never applied to this
+# file, and `>=0.48.0` had two consequences:
+#
+# 1. **A clean install failed.** It resolved to llvmlite 0.50.0, which
+#    has no prebuilt wheel for every platform this supports, so pip fell
+#    back to a source build and `pip install -e interpreter/` -- the
+#    first command in the README -- did not work.
+# 2. **It silently chose an LLVM version.** This backend is written
+#    against *observed* LLVM 22 behaviour: ADR #37 records that
+#    `llvm.coro.end` returns `void` in LLVM 22 where the documentation
+#    and every tutorial show `i1`, and that the coroutine passes happen
+#    to be in the O0 pipeline. Both were established by building and
+#    running a binary, not by reading a spec, so neither is guaranteed
+#    to survive an LLVM bump. For a *compiler*, an unpinned toolchain
+#    dependency is a correctness risk and not merely an install risk.
+#
+# llvmlite 0.48.x bundles LLVM 22.1.8, which is the version every
+# measurement in docs/decisions.md was taken against. Bumping it is a
+# deliberate act: raise the pin, run the full suite, and re-run the
+# five oracles (output vs `omni run`, alloc == free, `leaks`, ASan, the
+# scribbling allocator). `tests/test_toolchain.py` fails loudly if the
+# installed LLVM is not the pinned one, so the bump cannot happen by
+# accident.
+#
+# If no wheel exists for your platform: `brew install llvm@22` (macOS)
+# or your distro's llvm-22-dev, then
 #   LLVM_CONFIG=<path>/llvm-config LLVM_DIR=<path>/lib/cmake/llvm \
-#       pip install llvmlite
-# See spec/CHANGELOG.md's M19 entry and docs/roadmap.md's "Toolchain
-# distribution" section for the full story.
-dependencies = ["llvmlite>=0.48.0"]
+#       pip install "llvmlite>=0.48,<0.49"
+dependencies = ["llvmlite>=0.48,<0.49"]
 
 [project.scripts]
 omni = "omnilang.cli:main"

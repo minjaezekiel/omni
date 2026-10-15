@@ -205,6 +205,32 @@ omni build ../examples/01_hello.om -o hi  # type-check, then compile
 ./hi
 ```
 
+That is the whole install, and it is checked by a test rather than
+remembered: `pip install -e .` pulls the one dependency (`llvmlite`,
+pinned — see below) and defines the `omni` command.
+
+**What it needs from your machine.** Python 3.11+, and a C compiler on
+`PATH` for `omni build`, which links the object file with `cc` (Xcode
+Command Line Tools on macOS, `gcc`/`clang` on Linux). `omni run`,
+`omni check` and `omni lint` need neither.
+
+**llvmlite is pinned to 0.48.x, deliberately.** It bundles LLVM 22.1.8,
+which is the version every measurement in
+[docs/decisions.md](./docs/decisions.md) was taken against — and this
+backend is written against *observed* LLVM 22 behaviour, not against a
+specification (ADR #37: `llvm.coro.end` returns `void` there where the
+documentation shows `i1`). For a compiler an unpinned toolchain is a
+correctness risk, not just an install risk, so a bump is a deliberate
+act and `tests/test_toolchain.py` fails if the installed LLVM is not the
+pinned one.
+
+**Verified on macOS.** The code distinguishes Darwin from glibc/musl
+where it must (the `errno` thunk, the stderr `FILE*`), but there is no
+CI, so Linux is untested rather than unsupported. Windows is neither —
+nothing handles `.exe` or a non-`cc` linker. See
+[docs/roadmap.md](./docs/roadmap.md)'s toolchain-distribution section
+for what a real release would need.
+
 Nineteen example programs live in [examples/](./examples/), each paired
 with its expected output in `examples/expected/`. A good tour:
 

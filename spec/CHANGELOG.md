@@ -2567,3 +2567,25 @@
   unused-parameter warning points at the parameter instead of at the whole
   `def` line, and a binding's diagnostic covers the name's own extent
   rather than the enclosing statement's. See ADR #61.
+
+- **Fixed: a clean install did not work.** `pip install -e interpreter/` —
+  the first command in the README — failed. `llvmlite>=0.48.0` resolved to
+  0.50.0, which has no prebuilt wheel for every supported platform, so pip
+  fell back to a source build against an LLVM the machine did not have.
+
+  Pinned to `>=0.48,<0.49`, which is the policy `docs/roadmap.md` already
+  stated for shipping Omni ("a deliberate, pinned-LLVM-version-per-release
+  policy (Rust's model), not 'whatever the developer's machine happens to
+  have'") and had never applied to its own manifest. The second
+  consequence of the open bound mattered more than the first: this backend
+  is written against *observed* LLVM 22 behaviour — ADR #37 records that
+  `llvm.coro.end` returns `void` there where the documentation and every
+  tutorial show `i1` — so for a compiler an unpinned toolchain is a
+  correctness risk and not merely an install risk.
+
+  `tests/test_toolchain.py` now fails if the dependency is unbounded above
+  or the installed LLVM is not the pinned major, so a bump is a deliberate
+  act rather than something a resolver does. Verified by installing into a
+  clean virtualenv with one command and compiling a native binary from it.
+  The README now also states what the install needs from the machine
+  (Python 3.11+, and `cc` for `omni build`) and that only macOS is tested.
