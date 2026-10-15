@@ -5253,6 +5253,145 @@ true as of this milestone.
 
 ---
 
+## 61. Editor support: the compiler is the source of truth, and the grammar is the one exception
+
+**Status**: accepted and implemented.
+
+**Context**: ADR #60 shipped a linter that found 114 real problems. It
+is run by typing `omni lint` at a terminal, which means in practice it
+is run almost never. **A warning nobody sees is a warning nobody acts
+on**, and the same is true of a type error that only appears after a
+save-and-rerun cycle. The gap was not in the analysis; it was that
+nothing put the analysis where the programmer is looking.
+
+### The decision
+
+`editors/vscode/` — syntax highlighting, errors and warnings as you
+type, outline/breadcrumbs/go-to-symbol, snippets, and run/build
+commands.
+
+**The compiler is the single source of truth.** Diagnostics come from
+`omni analyze`, the outline from `omni symbols`, both LSP-shaped JSON
+built by the real parser and type checker. The extension re-implements
+no part of the language. This is not a stylistic preference: an
+extension that scanned the text with its own regexes would disagree with
+the compiler the first time the grammar changed, and — because nothing
+compares the two — it would disagree *silently*, which is the failure
+mode this project rejects everywhere else.
+
+**Syntax highlighting is the one exception, and it is unavoidable.** A
+TextMate grammar is how VS Code colours text *before anything has run*,
+so it cannot come from the parser. That makes it the only part of the
+extension that can drift, and it is treated accordingly: a test checks
+the grammar against the lexer's own `KEYWORDS` and `_ESCAPES` tables, so
+a new keyword cannot quietly start rendering as a plain identifier.
+
+It was also validated rather than eyeballed. The grammar was run through
+**VS Code's own TextMate engine** (`vscode-textmate` plus
+`vscode-oniguruma`, in a scratch directory — not a project dependency)
+over all 23 examples and `std/regex.om`: 9182 non-blank tokens, nothing
+falsely flagged `invalid`, and every one of the 1046 unscoped tokens an
+ordinary local identifier (`c`, `ch`, `i`, `n`), which is exactly what a
+plain variable reference should be. Checking a grammar by looking at
+colours in a screenshot would have proved far less.
+
+**Zero dependencies and no build step.** The extension installs by
+symlinking the folder into `~/.vscode/extensions` — no `npm install`, no
+bundler, nothing to keep in step with a toolchain. The toolchain-
+distribution section of the roadmap says end users should not face
+developer-level install complexity; a build system required to *read*
+your own code is exactly that, and the only thing it would have bought
+is the `vscode-languageclient` package.
+
+### Three things the extension needed that did not exist
+
+**1. There was no machine-readable output of any kind.** An extension
+would have had to regex-parse human-readable text — the wrong
+architecture, and broken the first time a message is reworded. So
+`omni analyze` (errors *and* warnings, one pass), `omni symbols`, and
+`--json` on `check` and `lint`.
+
+The payload is LSP's own `PublishDiagnosticsParams` rather than an
+invented format. That means it is already correct for any editor, and
+that `omni analyze` and a future `omni lsp` cannot drift apart. The
+zero-based conversion lives in exactly one function (`diagnostics.to_lsp`)
+because LSP positions are zero-based and Omni's are one-based, and that
+is the single most likely thing to get wrong here — so the test for it
+reads *the text the range covers* rather than comparing integers, since
+an off-by-one producing plausible numbers would pass any test that only
+compared numbers.
+
+`omni analyze` always exits 0, even on a file full of errors: the
+analysis succeeded and the diagnostics are the result. A tool that had
+to distinguish "the file has errors" from "omni failed to run" by exit
+code could not.
+
+**2. The type checker reported one error and stopped.**
+`check_program(..., collect_errors=True)` reports every statement's
+error instead. A compiler is right to stop — once a program is rejected,
+continuing costs time and risks cascading nonsense. An editor is not:
+showing one squiggle at a time, and revealing the second only once the
+first is fixed and the file saved, is the difference between a language
+that feels supported and one that does not.
+
+Off by default, so `omni run`, `omni build` and every existing caller
+behave exactly as before, down to *which* error they report. The
+granularity is the statement, which is what this checker already reports
+at, so it needed no new position tracking — only a `try` around the two
+top-level loops plus `_recover_binding`, which defines a failed `let`'s
+name anyway so that one bad `let total: Int = "x"` does not make every
+later `total` a second, fictional error about an undefined variable.
+Cascades bury the one real finding and an editor draws them as a wall of
+squiggles.
+
+**3. Parameters had no recorded position.** So an unused-parameter
+warning underlined the whole `def` line, which in an editor reads as
+"something about this function" rather than "this parameter".
+`Parser._param_list` records them in the same side table statements use,
+and `lint.py` now gives a binding's diagnostic the *name's* own extent
+rather than the statement's — so the squiggle sits under `label`, not
+under 48 characters of signature. A range that underlines the wrong
+characters is worse than one that underlines the statement, so
+`_name_span` verifies the text at the column really is the name before
+narrowing, and falls back to a bare point when it is not.
+
+### What is deliberately not here
+
+**A language server.** `omni analyze` is run per change — debounced,
+against the unsaved buffer — which is fast enough at the sizes Omni
+programs reach today and needs no protocol implementation. Hover,
+completion, rename and find-references are what a long-running server
+would buy, and none of them exists yet in any form, so building the
+transport first would be building the half that does not carry the
+value. `Diagnostic` is already the shape such a server would publish,
+which is what the roadmap claimed in M6 and has been true since ADR #60.
+
+**Format-on-save**, because `omni fmt` does not exist and there is
+nothing for it to call.
+
+### The detail that would have been a bug
+
+**The unsaved buffer is analysed, not the file on disk** — otherwise the
+diagnostics describe what you last saved rather than what you are
+typing. The buffer is written to a hidden *sibling* file
+(`.name.omni-buffer.om`), not to `/tmp`, because **Omni resolves an
+`import` relative to the importing file** (ADR #12): a copy in `/tmp`
+would report every import in the file as missing, on every keystroke.
+Live-tested with a real relative import, and the file is removed as soon
+as the analysis returns, with a timeout sweep so a crashed analysis
+cannot leave one behind in someone's project.
+
+49 new tests, **1428 passing.** Three of them failed on the first run
+and each was a real defect in what I had written rather than in the
+code: the `enum` snippet was missing the commas Omni requires between
+variants, and two outline assertions encoded things the AST does not say
+(that a trait default belongs to the conforming class, and that every
+example declares something). A snippet that does not parse hands the
+programmer broken code and blames them for it, which is why every
+snippet is expanded and run through the real parser.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

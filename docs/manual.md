@@ -95,6 +95,8 @@ The `omni` CLI (implemented in `interpreter/omnilang/cli.py`):
 | `omni build file.om -o prog` | Type-check, compile to a native binary, and link it |
 | `omni check file.om` | Type-check only, no execution |
 | `omni lint file.om` | Report legal-but-probably-wrong code (exit 1 if any) |
+| `omni analyze file.om` | Every error and warning as LSP JSON (what an editor runs) |
+| `omni symbols file.om` | The file's declarations as JSON, for an outline |
 | `omni tokens file.om` | Dump the lexer's token stream (debugging) |
 | `omni ast file.om` | Dump the parsed AST (debugging) |
 | `omni run --trace-arc file.om` | Execute, printing every retain/release event |
@@ -792,6 +794,9 @@ Everything below is a **free function** — `push(arr, x)`, never
 | `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |
 | `omni build` | shipped | Compile to a native binary and link it |
 | `omni add` | **PLANNED** | Package manager, reads `omni.toml` |
+| `omni analyze` / `omni symbols` | shipped | LSP-shaped JSON for editors; `--json` is also on `check` and `lint` |
+| VS Code extension | shipped | `editors/vscode/` — highlighting, diagnostics, outline, snippets. Zero dependencies, no build step |
+| Language server (`omni lsp`) | **PLANNED** | Hover, completion, rename, find-references. `Diagnostic` is already the shape it would publish |
 
 The planned commands are tracked in `docs/roadmap.md`'s "Ecosystem &
 Process" section with their own sequencing notes.

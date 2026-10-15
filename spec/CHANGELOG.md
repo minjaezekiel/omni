@@ -2530,3 +2530,40 @@
   the unused-import check impossible rather than unimplemented. One
   `ImportRecord` per import, in the same spirit as `Parser.positions`.
   See ADR #60.
+
+- **Editor support: a VS Code extension**, `editors/vscode/` — syntax
+  highlighting for `.om`, errors and warnings in the editor as you type,
+  outline / breadcrumbs / go-to-symbol, 15 snippets, and run/build
+  commands. **Zero dependencies and no build step**: it installs by
+  symlinking the folder into `~/.vscode/extensions`.
+
+  **The compiler is the single source of truth.** Diagnostics come from
+  `omni analyze` and the outline from `omni symbols`, both LSP-shaped JSON
+  built by the real parser and type checker; the extension re-implements
+  no part of the language. Syntax highlighting is the one unavoidable
+  exception, because a TextMate grammar is how VS Code colours text before
+  anything has run — so a test checks the grammar against the lexer's own
+  `KEYWORDS` and `_ESCAPES` tables, and the grammar was validated by
+  tokenising all 23 examples plus `std/regex.om` through VS Code's own
+  TextMate engine (9182 tokens, nothing falsely flagged invalid).
+
+- **New commands: `omni analyze` and `omni symbols`, plus `--json` on
+  `omni check` and `omni lint`.** There was no machine-readable output of
+  any kind, so a tool had to regex-parse human-readable text. The payload
+  is LSP's own `PublishDiagnosticsParams` rather than an invented format,
+  so it is already correct for any editor and cannot drift from what a
+  language server would send. `omni analyze` always exits 0 — the analysis
+  succeeded and the diagnostics are the result.
+
+- **The type checker can now report every error rather than the first.**
+  `check_program(..., collect_errors=True)`, off by default so `omni run`,
+  `omni build` and every existing caller behave exactly as before, down to
+  which error they report. A compiler is right to stop at the first error;
+  an editor is not. Statement granularity, which is what the checker
+  already reports at, plus a recovery binding so one bad `let` does not
+  make every later use of that name a second, fictional error.
+
+- **Parameters now carry a source position** (`Parser._param_list`), so an
+  unused-parameter warning points at the parameter instead of at the whole
+  `def` line, and a binding's diagnostic covers the name's own extent
+  rather than the enclosing statement's. See ADR #61.

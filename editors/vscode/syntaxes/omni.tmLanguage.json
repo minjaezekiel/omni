@@ -1,0 +1,207 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Omni",
+  "scopeName": "source.omni",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#string" },
+    { "include": "#number" },
+    { "include": "#declaration" },
+    { "include": "#keyword" },
+    { "include": "#constant" },
+    { "include": "#type" },
+    { "include": "#builtin" },
+    { "include": "#call" },
+    { "include": "#operator" },
+    { "include": "#punctuation" }
+  ],
+  "repository": {
+    "comment": {
+      "comments": "Omni has line comments only — the lexer skips `//` to end of line and knows no block form, so inventing one here would highlight text the compiler would reject.",
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.omni",
+          "begin": "//",
+          "end": "$",
+          "beginCaptures": { "0": { "name": "punctuation.definition.comment.omni" } }
+        }
+      ]
+    },
+    "string": {
+      "comments": "`${expr}` is real interpolation, so the inside is source and is highlighted as source — including nested strings. The escape set is exactly the lexer's `_ESCAPES`.",
+      "name": "string.quoted.double.omni",
+      "begin": "\"",
+      "end": "\"",
+      "beginCaptures": { "0": { "name": "punctuation.definition.string.begin.omni" } },
+      "endCaptures": { "0": { "name": "punctuation.definition.string.end.omni" } },
+      "patterns": [
+        { "name": "constant.character.escape.omni", "match": "\\\\[ntr\"\\\\$]" },
+        { "name": "invalid.illegal.unknown-escape.omni", "match": "\\\\." },
+        {
+          "name": "meta.embedded.expression.omni",
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "beginCaptures": { "0": { "name": "punctuation.section.interpolation.begin.omni" } },
+          "endCaptures": { "0": { "name": "punctuation.section.interpolation.end.omni" } },
+          "patterns": [{ "include": "$self" }]
+        }
+      ]
+    },
+    "number": {
+      "comments": "Bases and `_` separators per M41 — `0xFF` and `0b1010_0110` say what they are where `255` does not. A float needs a digit on both sides of the point.",
+      "patterns": [
+        { "name": "constant.numeric.hex.omni", "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\\b" },
+        { "name": "constant.numeric.binary.omni", "match": "\\b0[bB][01][01_]*\\b" },
+        { "name": "constant.numeric.octal.omni", "match": "\\b0[oO][0-7][0-7_]*\\b" },
+        { "name": "constant.numeric.float.omni", "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b" },
+        { "name": "constant.numeric.integer.omni", "match": "\\b[0-9][0-9_]*\\b" }
+      ]
+    },
+    "declaration": {
+      "comments": "The declared name gets `entity.name.*` so it stands out from a use of the same name, which is what makes a file skimmable.",
+      "patterns": [
+        {
+          "match": "\\b(def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.omni" },
+            "2": { "name": "entity.name.function.omni" }
+          }
+        },
+        {
+          "match": "\\b(extern)\\s+(def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.omni" },
+            "2": { "name": "keyword.declaration.function.omni" },
+            "3": { "name": "entity.name.function.omni" }
+          }
+        },
+        {
+          "match": "\\b(class|trait|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.omni" },
+            "2": { "name": "entity.name.type.omni" }
+          }
+        },
+        {
+          "match": "\\b(let|var)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.variable.omni" },
+            "2": { "name": "variable.other.declaration.omni" }
+          }
+        },
+        {
+          "comments": "`compute(pure)` and friends — the modifier is a keyword and the mode inside is not a call.",
+          "match": "\\b(compute)\\s*(\\()\\s*(gpu|pure|unsafe)\\s*(\\))",
+          "captures": {
+            "1": { "name": "storage.modifier.compute.omni" },
+            "2": { "name": "punctuation.definition.parameters.begin.omni" },
+            "3": { "name": "keyword.other.compute-mode.omni" },
+            "4": { "name": "punctuation.definition.parameters.end.omni" }
+          }
+        }
+      ]
+    },
+    "keyword": {
+      "patterns": [
+        {
+          "name": "keyword.control.omni",
+          "match": "\\b(if|else|while|for|in|return|break|continue|match|case)\\b"
+        },
+        {
+          "name": "keyword.control.async.omni",
+          "match": "\\b(async|await|spawn)\\b"
+        },
+        {
+          "name": "keyword.control.import.omni",
+          "match": "\\b(import|from|export)\\b"
+        },
+        {
+          "name": "storage.modifier.omni",
+          "match": "\\b(private|weak|unowned|extern|compute)\\b"
+        },
+        {
+          "name": "keyword.declaration.omni",
+          "match": "\\b(def|let|var|class|trait|enum)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.omni",
+          "match": "\\b(and|or)\\b"
+        }
+      ]
+    },
+    "constant": {
+      "patterns": [
+        { "name": "constant.language.boolean.omni", "match": "\\b(true|false)\\b" },
+        { "name": "constant.language.none.omni", "match": "\\bnone\\b" },
+        { "name": "variable.language.self.omni", "match": "\\bself\\b" }
+      ]
+    },
+    "type": {
+      "comments": "The built-in type names, plus `Some`/`Ok`/`Err` which are variant constructors rather than types but read as part of the same vocabulary. Capitalised user types are matched last so a class gets type colour without being listed here.",
+      "patterns": [
+        {
+          "name": "support.type.primitive.omni",
+          "match": "\\b(Int8|Int16|Int32|Int64|UInt8|UInt16|UInt32|UInt64|Int|Float|Bool|String|Any)\\b"
+        },
+        {
+          "name": "support.type.builtin.omni",
+          "match": "\\b(Array|Map|Option|Result|Task|Regex)\\b"
+        },
+        {
+          "name": "support.function.constructor.omni",
+          "match": "\\b(Some|Ok|Err)\\b"
+        },
+        { "name": "entity.name.type.omni", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "builtin": {
+      "comments": "The standard library's free functions. Listed explicitly rather than matched as `any call` so that a typo in `println` looks different from the real thing.",
+      "patterns": [
+        {
+          "name": "support.function.builtin.omni",
+          "match": "\\b(print|println|len|push|pop|has|remove|keys|values|join|split|chars|substring|find|replace|repeat|trim|trim_start|trim_end|lower|upper|starts_with|ends_with|to_string|to_int|to_float|abs|min|max|pow|sqrt|floor|ceil|round|sort|reverse|wrapping_add|wrapping_sub|wrapping_mul|is_some|is_none|is_ok|is_err|unwrap|unwrap_err|panic|assert|exit|read_file|write_file|args)\\b(?=\\s*\\()"
+        },
+        {
+          "name": "support.function.regex.omni",
+          "match": "\\b(regex|regex_match|regex_find|regex_find_all|regex_replace|regex_split|regex_span)\\b(?=\\s*\\()"
+        }
+      ]
+    },
+    "call": {
+      "patterns": [
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+          "captures": { "1": { "name": "entity.name.function.call.omni" } }
+        },
+        {
+          "match": "(\\.)\\s*([a-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "punctuation.accessor.omni" },
+            "2": { "name": "variable.other.property.omni" }
+          }
+        }
+      ]
+    },
+    "operator": {
+      "comments": "`.?` and `??` are Omni's own (spec/03 explains why `.?` rather than `?.`), and `..` is a range. Longest forms first, or `<<` highlights as two `<`.",
+      "patterns": [
+        { "name": "keyword.operator.range.omni", "match": "\\.\\." },
+        { "name": "keyword.operator.optional.omni", "match": "\\?\\?|\\.\\?|\\?" },
+        { "name": "keyword.operator.bitwise.omni", "match": "<<|>>|&|\\||\\^|~" },
+        { "name": "keyword.operator.comparison.omni", "match": "==|!=|<=|>=|<|>" },
+        { "name": "keyword.operator.logical.omni", "match": "&&|\\|\\||!" },
+        { "name": "keyword.operator.assignment.omni", "match": "\\+=|-=|\\*=|/=|%=|=" },
+        { "name": "keyword.operator.arithmetic.omni", "match": "\\+|-|\\*|/|%" },
+        { "name": "keyword.operator.arrow.omni", "match": "->|=>" }
+      ]
+    },
+    "punctuation": {
+      "patterns": [
+        { "name": "punctuation.separator.omni", "match": "[,;:]" },
+        { "name": "punctuation.section.braces.omni", "match": "[{}]" },
+        { "name": "punctuation.section.brackets.omni", "match": "[\\[\\]]" },
+        { "name": "punctuation.section.parens.omni", "match": "[()]" }
+      ]
+    }
+  }
+}

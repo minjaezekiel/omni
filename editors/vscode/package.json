@@ -1,0 +1,138 @@
+{
+  "name": "omni-lang",
+  "displayName": "Omni",
+  "description": "Omni language support: syntax highlighting, errors and warnings as you type, outline and snippets.",
+  "version": "0.1.0",
+  "publisher": "omni-lang",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters"
+  ],
+  "keywords": [
+    "omni",
+    "omnilang",
+    "om"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/minjaezekiel/omni"
+  },
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onLanguage:omni"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "omni",
+        "aliases": [
+          "Omni",
+          "omni"
+        ],
+        "extensions": [
+          ".om"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "omni",
+        "scopeName": "source.omni",
+        "path": "./syntaxes/omni.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "omni",
+        "path": "./snippets/omni.json"
+      }
+    ],
+    "configuration": {
+      "title": "Omni",
+      "properties": {
+        "omni.executablePath": {
+          "type": "string",
+          "default": "omni",
+          "markdownDescription": "Path to the `omni` command. The default assumes it is on your `PATH` (`pip install -e interpreter/` puts it there). Otherwise give an absolute path, for example `${workspaceFolder}/interpreter/.venv/bin/omni`."
+        },
+        "omni.diagnostics.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show errors and warnings from `omni analyze`."
+        },
+        "omni.diagnostics.run": {
+          "type": "string",
+          "enum": [
+            "onType",
+            "onSave"
+          ],
+          "default": "onType",
+          "markdownDescription": "When to re-analyse. `onType` is debounced and analyses the unsaved buffer; `onSave` only runs on save."
+        },
+        "omni.diagnostics.debounce": {
+          "type": "number",
+          "default": 300,
+          "description": "Milliseconds to wait after the last keystroke before re-analysing."
+        },
+        "omni.lint.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include `omni lint` warnings (unused bindings, unreachable code, shadowing) alongside errors."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "omni.runFile",
+        "title": "Omni: Run File",
+        "icon": "$(play)"
+      },
+      {
+        "command": "omni.buildFile",
+        "title": "Omni: Build Native Binary"
+      },
+      {
+        "command": "omni.restartDiagnostics",
+        "title": "Omni: Re-analyse File"
+      }
+    ],
+    "menus": {
+      "editor/title/run": [
+        {
+          "command": "omni.runFile",
+          "when": "resourceLangId == omni",
+          "group": "navigation"
+        }
+      ]
+    },
+    "problemMatchers": [
+      {
+        "name": "omni",
+        "owner": "omni",
+        "fileLocation": [
+          "autoDetect",
+          "${workspaceFolder}"
+        ],
+        "pattern": [
+          {
+            "regexp": "^(error|warning)(?:\\[([a-z-]+)\\])?: (.*)$",
+            "severity": 1,
+            "code": 2,
+            "message": 3
+          },
+          {
+            "regexp": "^\\s+--> (.*):(\\d+):(\\d+)$",
+            "file": 1,
+            "line": 2,
+            "column": 3
+          }
+        ]
+      }
+    ]
+  }
+}

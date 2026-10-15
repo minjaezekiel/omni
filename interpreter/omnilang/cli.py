@@ -134,8 +134,22 @@ def _report_leaks(interpreter: Interpreter) -> int:
     return 1
 
 
-def cmd_check(path: str) -> int:
+def cmd_check(path: str, as_json: bool = False) -> int:
     source = _read_source(path)
+    if as_json:
+        # **Every error, not the first.** `collect_errors` is for
+        # exactly this: a tool showing one squiggle at a time, and only
+        # revealing the second once the first is fixed and saved, is the
+        # difference between a language that feels supported and one
+        # that does not. The human-readable path below is unchanged and
+        # still stops at the first, because a compiler should.
+        import json
+
+        from .diagnostics import analyze, to_json
+
+        diagnostics = analyze(source, Path(path), lint=False)
+        print(json.dumps(to_json(diagnostics, Path(path))))
+        return 1 if diagnostics else 0
     try:
         program, positions = _parse(source, Path(path))
         TypeChecker().check_program(program, positions, source)
@@ -146,7 +160,57 @@ def cmd_check(path: str) -> int:
     return 0
 
 
-def cmd_lint(path: str) -> int:
+def cmd_analyze(path: str) -> int:
+    """`omni analyze file.om` — every diagnostic, as LSP JSON.
+
+    The command an editor runs. Errors *and* warnings in one pass, so a
+    save costs one process rather than two, and shaped as an LSP
+    `PublishDiagnosticsParams` so the payload is already right for any
+    editor and cannot drift from what `omni lsp` would send.
+
+    Always exits 0, even on a file full of errors: the analysis
+    succeeded, and the diagnostics are the *result*. A tool that had to
+    distinguish "the file has errors" from "omni failed to run" by exit
+    code could not, which is why the JSON carries it instead.
+    """
+    import json
+
+    from .diagnostics import analyze, to_json
+
+    source = _read_source(path)
+    diagnostics = analyze(source, Path(path))
+    print(json.dumps(to_json(diagnostics, Path(path)), indent=None))
+    return 0
+
+
+def cmd_symbols(path: str) -> int:
+    """`omni symbols file.om` — the file's top-level declarations, as
+    JSON, for an editor's outline and go-to-symbol.
+
+    Built from the real parser rather than from a regex over the text,
+    so it agrees with the language by construction: a `def` inside a
+    string literal is not a symbol, and a method is nested under its
+    class because the AST says so.
+    """
+    import json
+
+    from .symbols import document_symbols
+
+    source = _read_source(path)
+    try:
+        parser = Parser(tokenize(source), source, file_path=Path(path))
+        program = parser.parse_program()
+    except OmniError:
+        # An editor asks for symbols on every keystroke, including the
+        # ones mid-token. An empty outline is the right answer for a
+        # file that does not parse — the diagnostics say why.
+        print(json.dumps([]))
+        return 0
+    print(json.dumps(document_symbols(program, parser.positions)))
+    return 0
+
+
+def cmd_lint(path: str, as_json: bool = False) -> int:
     """`omni lint file.om` — warnings for legal Omni that is probably a
     mistake. See `lint.py` for what is checked and what deliberately is
     not.
@@ -162,6 +226,9 @@ def cmd_lint(path: str) -> int:
     `omni build` are unaffected and still compile the program, which is
     the whole distinction between this and `omni check`.
     """
+    import json
+
+    from .diagnostics import to_json
     from .lint import lint_program
 
     source = _read_source(path)
@@ -169,12 +236,20 @@ def cmd_lint(path: str) -> int:
         parser = Parser(tokenize(source), source, file_path=Path(path))
         program = parser.parse_program()
     except OmniError as exc:
+        if as_json:
+            from .diagnostics import analyze
+
+            print(json.dumps(to_json(analyze(source, Path(path), lint=False), Path(path))))
+            return 1
         print(str(exc), file=sys.stderr)
         return 1
 
     diagnostics = lint_program(
         program, source, parser.positions, parser.imports, filename=path
     )
+    if as_json:
+        print(json.dumps(to_json(diagnostics, Path(path))))
+        return 1 if diagnostics else 0
     for diagnostic in diagnostics:
         print(diagnostic.render())
         print()
@@ -289,11 +364,29 @@ def main(argv: list[str] | None = None) -> int:
     check_p = sub.add_parser("check", help="type-check an Omni program without running it")
     check_p.add_argument("file")
 
+    check_p.add_argument(
+        "--json", action="store_true", help="emit every error as LSP JSON (for editors and CI)"
+    )
+
     lint_p = sub.add_parser(
         "lint",
         help="report legal-but-probably-wrong code (unused bindings, unreachable code, shadowing)",
     )
     lint_p.add_argument("file")
+    lint_p.add_argument(
+        "--json", action="store_true", help="emit findings as LSP JSON (for editors and CI)"
+    )
+
+    analyze_p = sub.add_parser(
+        "analyze",
+        help="every error and warning as LSP JSON, in one pass — the command an editor runs",
+    )
+    analyze_p.add_argument("file")
+
+    symbols_p = sub.add_parser(
+        "symbols", help="the file's declarations as JSON, for an editor's outline"
+    )
+    symbols_p.add_argument("file")
 
     build_p = sub.add_parser(
         "build", help="type-check, then compile to a native binary (Phase C, M19 — a minimal subset only)"
@@ -319,9 +412,13 @@ def main(argv: list[str] | None = None) -> int:
             program_args=program_args,
         )
     if args.command == "check":
-        return cmd_check(args.file)
+        return cmd_check(args.file, as_json=args.json)
     if args.command == "lint":
-        return cmd_lint(args.file)
+        return cmd_lint(args.file, as_json=args.json)
+    if args.command == "analyze":
+        return cmd_analyze(args.file)
+    if args.command == "symbols":
+        return cmd_symbols(args.file)
     if args.command == "build":
         return cmd_build(args.file, args.out)
     if args.command == "tokens":

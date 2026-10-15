@@ -340,11 +340,59 @@ class TypeChecker:
 
     # -- entry point --------------------------------------------------------
 
+    def _recover_binding(self, stmt: ast.Stmt, env: "TypeEnv") -> None:
+        """After a failed `let`/`var`, define the name anyway.
+
+        Only reached under `collect_errors`. Without it, one bad
+        `let total: Int = "x"` makes every later `total` a second error
+        about an undefined variable — cascades that bury the one real
+        finding and that an editor would draw as a wall of squiggles.
+        The declared type is used when there is one, `Any` otherwise,
+        because `Any` is assignable both ways and so cannot manufacture
+        a *third* error downstream.
+        """
+        if not isinstance(stmt, (ast.LetStmt, ast.VarStmt)):
+            return
+        if env.lookup(stmt.name) is not None:
+            return
+        declared: Type = AnyType()
+        if stmt.type_annotation is not None:
+            try:
+                declared = self._resolve_type(stmt.type_annotation)
+            except OmniTypeError:
+                declared = AnyType()
+        env.define(stmt.name, declared, isinstance(stmt, ast.VarStmt))
+
     def check_program(
-        self, program: ast.Program, positions: dict[int, tuple[int, int]], source: str
+        self,
+        program: ast.Program,
+        positions: dict[int, tuple[int, int]],
+        source: str,
+        collect_errors: bool = False,
     ) -> TypedProgram:
+        """Type-check `program`, raising on the first error.
+
+        **`collect_errors=True` reports every statement's error instead
+        of stopping at the first**, and exists for editors. A compiler
+        is right to stop: once a program is rejected, continuing costs
+        time and risks cascading nonsense. An editor is not — showing
+        one squiggle at a time, and only revealing the second after the
+        first is fixed and the file saved, is the difference between a
+        language that feels supported and one that does not.
+
+        Off by default so that `omni run`, `omni build` and every
+        existing caller behave exactly as before, down to which error
+        they report. The collecting mode is granular at the *statement*
+        level, which is the granularity this checker already reports at
+        (see this class's docstring), so it needs no new position
+        tracking — only a `try` around the two top-level loops and a
+        recovery binding so one bad `let` does not make every later use
+        of that name a second, fictional error.
+        """
         self.positions = positions
         self.source_lines = source.splitlines()
+        self.collect_errors = collect_errors
+        self.errors: list[OmniTypeError] = []
 
         self._builtin_env = TypeEnv()
         self._builtin_env.define("print", VariadicAnyFunctionType(), False)
@@ -417,7 +465,14 @@ class TypeChecker:
                 self._define_global_once(global_env, stmt.name, fn_type, False, "an extern function name")
 
         for stmt in program.statements:
-            self._check_stmt(stmt, global_env, AnyType())
+            if not self.collect_errors:
+                self._check_stmt(stmt, global_env, AnyType())
+                continue
+            try:
+                self._check_stmt(stmt, global_env, AnyType())
+            except OmniTypeError as exc:
+                self.errors.append(exc)
+                self._recover_binding(stmt, global_env)
 
         # Class method bodies are checked last, after every top-level
         # statement — so a method can see every top-level `let`/`var` too,
@@ -426,8 +481,15 @@ class TypeChecker:
         # (Field/method *signatures* were already registered above, early,
         # so cross-class forward references still work regardless.)
         for stmt in program.statements:
-            if isinstance(stmt, ast.ClassDecl):
+            if not isinstance(stmt, ast.ClassDecl):
+                continue
+            if not self.collect_errors:
                 self._check_class_methods(stmt, global_env)
+                continue
+            try:
+                self._check_class_methods(stmt, global_env)
+            except OmniTypeError as exc:
+                self.errors.append(exc)
 
         # D2 — every trait default's signature, *including* the private
         # ones. `class_methods` deliberately excludes a trait-private

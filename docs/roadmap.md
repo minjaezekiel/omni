@@ -561,6 +561,68 @@ Still not built, and still tracked under "Ecosystem & Process": the
 long-running language-server process both this and the IDE auto-import
 item want. `Diagnostic` is now the thing it would serve.
 
+## Tooling — Editor support ✅ (shipped — `editors/vscode/`)
+
+Not on the original plan, and it turned out to be the thing that makes
+the linter worth having: a warning nobody sees is a warning nobody acts
+on. See **ADR #61**.
+
+- [x] **A VS Code extension**, `editors/vscode/` — syntax highlighting
+  for `.om`, errors and warnings in the editor as you type, outline /
+  breadcrumbs / go-to-symbol, 15 snippets, and run/build commands.
+  **Zero dependencies and no build step**: it installs by symlinking the
+  folder into `~/.vscode/extensions`, because a toolchain the user has
+  to maintain in order to read their own code is the friction this
+  project exists to avoid.
+- [x] **The compiler is the single source of truth.** Diagnostics come
+  from `omni analyze` and the outline from `omni symbols`, both
+  LSP-shaped JSON built by the real parser and type checker. Nothing in
+  the extension re-implements any part of the language — one scanning
+  text with its own regexes would disagree with the compiler the first
+  time the grammar changed, and would disagree *silently*.
+- [x] **Highlighting is the one exception**, because a TextMate grammar
+  is how VS Code colours text before anything has run. It is therefore
+  the only part that can drift, so a test checks it against the lexer's
+  own `KEYWORDS` and `_ESCAPES` tables: a new keyword cannot quietly
+  start rendering as a plain identifier. Validated by tokenising all 23
+  example files plus `std/regex.om` through VS Code's own TextMate
+  engine — 9182 tokens, nothing falsely flagged invalid, and every
+  unscoped token an ordinary local identifier, which is exactly what a
+  plain variable reference should be.
+- [x] **The unsaved buffer is what gets analysed**, written to a hidden
+  sibling file rather than to `/tmp` — Omni resolves an `import`
+  relative to the importing file, so a copy elsewhere would report every
+  import as missing. Live-tested with a real relative import.
+
+### What the extension needed that did not exist
+
+- [x] **`omni analyze`, `omni symbols`, and `--json` on `check`/`lint`.**
+  There was no machine-readable output of any kind, so an extension
+  would have had to regex-parse human-readable text — the wrong
+  architecture, and broken the first time a message was reworded. The
+  payload is LSP's own `PublishDiagnosticsParams` rather than an
+  invented format, so it is already right for any editor and cannot
+  drift from what a language server would send.
+- [x] **The type checker reported one error and stopped.**
+  `check_program(..., collect_errors=True)` reports every statement's
+  error instead. A compiler is right to stop; an editor is not — showing
+  one squiggle at a time, and revealing the second only once the first is
+  fixed and saved, is the difference between a language that feels
+  supported and one that does not. Off by default, so every existing
+  caller behaves exactly as before down to *which* error it reports.
+  Statement granularity, which is what the checker already reports at,
+  plus a recovery binding so one bad `let` does not make every later use
+  of that name a second, fictional error.
+- [x] **Parameters had no recorded position**, so an unused-parameter
+  warning underlined the whole `def` line — which in an editor reads as
+  "something about this function" rather than "this parameter".
+  `Parser._param_list` records them now, and a binding's squiggle covers
+  the name's own extent rather than the statement's.
+
+**Still not built:** a language server (so no hover, completion, rename
+or find-references), and no `omni fmt` for format-on-save. Both are
+tracked above; `Diagnostic` is already the shape a server would publish.
+
 ## Phase C — LLVM native backend
 
 The first time Omni produces real machine code instead of leaning on

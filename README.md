@@ -219,8 +219,34 @@ omni run ../examples/19_string_library.om
 Also available: `omni check file.om` (type-check without running),
 `omni lint file.om` (warnings for legal-but-probably-wrong code — unused
 bindings, unreachable code, shadowing; a leading underscore silences
-one), `omni tokens file.om` / `omni ast file.om` (debug dumps), and
+one), `omni analyze file.om` / `omni symbols file.om` (LSP-shaped JSON,
+what an editor runs), `omni tokens file.om` / `omni ast file.om` (debug
+dumps), and
 `omni run --trace-arc file.om` (print simulated retain/release events).
+
+## In your editor
+
+[editors/vscode/](./editors/vscode/) is a VS Code extension: syntax
+highlighting, every error and warning shown as you type, an outline,
+go-to-symbol, and snippets. It installs by symlinking one folder — **no
+`npm install` and no build step**, because a toolchain you have to
+maintain in order to read your own code is the kind of friction this
+project exists to avoid.
+
+```
+cd interpreter && pip install -e .
+ln -s "$PWD/../editors/vscode" ~/.vscode/extensions/omni-lang
+```
+
+**The compiler is the single source of truth.** The squiggles come from
+`omni analyze` and the outline from `omni symbols` — LSP-shaped JSON
+from the real parser and type checker, so the editor cannot disagree
+with the compiler about what the language is. Syntax highlighting is the
+one unavoidable exception, since a TextMate grammar colours text before
+anything has run; a test therefore checks the grammar against the
+lexer's own keyword table, and the grammar was validated by tokenising
+every example through VS Code's own TextMate engine rather than by
+looking at it.
 
 ## How this repository is built
 
@@ -250,12 +276,15 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 60 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 61 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone
 - [interpreter/](./interpreter/) — the `omnilang` reference interpreter,
   the OmniIR pipeline, and the LLVM backend (`omni` CLI)
+- [editors/vscode/](./editors/vscode/) — the VS Code extension:
+  highlighting, diagnostics, outline, snippets. No dependencies, no
+  build step
 - [compiler/](./compiler/) — `omnic`, the self-hosted compiler
 - [std/](./std/) — the standard library's Omni-source modules
 - [examples/](./examples/) — example programs with expected output

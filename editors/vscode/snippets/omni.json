@@ -1,0 +1,151 @@
+{
+  "function": {
+    "prefix": "def",
+    "body": [
+      "def ${1:name}(${2:arg}: ${3:Int}) -> ${4:Int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "A function declaration"
+  },
+  "async function": {
+    "prefix": "adef",
+    "body": [
+      "async def ${1:name}(${2:arg}: ${3:Int}) -> ${4:Int} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "An async function declaration"
+  },
+  "class": {
+    "prefix": "class",
+    "body": [
+      "class ${1:Name} {",
+      "\t${2:field}: ${3:Int}",
+      "",
+      "\tdef ${4:method}() -> ${5:Int} {",
+      "\t\t$0",
+      "\t}",
+      "}"
+    ],
+    "description": "A class with a field and a method"
+  },
+  "class with constructor": {
+    "prefix": "classinit",
+    "body": [
+      "class ${1:Name} {",
+      "\tprivate ${2:field}: ${3:Int}",
+      "",
+      "\tdef __init__(${2:field}: ${3:Int}) {",
+      "\t\tself.${2:field} = ${2:field}",
+      "\t}",
+      "",
+      "\tdef ${4:accessor}() -> ${3:Int} { return self.${2:field} }",
+      "}"
+    ],
+    "description": "A class with an __init__ constructor and a private field"
+  },
+  "trait": {
+    "prefix": "trait",
+    "body": [
+      "trait ${1:Name} {",
+      "\tdef ${2:method}() -> ${3:String} { return \"${4:default}\" }",
+      "}"
+    ],
+    "description": "A trait with a default method"
+  },
+  "enum": {
+    "prefix": "enum",
+    "body": [
+      "enum ${1:Name} {",
+      "\t${2:Variant},",
+      "\t${3:Other}(${4:Int}),",
+      "}"
+    ],
+    "description": "An enum with a payload-carrying variant"
+  },
+  "match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:subject} {",
+      "\tcase ${2:Variant} => ${3:println(\"matched\")}",
+      "\telse => ${4:println(\"other\")}",
+      "}"
+    ],
+    "description": "A match statement"
+  },
+  "match a Result": {
+    "prefix": "matchresult",
+    "body": [
+      "match ${1:result} {",
+      "\tcase Ok(${2:value}) => ${3:println(${2:value})}",
+      "\tcase Err(${4:message}) => ${5:println(${4:message})}",
+      "}"
+    ],
+    "description": "Match on Ok / Err"
+  },
+  "match an Option": {
+    "prefix": "matchoption",
+    "body": [
+      "match ${1:option} {",
+      "\tcase Some(${2:value}) => ${3:println(${2:value})}",
+      "\tcase none => ${4:println(\"none\")}",
+      "}"
+    ],
+    "description": "Match on Some / none"
+  },
+  "for loop": {
+    "prefix": "for",
+    "body": [
+      "for ${1:item} in ${2:items} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "A for loop"
+  },
+  "for over a range": {
+    "prefix": "forrange",
+    "body": [
+      "for ${1:i} in 0..${2:n} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "A for loop over a range"
+  },
+  "while loop": {
+    "prefix": "while",
+    "body": [
+      "while ${1:condition} {",
+      "\t$0",
+      "}"
+    ],
+    "description": "A while loop"
+  },
+  "if / else": {
+    "prefix": "ifelse",
+    "body": [
+      "if ${1:condition} {",
+      "\t${2:println(\"yes\")}",
+      "} else {",
+      "\t${3:println(\"no\")}",
+      "}"
+    ],
+    "description": "An if with an else"
+  },
+  "pure function": {
+    "prefix": "pure",
+    "body": [
+      "compute(pure) def ${1:name}(${2:arg}: ${3:Int}) -> ${4:Int} {",
+      "\treturn $0",
+      "}"
+    ],
+    "description": "A function the compiler holds to purity"
+  },
+  "extern declaration": {
+    "prefix": "extern",
+    "body": [
+      "extern def ${1:name}(${2:x}: ${3:Float}) -> ${4:Float} from \"${5:libm}\""
+    ],
+    "description": "A foreign function declaration"
+  }
+}

@@ -263,8 +263,14 @@ class Linter:
         origin: ast.Stmt | None,
     ) -> None:
         inner = _Scope(parent=scope, is_function=True)
+        enclosing = self._here
         for param in params:
+            # A parameter has its own recorded position (see
+            # `Parser._param_list`), so the warning points at the
+            # parameter rather than at the `def` line it sits on.
+            self._here = self.positions.get(id(param), enclosing)
             self._define(inner, param.name, "parameter")
+        self._here = enclosing
         self._block_statements(body.statements, inner)
         self._report_unused(inner)
 
@@ -344,7 +350,7 @@ class Linter:
                         f"this {kind} '{name}' hides the {outer.kind} '{name}' "
                         f"from an enclosing scope"
                     ),
-                    span=Span(line, column),
+                    span=_name_span(line, column, name, self._source_line(line)),
                     severity=Severity.WARNING,
                     code="shadowed-binding",
                     notes=(
@@ -370,7 +376,14 @@ class Linter:
             self._emit(
                 Diagnostic(
                     message=f"{binding.kind} '{binding.name}' is never used",
-                    span=Span(binding.line, binding.column),
+                    # The name's own extent, not the statement's. An
+                    # editor draws the range, so a squiggle under the
+                    # whole `def` line reads as "something about this
+                    # function" where one under `label` reads as "this
+                    # parameter" — which is the finding.
+                    span=_name_span(
+                        binding.line, binding.column, binding.name, self._source_line(binding.line)
+                    ),
                     severity=Severity.WARNING,
                     code="unused-binding",
                     notes=(
@@ -480,6 +493,34 @@ def _child_nodes(node) -> list:
                 elif isinstance(item, tuple):
                     out.extend(i for i in item if isinstance(i, ast.Expr))
     return out
+
+
+def _name_span(line: int, column: int, name: str, source_line: str) -> Span:
+    """The span covering `name`, if it really is at `column` on that line.
+
+    Checked rather than assumed: a `let` statement's recorded position is
+    the `let` keyword, not the name, so the column is the statement's for
+    a binding and the identifier's for a parameter. Where the text does
+    not match, the span stays a bare point and `to_lsp` falls back to
+    the rest of the line — a range that underlines the wrong characters
+    is worse than one that underlines the statement.
+    """
+    index = column - 1
+    if 0 <= index and source_line[index : index + len(name)] == name:
+        return Span(line, column, line, column + len(name))
+    # A `let x = 1` points at `let`; find the name just after it.
+    found = source_line.find(name, index)
+    if found != -1 and _is_word_boundary(source_line, found, name):
+        return Span(line, found + 1, line, found + 1 + len(name))
+    return Span(line, column)
+
+
+def _is_word_boundary(text: str, start: int, name: str) -> bool:
+    before = text[start - 1] if start > 0 else " "
+    after_index = start + len(name)
+    after = text[after_index] if after_index < len(text) else " "
+    word = lambda ch: ch.isalnum() or ch == "_"
+    return not word(before) and not word(after)
 
 
 def _declared_name(stmt: ast.Stmt) -> str | None:

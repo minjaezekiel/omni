@@ -730,9 +730,17 @@ class Parser:
         if self._check(TokenType.RPAREN):
             return params
         while True:
-            pname = self._consume(TokenType.IDENT, "expected a parameter name").lexeme
+            name_tok = self._consume(TokenType.IDENT, "expected a parameter name")
             ptype = self._optional_type_annotation()
-            params.append(Param(pname, ptype))
+            param = Param(name_tok.lexeme, ptype)
+            # Recorded in the same side table statements use. The type
+            # checker reports at statement granularity and does not need
+            # this, but `omni lint` does: without it an unused-parameter
+            # warning underlines the whole `def` line, which in an editor
+            # reads as "something about this function" rather than
+            # "this parameter".
+            self.positions[id(param)] = (name_tok.line, name_tok.column)
+            params.append(param)
             if not self._match(TokenType.COMMA):
                 break
             if self._check(TokenType.RPAREN):  # trailing comma
