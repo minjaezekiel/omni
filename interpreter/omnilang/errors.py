@@ -165,6 +165,17 @@ class OmniTypeError(OmniError):
     pass
 
 
+class ResolveNameError(OmniError):
+    """A name that cannot be resolved to a module symbol.
+
+    Distinct from `ParseError` because the program parsed, and from
+    `OmniTypeError` because nothing about types is involved: the
+    question is only which declaration a name refers to. Reported at the
+    position of the enclosing *statement*, which is the granularity
+    `Parser.positions` records and the one the type checker already uses.
+    """
+
+
 class OmniRuntimeError(Exception):
     """Runtime evaluation errors (M3+).
 

@@ -9,10 +9,14 @@ export def circle_area(r: Float) -> Float {
     return PI * r * r
 }
 
-// Not exported — private to this file. `from "./geometry.om" import
-// double` from another file would be a compile error ("not exported
-// from ... — add 'export' before its declaration"), but this file's
-// own exported functions can still call it freely.
+// Not exported — and that now means it is actually unreachable from
+// another file, not merely un-askable-for. `from "./geometry.om" import
+// double` is a compile error ("not exported from ... — add 'export'
+// before its declaration"), and so is calling `double` after importing
+// this file by name. Before the module system the declaration was
+// spliced into the importing program's one global scope, so it was
+// callable anyway; the manual said so in as many words. This file's own
+// exported functions still call it freely.
 def double(x: Float) -> Float {
     return x * 2.0
 }

@@ -35,6 +35,7 @@ step and is pinned by a test over every Omni source in the repository.
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 from .ast_nodes import Program, Stmt
@@ -49,6 +50,26 @@ from .parser import (
 )
 from .resolve import active_prefix, module_symbols, resolve_module
 from .resolver import ROOT_MODULE, DefaultResolver, ModuleId, ModuleResolver, ResolveError
+
+
+@dataclasses.dataclass(frozen=True)
+class Brought:
+    """What one import contributes to the file that wrote it.
+
+    Three separate things, because they are no longer the same thing.
+    A second import of an already-spliced module contributes no
+    *statements* but still contributes *bindings*; and an aliased import
+    contributes neither bindings nor statements under any name the file
+    can use directly — it contributes one module, reached through a
+    prefix.
+    """
+
+    statements: "list[Stmt]"
+    #: Names bound unqualified in the importing file.
+    bindings: "dict[str, str]"
+    #: `(alias, how-to-name-it, that module's symbols)` for an
+    #: `import "..." as geo`, or None.
+    alias: "tuple[str, str, dict[str, str]] | None" = None
 
 
 class Loader:
@@ -71,9 +92,12 @@ class Loader:
         #: Each module's own top-level names mapped to their symbols —
         #: what an import of it binds into the importing file.
         self._symbols: dict[Path, dict[str, str]] = {}
-        #: Which modules each file has already imported, so that
-        #: "imported twice" is asked per file rather than per program.
-        self._seen_by: dict[Path, set[Path]] = {}
+        #: What each file has already bound, name to symbol, so that
+        #: "this import brings in nothing" can be *computed* rather
+        #: than guessed from whether the module was seen before.
+        self._bound_by: dict[Path, dict[str, str]] = {}
+        #: Which aliases each file has already bound.
+        self._aliased_by: dict[Path, set[str]] = {}
         #: Modules already spliced somewhere in this program. A second
         #: import of one contributes nothing, which is what dedupes a
         #: diamond and what used to break a cycle.
@@ -108,11 +132,15 @@ class Loader:
         # program happened to.
         taken: list[tuple[int, list[Stmt]]] = []
         imported: dict[str, str] = {}
+        aliases: dict[str, tuple[str, dict[str, str]]] = {}
         for request in module.imports:
-            statements, bindings = self._take(request, module, module_id, loading)
-            taken.append((request.index, statements))
-            imported.update(bindings)
-        own = self._resolve_names(module, module_id, imported)
+            brought = self._take(request, module, module_id, loading)
+            taken.append((request.index, brought.statements))
+            imported.update(brought.bindings)
+            if brought.alias is not None:
+                name, described, symbols = brought.alias
+                aliases[name] = (described, symbols)
+        own = self._resolve_names(module, module_id, imported, aliases)
         out: list[Stmt] = []
         cursor = 0
         for index, statements in taken:
@@ -123,7 +151,11 @@ class Loader:
         return out
 
     def _resolve_names(
-        self, module: ParsedModule, module_id: ModuleId, imported: dict[str, str]
+        self,
+        module: ParsedModule,
+        module_id: ModuleId,
+        imported: dict[str, str],
+        aliases: "dict[str, tuple[str, dict[str, str]]]",
     ) -> "tuple[Stmt, ...]":
         """This module's own statements, module-qualified, computed once.
 
@@ -133,11 +165,23 @@ class Loader:
         rather than over the spliced program.
         """
         if module.path is None:
-            return resolve_module(module.statements, module_id, self.positions, imported)
+            return resolve_module(
+                module.statements,
+                module_id,
+                self.positions,
+                imported,
+                aliases,
+                module.source,
+            )
         cached = self._resolved.get(module.path)
         if cached is None:
             cached = resolve_module(
-                module.statements, module_id, self.positions, imported
+                module.statements,
+                module_id,
+                self.positions,
+                imported,
+                aliases,
+                module.source,
             )
             self._resolved[module.path] = cached
         return cached
@@ -168,7 +212,7 @@ class Loader:
         importer: ParsedModule,
         importer_id: ModuleId,
         loading: tuple[Path, ...],
-    ) -> "tuple[list[Stmt], dict[str, str]]":
+    ) -> Brought:
         """The statements this import splices, and the names it binds.
 
         The two are separate because they are no longer the same thing.
@@ -189,7 +233,7 @@ class Loader:
         target: Path,
         target_id: ModuleId,
         loading: tuple[Path, ...],
-    ) -> "tuple[list[Stmt], dict[str, str]]":
+    ) -> Brought:
         importer_key = self._key(importer)
         already_spliced = target in self._spliced
         if not already_spliced:
@@ -208,11 +252,19 @@ class Loader:
             self._record(
                 request,
                 bindings=bindings,
-                duplicate=target in self._seen_by.setdefault(importer_key, set()),
+                duplicate=self._brings_nothing(
+                    importer_key, request, spliced, bindings
+                ),
             )
         )
-        self._seen_by[importer_key].add(target)
-        return spliced, bindings
+        self._remember(importer_key, request, {} if request.alias else bindings)
+        if request.alias is not None:
+            # An aliased import binds *one* name — the module — and none
+            # of the target's names directly. `geo.circle_area` is a
+            # static path, resolved in `resolve.py`; `geo` on its own is
+            # not a value.
+            return Brought(spliced, {}, (request.alias, request.path, bindings))
+        return Brought(spliced, bindings)
 
     def _take_named(
         self,
@@ -221,7 +273,7 @@ class Loader:
         target: Path,
         target_id: ModuleId,
         loading: tuple[Path, ...],
-    ) -> "tuple[list[Stmt], dict[str, str]]":
+    ) -> Brought:
         if target in loading:
             raise self._error(
                 request,
@@ -245,15 +297,18 @@ class Loader:
         # else, so `x.om`'s private helpers stop being callable here —
         # which is what the feature always claimed to do.
         bindings = {name: exported[name] for name in request.names or ()}
+        contributed = [] if already_spliced else statements
         self.records.append(
             self._record(
                 request,
                 bindings=bindings,
-                duplicate=target in self._seen_by.setdefault(importer_key, set()),
+                duplicate=self._brings_nothing(
+                    importer_key, request, contributed, bindings
+                ),
             )
         )
-        self._seen_by[importer_key].add(target)
-        return ([] if already_spliced else statements), bindings
+        self._remember(importer_key, request, bindings)
+        return Brought(contributed, bindings)
 
     def _check_names(
         self, request: ImportRequest, importer: ParsedModule, target: Path
@@ -302,6 +357,45 @@ class Loader:
                 f"cannot {verb} '{request.path}' — {exc}" if exc.fragment else str(exc)
             )
             raise self._error(request, importer, message) from None
+
+    def _brings_nothing(
+        self,
+        importer_key: Path,
+        request: ImportRequest,
+        statements: "list[Stmt]",
+        bindings: dict[str, str],
+    ) -> bool:
+        """Whether this import adds anything to the importing file.
+
+        **Computed, not guessed.** The warning says "brings in nothing",
+        so that is what it should mean. The old test was "was this
+        module already imported anywhere in the program", which was
+        wrong twice over: it fired on a legitimate diamond, and it fired
+        on importing one file both by name and under an alias — where
+        the second line binds a module that was not bound before.
+
+        An import adds nothing when it splices no statements, binds no
+        name that was not already bound to the same symbol, and
+        introduces no new alias.
+        """
+        already = self._bound_by.setdefault(importer_key, {})
+        aliased = self._aliased_by.setdefault(importer_key, set())
+        if statements:
+            return False
+        if request.alias is not None:
+            return request.alias in aliased
+        if not bindings:
+            # Nothing to bind and nothing spliced: a file with no
+            # declarations and no top-level code, imported twice.
+            return bool(already) or bool(aliased)
+        return all(already.get(name) == symbol for name, symbol in bindings.items())
+
+    def _remember(
+        self, importer_key: Path, request: ImportRequest, bindings: dict[str, str]
+    ) -> None:
+        self._bound_by.setdefault(importer_key, {}).update(bindings)
+        if request.alias is not None:
+            self._aliased_by.setdefault(importer_key, set()).add(request.alias)
 
     @staticmethod
     def _key(module: ParsedModule) -> Path:

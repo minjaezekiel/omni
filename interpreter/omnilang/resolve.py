@@ -54,6 +54,7 @@ import dataclasses
 from typing import TYPE_CHECKING
 
 from . import ast_nodes as ast
+from .errors import ResolveNameError
 
 if TYPE_CHECKING:  # pragma: no cover - a type hint, not a dependency
     from .resolver import ModuleId
@@ -167,6 +168,11 @@ _NAMED_DECLS = (
 )
 
 
+def _declared_name(stmt: ast.Stmt) -> "str | None":
+    """The top-level name `stmt` declares, or None."""
+    return getattr(stmt, "name", None) if isinstance(stmt, _NAMED_DECLS) else None
+
+
 def module_symbols(statements: "tuple[ast.Stmt, ...]", prefix: str) -> dict[str, str]:
     """Every top-level name this module declares, mapped to its symbol.
 
@@ -206,9 +212,22 @@ class Resolver:
         self,
         symbols: dict[str, str],
         positions: "dict[int, tuple[int, int]] | None" = None,
+        aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
+        source_lines: "list[str] | None" = None,
     ):
         self.symbols = symbols
         self.positions = positions if positions is not None else {}
+        #: `import "./x.om" as geo` — the alias, how to name the module
+        #: in a message, and its symbol table. A module lives in its own
+        #: table rather than in `symbols` precisely so that it cannot be
+        #: used as a value.
+        self.aliases = aliases or {}
+        self.source_lines = source_lines or []
+        #: The statement being walked, for error positions.
+        #: `Parser.positions` is statement-level — the granularity the
+        #: type checker already reports at — so a resolution error is
+        #: attributed to its statement rather than to a sub-expression.
+        self._statement: "ast.Stmt | None" = None
 
     # -- entry -----------------------------------------------------------
 
@@ -218,7 +237,50 @@ class Resolver:
         Top level is the one scope where nothing shadows: a module's own
         declarations are exactly its `symbols`, and `bound` starts empty.
         """
-        return self._seq(statements, lambda s: self._top_level(s, frozenset()))
+        self._check_alias_collisions(statements)
+        return self._seq(statements, self._at_top_level)
+
+    def _at_top_level(self, stmt: ast.Stmt) -> ast.Stmt:
+        """Walk `stmt`, remembering it as the position for any error."""
+        previous = self._statement
+        self._statement = stmt
+        try:
+            return self._top_level(stmt, frozenset())
+        finally:
+            self._statement = previous
+
+    def _check_alias_collisions(self, statements: "tuple[ast.Stmt, ...]") -> None:
+        """A module alias may not also be a declaration in this file.
+
+        One rule, and it removes the last ambiguity in `geo.thing`: if
+        `geo` could be both a module and a local declaration, which one
+        `geo.thing` meant would depend on resolution order.
+
+        Reported at the *declaration*, because that is the position this
+        pass can name precisely — and because the import line is right
+        there in the message.
+        """
+        for alias, (described, _symbols) in self.aliases.items():
+            if alias not in self.symbols:
+                continue
+            self._statement = next(
+                (s for s in statements if _declared_name(s) == alias), None
+            )
+            raise self._error(
+                f"'{alias}' is both the name this file imports '{described}' "
+                f"under and a declaration here — rename one of them"
+            )
+
+    def _error(self, message: str) -> ResolveNameError:
+        line, column = (0, 1)
+        if self._statement is not None:
+            line, column = self.positions.get(id(self._statement), (0, 1))
+        source_line = (
+            self.source_lines[line - 1]
+            if 0 < line <= len(self.source_lines)
+            else ""
+        )
+        return ResolveNameError(message, line, column, source_line)
 
     # -- statements ------------------------------------------------------
 
@@ -264,6 +326,14 @@ class Resolver:
         Mutated in place for `let`/`var`, which bind for the rest of the
         enclosing block only — the same contract `freevars.py` relies on.
         """
+        previous = self._statement
+        self._statement = stmt
+        try:
+            return self._stmt_inner(stmt, bound)
+        finally:
+            self._statement = previous
+
+    def _stmt_inner(self, stmt: ast.Stmt, bound: set[str]) -> ast.Stmt:
         if isinstance(stmt, (ast.LetStmt, ast.VarStmt)):
             rewritten = self._rebuild(
                 stmt,
@@ -489,6 +559,19 @@ class Resolver:
             # `let args` over the `args` builtin.
             if expr.name in bound:
                 return expr
+            if expr.name in self.aliases:
+                # **A module is not a value.** Allowing `let m = geo`
+                # would mean a runtime representation of a module in
+                # both runtimes, dynamic member dispatch, and ARC
+                # semantics for it — for no expressive gain. Rust, Go
+                # and OCaml all treat a module path as static; Python's
+                # module-as-object is the outlier, and is why
+                # `import a.b` has such confusing binding rules there.
+                raise self._error(
+                    f"'{expr.name}' is a module, not a value — it cannot be "
+                    f"assigned, passed or returned. Use '{expr.name}.name' to "
+                    f"reach something in it"
+                )
             renamed = self.symbols.get(expr.name)
             return expr if renamed is None else self._rebuild(expr, name=renamed)
         if isinstance(
@@ -546,6 +629,28 @@ class Resolver:
                 end=self._expr(expr.end, bound),
             )
         if isinstance(expr, ast.MemberExpr):
+            base = expr.object
+            if (
+                isinstance(base, ast.Identifier)
+                and base.name not in bound
+                and base.name in self.aliases
+            ):
+                # `geo.circle_area` — a **static path**, not a field
+                # access. Collapsed to a single mangled `Identifier`
+                # here, so nothing downstream ever sees a module: the
+                # type checker, both runtimes and the IR keep their
+                # invariant that a `MemberExpr` is always a class field
+                # or a method, and the call stays on the direct-call
+                # path rather than becoming dynamic dispatch.
+                described, symbols = self.aliases[base.name]
+                symbol = symbols.get(expr.name)
+                if symbol is None:
+                    known = ", ".join(sorted(symbols)) or "nothing"
+                    raise self._error(
+                        f"'{expr.name}' is not declared in '{described}' "
+                        f"(imported as '{base.name}') — it has: {known}"
+                    )
+                return ast.Identifier(symbol)
             # `.name` is a field or a method, reached through the object,
             # so it is not a module symbol and is left alone.
             return self._rebuild(expr, object=self._expr(expr.object, bound))
@@ -628,6 +733,8 @@ def resolve_module(
     module_id: "ModuleId",
     positions: "dict[int, tuple[int, int]] | None" = None,
     imported: "dict[str, str] | None" = None,
+    aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
+    source: str = "",
 ) -> "tuple[ast.Stmt, ...]":
     """One module's statements, with its declarations module-qualified.
 
@@ -646,4 +753,4 @@ def resolve_module(
     # A module's own declarations win over anything it imported: a file
     # that imports `parse` and also declares one means its own.
     symbols.update(module_symbols(statements, active_prefix(module_id)))
-    return Resolver(symbols, positions).module(statements)
+    return Resolver(symbols, positions, aliases, source.splitlines()).module(statements)

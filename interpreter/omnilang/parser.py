@@ -213,6 +213,10 @@ class ImportRequest:
     line: int
     column: int
     index: int
+    #: `import "./x.om" as geo` — the single name the module is bound
+    #: under, reached as `geo.thing`. None for an unaliased import,
+    #: which binds the target's names directly instead.
+    alias: "str | None" = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -400,6 +404,19 @@ class Parser:
                 self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
             )
 
+    def _match_alias(self) -> "str | None":
+        """`as geo` after an import path, if it is there.
+
+        **`as` is a contextual keyword, not a reserved word.** It occurs
+        in exactly one grammar position — immediately after an import
+        path — so adding it to the keyword table would break any program
+        that uses `as` as a variable name, for no gain whatsoever.
+        """
+        if self._check(TokenType.IDENT) and self._peek().lexeme == "as":
+            self._advance()
+            return self._consume(TokenType.IDENT, "expected a name after 'as'").lexeme
+        return None
+
     def _record_import(self, index: int) -> None:
         """`import "./other.om"` — recorded, not followed.
 
@@ -413,6 +430,7 @@ class Parser:
         """
         self._advance()  # 'import'
         path_tok = self._consume_import_path("import")
+        alias = self._match_alias()
         self._skip_optional_semicolon()
         self._require_file_path(path_tok, "import")
         self.import_requests.append(
@@ -422,6 +440,7 @@ class Parser:
                 line=path_tok.line,
                 column=path_tok.column,
                 index=index,
+                alias=alias,
             )
         )
 
