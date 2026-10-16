@@ -221,6 +221,12 @@ class ImportRequest:
     #: path. A package import binds only what the target `export`s; a
     #: quoted path binds everything it declares. One rule per kind.
     package: "tuple[str, ...] | None" = None
+    #: The last source line this statement occupies — `line` for the
+    #: usual one-liner, more for a `from ... import a, b` broken across
+    #: lines. Recorded so that removing an import means removing exactly
+    #: the lines the parser consumed for it, rather than matching a
+    #: pattern against the text. See `loader.source_without_imports`.
+    end_line: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -297,6 +303,9 @@ class Parser:
         # the loader. What lets a type error inside a dependency be
         # reported against the dependency.
         self.statement_files: "dict[int, Path]" = {}
+        # Every module in the program, dependencies first. Written back
+        # by the loader; what `omni flatten` concatenates.
+        self.modules: list = []
 
     @contextmanager
     def _no_class_literal(self):
@@ -477,6 +486,7 @@ class Parser:
                 index=index,
                 alias=alias,
                 package=package,
+                end_line=self._previous().line,
             )
         )
 
@@ -514,6 +524,7 @@ class Parser:
                 column=path_tok.column,
                 index=index,
                 package=package,
+                end_line=self._previous().line,
             )
         )
 

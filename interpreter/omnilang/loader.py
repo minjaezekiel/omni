@@ -98,6 +98,10 @@ class Loader:
         self._bound_by: dict[Path, dict[str, str]] = {}
         #: Which aliases each file has already bound.
         self._aliased_by: dict[Path, set[str]] = {}
+        #: Every module, dependencies before the modules that import
+        #: them — which is both the initialization order and the only
+        #: order the whole program can be concatenated in.
+        self.order: list[ParsedModule] = []
         #: Modules already spliced somewhere in this program. A second
         #: import of one contributes nothing, which is what dedupes a
         #: diamond and what used to break a cycle.
@@ -146,6 +150,9 @@ class Loader:
                 name, described, symbols = brought.alias
                 aliases[name] = (described, symbols)
         own = self._resolve_names(module, module_id, imported, aliases)
+        if all(seen.path != module.path for seen in self.order):
+            # After its imports, so dependencies come first.
+            self.order.append(module)
         out: list[Stmt] = []
         cursor = 0
         for index, statements in taken:
@@ -490,6 +497,29 @@ class Loader:
         )
 
 
+def source_without_imports(module: ParsedModule) -> str:
+    """`module`'s source with its import statements removed.
+
+    Removes exactly the lines the parser consumed for each import,
+    because the parser recorded them — not lines matching a pattern.
+    `compiler/bootstrap.sh` used to do this with a `grep -v` over the
+    text, a second and independent answer to what an
+    import is, and it had already drifted: it did not match a
+    `from "./x.om" import a` line at all, and would have left it in the
+    flattened file for a parser that cannot splice it.
+    """
+    if not module.imports:
+        return module.source
+    dropped: set[int] = set()
+    for request in module.imports:
+        dropped.update(range(request.line, max(request.end_line, request.line) + 1))
+    return "\n".join(
+        text
+        for number, text in enumerate(module.source.splitlines(), start=1)
+        if number not in dropped
+    )
+
+
 def splice(
     parser: Parser, root: ParsedModule, resolver: "ModuleResolver | None" = None
 ) -> Program:
@@ -511,6 +541,7 @@ def splice(
     # Only statements from *other* files. The entry file's own errors are
     # the ordinary case and already report correctly, with a real source
     # line; recording them here would only invite a needless comparison.
+    parser.modules = list(loader.order)
     parser.statement_files.update(
         {
             key: owner

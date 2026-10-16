@@ -19,12 +19,22 @@
 #     source is what makes this a proof and not just a demo.
 #
 # -- flattening --
-# omnic's own source is spread across four files, each `import`-ing the
-# previous, but the self-hosted parser doesn't splice imports at all
-# (see spec/10-self-hosting.md) — so before any stage can compile
-# omnic's own source, the four files are concatenated into one
-# self-contained build/omnic.om, with each file's own leading
-# `import "./X.om"` line stripped.
+# omnic's own source is spread across four files that import each other,
+# but the self-hosted parser doesn't splice imports at all (see
+# spec/10-self-hosting.md) — so before any stage can compile omnic's own
+# source, the whole program has to become one self-contained
+# build/omnic.om.
+#
+# `omni flatten` does that. This script used to do it itself, by
+# concatenating the four files in a hand-written order and stripping
+# their imports with `grep -v '^import "\./'`. That was a second,
+# independent answer to two questions the compiler already answers —
+# what an import is, and what order modules come in — and it had
+# drifted: the pattern matched `import "./x.om"` but not
+# `from "./x.om" import a`, so a from-import would have survived into
+# the flattened file and reached a parser that cannot splice it. The
+# order was a literal list here, which is a dependency graph maintained
+# by hand.
 #
 # -- the recursion limit --
 # Not a workaround for a bug: a tree-walking interpreter (Stage 0)
@@ -50,15 +60,14 @@ STAGE2_PY="$BUILD_DIR/omnic_stage2.py"
 
 mkdir -p "$BUILD_DIR"
 
-echo "== flatten: lexer.om + parser.om + types.om + codegen.om -> build/omnic.om =="
-: > "$FLAT_OM"
-for f in lexer.om parser.om types.om codegen.om; do
-    if [ ! -f "$OMNIC_DIR/$f" ]; then
-        echo "bootstrap: missing $OMNIC_DIR/$f" >&2
-        exit 1
-    fi
-    grep -v '^import "\./' "$OMNIC_DIR/$f" >> "$FLAT_OM"
-done
+echo "== flatten: omni flatten codegen.om -> build/omnic.om =="
+if [ ! -f "$OMNIC_DIR/codegen.om" ]; then
+    echo "bootstrap: missing $OMNIC_DIR/codegen.om" >&2
+    exit 1
+fi
+# codegen.om is the root of omnic's import graph, so flattening it emits
+# every module it needs, dependencies first.
+(cd "$INTERP_DIR" && python3 -m omnilang.cli flatten "$OMNIC_DIR/codegen.om") > "$FLAT_OM"
 printf '\ncodegen_main()\n' >> "$FLAT_OM"
 echo "wrote $FLAT_OM ($(wc -l < "$FLAT_OM" | tr -d ' ') lines)"
 

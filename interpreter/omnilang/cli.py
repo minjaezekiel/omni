@@ -445,6 +445,53 @@ def cmd_lint(path: str, as_json: bool = False) -> int:
     return 1
 
 
+def cmd_flatten(path: str) -> int:
+    """`omni flatten file.om` — the whole program as one source file.
+
+    Every module's source, dependencies first, with the import
+    statements removed. Exists because something else was already doing
+    this: `compiler/bootstrap.sh` concatenated omnic's four files in a
+    hand-maintained order and stripped their imports with a `grep -v`
+    over the text, because the self-hosted parser does not splice
+    imports at all (spec/10-self-hosting.md).
+
+    That was a second, independent answer to two questions the compiler
+    already answers — what an import is, and what order modules come in
+    — and it had drifted: the pattern matched `import "./x.om"` and not
+    `from "./x.om" import a`, so a from-import would have survived into
+    a file handed to a parser that cannot splice it. The order was a
+    literal list in the shell script, which is a dependency graph
+    maintained by hand.
+
+    Here, both answers come from the loader: the order is the one the
+    import graph produces, and the lines removed are exactly the ones
+    the parser consumed for each import.
+    """
+    from .loader import source_without_imports
+
+    source = _read_source(path)
+    try:
+        _program, parser = _load(source, Path(path))
+    except OmniError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    chunks = [source_without_imports(module) for module in parser.modules]
+    flattened = "\n".join(chunks)
+    # A flattened file that still contains an import would be handed to a
+    # parser that cannot resolve one. Cheap to check, and the failure it
+    # prevents is a confusing parse error in generated code.
+    for number, line in enumerate(flattened.splitlines(), start=1):
+        stripped = line.lstrip()
+        if stripped.startswith(("import ", "from \"")):
+            print(
+                f"error: flattening left an import at line {number}: {stripped}",
+                file=sys.stderr,
+            )
+            return 1
+    print(flattened)
+    return 0
+
+
 def cmd_tokens(path: str) -> int:
     source = _read_source(path)
     try:
@@ -576,6 +623,11 @@ def main(argv: list[str] | None = None) -> int:
         help="output binary path (default: the source's name without '.om', beside it)",
     )
 
+    flatten_p = sub.add_parser(
+        "flatten",
+        help="print the whole program as one source file, with imports resolved away",
+    )
+    flatten_p.add_argument("file")
     tokens_p = sub.add_parser("tokens", help="print the token stream for a file (debug)")
     tokens_p.add_argument("file")
 
@@ -608,6 +660,8 @@ def main(argv: list[str] | None = None) -> int:
         if forwarded and forwarded[0] == "--":
             forwarded = forwarded[1:]
         return cmd_exec(args.file, forwarded)
+    if args.command == "flatten":
+        return cmd_flatten(args.file)
     if args.command == "tokens":
         return cmd_tokens(args.file)
     if args.command == "ast":
