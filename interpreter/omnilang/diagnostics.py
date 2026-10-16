@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from .ast_nodes import Program
 from .errors import Diagnostic, OmniError, Severity, Span
 from .lexer import tokenize
 from .lint import lint_program
@@ -58,7 +59,13 @@ def analyze(source: str, path: "Path | None" = None, lint: bool = True) -> list[
 
     checker = TypeChecker()
     try:
-        checker.check_program(program, parser.positions, source, collect_errors=True)
+        checker.check_program(
+            program,
+            parser.positions,
+            source,
+            collect_errors=True,
+            owners=parser.statement_files,
+        )
     except OmniError as exc:
         # Raised rather than collected: an error outside the two
         # statement loops `collect_errors` guards — a duplicate class
@@ -69,8 +76,18 @@ def analyze(source: str, path: "Path | None" = None, lint: bool = True) -> list[
         diagnostics.extend(_from_error(e, filename) for e in checker.errors)
 
     if lint:
+        # This file's own statements — see `cli.cmd_lint`. An editor
+        # draws these as squiggles in the open document, so a warning
+        # about an imported module would appear on whichever line of
+        # *this* file happened to share its number.
         diagnostics.extend(
-            lint_program(program, source, parser.positions, parser.imports, filename)
+            lint_program(
+                Program(parser.own_statements),
+                source,
+                parser.positions,
+                parser.imports,
+                filename,
+            )
         )
 
     diagnostics.sort(key=lambda d: (d.span.line, d.span.column, d.severity.value, d.code))

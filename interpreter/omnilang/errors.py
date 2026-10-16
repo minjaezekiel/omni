@@ -121,6 +121,14 @@ class OmniError(Exception):
     back a future LSP without reworking every call site.
     """
 
+    #: The file this error is *about*, when that is not the file being
+    #: compiled. An import splices another module's statements into this
+    #: program, so a type error inside a dependency surfaces while
+    #: checking the entry file — and reporting it at the entry file's
+    #: name and line number puts a squiggle on an unrelated line that
+    #: may not even exist. Set by the type checker when it knows.
+    origin: "object | None" = None
+
     def __init__(self, message: str, line: int, column: int, source_line: str = ""):
         self.message = message
         self.line = line
@@ -130,6 +138,12 @@ class OmniError(Exception):
 
     def render(self) -> str:
         header = f"error: {self.message}"
+        if self.origin is not None:
+            # Another file's error. Its source line is not available here
+            # — and the entry file's line of the same number would be
+            # actively misleading — so the location carries the file and
+            # stands alone.
+            return f"{header}\n  --> {self.origin}:{self.line}:{self.column}"
         location = f"  --> line {self.line}, column {self.column}"
         if not self.source_line:
             return f"{header}\n{location}"

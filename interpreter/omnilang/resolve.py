@@ -218,6 +218,8 @@ class Resolver:
         positions: "dict[int, tuple[int, int]] | None" = None,
         aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
         source_lines: "list[str] | None" = None,
+        owners: "dict[int, object] | None" = None,
+        owner: "object | None" = None,
     ):
         self.symbols = symbols
         self.positions = positions if positions is not None else {}
@@ -227,6 +229,12 @@ class Resolver:
         #: used as a value.
         self.aliases = aliases or {}
         self.source_lines = source_lines or []
+        #: Which file each statement belongs to, and which file this
+        #: module is. A rewritten node is a *new object* with a new
+        #: `id`, so the claim has to travel with it or the statement
+        #: would lose track of the file it came from.
+        self.owners = owners if owners is not None else {}
+        self.owner = owner
         #: The statement being walked, for error positions.
         #: `Parser.positions` is statement-level — the granularity the
         #: type checker already reports at — so a resolution error is
@@ -721,6 +729,8 @@ class Resolver:
         position = self.positions.get(id(node))
         if position is not None:
             self.positions[id(replacement)] = position
+        if self.owner is not None and id(node) in self.owners:
+            self.owners[id(replacement)] = self.owner
         return replacement
 
     @staticmethod
@@ -739,6 +749,8 @@ def resolve_module(
     imported: "dict[str, str] | None" = None,
     aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
     source: str = "",
+    owners: "dict[int, object] | None" = None,
+    owner: "object | None" = None,
 ) -> "tuple[ast.Stmt, ...]":
     """One module's statements, with its declarations module-qualified.
 
@@ -757,4 +769,6 @@ def resolve_module(
     # A module's own declarations win over anything it imported: a file
     # that imports `parse` and also declares one means its own.
     symbols.update(module_symbols(statements, active_prefix(module_id)))
-    return Resolver(symbols, positions, aliases, source.splitlines()).module(statements)
+    return Resolver(
+        symbols, positions, aliases, source.splitlines(), owners, owner
+    ).module(statements)

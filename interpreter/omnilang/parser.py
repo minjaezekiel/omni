@@ -285,6 +285,18 @@ class Parser:
         # as one cache and one recursion stack — which is also what lets
         # the cycle error name the whole cycle instead of two endpoints.
         self.import_requests: list[ImportRequest] = []
+        # **This file's own statements, resolved** — written back by the
+        # loader, like `imports` and `positions`. Whatever walks the
+        # program needs the whole splice; whatever is about *this file*
+        # needs only this. `omni lint` and `omni analyze` are about this
+        # file: linting the spliced program reported a warning from an
+        # imported module at the open file's name and line number, which
+        # an editor draws as a squiggle on a line that may not exist.
+        self.own_statements: "tuple[Stmt, ...]" = ()
+        # Which file each top-level statement came from, written back by
+        # the loader. What lets a type error inside a dependency be
+        # reported against the dependency.
+        self.statement_files: "dict[int, Path]" = {}
 
     @contextmanager
     def _no_class_literal(self):

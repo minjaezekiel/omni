@@ -30,9 +30,21 @@ def _read_source(path: str) -> str:
     return Path(path).read_text()
 
 
-def _parse(source: str, file_path: Path | None = None) -> tuple[Program, dict[int, tuple[int, int]]]:
+def _load(source: str, file_path: Path | None = None) -> tuple[Program, Parser]:
+    """Parse and splice, keeping the parser.
+
+    The parser carries the side tables an import leaves behind — which
+    names it bound, and which file each statement came from — and the
+    last of those is what lets a type error inside a dependency be
+    reported against the dependency instead of against whichever line of
+    the entry file shares its number.
+    """
     parser = Parser(tokenize(source), source, file_path=file_path)
-    program = parser.parse_program()
+    return parser.parse_program(), parser
+
+
+def _parse(source: str, file_path: Path | None = None) -> tuple[Program, dict[int, tuple[int, int]]]:
+    program, parser = _load(source, file_path)
     return program, parser.positions
 
 
@@ -92,8 +104,11 @@ def cmd_run(
     # that without approaching it.
     sys.setrecursionlimit(max(old_limit, 50000))
     try:
-        program, positions = _parse(source, Path(path))
-        typed = TypeChecker().check_program(program, positions, source)
+        program, parser = _load(source, Path(path))
+        positions = parser.positions
+        typed = TypeChecker().check_program(
+            program, positions, source, owners=parser.statement_files
+        )
         interpreter = Interpreter(
             track_arc=trace_arc, trace_arc=trace_arc, program_args=program_args, typed=typed
         )
@@ -168,8 +183,10 @@ def cmd_check(path: str, as_json: bool = False) -> int:
         print(json.dumps(to_json(diagnostics, Path(path))))
         return 1 if diagnostics else 0
     try:
-        program, positions = _parse(source, Path(path))
-        TypeChecker().check_program(program, positions, source)
+        program, parser = _load(source, Path(path))
+        TypeChecker().check_program(
+            program, parser.positions, source, owners=parser.statement_files
+        )
     except OmniError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -276,8 +293,10 @@ def cmd_exec(path: str, program_args: list[str] | None = None) -> int:
 
     source = _read_source(path)
     try:
-        program, positions = _parse(source, Path(path))
-        TypeChecker().check_program(program, positions, source)
+        program, parser = _load(source, Path(path))
+        TypeChecker().check_program(
+            program, parser.positions, source, owners=parser.statement_files
+        )
     except OmniError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -329,6 +348,15 @@ def cmd_symbols(path: str) -> int:
     so it agrees with the language by construction: a `def` inside a
     string literal is not a symbol, and a method is nested under its
     class because the AST says so.
+
+    **Parsed, not loaded.** An outline is about the open document, so
+    this uses `parse_module`, which records imports without following
+    them. A three-line file that imported `std/regex.om` used to return
+    57 symbols — the library's 56 declarations and one of yours — each
+    positioned against a line number in a different file, so an editor
+    rendered 56 entries pointing at nothing. It also means this reads
+    one file instead of a dependency graph, on a command an editor runs
+    on every keystroke.
     """
     import json
 
@@ -337,14 +365,18 @@ def cmd_symbols(path: str) -> int:
     source = _read_source(path)
     try:
         parser = Parser(tokenize(source), source, file_path=Path(path))
-        program = parser.parse_program()
+        module = parser.parse_module()
     except OmniError:
         # An editor asks for symbols on every keystroke, including the
         # ones mid-token. An empty outline is the right answer for a
         # file that does not parse — the diagnostics say why.
         print(json.dumps([]))
         return 0
-    print(json.dumps(document_symbols(program, parser.positions)))
+    print(
+        json.dumps(
+            document_symbols(Program(module.statements), parser.positions)
+        )
+    )
     return 0
 
 
@@ -382,8 +414,18 @@ def cmd_lint(path: str, as_json: bool = False) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
+    # This file's own statements. Linting the spliced program reported a
+    # warning about an imported module at *this* file's name and line
+    # number — and with its source line, which for a short file is often
+    # blank because the line does not exist. `omni lint` is also how CI
+    # gates the corpus file by file, so a warning has to belong to the
+    # file it names.
     diagnostics = lint_program(
-        program, source, parser.positions, parser.imports, filename=path
+        Program(parser.own_statements),
+        source,
+        parser.positions,
+        parser.imports,
+        filename=path,
     )
     if as_json:
         print(json.dumps(to_json(diagnostics, Path(path))))
@@ -441,8 +483,10 @@ def cmd_build(path: str, out_path: str | None = None) -> int:
     out_path = out_path or _default_output(path)
     source = _read_source(path)
     try:
-        program, positions = _parse(source, Path(path))
-        TypeChecker().check_program(program, positions, source)
+        program, parser = _load(source, Path(path))
+        TypeChecker().check_program(
+            program, parser.positions, source, owners=parser.statement_files
+        )
     except OmniError as exc:
         print(str(exc), file=sys.stderr)
         return 1

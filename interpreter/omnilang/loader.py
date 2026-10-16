@@ -108,6 +108,11 @@ class Loader:
         self.records: list[ImportRecord] = []
         #: Statement positions, merged across every module.
         self.positions: dict[int, tuple[int, int]] = {}
+        #: Which file each statement came from, by `id`. Keyed the same
+        #: way as `positions` and for the same reason: AST nodes are
+        #: structurally-equal frozen dataclasses, so two `return 1`
+        #: statements would collide as dict keys.
+        self.owners: dict[int, Path] = {}
         if root.path is not None:
             self._cache[root.path] = root
             self._spliced.add(root.path)
@@ -175,6 +180,12 @@ class Loader:
             )
         cached = self._resolved.get(module.path)
         if cached is None:
+            # Claim every statement this module recorded a position for,
+            # not only its top-level ones: a type error is reported at
+            # the statement that caused it, which is usually a `return`
+            # or an assignment deep inside a function body.
+            for key in module.positions:
+                self.owners[key] = module.path
             cached = resolve_module(
                 module.statements,
                 module_id,
@@ -182,9 +193,21 @@ class Loader:
                 imported,
                 aliases,
                 module.source,
+                self.owners,
+                module.path,
             )
             self._resolved[module.path] = cached
         return cached
+
+    def own_statements(self, module: ParsedModule) -> "tuple[Stmt, ...]":
+        """`module`'s own resolved statements, without anything spliced.
+
+        Taken from the resolution cache, which already holds exactly
+        this per module.
+        """
+        if module.path is None:
+            return module.statements
+        return self._resolved.get(module.path, module.statements)
 
     def exports_of(
         self, module: ParsedModule, module_id: ModuleId, *, exported_only: bool = False
@@ -484,4 +507,15 @@ def splice(
     statements = loader.splice(root, root_id, start)
     parser.positions.update(loader.positions)
     parser.imports.extend(loader.records)
+    parser.own_statements = loader.own_statements(root)
+    # Only statements from *other* files. The entry file's own errors are
+    # the ordinary case and already report correctly, with a real source
+    # line; recording them here would only invite a needless comparison.
+    parser.statement_files.update(
+        {
+            key: owner
+            for key, owner in loader.owners.items()
+            if owner != root.path
+        }
+    )
     return Program(tuple(statements))

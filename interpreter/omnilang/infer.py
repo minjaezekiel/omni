@@ -369,6 +369,7 @@ class TypeChecker:
         positions: dict[int, tuple[int, int]],
         source: str,
         collect_errors: bool = False,
+        owners: "dict[int, object] | None" = None,
     ) -> TypedProgram:
         """Type-check `program`, raising on the first error.
 
@@ -391,6 +392,11 @@ class TypeChecker:
         """
         self.positions = positions
         self.source_lines = source.splitlines()
+        #: Which file each statement came from, for the ones that came
+        #: from a *different* file than the one being compiled. Empty
+        #: for a single-file program, which is why nothing changes for
+        #: one.
+        self.owners = owners or {}
         self.collect_errors = collect_errors
         self.errors: list[OmniTypeError] = []
 
@@ -543,7 +549,20 @@ class TypeChecker:
         pos = self.positions.get(id(self._current_stmt)) if self._current_stmt is not None else None
         line, col = pos if pos is not None else (0, 0)
         line_text = self.source_lines[line - 1] if 0 < line <= len(self.source_lines) else ""
-        return OmniTypeError(message, line, col, line_text)
+        # `owners` holds only statements that came from another file —
+        # the entry file's own errors are the ordinary case and already
+        # report correctly, with a real source line.
+        origin = (
+            self.owners.get(id(self._current_stmt))
+            if self._current_stmt is not None
+            else None
+        )
+        error = OmniTypeError(message, line, col, "" if origin else line_text)
+        error.origin = origin
+        if origin is not None:
+            # Re-render, now that the location knows which file it is in.
+            Exception.__init__(error, error.render())
+        return error
 
     # -- types ----------------------------------------------------------
 
