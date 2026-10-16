@@ -216,13 +216,15 @@ class DefaultResolver:
         name, rest = segments[0], segments[1:]
         directory = self.packages.get(name)
         if directory is None:
-            raise ResolveError(
-                f"no package named '{name}'"
-                + (
-                    f" — known packages: {', '.join(sorted(self.packages))}"
-                    if self.packages
-                    else ""
+            if not self.packages:
+                raise ResolveError(
+                    f"no package named '{name}' is available — a package import "
+                    f"needs an omni.toml declaring it as a dependency. Use a "
+                    f'quoted path (import "./{name}.om") for a file in this project'
                 )
+            raise ResolveError(
+                f"no package named '{name}' — this project has: "
+                f"{', '.join(sorted(self.packages))}"
             )
         spelled = ".".join(segments)
         # `import geo` means the package's root module; `import geo.vec`

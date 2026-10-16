@@ -173,7 +173,9 @@ def _declared_name(stmt: ast.Stmt) -> "str | None":
     return getattr(stmt, "name", None) if isinstance(stmt, _NAMED_DECLS) else None
 
 
-def module_symbols(statements: "tuple[ast.Stmt, ...]", prefix: str) -> dict[str, str]:
+def module_symbols(
+    statements: "tuple[ast.Stmt, ...]", prefix: str, *, exported_only: bool = False
+) -> dict[str, str]:
     """Every top-level name this module declares, mapped to its symbol.
 
     Includes enum variants, which `infer.py` hoists as ordinary global
@@ -191,6 +193,8 @@ def module_symbols(statements: "tuple[ast.Stmt, ...]", prefix: str) -> dict[str,
     """
     symbols: dict[str, str] = {}
     for stmt in statements:
+        if exported_only and not getattr(stmt, "exported", False):
+            continue
         if isinstance(stmt, (*_NAMED_DECLS, ast.ExternFunctionDecl)):
             symbols[stmt.name] = mangle(prefix, stmt.name)
         if isinstance(stmt, ast.EnumDecl):

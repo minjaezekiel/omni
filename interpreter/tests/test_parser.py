@@ -47,7 +47,7 @@ from omnilang.ast_nodes import (
     VariantPattern,
     WhileStmt,
 )
-from omnilang.errors import ParseError
+from omnilang.errors import OmniError, ParseError
 from omnilang.parser import Parser, parse
 from omnilang.lexer import tokenize
 
@@ -854,17 +854,39 @@ def test_circular_from_import_is_a_clear_parse_error(tmp_path):
         _parse_file(tmp_path / "a.om")
 
 
-def test_bare_package_import_is_a_clear_parse_error(tmp_path):
-    main = tmp_path / "main.om"
-    main.write_text("import http")
-    with pytest.raises(ParseError, match="package imports aren't supported yet"):
-        _parse_file(main)
+def test_a_bare_package_import_is_accepted_and_resolved_by_the_resolver(tmp_path):
+    """The reservation is over.
+
+    `import http` was a deliberate parse error holding this syntax open
+    for a package manager (ADR #12). The syntax is real now, so the
+    parser records a package path; whether that package *exists* is a
+    question only the resolver can answer, because it is the only thing
+    that knows where packages live. See tests/test_packages.py.
+    """
+    entry = tmp_path / "main.om"
+    source = "import http\n"
+    entry.write_text(source)
+    module = Parser(tokenize(source), source, file_path=entry).parse_module()
+    assert module.imports[0].package == ("http",)
+    assert module.imports[0].alias == "http"
+
+    source = "from http import get\n"
+    entry.write_text(source)
+    module = Parser(tokenize(source), source, file_path=entry).parse_module()
+    assert module.imports[0].package == ("http",)
+    assert module.imports[0].names == ("get",)
 
 
-def test_bare_package_from_import_is_a_clear_parse_error(tmp_path):
+def test_a_package_import_without_a_package_map_is_a_clear_error(tmp_path):
+    """Still a clear error, just a truthful one.
+
+    "Package imports aren't supported yet" was accurate and is not any
+    more. What a bare file lacks is somewhere to look, so that is what
+    the message says — and it offers the quoted path that does work.
+    """
     main = tmp_path / "main.om"
     main.write_text("from http import get")
-    with pytest.raises(ParseError, match="package imports aren't supported yet"):
+    with pytest.raises(OmniError, match="no package named 'http' is available"):
         _parse_file(main)
 
 

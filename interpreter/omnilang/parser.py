@@ -217,6 +217,10 @@ class ImportRequest:
     #: under, reached as `geo.thing`. None for an unaliased import,
     #: which binds the target's names directly instead.
     alias: "str | None" = None
+    #: `import geo.vec` — the dotted package path, or None for a quoted
+    #: path. A package import binds only what the target `export`s; a
+    #: quoted path binds everything it declares. One rule per kind.
+    package: "tuple[str, ...] | None" = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -377,17 +381,27 @@ class Parser:
         self.positions[id(exported)] = (tok.line, tok.column)
         return exported
 
-    def _consume_import_path(self, keyword: str) -> Token:
+    def _consume_import_path(self, keyword: str) -> "tuple[Token, tuple[str, ...] | None]":
+        """A quoted path, or a bare dotted package path.
+
+        `import geo` / `import geo.vec` used to be a deliberate parse
+        error holding the syntax open for a package manager. The syntax
+        is now real; whether a given package *exists* is a question for
+        the resolver, which is the only thing that knows where packages
+        live.
+        """
         if self._check(TokenType.IDENT):
             tok = self._peek()
-            raise ParseError(
-                f"package imports aren't supported yet — '{keyword}' needs a quoted relative "
-                f'path, e.g. {keyword} "./{tok.lexeme}.om"',
-                tok.line,
-                tok.column,
-                self.source_lines[tok.line - 1] if tok.line - 1 < len(self.source_lines) else "",
-            )
-        return self._consume(TokenType.STRING, f"expected a string literal path after '{keyword}'")
+            segments = [self._advance().lexeme]
+            while self._match(TokenType.DOT):
+                segments.append(
+                    self._consume(TokenType.IDENT, "expected a module name after '.'").lexeme
+                )
+            return tok, tuple(segments)
+        return (
+            self._consume(TokenType.STRING, f"expected a string literal path after '{keyword}'"),
+            None,
+        )
 
     def _require_file_path(self, path_tok: Token, keyword: str) -> None:
         """An import needs to know which file is doing the importing.
@@ -429,18 +443,28 @@ class Parser:
         see the whole program.
         """
         self._advance()  # 'import'
-        path_tok = self._consume_import_path("import")
+        path_tok, package = self._consume_import_path("import")
         alias = self._match_alias()
+        if package is not None and alias is None:
+            # **Every import binds exactly one name.** `import geo`
+            # binds `geo`; `import geo.vec` binds `vec`. Go's rule, and
+            # the largest simplification available here: a qualified
+            # reference is always exactly two segments, so there is no
+            # namespace tree to walk and no "partially imported
+            # package" state — the single most confusing corner of
+            # Python's import system — to reason about.
+            alias = package[-1]
         self._skip_optional_semicolon()
         self._require_file_path(path_tok, "import")
         self.import_requests.append(
             ImportRequest(
-                path=str(path_tok.literal),
+                path=".".join(package) if package else str(path_tok.literal),
                 names=None,
                 line=path_tok.line,
                 column=path_tok.column,
                 index=index,
                 alias=alias,
+                package=package,
             )
         )
 
@@ -456,7 +480,7 @@ class Parser:
         too, exactly as with a plain import. M14.
         """
         self._advance()  # 'from'
-        path_tok = self._consume_import_path("from")
+        path_tok, package = self._consume_import_path("from")
         self._consume(TokenType.IMPORT, "expected 'import' after the path in a 'from' import")
         # No trailing comma here (unlike every other comma-separated list
         # in the grammar) — this list has no closing bracket/brace to
@@ -472,11 +496,12 @@ class Parser:
         self._require_file_path(path_tok, "from")
         self.import_requests.append(
             ImportRequest(
-                path=str(path_tok.literal),
+                path=".".join(package) if package else str(path_tok.literal),
                 names=tuple(names),
                 line=path_tok.line,
                 column=path_tok.column,
                 index=index,
+                package=package,
             )
         )
 

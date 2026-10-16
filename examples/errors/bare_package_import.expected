@@ -1,4 +1,4 @@
-error: package imports aren't supported yet — 'import' needs a quoted relative path, e.g. import "./http.om"
+error: no package named 'http' is available — a package import needs an omni.toml declaring it as a dependency. Use a quoted path (import "./http.om") for a file in this project
   --> line 1, column 8
 import http
        ^

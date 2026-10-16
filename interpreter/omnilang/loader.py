@@ -91,7 +91,7 @@ class Loader:
         self._resolved: dict[Path, tuple[Stmt, ...]] = {}
         #: Each module's own top-level names mapped to their symbols —
         #: what an import of it binds into the importing file.
-        self._symbols: dict[Path, dict[str, str]] = {}
+        self._symbols: dict[tuple[Path, bool], dict[str, str]] = {}
         #: What each file has already bound, name to symbol, so that
         #: "this import brings in nothing" can be *computed* rather
         #: than guessed from whether the module was seen before.
@@ -186,23 +186,35 @@ class Loader:
             self._resolved[module.path] = cached
         return cached
 
-    def exports_of(self, module: ParsedModule, module_id: ModuleId) -> dict[str, str]:
-        """Every top-level name `module` declares, mapped to its symbol.
+    def exports_of(
+        self, module: ParsedModule, module_id: ModuleId, *, exported_only: bool = False
+    ) -> dict[str, str]:
+        """What importing `module` makes available, mapped to symbols.
 
-        What a plain `import` binds into the importing file. Computed
-        from the module's *own* declarations, so an import is not
-        transitive: importing `a.om` does not hand you whatever `a.om`
-        itself imported. That is the change that breaks
+        Computed from the module's *own* declarations, so an import is
+        not transitive: importing `a.om` does not hand you whatever
+        `a.om` itself imported. That is the change that broke
         `compiler/omnic/codegen.om`, which reached `Node` and
         `parse_source` through `types.om` without importing the file
         that declares them — and it is an improvement, because that
         dependency was real and invisible.
+
+        `exported_only` is the difference between the two kinds of
+        import. A quoted path is a file in this project, so it offers
+        everything it declares — that is the compatibility hinge, and it
+        is why no existing program changed meaning. A **package** is
+        somebody else's code reached by name, so it offers only what it
+        `export`s: across a package boundary `export` is a real
+        boundary, which is the first time in Omni's history that it has
+        been one.
         """
-        key = module.path
-        if key is not None and key in self._symbols:
+        key = (module.path, exported_only)
+        if module.path is not None and key in self._symbols:
             return self._symbols[key]
-        symbols = module_symbols(module.statements, active_prefix(module_id))
-        if key is not None:
+        symbols = module_symbols(
+            module.statements, active_prefix(module_id), exported_only=exported_only
+        )
+        if module.path is not None:
             self._symbols[key] = symbols
         return symbols
 
@@ -243,7 +255,9 @@ class Loader:
             spliced = self.splice(self._parse(target), target_id, loading + (target,))
         else:
             spliced = []
-        bindings = self.exports_of(self._parse(target), target_id)
+        bindings = self.exports_of(
+            self._parse(target), target_id, exported_only=request.package is not None
+        )
         # `contributed` is what this import brought into *this* file, so
         # a second import of an already-spliced module is no longer
         # recorded as contributing nothing: it contributes the same
@@ -290,7 +304,9 @@ class Loader:
         # regardless. Its own nested imports see the same `_spliced` set,
         # so this can never double-splice.
         statements = self.splice(self._parse(target), target_id, loading + (target,))
-        exported = self.exports_of(self._parse(target), target_id)
+        exported = self.exports_of(
+            self._parse(target), target_id, exported_only=request.package is not None
+        )
         self._check_names(request, importer, target)
         # Only the names actually listed. This is where `export` finally
         # has teeth: `from "./x.om" import a` binds `a` and nothing
@@ -350,6 +366,8 @@ class Loader:
         """
         assert importer.path is not None  # the parser refuses an import without one
         try:
+            if request.package is not None:
+                return self._resolver.resolve_package(request.package, importer.path)
             return self._resolver.resolve_path(request.path, importer.path, importer_id)
         except ResolveError as exc:
             verb = "import from" if request.names is not None else "import"
