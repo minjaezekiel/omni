@@ -1,6 +1,70 @@
 # Spec Changelog
 
 ## Unreleased
+
+- **Omni has a module system (M43).** `import` was a parse-time textual
+  splice into one flat global scope, with no namespacing and no symbol
+  mangling. That was ADR #12's documented scope cut, and the shipped
+  standard library had already outgrown it: `std/regex.om` has 56
+  top-level declarations and exports 9, so importing it occupied 56
+  global names and a program that declared its own `search` would not
+  compile. Two dependencies that each define `parse` could not coexist
+  at all.
+
+  Name resolution is now a pass between parse and typecheck, so both
+  runtimes consume the same rewritten AST and cannot disagree about
+  scoping. A module's declarations are qualified with its place in the
+  dependency graph (`std::regex::regex`), the separator being `::`
+  because `ir/lower.py` already owns `$` for monomorphization and `.`
+  for methods — and two mangling schemes cannot share a separator. The
+  root module has no prefix, so the generated LLVM IR for all 41 corpus
+  programs that import nothing is byte-identical to before.
+
+  New: `import "./x.om" as geo` and qualified `geo.thing`; bare package
+  imports `import geo` / `import geo.vec` / `from geo import a`, which
+  were reserved syntax; `omni flatten`. A module is not a value. See
+  spec/14-modules-and-packages.md and ADR #64.
+
+- **`export` is now a real boundary across a package boundary.** A
+  quoted path offers everything the target declares — the compatibility
+  hinge that kept every existing program working — and a package offers
+  only what it `export`s. The manual previously said in as many words
+  that `export` hid nothing.
+
+- **Fixed: the two runtimes disagreed about printing a generic class
+  instance.** `println(b)` on a `Box<Int>` printed `Box { value: 42 }`
+  under `omni run` and `Box$Int { value: 42 }` from a compiled binary,
+  and had for as long as generic classes have existed. No program in
+  examples/ or stress/ printed one, so the differential oracle had
+  nothing to compare. Both runtimes can agree on a mangled name and both
+  be wrong, which passes every check here; only a program that prints
+  one and gets read catches it. `interpreter/stress/display_names.om` is
+  that program. A declaration's display name is now normative.
+
+- **Fixed: diagnostics named the wrong file.** `omni symbols` on a
+  three-line file importing `std/regex.om` returned 57 symbols
+  positioned against another file's lines; `omni lint` reported an
+  imported module's warning at the entry file's name and a line it did
+  not have; and `omni check` reported a type error from a dependency at
+  the entry file's corresponding line, under correct code. An
+  `OmniError` can now carry the file it is about.
+
+- **Fixed: two linter checks were asking the wrong question.**
+  `unused-import` compared source names against reads, but a program
+  references symbols. `duplicate-import` meant "already imported
+  anywhere in the program", which fired on a legitimate diamond and on
+  importing one file both by name and under an alias — the latter made it
+  fire on `examples/12`, the documentation example for the feature. It
+  now means what the message says, computed rather than guessed.
+
+- **`compiler/bootstrap.sh` stops reimplementing imports.** It
+  concatenated omnic's files in a hand-written order and stripped
+  imports with `grep -v '^import "./'`, which did not match
+  `from "./x.om" import a` — a second answer to what an import is, and
+  one that had drifted. `omni flatten` answers from the loader and
+  removes exactly the lines the parser consumed. Its output on omnic is
+  byte-identical to what the shell produced. See ADR #64.
+
 - M0: initial skeleton for all spec sections; decisions.md and roadmap.md
   established in `../docs/`.
 - M1–M3: lexical grammar, syntax grammar (minimal subset), tree-walking

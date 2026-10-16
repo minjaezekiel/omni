@@ -30,3 +30,5 @@ subsystem and is filled in as its implementing milestone (see
 | [10-self-hosting.md](./10-self-hosting.md) | The `omnic` self-hosted compiler | Phase B |
 | [11-ffi.md](./11-ffi.md) | `extern` declarations (parse + validate only) | M18 |
 | [12-performance-and-concurrency-model.md](./12-performance-and-concurrency-model.md) | Memory model, region capabilities, RC elision, measurement — **design, not yet built** | future |
+| [13-memory-model.md](./13-memory-model.md) | Atomic orderings, publication safety, what is not atomic | D6 |
+| [14-modules-and-packages.md](./14-modules-and-packages.md) | Modules, imports, packages, symbol mangling, resolution | M43 |

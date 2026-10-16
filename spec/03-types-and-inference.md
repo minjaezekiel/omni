@@ -457,6 +457,17 @@ M14; they never consult a declaration's `exported` field. See
   syntax space for the (not-yet-built, non-gating) package manager
   tracked in `docs/roadmap.md`.
 
+> **Superseded by [14-modules-and-packages.md](./14-modules-and-packages.md)
+> (M43).** Everything above this note describes the textual-splice design
+> that Omni shipped from M14 until M43, and is kept because it is what
+> `docs/decisions.md` ADR #12 locked and what ADR #64 revises. It is no
+> longer accurate: imports are file-scoped, declarations are
+> module-qualified, `export` is enforced across a package boundary, and
+> `import http` is a working feature rather than a reserved error. The
+> reason the gap described above stopped being acceptable is in ADR #64 —
+> `std/regex.om` has 56 top-level declarations and exports 9, so importing
+> the standard library occupied 56 global names.
+
 ## Sized integers (M17)
 
 `Int8`/`Int16`/`Int32`/`Int64`/`UInt8`/`UInt16`/`UInt32`/`UInt64` —

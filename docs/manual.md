@@ -447,31 +447,55 @@ println(add(2, 3))
 ```
 
 `export` marks a top-level `let`/`var`/`def`/`class`/`trait`/`enum` as
-eligible to be named in another file's `from "path" import name, name2`.
-The `import "./other.om"` whole-file textual splice that already existed
-(used by `compiler/omnic` internally) is completely unchanged and keeps
-working exactly as before.
+part of a file's public surface. **A name is visible in a file because
+that file imported it, and for no other reason** — importing a library
+costs you nothing but the names you asked for.
 
-**Important honesty about what this does and doesn't do**: `from
-"./math.om" import add` still splices *every* declaration in `math.om`
-into the importing file — `internal_helper` above is just as callable
-from `main.om` as `add` is, even though only `add` was named and only
-`add` is exported. `export` doesn't hide anything; it only *checks* that
-whatever you explicitly name in a `from...import` line was actually
-meant to be public — naming `internal_helper` there is a compile error
-("not exported from..."), naming something that doesn't exist at all is
-a different, equally clear error ("not declared in..."). Read
-`from...import` as a self-documenting, checked declaration of "this is
-the public surface I depend on," not as an enforced privacy boundary —
-real per-symbol visibility needs a real module/namespace system, which
-this still isn't (see `docs/decisions.md` ADR #12). A bare, unquoted
-`import http` (no path) is a dedicated "package imports aren't supported
-yet" error, reserved for the future (non-gating) package manager.
+There are four ways to reach another file:
 
-Once a real module system lands, an LSP can offer Java-style auto-import:
-type an unresolved identifier, get a completion suggestion that inserts
-the right `from "..." import name` line automatically or on accept — see
-`docs/roadmap.md`'s Ecosystem & Process section.
+| Form | What it binds |
+|---|---|
+| `import "./x.om"` | every name `x.om` declares, unqualified |
+| `from "./x.om" import a, b` | `a` and `b`, and nothing else |
+| `import "./x.om" as g` | one name — the module — reached as `g.thing` |
+| `import pkg` / `import pkg.sub` | one name — the module — reached as `pkg.thing` |
+
+```
+// Two libraries that both define `parse`. This is the ordinary case,
+// and before modules it would not compile at all.
+import json
+import toml
+
+println(json.parse(text))
+println(toml.parse(text))
+```
+
+**Every import binds exactly one name, or an explicit list of names.**
+`import geo.vec` binds `vec`, not a navigable `geo` — so a qualified
+reference is always two segments, and `geo.vec.f()` is an error. That is
+Go's rule, and it is why a partially-imported package (where `import a`
+makes `a.b.c()` work or not depending on what else got imported first)
+cannot happen here.
+
+A **module is not a value**: `let m = geo` is an error that tells you to
+write `geo.name` instead. A module path is static, as in Rust, Go and
+OCaml.
+
+**A quoted path and a package differ in what they offer.** A quoted path
+names a file in your own project, so it offers everything it declares,
+exported or not — which is why every existing multi-file program kept
+working. A package is reached by name and offers only what it `export`s,
+so a library's private helpers are genuinely unreachable. Across a
+package boundary `export` is a real boundary; earlier versions of this
+manual said plainly that it was not one.
+
+`as` is a contextual keyword, not reserved: `let as = 1` is still a
+legal program.
+
+Full details — symbol mangling, resolution rules, containment,
+initialization order — are in
+[spec/14-modules-and-packages.md](../spec/14-modules-and-packages.md),
+and the reasoning is ADR #64.
 
 ### 3.12 FFI
 
@@ -789,6 +813,7 @@ Everything below is a **free function** — `push(arr, x)`, never
 | `omni check` | shipped | Type-check only |
 | `omni run --trace-arc` | shipped | Execute, printing every retain/release |
 | `omni tokens` / `omni ast` | shipped | Debug dumps |
+| `omni flatten` | shipped | The whole program as one source file, imports resolved away. What `compiler/bootstrap.sh` hands to the self-hosted compiler |
 | `omni lint` | shipped | Warnings for legal-but-probably-wrong code: unused bindings and parameters, unused and duplicate imports, unreachable code, shadowing. Exits 1 on any finding so CI can gate; never affects `omni run`/`omni build`. A leading underscore (`_unused`) silences a binding — a *linter* convention only, with no meaning to the type checker or codegen |
 | `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
 | `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |

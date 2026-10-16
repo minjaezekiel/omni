@@ -108,6 +108,15 @@ which this isn't — see spec/03-types-and-inference.md's "Modules"
 section for the full writeup and the reasoning for accepting that gap
 for now.
 
+**Revised by ADR #64 (M43).** The gap accepted above was eventually
+paid for by the shipped standard library: `std/regex.om` has 56
+top-level declarations and exports 9, so importing it occupied 56
+global names and a program that declared its own `search` would not
+compile. Omni now has a real module system; `export` is a real boundary
+across a package boundary, and bare package imports are no longer
+reserved syntax but a working feature. See
+spec/14-modules-and-packages.md.
+
 ## 13. License
 MIT. Simplest, most permissive, lowest-friction choice for a language/
 compiler project aiming for broad adoption — see `LICENSE` at the repo
@@ -5703,6 +5712,231 @@ here. It would not have passed: the linker is invoked as `cc`, and the
 `__errno_location` with no third branch. Calling it "untested" would
 overstate it — it is unimplemented, and `packaging/README.md` says so
 rather than leaving it to a release to discover.
+
+---
+
+## 64. A real module system, because the standard library had already run out of names
+
+**Status**: accepted and implemented.
+
+**Context**: `import` was a parse-time textual splice into one flat
+global scope — ADR #12's "minimal textual include", which was the right
+scope cut at the time and was documented honestly as one. There was no
+namespacing, no aliasing and no symbol mangling, and `infer.py` rejected
+any duplicate top-level name.
+
+That stopped being a scope cut and became a bug in shipped code.
+`std/regex.om` has **56 top-level declarations and exports 9**, so
+importing Omni's own standard library occupied 56 global names,
+including `search`, `emit`, `reset`, `peek`, `Node` and `Cursor`. An
+ordinary program:
+
+```
+import "std/regex.om"
+
+def search(haystack: String, needle: String) -> Bool { ... }
+```
+
+```
+error: 'search' is already in use — cannot also be used for a function name
+```
+
+Two dependencies that each define `parse` could not coexist in one
+program at all, which makes a package manager meaningless — so this
+landed before one, as its prerequisite.
+
+### Resolution is a pass, not a parser change and not a checker change
+
+Three places were possible and two were wrong.
+
+*The parser* has no scopes and cannot get them: Omni hoists top-level
+declarations, so `def f() { return g() }` above `def g` is legal, which
+means the parser does not know a module's name table when it parses the
+first body in the file. It would also be a second implementation of
+"which names does this body bind?", which `freevars.py` already owns.
+
+*The type checker and the interpreter* is where a from-scratch language
+would put it, and it is the one place this project cannot afford it.
+Module scoping implemented twice is a permanent source of disagreement
+between the two runtimes, in the single subsystem where a disagreement
+is a silently wrong answer rather than a crash. It would also leave
+`ir/lower.py` and `llvm_from_ir.py` still keyed on flat name strings,
+needing a third and a fourth implementation.
+
+*A pass between parse and typecheck* is the answer. Everything
+downstream of the parser already treats a name as an opaque string —
+`function_decls[stmt.name]`, `_functions_by_name`, `_layouts` — which is
+not an accident but an invariant this project has already paid for. So
+renaming at the source means nothing downstream learns that modules
+exist, and because both runtimes consume the rewritten AST they cannot
+be made to disagree about it. That is the same property that makes
+`freevars.py` shareable.
+
+The measure of whether the pass is in the right place: `IRToLLVM._symbol`
+changes **only its comment**, and `ir/lower.py` changes only in the
+three-line extern split below.
+
+### The compatibility promise is a diff, not an assurance
+
+The root module has no prefix, so a program that imports nothing emits
+exactly the symbols it always did. That is checkable rather than
+assertable, and it was checked: the generated LLVM IR for **41 of the 44
+corpus programs is byte-identical**, and the three that changed are the
+only three that import anything.
+
+The pass landed in four steps, each leaving the full suite and all seven
+oracles green: the loader, so a module is parsed exactly once per
+program; the resolver seam, so a caller can say where a package's
+sources are; the rewriter, wired in as a *proven no-op* with every
+prefix empty and the IR diffed to prove it; and then prefixes on. All of
+the risk was paid in the step that could not change anything.
+
+### `$` was already taken, three times over
+
+The separator was going to be `$`: legal unquoted in LLVM, impossible in
+an Omni identifier. Both true, and both irrelevant — `ir/lower.py`
+already uses `$` for generic monomorphization (`Box<Int>` becomes
+`Box$Int`, a nested method `Box$Int$$get`) and for closures
+(`closure$1$impl`), and `.` for method qualification.
+
+**Two mangling schemes cannot share a separator.** A symbol then has no
+unambiguous decomposition: `geo$vec$Point` wants its last component and
+`Box$Int` wants its first, and those are the same shape. It surfaced as
+`cannot use a Int value where Int is expected` — an error message whose
+two sides print identically, because the display rule had reduced
+`Box$Int` to `Int`.
+
+The separator is `::`. The earlier stated reason for rejecting it — that
+it would force llvmlite to quote every symbol and churn the textual IR
+hundreds of codegen tests assert on — was simply wrong: llvmlite quotes
+*every* symbol, `@"add"` included. `-`, `::` and `$` were all confirmed
+to emit, link and run by building and running a real binary with such a
+symbol.
+
+### The two runtimes already disagreed about printing a generic
+
+Found while testing the above, and older than modules:
+
+```
+$ omni run  probe.om   ->  Box { value: 42 }
+$ omni exec probe.om   ->  Box$Int { value: 42 }
+```
+
+The interpreter and the native backend had disagreed about printing any
+generic class instance for as long as generic classes have existed. No
+program in `examples/` or `stress/` printed one, so the differential
+oracle had nothing to compare.
+
+**The dangerous property of this class of bug is that both runtimes can
+agree and both be wrong**, which passes every check this project has.
+Only a program that prints one and gets read catches it.
+`interpreter/stress/display_names.om` is that program: 12 cases through
+all seven oracles. Display names are now normative
+(spec/14-modules-and-packages.md) rather than cosmetic.
+
+### `extern def` is the one declaration that must not be mangled
+
+Its name is a C symbol, owned by whatever library provides it. But it
+still needs a module-local Omni binding, or two packages each declaring
+`extern def sqrt` — the normal case, not an edge case — collide. So the
+two became two things: `name` is qualified like any other declaration,
+and `c_name` is what the linker and `ctypes` resolve. Both runtimes read
+`decl.symbol`, and they had to change in the same step: otherwise
+`omni run` finds `sqrt` in libm while `omni build` links `geo::sqrt`.
+
+`declare_c`'s existing same-symbol-reuse logic then does exactly the
+right thing for two modules declaring the same libc function, which is
+behaviour that could not previously be expressed at all.
+
+### What broke, and that it broke is the point
+
+`compiler/omnic/codegen.om` references `Node` 54 times and
+`parse_source` once while importing only `./types.om`. It reached the
+parser's declarations transitively, through a file that merely imported
+them. One added `import "./parser.om"` line fixes it — and makes a real
+dependency visible, which is an improvement rather than a cost. The
+alternative, transitive re-export, is the flat global scope wearing a
+hat.
+
+That was the only breakage in the whole corpus.
+
+### Two linter checks were asking the wrong question
+
+`unused-import` compared *source names* against reads, but a program
+references *symbols* — so with prefixes real, every import looked
+unused. It now asks about the symbols and reports the names, because the
+symbol is not what anyone typed.
+
+`duplicate-import` meant "was this module already imported anywhere in
+the program", which is wrong twice: on a legitimate diamond, where two
+files importing one helper is how a helper gets used, and on importing
+one file both by name and under an alias, where the second line binds
+something that was not bound before. The second case made it fire on
+`examples/12` — the documentation example for the feature. It now means
+what the message says: an import that splices no statements, binds no
+name that was not already bound to the same symbol, and introduces no
+new alias. Computed, not guessed.
+
+### Diagnostics pointed at the wrong file, three ways
+
+One cause — everything that reported on the program attributed it to the
+file being compiled — and three symptoms, each reproduced before being
+fixed. `omni symbols` on a three-line file that imported `std/regex.om`
+returned **57** symbols positioned against another file's lines, so an
+editor rendered 56 outline entries pointing at nothing. `omni lint` on a
+two-line `main.om` reported a warning about `helper.om` as `main.om:3:5`
+— a line `main.om` does not have. And `omni check` reported a type error
+from `broken.om:2` at line 2 of the entry file, under the entry file's
+line 2, which was correct code: **a red squiggle on working code,
+claiming it returns the wrong type.**
+
+An `OmniError` can now carry the file it is about. The owner map is
+built from each module's `positions` rather than its top-level
+statements, because a type error is reported at the statement that
+caused it — usually a `return` deep inside a body — and the claim
+travels across a rewrite, since a rewritten node is a new object with a
+new `id`.
+
+### `omni flatten`, and the third time this lesson appeared
+
+`compiler/bootstrap.sh` flattened omnic's four files by concatenating
+them in a hand-written order and stripping imports with
+`grep -v '^import "./'`. A second, independent answer to two questions
+the compiler already answers — what an import is, and what order modules
+come in — and it had drifted: the pattern does not match
+`from "./x.om" import a`, so a from-import would have survived into a
+file handed to a parser that cannot splice it. Nothing in omnic happens
+to use that form, which is why nobody noticed.
+
+`omni flatten` answers both from the loader, and removes exactly the
+lines the parser consumed for each import, so it cannot miss a form of
+import because it never looks at the text. Flattening omnic through it
+produces output **byte-identical** to what the shell produced, which is
+what makes the replacement a drop-in rather than a leap of faith.
+
+A verification harness that reimplements part of what it verifies is not
+a verification harness. That is now three times in this repository
+(ADR #59, ADR #63, here).
+
+### Result
+
+`import "std/regex.om"` costs nothing but the names you asked for.
+`import geo` and `import geo.vec` work. `export` is a real boundary
+across a package boundary — the manual previously said in as many words
+that it was not one. Two packages may each declare `parse`.
+
+1604 tests pass, all 36 programs pass every oracle, `bootstrap.sh`
+reaches its Stage 0/1/2 fixed point, no benchmark counter moved, and the
+generated LLVM IR is unchanged for every corpus program that imports
+nothing.
+
+### What is deliberately not here
+
+No re-export, no glob import, no visibility finer than `export`, no
+module-as-value, and no separate compilation. The last of those is the
+interesting one: stable, module-derived symbols were the missing
+prerequisite for it, so it moved from blocked to possible. The rest are
+listed with their costs in spec/14-modules-and-packages.md.
 
 ---
 

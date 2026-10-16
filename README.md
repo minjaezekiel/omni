@@ -164,6 +164,36 @@ constructor was releasing uninitialized memory, which is a segfault on
 an allocator that fills fresh blocks and silent heap corruption on one
 that recycles them. See ADR #59.
 
+## Modules
+
+Using a library costs you nothing but the names you asked for.
+
+```
+import json
+import toml                       // both declare `parse`
+
+println(json.parse(text))
+println(toml.parse(text))
+```
+
+Four forms, differing only in what they put in *this* file's scope:
+`import "./x.om"` takes everything the file declares,
+`from "./x.om" import a, b` takes exactly those, and
+`import "./x.om" as g` or `import pkg` binds one name — the module —
+reached as `g.thing`. A name is visible in a file because that file
+imported it, and for no other reason.
+
+A module is a static path, not a value, so `let m = json` is an error
+that tells you to write `json.name`. Declarations are qualified with the
+module's place in the dependency graph, and the entry file is
+unprefixed — so a program that imports nothing compiles to exactly the
+symbols it always did, which is checked by diffing the generated IR for
+every program in the corpus.
+
+Across a package boundary `export` is a real boundary: a library's
+private helpers are unreachable, not merely un-askable-for. Details in
+[spec/14-modules-and-packages.md](./spec/14-modules-and-packages.md).
+
 ## Regular expressions, written in Omni
 
 `std/regex.om` is the standard library's first module, and it is Omni
@@ -294,8 +324,9 @@ Also available: `omni check file.om` (type-check without running),
 `omni lint file.om` (warnings for legal-but-probably-wrong code — unused
 bindings, unreachable code, shadowing; a leading underscore silences
 one), `omni analyze file.om` / `omni symbols file.om` (LSP-shaped JSON,
-what an editor runs), `omni tokens file.om` / `omni ast file.om` (debug
-dumps), and
+what an editor runs), `omni flatten file.om` (the whole program as one
+source file, imports resolved away), `omni tokens file.om` /
+`omni ast file.om` (debug dumps), and
 `omni run --trace-arc file.om` (print simulated retain/release events).
 
 ## In your editor
@@ -350,7 +381,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 63 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 64 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone

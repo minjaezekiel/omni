@@ -21,26 +21,34 @@ the literal try-operator token. `*` = zero or more, `|` = alternative.
 ```
 program        := (importStmt | fromImportStmt | exportDecl | declaration)* EOF
 
-importStmt     := "import" STRING ";"?
+importStmt     := "import" importTarget ("as" IDENT)? ";"?
                   # top-level only (checked in parse_program's own loop,
                   # not part of `declaration` — writing `import` inside a
                   # block is a plain "unexpected token" parse error).
-                  # Resolved eagerly at parse time: spliced into the
-                  # program's statements in place, never appears in the
-                  # resulting AST. Phase B — see 10-self-hosting.md.
-                  # A bare unquoted IDENT here (`import http`) is a
-                  # specific, clear parse error ("package imports aren't
-                  # supported yet") — reserved syntax space for a future
-                  # package manager. M14.
+                  # The target's declarations are spliced into the
+                  # program in its place; the statement never appears in
+                  # the resulting AST. What it *binds* depends on its
+                  # form — see 14-modules-and-packages.md. `as` is a
+                  # contextual keyword, not reserved: `let as = 1` is a
+                  # legal program. M14, M43.
 
-fromImportStmt := "from" STRING "import" IDENT ("," IDENT)*  ";"?
+fromImportStmt := "from" importTarget "import" IDENT ("," IDENT)*  ";"?
                   # top-level only, same as importStmt. No trailing comma
                   # in the name list — unlike every other comma-separated
                   # list in the grammar, there's no closing bracket/brace
-                  # to disambiguate one against. Still splices the whole
-                  # target file (same as importStmt) — only difference:
-                  # every named IDENT must be an `export`ed declaration in
-                  # the target, checked at parse time. M14.
+                  # to disambiguate one against. Binds exactly the names
+                  # listed and nothing else, and every one of them must
+                  # be `export`ed in the target. M14, M43.
+
+importTarget   := STRING | packagePath
+packagePath    := IDENT ("." IDENT)*
+                  # `import geo`, `import geo.vec` — a package reached by
+                  # name, resolved against the package map the build
+                  # driver supplies. Was a deliberate parse error
+                  # ("package imports aren't supported yet") reserving
+                  # this syntax; real as of M43. A package offers only
+                  # what it `export`s, where a quoted path offers
+                  # everything it declares. M43.
 
 exportDecl     := "export" (letStmt | varStmt | functionDecl | classDecl
                             | traitDecl | enumDecl)
@@ -238,12 +246,17 @@ be followed by another name.
   ...`) — a statement only in v1, see 03-types-and-inference.md
 - Struct-like variants with named fields (`Circle { radius: Float }`) —
   positional/tuple-style payloads only, see 03-types-and-inference.md
-- Real module/namespace scoping — `export`/`from...import` (M14) still
-  splice a whole file's declarations textually; there's no way to hide a
-  non-exported name from the importing file's own top-level scope, and no
-  qualified `Module.name` spelling. See 03-types-and-inference.md.
-- Package imports (`import http`, no path) — reserved syntax space, a
-  clear parse error until a package manager exists. M14.
+- Re-export (`pub use`) — a module's public surface is its own
+  `export`ed declarations, so a package cannot present a curated facade.
+  See 14-modules-and-packages.md.
+- Glob import (`from geo import *`) — deliberately absent: a glob
+  reintroduces "which module did this name come from", which is the
+  problem module scoping solves.
+- Visibility finer than `export` (no `pub(crate)`) — a package cannot
+  share a helper between its own modules without exporting it to the
+  world. Additive later.
+- Modules as values — `import geo` binds a static path, not an object;
+  `let m = geo` is an error. See 14-modules-and-packages.md.
 - Real FFI linking, calling conventions, or ABI concerns — `extern` (M18)
   is parse + validate only; see 11-ffi.md. Also not supported: `extern`
   combined with `async`/`compute(...)`, or `extern` on anything but a

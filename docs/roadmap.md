@@ -167,6 +167,41 @@ none of those blocked this phase, and most are still open.
 **Phase A2 is complete as of M18 — every gating item from the
 completeness audit has landed.** Phase B resumes below.
 
+## Modules and packages — M43 ✅ (shipped — ADR #64, spec/14)
+
+- [x] **M43 — a real module system.** `import` was a textual splice into
+  one flat global scope (ADR #12's documented scope cut). The shipped
+  standard library had outgrown it: `std/regex.om` has 56 top-level
+  declarations and exports 9, so importing it occupied 56 global names
+  and a program declaring its own `search` would not compile.
+
+  Name resolution is a pass between parse and typecheck — not the
+  parser (no scopes, and hoisting means it cannot have them) and not the
+  type checker (two implementations of one scoping rule, in the one
+  subsystem where a disagreement between the runtimes is a silently
+  wrong answer). Declarations are qualified with their place in the
+  dependency graph, separator `::`, root module unprefixed — so the
+  generated LLVM IR for all 41 corpus programs that import nothing is
+  byte-identical to before.
+
+  Shipped with it: `as` aliasing and qualified `geo.thing`; bare package
+  imports (`import geo`, `import geo.vec`, `from geo import a`), which
+  were reserved syntax; `export` as a real boundary across a package
+  boundary; `omni flatten`, so `compiler/bootstrap.sh` stops
+  reimplementing imports with a `grep -v`; per-file lint and symbols;
+  and type errors that name the file they are in.
+
+  Three bugs it found that predate it: the two runtimes disagreed about
+  printing a generic class instance, and two linter checks were asking
+  the wrong question. See ADR #64.
+
+- [ ] Separate compilation. Now *possible* rather than blocked: stable,
+  module-derived symbols were the missing prerequisite. Needs
+  object-per-module, a signature-metadata format, and incremental
+  relink. Compile time is currently whole-program on every build.
+- [ ] Re-export (`pub use`), glob import, and visibility finer than
+  `export`. All additive; costs listed in spec/14-modules-and-packages.md.
+
 ## Ecosystem & Process (tracked, non-gating)
 
 From the same completeness audit as Phase A2, but none of these change
@@ -174,12 +209,20 @@ From the same completeness audit as Phase A2, but none of these change
 Sequencing notes are per-item below; pick these up whenever convenient,
 including in parallel with Phase A2/B.
 
-- [ ] Package manager. Manifest file `omni.toml` (name, version,
-  dependencies — TOML for the same reason Rust/Python both converged on
-  it). `omni add`/`omni build` commands. Sequenced after M14 (needs
-  `export`/real modules) and realistically after Phase B produces real
-  compiled output — a package manager for an interpret-only language has
-  limited value.
+- [ ] Package manager — **`opm`**, the Omni Package Manager. A separate
+  binary shipped in the same toolchain, which is Cargo's relationship to
+  `rustc`; the plan of record here was `omni add`, and ADR #65 will have
+  to say why that was wrong. Manifest `omni.toml` and lockfile
+  `omni.lock` (TOML for the same reason Rust/Python both converged on
+  it, and so a manifest can carry comments). Path, git and HTTPS
+  dependencies, semver solving, SHA-256 pinning, and **no build
+  scripts** — Cargo's `build.rs` is its largest attack surface and
+  `opm` has no equivalent.
+
+  The stated prerequisite — "needs `export`/real modules" — was right,
+  and is **done**: see M43 below. Two dependencies that each declared
+  `parse` could not coexist in one program, which made a package manager
+  meaningless until that was fixed.
 - [ ] Testing framework. `test "adds two numbers" { assert(add(1,2) == 3,
   "should be 3") }` (new `TEST` token, reuses existing `assert`/`panic`).
   `omni test` CLI discovers and runs all `test` blocks in a file/directory.
@@ -930,7 +973,7 @@ A dedicated planning pass audited native codegen's actual coverage: of
 _arithmetic`, `07_compute_modifiers`) would compile via `omni build` —
 every other example needs String, Array/Map, or classes as real
 values, none of which existed yet. Confirmed with the user: close this
-gap before ecosystem tooling (package manager/formatter/LSP — all 0%
+gap before ecosystem tooling (package manager/formatter/LSP — then 0%
 built) or toolchain distribution, both of which this project's own
 docs already say to defer until native-codegen coverage broadens.
 Priority order: **String (M24) → Array/Map (M25) → Classes/ARC (M26)
