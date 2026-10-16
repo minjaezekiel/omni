@@ -658,8 +658,11 @@ def test_import_splices_in_the_target_files_declarations(tmp_path):
     main.write_text('import "./helper.om"\nprintln(double(1))')
     program = _parse_file(main)
     names = [getattr(s, "name", None) for s in program.statements]
-    assert "double" in names
-    assert "GREETING" in names
+    # Spliced, and module-qualified: `helper.om` is not the entry module,
+    # so its declarations carry its prefix. `main.om` reaches them
+    # because it imported the file, under the names it was written with.
+    assert "helper::double" in names
+    assert "helper::GREETING" in names
     # the import itself never appears in the resulting AST
     assert len(program.statements) == 3  # double, GREETING, println(...)
 
@@ -672,7 +675,7 @@ def test_diamond_import_is_deduped(tmp_path):
     main.write_text('import "./a.om"\nimport "./b.om"\nprintln(1)')
     program = _parse_file(main)
     names = [getattr(s, "name", None) for s in program.statements]
-    assert names.count("double") == 1  # not duplicated despite two import paths reaching it
+    assert names.count("helper::double") == 1  # not duplicated despite two import paths reaching it
 
 
 def test_import_of_missing_file_is_a_parse_error(tmp_path):
@@ -804,10 +807,17 @@ def test_from_import_splices_only_requested_names_are_checked(tmp_path):
     main.write_text('from "./math.om" import add\nprintln(add(1, 2))')
     program = _parse_file(main)
     names = [getattr(s, "name", None) for s in program.statements]
-    # the whole target file is still spliced (textual-include semantics
-    # unchanged) — 'internal_only' is present even though it wasn't named
-    assert "add" in names
-    assert "internal_only" in names
+    # The whole target file is still *spliced* — textual-include
+    # semantics are unchanged, and `internal_only`'s declaration is in
+    # the program even though it was not named.
+    assert "math::add" in names
+    assert "math::internal_only" in names
+    # What changed is that being spliced is no longer the same as being
+    # *in scope*. `from ... import add` binds `add` in `main.om` and
+    # nothing else, so `internal_only` is no longer callable from here
+    # — which is what `export` always claimed to do and never did.
+    call = program.statements[-1].expr.args[0]
+    assert call.callee.name == "math::add"
 
 
 def test_from_import_of_non_exported_name_is_a_parse_error(tmp_path):
@@ -834,7 +844,7 @@ def test_from_import_after_plain_import_of_same_file_still_validates(tmp_path):
     # 'add' isn't duplicated even though it was named twice (plain import,
     # then also from-imported) — the from-import contributes nothing new
     names = [getattr(s, "name", None) for s in program.statements]
-    assert names.count("add") == 1
+    assert names.count("math::add") == 1
 
 
 def test_circular_from_import_is_a_clear_parse_error(tmp_path):

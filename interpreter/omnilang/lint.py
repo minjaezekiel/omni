@@ -420,8 +420,20 @@ class Linter:
             # each name is checked on its own. A plain `import` asks for
             # everything, so it is unused only when *nothing* the file
             # contributed is read.
-            wanted = record.names if record.names is not None else record.contributed
-            unused = [name for name in wanted if name not in self.all_reads]
+            #
+            # Asked of the *symbols*, not the names. An import binds a
+            # module-qualified symbol (`geometry::PI`) under the name the
+            # programmer wrote (`PI`), and the program references the
+            # symbol — so comparing names against reads would find every
+            # import unused. `contributed` is still what the warning
+            # says, because the symbol is not what anyone typed.
+            wanted = record.contributed
+            bound = record.symbols or wanted
+            unused = [
+                name
+                for name, symbol in zip(wanted, bound)
+                if symbol not in self.all_reads
+            ]
             if not unused or len(unused) != len(wanted):
                 continue
             if record.names is not None:

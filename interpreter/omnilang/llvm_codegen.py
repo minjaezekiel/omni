@@ -506,6 +506,7 @@ from .ast_nodes import (
     VarStmt,
     WhileStmt,
 )
+from .resolve import display_name
 from .llvm_runtime import (  # noqa: F401  (LLVMCodegenError is re-exported)
     _MIN_ARRAY_CAPACITY,
     declare_c,
@@ -1050,7 +1051,11 @@ class LLVMCodegen:
         def build(fn, builder):
             instance = fn.args[0]
             instance.name = "self"
-            parts: list[str | ir.Value] = [f"{class_name} {{ "]
+            # The *source* spelling, folded into a compile-time string
+            # constant — so agreeing with `interpreter.py` here costs the
+            # generated code nothing at all. `class_name` itself stays
+            # the real symbol, which is what `_class_field_names` keys on.
+            parts: list[str | ir.Value] = [f"{display_name(class_name)} {{ "]
             for index, field_name in enumerate(field_names):
                 if index:
                     parts.append(", ")

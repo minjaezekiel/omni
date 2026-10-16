@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from .ast_nodes import FunctionDecl
+from .resolve import display_name
 
 
 class UndefinedVariable(Exception):
@@ -183,11 +184,15 @@ def stringify(value: Any) -> str:
         return "{" + ", ".join(f"{repr_value(k)}: {repr_value(v)}" for k, v in value.items()) + "}"
     if isinstance(value, ClassInstance):
         fields = ", ".join(f"{k}: {repr_value(v)}" for k, v in value.fields.items())
-        return f"{value.class_name} {{ {fields} }}"
+        return f"{display_name(value.class_name)} {{ {fields} }}"
     if isinstance(value, EnumInstance):
         if not value.values:
-            return value.variant_name
-        return f"{value.variant_name}(" + ", ".join(repr_value(v) for v in value.values) + ")"
+            return display_name(value.variant_name)
+        return (
+            f"{display_name(value.variant_name)}("
+            + ", ".join(repr_value(v) for v in value.values)
+            + ")"
+        )
     if isinstance(value, OkValue):
         return f"Ok({repr_value(value.value)})"
     if isinstance(value, ErrValue):

@@ -38,6 +38,7 @@ from llvmlite import ir
 from . import ir as omniir
 from .infer import TypedProgram
 from .ir.lower import LoweringError, lower_program
+from .resolve import display_name
 from .llvm_codegen import LLVMCodegen
 from .llvm_runtime import _F64, _I1, _I8, _I8_PTR, _I32, _I64, LLVMCodegenError, declare_c
 from .types import (
@@ -727,13 +728,13 @@ class IRToLLVM(LLVMCodegen):
             for _, variant, fields, block in blocks:
                 self.builder = ir.IRBuilder(block)
                 if not fields:
-                    text = self._string_constant(variant)
+                    text = self._string_constant(display_name(variant))
                     self._emit_retain(text)
                 else:
                     typed = self.builder.bitcast(
                         subject, self._variant_struct(layout, variant).as_pointer()
                     )
-                    text = self.build_message(variant, "(")
+                    text = self.build_message(display_name(variant), "(")
                     for position, field in enumerate(fields):
                         if position:
                             text = self.fold_strings(text, self._string_constant(", "))
@@ -814,7 +815,7 @@ class IRToLLVM(LLVMCodegen):
         but is passed `zeroext i1`, which is exactly what llvmlite emits
         for an `i1` parameter here.
         """
-        for extern in module.externs.values():
+        for omni_name, extern in module.externs.items():
             fn_type = ir.FunctionType(
                 self._llvm_type(extern.return_type),
                 [self._llvm_type(t) for t in extern.params],
@@ -827,9 +828,15 @@ class IRToLLVM(LLVMCodegen):
             # clearly when it does not, because two disagreeing
             # declarations of one symbol is an ABI mismatch that would
             # show up as corrupted arguments at runtime.
+            # `extern.name` is the C symbol the linker resolves;
+            # `omni_name` is what call sites in this program refer to.
+            # Keeping them apart is what lets two modules each declare
+            # the same libc function: `declare_c` sees one symbol and
+            # reuses its single declaration, while each module keeps its
+            # own binding.
             llvm_fn = declare_c(self.module, extern.name, fn_type)
-            self._functions_by_name[extern.name] = llvm_fn
-            self._function_returns[extern.name] = extern.return_type
+            self._functions_by_name[omni_name] = llvm_fn
+            self._function_returns[omni_name] = extern.return_type
 
     def _declare_ir_function(self, function: omniir.Function) -> None:
         param_types = [self._llvm_type(param.type) for param in function.params]

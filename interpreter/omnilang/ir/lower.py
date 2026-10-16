@@ -389,8 +389,11 @@ class ASTToIR:
                 continue
             signature = self.typed.function_types[stmt.name]
             return_type = VOID if stmt.return_type is None else signature.ret
+            # Keyed by the Omni name (which may be module-qualified)
+            # while `ExternFunction.name` is the C symbol — the two are
+            # deliberately separate from here down.
             self.module.externs[stmt.name] = ExternFunction(
-                stmt.name, tuple(signature.params), return_type, stmt.lib
+                stmt.symbol, tuple(signature.params), return_type, stmt.lib
             )
             self.function_types[stmt.name] = (tuple(signature.params), return_type)
 

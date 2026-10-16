@@ -153,12 +153,17 @@ def _sync_output() -> None:
 
 def bind(decl: ast.ExternFunctionDecl) -> Callable[..., Any]:
     """Resolve `decl` to a real, callable C function."""
-    dll = _load(decl.lib, decl.name)
+    # `decl.symbol`, not `decl.name`: the Omni binding may be
+    # module-qualified, but the thing to look up in the library is the C
+    # symbol. Both runtimes have to agree on this or `omni run` resolves
+    # one name and `omni build` links another.
+    symbol = decl.symbol
+    dll = _load(decl.lib, symbol)
     try:
-        fn = getattr(dll, decl.name)
+        fn = getattr(dll, symbol)
     except AttributeError as exc:
         raise OmniRuntimeError(
-            f"extern function '{decl.name}' was not found in \"{decl.lib}\" — the same "
+            f"extern function '{symbol}' was not found in \"{decl.lib}\" — the same "
             f"symbol a compiled binary would fail to link"
         ) from exc
     fn.argtypes = [_CTYPE[p.type_annotation.name] for p in decl.params]

@@ -1,0 +1,375 @@
+"""Resolving and splicing a program's imports — the module graph.
+
+Omni's `import` is a textual include (ADR #12): the target file's
+top-level declarations are spliced into the importing program and the
+import statement never becomes an AST node. That has not changed. What
+changed is *where* it happens.
+
+It used to happen inside the parser, which followed each import by
+spawning a nested `Parser` and threading two mutable sets through it — a
+dedup set so a diamond spliced once, and an in-progress set so a
+circular `from ... import` raised instead of recursing forever. That
+worked, and it had three costs worth paying off:
+
+1. **A file was parsed once per import edge.** `_parse_target` re-read
+   and re-tokenized the target every time, and `from ... import`
+   deliberately re-parsed a file it had already spliced in order to
+   validate names against it. Harmless while an import was only a
+   textual include. Not harmless once a module has an *identity*,
+   because parsing it twice would give it two.
+2. **Nobody held the graph.** Dedup and cycle detection were encoded in
+   two sets passed by reference, so no single object knew the shape of
+   the program. A cycle error could name the two ends it tripped over,
+   never the cycle.
+3. **A question about the program was being answered by a thing that
+   sees one file.** Which file a path names, whether it has been taken
+   already, and what order modules initialize in are all properties of
+   the whole program.
+
+So the parser now records an `ImportRequest` and stops, and this module
+owns the walk: one `ParsedModule` per file, cached by resolved path, and
+one explicit recursion stack. The result is byte-for-byte the statement
+list the old parser produced — that equivalence is the point of this
+step and is pinned by a test over every Omni source in the repository.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .ast_nodes import Program, Stmt
+from .errors import ParseError
+from .parser import (
+    ImportRecord,
+    ImportRequest,
+    ParsedModule,
+    Parser,
+    _decl_name,
+    _top_level_names,
+)
+from .resolve import active_prefix, module_symbols, resolve_module
+from .resolver import ROOT_MODULE, DefaultResolver, ModuleId, ModuleResolver, ResolveError
+
+
+class Loader:
+    """One program's module graph.
+
+    Short-lived: constructed per `parse_program`, discarded after. The
+    cache is therefore per-parse, which is exactly today's lifetime — a
+    cache that outlived a parse would have to answer when a file on disk
+    changed underneath it, and nothing yet needs that.
+    """
+
+    def __init__(self, root: ParsedModule, resolver: ModuleResolver):
+        self._resolver = resolver
+        self._cache: dict[Path, ParsedModule] = {}
+        #: Each module's own statements after name resolution, keyed the
+        #: same way. A module is resolved exactly once: resolving it
+        #: twice would be harmless today and would give it two sets of
+        #: symbols once prefixes are real.
+        self._resolved: dict[Path, tuple[Stmt, ...]] = {}
+        #: Each module's own top-level names mapped to their symbols —
+        #: what an import of it binds into the importing file.
+        self._symbols: dict[Path, dict[str, str]] = {}
+        #: Which modules each file has already imported, so that
+        #: "imported twice" is asked per file rather than per program.
+        self._seen_by: dict[Path, set[Path]] = {}
+        #: Modules already spliced somewhere in this program. A second
+        #: import of one contributes nothing, which is what dedupes a
+        #: diamond and what used to break a cycle.
+        self._spliced: set[Path] = set()
+        #: Every `ImportRecord` this program produced, in the order the
+        #: old parser produced them: an import's own record comes after
+        #: the records of everything it pulled in.
+        self.records: list[ImportRecord] = []
+        #: Statement positions, merged across every module.
+        self.positions: dict[int, tuple[int, int]] = {}
+        if root.path is not None:
+            self._cache[root.path] = root
+            self._spliced.add(root.path)
+
+    # -- the walk --------------------------------------------------------
+
+    def splice(
+        self, module: ParsedModule, module_id: ModuleId, loading: tuple[Path, ...]
+    ) -> list[Stmt]:
+        """`module`'s statements with each import replaced by its target's.
+
+        `ImportRequest.index` is how many of this file's own statements
+        precede the import, so the output interleaves own statements and
+        spliced ones in source order. Two adjacent imports share an
+        index and the slice between them is empty.
+        """
+        self.positions.update(module.positions)
+        # **Imports are taken before this file is resolved**, because
+        # what they bind is part of this file's namespace. That ordering
+        # is the whole of file scoping: a name is in scope here because
+        # *this* file imported it, not because some other file in the
+        # program happened to.
+        taken: list[tuple[int, list[Stmt]]] = []
+        imported: dict[str, str] = {}
+        for request in module.imports:
+            statements, bindings = self._take(request, module, module_id, loading)
+            taken.append((request.index, statements))
+            imported.update(bindings)
+        own = self._resolve_names(module, module_id, imported)
+        out: list[Stmt] = []
+        cursor = 0
+        for index, statements in taken:
+            out.extend(own[cursor:index])
+            cursor = index
+            out.extend(statements)
+        out.extend(own[cursor:])
+        return out
+
+    def _resolve_names(
+        self, module: ParsedModule, module_id: ModuleId, imported: dict[str, str]
+    ) -> "tuple[Stmt, ...]":
+        """This module's own statements, module-qualified, computed once.
+
+        Only the module's *own* statements: whatever an import
+        contributes was already resolved as part of the module that
+        declared it, which is the whole reason resolution is per-module
+        rather than over the spliced program.
+        """
+        if module.path is None:
+            return resolve_module(module.statements, module_id, self.positions, imported)
+        cached = self._resolved.get(module.path)
+        if cached is None:
+            cached = resolve_module(
+                module.statements, module_id, self.positions, imported
+            )
+            self._resolved[module.path] = cached
+        return cached
+
+    def exports_of(self, module: ParsedModule, module_id: ModuleId) -> dict[str, str]:
+        """Every top-level name `module` declares, mapped to its symbol.
+
+        What a plain `import` binds into the importing file. Computed
+        from the module's *own* declarations, so an import is not
+        transitive: importing `a.om` does not hand you whatever `a.om`
+        itself imported. That is the change that breaks
+        `compiler/omnic/codegen.om`, which reached `Node` and
+        `parse_source` through `types.om` without importing the file
+        that declares them — and it is an improvement, because that
+        dependency was real and invisible.
+        """
+        key = module.path
+        if key is not None and key in self._symbols:
+            return self._symbols[key]
+        symbols = module_symbols(module.statements, active_prefix(module_id))
+        if key is not None:
+            self._symbols[key] = symbols
+        return symbols
+
+    def _take(
+        self,
+        request: ImportRequest,
+        importer: ParsedModule,
+        importer_id: ModuleId,
+        loading: tuple[Path, ...],
+    ) -> "tuple[list[Stmt], dict[str, str]]":
+        """The statements this import splices, and the names it binds.
+
+        The two are separate because they are no longer the same thing.
+        A second import of an already-spliced module contributes no
+        statements — but it still has to bind that module's names into
+        *this* file, or two files importing one helper would leave the
+        second unable to see it.
+        """
+        target, target_id = self._resolve(request, importer, importer_id)
+        if request.names is None:
+            return self._take_whole_file(request, importer, target, target_id, loading)
+        return self._take_named(request, importer, target, target_id, loading)
+
+    def _take_whole_file(
+        self,
+        request: ImportRequest,
+        importer: ParsedModule,
+        target: Path,
+        target_id: ModuleId,
+        loading: tuple[Path, ...],
+    ) -> "tuple[list[Stmt], dict[str, str]]":
+        importer_key = self._key(importer)
+        already_spliced = target in self._spliced
+        if not already_spliced:
+            # Marked before recursing, so a cycle through plain imports
+            # terminates the way it always did.
+            self._spliced.add(target)
+            spliced = self.splice(self._parse(target), target_id, loading + (target,))
+        else:
+            spliced = []
+        bindings = self.exports_of(self._parse(target), target_id)
+        # `contributed` is what this import brought into *this* file, so
+        # a second import of an already-spliced module is no longer
+        # recorded as contributing nothing: it contributes the same
+        # names, it just does not duplicate the declarations.
+        self.records.append(
+            self._record(
+                request,
+                bindings=bindings,
+                duplicate=target in self._seen_by.setdefault(importer_key, set()),
+            )
+        )
+        self._seen_by[importer_key].add(target)
+        return spliced, bindings
+
+    def _take_named(
+        self,
+        request: ImportRequest,
+        importer: ParsedModule,
+        target: Path,
+        target_id: ModuleId,
+        loading: tuple[Path, ...],
+    ) -> "tuple[list[Stmt], dict[str, str]]":
+        if target in loading:
+            raise self._error(
+                request,
+                importer,
+                f"circular 'from' import involving '{request.path}' — cannot resolve its "
+                f"exports while still parsing it",
+            )
+        importer_key = self._key(importer)
+        already_spliced = target in self._spliced
+        if not already_spliced:
+            self._spliced.add(target)
+        # Spliced either way, even when it contributes nothing: the names
+        # below have to be validated against the target's declarations
+        # regardless. Its own nested imports see the same `_spliced` set,
+        # so this can never double-splice.
+        statements = self.splice(self._parse(target), target_id, loading + (target,))
+        exported = self.exports_of(self._parse(target), target_id)
+        self._check_names(request, importer, target)
+        # Only the names actually listed. This is where `export` finally
+        # has teeth: `from "./x.om" import a` binds `a` and nothing
+        # else, so `x.om`'s private helpers stop being callable here —
+        # which is what the feature always claimed to do.
+        bindings = {name: exported[name] for name in request.names or ()}
+        self.records.append(
+            self._record(
+                request,
+                bindings=bindings,
+                duplicate=target in self._seen_by.setdefault(importer_key, set()),
+            )
+        )
+        self._seen_by[importer_key].add(target)
+        return ([] if already_spliced else statements), bindings
+
+    def _check_names(
+        self, request: ImportRequest, importer: ParsedModule, target: Path
+    ) -> None:
+        """Every name a `from ... import` lists must be exported there.
+
+        Checked against the target's **own** declarations rather than
+        against the spliced program, so a name is importable from the
+        file that declares it and not from a file that merely imports
+        it. The old check looked at the spliced result, which meant
+        naming a transitively-imported symbol quietly worked.
+        """
+        statements = self._parse(target).statements
+        exported = {_decl_name(s) for s in statements if getattr(s, "exported", False)}
+        declared = {_decl_name(s) for s in statements if _decl_name(s) is not None}
+        for name in request.names or ():
+            if name in exported:
+                continue
+            if name in declared:
+                raise self._error(
+                    request,
+                    importer,
+                    f"'{name}' is not exported from '{request.path}' — add 'export' before its declaration",
+                )
+            raise self._error(
+                request, importer, f"'{name}' is not declared in '{request.path}'"
+            )
+
+    # -- resolution ------------------------------------------------------
+
+    def _resolve(
+        self, request: ImportRequest, importer: ParsedModule, importer_id: ModuleId
+    ) -> tuple[Path, ModuleId]:
+        """What this import names, asked of the resolver.
+
+        The two rules used to be a hardcoded branch right here. They are
+        now `DefaultResolver`'s, so a package manager can supply a third
+        without the loader knowing one exists.
+        """
+        assert importer.path is not None  # the parser refuses an import without one
+        try:
+            return self._resolver.resolve_path(request.path, importer.path, importer_id)
+        except ResolveError as exc:
+            verb = "import from" if request.names is not None else "import"
+            message = (
+                f"cannot {verb} '{request.path}' — {exc}" if exc.fragment else str(exc)
+            )
+            raise self._error(request, importer, message) from None
+
+    @staticmethod
+    def _key(module: ParsedModule) -> Path:
+        """A module's identity as a dict key.
+
+        Never None where it is used: the parser refuses an import from a
+        source with no file path, so a module that imports has one.
+        """
+        assert module.path is not None
+        return module.path
+
+    def _parse(self, target: Path) -> ParsedModule:
+        """`target`, parsed exactly once per program."""
+        cached = self._cache.get(target)
+        if cached is not None:
+            return cached
+        from .lexer import tokenize
+
+        source = target.read_text()
+        module = Parser(tokenize(source), source, file_path=target).parse_module()
+        self._cache[target] = module
+        return module
+
+    # -- plumbing --------------------------------------------------------
+
+    def _record(
+        self,
+        request: ImportRequest,
+        *,
+        bindings: dict[str, str],
+        duplicate: bool = False,
+    ) -> ImportRecord:
+        return ImportRecord(
+            path=request.path,
+            line=request.line,
+            column=request.column,
+            names=request.names,
+            contributed=tuple(bindings),
+            duplicate=duplicate,
+            symbols=tuple(bindings.values()),
+        )
+
+    @staticmethod
+    def _error(request: ImportRequest, importer: ParsedModule, message: str) -> ParseError:
+        lines = importer.source.splitlines()
+        return ParseError(
+            message,
+            request.line,
+            request.column,
+            lines[request.line - 1] if request.line - 1 < len(lines) else "",
+        )
+
+
+def splice(
+    parser: Parser, root: ParsedModule, resolver: "ModuleResolver | None" = None
+) -> Program:
+    """`root` with its whole import graph spliced in, as one flat `Program`.
+
+    Writes back into `parser.positions` and `parser.imports` because those
+    are the side tables the linter, the type checker and the editor
+    commands already read — an import leaves no trace in the AST, so a
+    side table is the only place the fact that one was written can live.
+    """
+    resolver = DefaultResolver(entry=root.path) if resolver is None else resolver
+    loader = Loader(root, resolver)
+    start = (root.path,) if root.path is not None else ()
+    root_id = resolver.root_id(root.path) if root.path is not None else ROOT_MODULE
+    statements = loader.splice(root, root_id, start)
+    parser.positions.update(loader.positions)
+    parser.imports.extend(loader.records)
+    return Program(tuple(statements))

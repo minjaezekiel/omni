@@ -176,11 +176,62 @@ class ImportRecord:
     #: The names a `from "./x.om" import a, b` asked for, or None for a
     #: plain `import "./x.om"`, which asks for everything.
     names: tuple[str, ...] | None
-    #: The top-level names the splice actually contributed here.
+    #: The names this import bound into the importing file, as the
+    #: programmer wrote them — what a diagnostic should say.
     contributed: tuple[str, ...]
-    #: True when the target had already been spliced by another import,
-    #: so this one contributed nothing at all.
+    #: True when *this file* already imported the same module, so the
+    #: line brings in nothing. Program-wide duplication is not a
+    #: mistake: two files importing one helper is how a helper gets
+    #: used, and warning on the second one was a false positive.
     duplicate: bool = False
+    #: The symbols `contributed` resolved to, in the same order. The
+    #: names are what a human reads; these are what the program
+    #: actually references, so "is this import used?" has to be asked
+    #: of these.
+    symbols: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class ImportRequest:
+    """One import statement as written, before anything is resolved.
+
+    The parser records these instead of following them; `loader` resolves
+    and splices them. That split exists because an import is a question
+    about the *program* ("which file is this, have I already taken it,
+    is this a cycle") and the parser's job is one file.
+
+    `index` is how many of the importing file's own statements precede
+    this import, which is what makes the splice land in the right place:
+    two consecutive imports share an index, and the second one's slice is
+    simply empty.
+    """
+
+    path: str
+    #: The names a `from "./x.om" import a, b` asked for, or None for a
+    #: plain `import "./x.om"`, which asks for everything.
+    names: "tuple[str, ...] | None"
+    line: int
+    column: int
+    index: int
+
+
+@dataclasses.dataclass(frozen=True)
+class ParsedModule:
+    """One file, parsed and not yet spliced into anything.
+
+    This is the unit `loader` caches. The old parser re-read and
+    re-tokenized a file once per import edge — and `from ... import`
+    re-parsed a file it had already spliced, deliberately, to validate
+    names against it. Harmless when an import was a textual include;
+    not harmless once a module has an identity, because parsing it twice
+    would give it two.
+    """
+
+    path: "Path | None"
+    source: str
+    statements: "tuple[Stmt, ...]"
+    imports: "tuple[ImportRequest, ...]"
+    positions: "dict[int, tuple[int, int]]"
 
 
 class Parser:
@@ -189,8 +240,6 @@ class Parser:
         tokens: list[Token],
         source: str = "",
         file_path: "Path | None" = None,
-        import_stack: "set[Path] | None" = None,
-        parsing_stack: "set[Path] | None" = None,
     ):
         self.tokens = tokens
         self.source_lines = source.splitlines()
@@ -219,26 +268,15 @@ class Parser:
         self.imports: list[ImportRecord] = []
         # `import "./other.om"` support (Phase B prerequisite — see
         # spec/10-self-hosting.md): file_path is needed to resolve a
-        # relative import path. import_stack is a single *mutable* set
-        # shared by reference across every parser spawned from the same
-        # root parse (not a fresh copy per branch) — sibling imports (e.g.
-        # both `a.om` and `b.om` importing `helper.om`) need to see each
-        # other's already-imported files for dedup to work, not just their
-        # own ancestor chain. Textual-include semantics, per
-        # decisions.md's open items — not a real module/namespace system.
+        # relative import path, and is the module's identity.
         self.file_path = file_path
-        if import_stack is not None:
-            self.import_stack = import_stack
-        else:
-            self.import_stack = {file_path} if file_path is not None else set()
-        # M14 — tracks files whose parse_program() call is currently on the
-        # stack (added at entry, removed at exit — see parse_program),
-        # distinct from import_stack (which marks a file as permanently
-        # already-spliced). Only consulted by `from...import`, to turn a
-        # circular from-import (two files each naming an export the other
-        # is still in the middle of parsing) into a clear error instead of
-        # infinite recursion — see _resolve_from_import.
-        self.parsing_stack = parsing_stack if parsing_stack is not None else set()
+        # **Imports as written, in source order, unresolved.** The parser
+        # no longer follows an import; it records the request and lets
+        # `loader` answer it. The dedup set and the in-progress set that
+        # used to be threaded through every nested parser live there now,
+        # as one cache and one recursion stack — which is also what lets
+        # the cycle error name the whole cycle instead of two endpoints.
+        self.import_requests: list[ImportRequest] = []
 
     @contextmanager
     def _no_class_literal(self):
@@ -262,20 +300,19 @@ class Parser:
     # -- entry point ----------------------------------------------------
 
     def parse_program(self) -> Program:
-        if self.file_path is not None:
-            self.parsing_stack.add(self.file_path)
+        """This file, with every import resolved and spliced into it.
+
+        Unchanged for every caller: the result is still one flat
+        `Program` with no import node anywhere in it, and `self.imports`
+        and `self.positions` are still the side tables the linter and the
+        type checker read. What changed is who does the walking — see
+        `parse_module` and `loader.splice`.
+        """
+        from .loader import splice
+
         try:
-            statements = []
-            while not self._check(TokenType.EOF):
-                if self._check(TokenType.IMPORT):
-                    statements.extend(self._resolve_import())
-                elif self._check(TokenType.FROM):
-                    statements.extend(self._resolve_from_import())
-                elif self._check(TokenType.EXPORT):
-                    statements.append(self._export_decl())
-                else:
-                    statements.append(self._declaration())
-            return Program(tuple(statements))
+            module = self.parse_module()
+            return splice(self, module)
         except RecursionError:
             # Recursive-descent parsing recurses once per nesting level
             # (nested parens/brackets/if-blocks/unary operators/...), so
@@ -283,15 +320,41 @@ class Parser:
             # limit. That must surface as a normal, typed ParseError —
             # not a raw traceback — same standard as every other parse
             # failure. Found via fuzzing (interpreter/tests/test_fuzz.py).
+            # An import graph deep enough to do the same is caught here
+            # too, which is why the loader call is inside the guard.
             raise self._error("input is nested too deeply to parse") from None
-        finally:
-            if self.file_path is not None:
-                self.parsing_stack.discard(self.file_path)
+
+    def parse_module(self) -> ParsedModule:
+        """**One file, and only this file.**
+
+        Imports are recorded, not followed, so this never touches the
+        filesystem and never recurses into another module. Everything
+        that needs the whole program — resolution, dedup, cycles, splice
+        order — is `loader`'s, which is the only place that can see the
+        whole program.
+        """
+        statements: list[Stmt] = []
+        while not self._check(TokenType.EOF):
+            if self._check(TokenType.IMPORT):
+                self._record_import(len(statements))
+            elif self._check(TokenType.FROM):
+                self._record_from_import(len(statements))
+            elif self._check(TokenType.EXPORT):
+                statements.append(self._export_decl())
+            else:
+                statements.append(self._declaration())
+        return ParsedModule(
+            path=self.file_path,
+            source="\n".join(self.source_lines),
+            statements=tuple(statements),
+            imports=tuple(self.import_requests),
+            positions=self.positions,
+        )
 
     def _export_decl(self) -> Stmt:
         """`export def/class/trait/enum/let/var ...` at top level — marks
         the declaration as eligible to be named in another file's
-        `from "..." import name` (see _resolve_from_import). Purely a
+        `from "..." import name` (see loader.splice). Purely a
         parse-time/validation-time concept: the type checker and
         interpreter never consult `exported` — every declaration a file
         pulls in (via plain `import` *or* `from...import`) is spliced and
@@ -322,8 +385,13 @@ class Parser:
             )
         return self._consume(TokenType.STRING, f"expected a string literal path after '{keyword}'")
 
-    def _resolve_target_path(self, path_tok: Token, is_from: bool) -> Path:
-        keyword = "from" if is_from else "import"
+    def _require_file_path(self, path_tok: Token, keyword: str) -> None:
+        """An import needs to know which file is doing the importing.
+
+        Raised here rather than in the loader so that parsing a string
+        with no path behind it fails at exactly the point it always has,
+        with the same message.
+        """
         if self.file_path is None:
             raise ParseError(
                 f"'{keyword}' can only be used when parsing from a real file (no file path was given)",
@@ -331,102 +399,43 @@ class Parser:
                 path_tok.column,
                 self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
             )
-        literal = path_tok.literal
-        if literal.startswith("./") or literal.startswith("../"):
-            target = (self.file_path.parent / literal).resolve()
-        else:
-            # M37 — a path that is not explicitly relative resolves
-            # against the Omni installation (`import "std/regex.om"`).
-            # Two rules, not a search path with precedence: `./` means
-            # "next to me" and anything else means "shipped with Omni",
-            # so which file an import names never depends on what
-            # happens to sit in the current directory.
-            target = (OMNI_HOME / literal).resolve()
-        if not target.exists():
-            verb = "import from" if is_from else "import"
-            raise ParseError(
-                f"cannot {verb} '{literal}' — no such file: {target}",
-                path_tok.line,
-                path_tok.column,
-                self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
-            )
-        return target
 
-    def _parse_target(self, target: Path) -> list[Stmt]:
-        from .lexer import tokenize
+    def _record_import(self, index: int) -> None:
+        """`import "./other.om"` — recorded, not followed.
 
-        target_source = target.read_text()
-        sub_parser = Parser(
-            tokenize(target_source),
-            target_source,
-            file_path=target,
-            import_stack=self.import_stack,
-            parsing_stack=self.parsing_stack,
-        )
-        sub_program = sub_parser.parse_program()
-        self.positions.update(sub_parser.positions)
-        # A nested import is an import of this program too — the splice is
-        # transitive, so the names it contributed are in scope here.
-        self.imports.extend(sub_parser.imports)
-        return list(sub_program.statements)
-
-    def _resolve_import(self) -> list[Stmt]:
-        """`import "./other.om"` — textual include, resolved eagerly at
-        parse time: the imported file's top-level declarations are
-        spliced directly into this program's statement list, in place of
-        the import itself (which never appears in the resulting AST).
-        Not a real module/namespace system — decisions.md ADR #12
-        explicitly scopes this as "minimal textual include," and that's
-        all Phase B's self-hosted compiler needs to split across files.
-        Unchanged by M14's `export`/`from...import` — this still splices
-        everything in a file regardless of what's exported.
+        The import statement still never becomes an AST node: it is a
+        textual include (ADR #12), and by the time anything downstream
+        sees the program the target's declarations are simply in it. What
+        is new is that *this* method no longer reads the file. Resolving
+        a path, deduping a diamond and catching a cycle are all questions
+        about the whole program, and `loader` is the only thing that can
+        see the whole program.
         """
         self._advance()  # 'import'
         path_tok = self._consume_import_path("import")
         self._skip_optional_semicolon()
-        target = self._resolve_target_path(path_tok, is_from=False)
-        if target in self.import_stack:
-            # Already spliced elsewhere, so this import contributes
-            # nothing — but it was still *written*, and an import that
-            # contributes nothing is exactly what the linter should say
-            # so. Recorded with no contributed names.
-            self.imports.append(
-                ImportRecord(
-                    path=str(path_tok.literal),
-                    line=path_tok.line,
-                    column=path_tok.column,
-                    names=None,
-                    contributed=(),
-                    duplicate=True,
-                )
-            )
-            return []  # already imported (dedupes diamonds, breaks cycles)
-        self.import_stack.add(target)  # mark before recursing — visible to every parser sharing this set
-        spliced = self._parse_target(target)
-        self.imports.append(
-            ImportRecord(
+        self._require_file_path(path_tok, "import")
+        self.import_requests.append(
+            ImportRequest(
                 path=str(path_tok.literal),
+                names=None,
                 line=path_tok.line,
                 column=path_tok.column,
-                names=None,
-                contributed=_top_level_names(spliced),
+                index=index,
             )
         )
-        return spliced
 
-    def _resolve_from_import(self) -> list[Stmt]:
-        """`from "./math.om" import add, subtract` — like plain `import`,
-        this still splices the *whole* target file (same textual-include
-        machinery, same diamond-dedup via the shared import_stack) — real
-        per-symbol visibility enforcement needs a real module system,
-        tracked but not yet built (decisions.md ADR #12). What
-        `from...import` actually adds: only `export`ed names may be named
-        here at all (checked below — a real parse error if you name
-        something private or nonexistent), so the import line is a
-        self-documenting, *checked* declaration of "this is the public
-        surface I depend on" — even though the target's other (private)
-        declarations still end up in scope too, exactly as with plain
-        `import`. M14."""
+    def _record_from_import(self, index: int) -> None:
+        """`from "./math.om" import add, subtract` — recorded, not followed.
+
+        The names are parsed here and *checked* in the loader, which is
+        where the target's own declarations are known. What
+        `from...import` adds over a plain import is that only `export`ed
+        names may be listed, so the line is a self-documenting, checked
+        declaration of "this is the public surface I depend on" — even
+        though the target's private declarations still end up in scope
+        too, exactly as with a plain import. M14.
+        """
         self._advance()  # 'from'
         path_tok = self._consume_import_path("from")
         self._consume(TokenType.IMPORT, "expected 'import' after the path in a 'from' import")
@@ -441,58 +450,16 @@ class Parser:
             if not self._match(TokenType.COMMA):
                 break
         self._skip_optional_semicolon()
-
-        target = self._resolve_target_path(path_tok, is_from=True)
-        if target in self.parsing_stack:
-            raise ParseError(
-                f"circular 'from' import involving '{path_tok.literal}' — cannot resolve its "
-                f"exports while still parsing it",
-                path_tok.line,
-                path_tok.column,
-                self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
-            )
-
-        already_spliced = target in self.import_stack
-        if not already_spliced:
-            self.import_stack.add(target)
-        # Parsed either way (even if already spliced elsewhere) — the
-        # names below need validating against the target's own
-        # declarations regardless of whether this splice contributes
-        # anything new. Nested imports inside the target are unaffected
-        # (they check the same shared import_stack), so this never
-        # double-splices — it can only do harmless, redundant work.
-        sub_statements = self._parse_target(target)
-
-        exported_names = {_decl_name(s) for s in sub_statements if getattr(s, "exported", False)}
-        all_names = {_decl_name(s) for s in sub_statements if _decl_name(s) is not None}
-        for name in names:
-            if name in exported_names:
-                continue
-            if name in all_names:
-                raise ParseError(
-                    f"'{name}' is not exported from '{path_tok.literal}' — add 'export' before its declaration",
-                    path_tok.line,
-                    path_tok.column,
-                    self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
-                )
-            raise ParseError(
-                f"'{name}' is not declared in '{path_tok.literal}'",
-                path_tok.line,
-                path_tok.column,
-                self.source_lines[path_tok.line - 1] if path_tok.line - 1 < len(self.source_lines) else "",
-            )
-
-        self.imports.append(
-            ImportRecord(
+        self._require_file_path(path_tok, "from")
+        self.import_requests.append(
+            ImportRequest(
                 path=str(path_tok.literal),
+                names=tuple(names),
                 line=path_tok.line,
                 column=path_tok.column,
-                names=tuple(names),
-                contributed=() if already_spliced else _top_level_names(sub_statements),
-                duplicate=already_spliced,
+                index=index,
             )
         )
-        return [] if already_spliced else sub_statements
 
     # -- token helpers ----------------------------------------------------
 

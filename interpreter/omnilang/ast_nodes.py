@@ -313,6 +313,21 @@ class ExternFunctionDecl(Stmt):
     params: tuple[Param, ...]
     return_type: TypeExpr | None
     lib: str
+    #: The C symbol to resolve, when it differs from `name`.
+    #:
+    #: `name` is the Omni-side binding and is module-qualified like any
+    #: other declaration, so that two packages may each declare
+    #: `extern def sqrt` — which is the normal case, not an edge case,
+    #: and was a hard "'sqrt' is already in use" error before. This is
+    #: what the linker and `ctypes` actually look for, and it is never
+    #: mangled, because the symbol belongs to the library that provides
+    #: it. None means the two are the same.
+    c_name: str | None = None
+
+    @property
+    def symbol(self) -> str:
+        """The C symbol this declaration resolves to."""
+        return self.c_name or self.name
 
 
 @dataclass(frozen=True)

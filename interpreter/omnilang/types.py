@@ -116,6 +116,12 @@ class ClassTypeRef(Type):
     type_args: tuple[Type, ...] = ()  # M6b — e.g. Box<Int>; () for a non-generic class
 
     def __str__(self) -> str:
+        # **Lossless, deliberately.** `ir/lower.py`'s `_mangle` uses
+        # `str(Type)` as the discriminant that tells two instantiations
+        # of a generic apart, so shortening this to the source spelling
+        # would make `Box<a::Point>` and `Box<b::Point>` the same
+        # specialization. Showing the source name in a *diagnostic* is a
+        # separate job, for whatever renders the diagnostic.
         if not self.type_args:
             return self.name
         return f"{self.name}<{', '.join(str(a) for a in self.type_args)}>"

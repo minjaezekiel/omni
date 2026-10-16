@@ -74,6 +74,13 @@
 // exactly; see spec/10-self-hosting.md's testing section for what that
 // verification actually covered.
 
+// `Node` and `parse_source` come from the parser, and this file uses
+// them directly — 54 references to `Node` alone. It reached them
+// transitively through `types.om` while an import spliced a whole
+// program into one flat scope; with imports file-scoped, a file has to
+// import what it actually uses. The dependency was always real, just
+// invisible.
+import "./parser.om"
 import "./types.om"
 
 // -- Python identifier / literal helpers -----------------------------------

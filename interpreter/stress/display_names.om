@@ -1,0 +1,77 @@
+// How a declaration's name reaches program output.
+//
+// This program exists because of a bug nothing in the corpus could see.
+// A class or enum variant's *name* is printed when one of its values is
+// stringified, so the name is not only a linker symbol — it is output.
+// And a symbol is not the name the programmer wrote: generics are
+// monomorphized (`Box<Int>` becomes `Box$Int`) and a module's
+// declarations are module-qualified (`geo::vec::Point`).
+//
+// `println(b)` on a `Box<Int>` printed `Box { value: 42 }` under
+// `omni run` and `Box$Int { value: 42 }` from a compiled binary. Both
+// runtimes had been wrong at the same time about different things, in
+// shipped code, for as long as generic classes have existed — and no
+// program in examples/ or stress/ ever printed a generic instance, so
+// the differential oracle had nothing to compare.
+//
+// The dangerous property of this whole class of bug is that the two
+// runtimes can agree with each other and both be wrong: a mangled name
+// printed identically by both passes every oracle this project has.
+// Only a program that prints one and is *read* catches it. Hence this
+// file.
+
+class Box<T> {
+    value: T
+}
+
+class Pair<A, B> {
+    first: A
+    second: B
+}
+
+enum Shape {
+    Circle(Float),
+    Square(Float),
+    Nothing,
+}
+
+// A plain class: the name is already the source spelling.
+class Plain {
+    n: Int
+}
+
+// Top-level statements, like every other program here: a user `def main`
+// would collide with the `main` the backend synthesizes for them.
+
+// Monomorphized generics: one type argument, and two.
+let ints: Box<Int> = Box { value: 42 }
+let texts: Box<String> = Box { value: "hello" }
+let mixed: Pair<Int, String> = Pair { first: 1, second: "one" }
+println(ints)
+println(texts)
+println(mixed)
+
+// A generic holding a user class — the type argument is itself a class
+// name, which is where a naive "strip after the separator" display rule
+// goes wrong in the opposite direction.
+let nested: Box<Plain> = Box { value: Plain { n: 7 } }
+println(nested)
+
+// Nothing to strip.
+println(Plain { n: 3 })
+
+// Enum variants, with a payload and without.
+println(Circle(1.5))
+println(Square(2.0))
+println(Nothing)
+
+// Inside containers, where the stringifier takes a different path.
+let boxes: Array<Box<Int>> = [Box { value: 1 }, Box { value: 2 }]
+println(boxes)
+println([Circle(1.0), Nothing])
+
+// Through Option and Result, which are enums themselves.
+let maybe: Option<Box<Int>> = Some(Box { value: 9 })
+println(maybe)
+let ok: Result<Box<Int>, String> = Ok(Box { value: 10 })
+println(ok)
