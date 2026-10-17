@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+- **Breaking: a `for` loop's variable is now immutable.** `for i in 0..n
+  { i = 9 }` was accepted and is now a compile error. Nothing else about
+  loops changed — reading the variable, declaring a `var` inside the
+  body, and shadowing the name after the loop all work exactly as before.
+
+  Why it is worth breaking: with a mutable binding, `for p in ps
+  { p.x = 1 }` will copy natively and alias under `omni run` the moment
+  `p`'s type is a value type, and every other rule in the value-type
+  design misses it — there is no method and no explicit receiver to
+  check. An immutable binding removes the question rather than answering
+  it. It is also the right rule on its own terms: the variable is rebound
+  on every iteration, so assigning to it is either dead by the next
+  iteration or a confused attempt to steer the loop. Rust, Swift and Go's
+  `range` all bind afresh per iteration.
+
+  Zero programs across `examples/`, `std/`, `interpreter/stress/`, the
+  benchmarks and `compiler/omnic/` assign to a loop variable — 105
+  programs checked — and the generated IR for all 109 is byte-identical.
+  The error says what to do instead rather than suggesting `var`, since
+  there is no `var` form of a `for` binding.
+
+- **A value type's field store is checked.** `p.x = v` where `p` is a
+  value type now requires `p` to be a mutable, addressable path: a `var`,
+  a path through one, an element of a container, or `self` inside a
+  `mutating` method. `f().x = 3` is rejected outright — it would write a
+  returned temporary natively and a live object under `omni run`, and the
+  two differ only if the program reads the value back.
+
+  This closes a hole that is not new: the checker performs **no**
+  mutability check on a field store today, which is why `let p = Player
+  { ... }` followed by `p.takeDamage(150)` mutates a `let`. On a
+  reference type that is defensible and unchanged — the binding is
+  immutable, the object it names is not, as in Java and Python. On a
+  value type the object *is* the binding, so it is not.
+
+  Dormant until a declaration becomes a value type. An element of an
+  `Array` or `Map` stays mutable however the container was bound, because
+  those remain reference types.
+
+- **A value type cannot contain itself by value.** Arithmetic rather than
+  policy: an inline struct containing itself inline has no finite size.
+  An `Optional` field counts — `class Node { next: Node? }` is an error as
+  a value type, because `Node?` is a tag plus an inline payload, not a
+  pointer. Swift rejects the same program for the same reason. The fix is
+  `ref class Node`, which is what a linked list wants anyway. A `ref
+  class` field or an `Array`/`Map` of itself breaks the cycle at a finite
+  size, and the error prints the containment chain.
+
+- **`weak` and `unowned` need a reference type at both ends.** Neither
+  may appear on a value type, and neither may point at one: the modifier
+  exists to *not* keep its target alive, and an inline struct has no
+  reference count for anyone to hold or drop. Dormant, like the two
+  rules above.
+
 - **`mutating` is new syntax.** It declares that a method writes `self`,
   and it is what makes a value class safe to mutate: on a value class
   `self` is an inline struct the caller owns, so a method writing it

@@ -100,6 +100,213 @@ def test_the_backend_reads_ref_ness_from_the_layout():
     assert backend._is_ref_class("NoSuchClass") is True
 
 
+def test_m1_covers_a_trait_default_body_the_class_inherits():
+    """Trait default bodies are not otherwise type-checked -- an existing
+    scope cut -- but they are monomorphized into every conforming class,
+    so a default body writing `self` writes *this* value class's
+    storage. The error points at the trait, because that is the line to
+    change."""
+    with pytest.raises(OmniTypeError, match="inherits that body"):
+        _as_value_classes(
+            "trait T { def reset() { self.x = 0 } }\n"
+            "class P: T { x: Int }\n",
+            "P",
+        )
+
+
+def test_a_trait_default_body_is_fine_once_declared_mutating():
+    _as_value_classes(
+        "trait T { mutating def reset() { self.x = 0 } }\n"
+        "class P: T { x: Int }\n"
+        "var p = P { x: 1 }\np.reset()\n",
+        "P",
+    )
+
+
+def test_m3_stands_down_for_self_so_m1_reports_it():
+    """Two rules catch a write to `self` from a non-mutating method, and
+    M1's message is the better one -- it names the method and offers
+    both fixes. Without the hand-off, which one a user sees depends on
+    the order the checker happens to run them in."""
+    with pytest.raises(OmniTypeError) as caught:
+        _as_value_classes(
+            "class P { x: Int\n  def grow() { self.x = 1 } }\n", "P"
+        )
+    message = str(caught.value)
+    assert "not declared 'mutating'" in message
+    assert "mutable receiver" not in message
+
+
+# -- step 5: M3, M4, M5, M6 (dormant) and M7 (live) ----------------------
+
+
+# M7 -- the only rule in the whole plan that is live before the flip
+
+
+def test_m7_rejects_assigning_a_loop_variable():
+    """Live and unconditional, because the divergence it closes is not
+    about value types: `for p in ps { p.x = 1 }` with a mutable binding
+    would copy natively and alias under `omni run` the moment `p` is a
+    value class, and M1-M4 all miss it -- no method, no explicit
+    receiver. Making the binding immutable removes the question."""
+    with pytest.raises(OmniTypeError, match="loop variable"):
+        TypeChecker().check_program(parse("for i in 0..3 { i = 9 }\n"), {}, "")
+
+
+def test_m7_says_something_useful():
+    """"use 'var' instead" is actively wrong advice here: there is no
+    `var` form of a `for` binding. The custom reason is keyed by
+    `(id(defining env), name)` so shadowing cannot make one binding
+    borrow another's explanation."""
+    with pytest.raises(OmniTypeError) as caught:
+        TypeChecker().check_program(parse("for i in 0..3 { i = 9 }\n"), {}, "")
+    message = str(caught.value)
+    assert "rebound on every iteration" in message
+    assert "use 'var' instead" not in message
+
+
+def test_m7_leaves_everything_else_about_loops_alone():
+    for source in (
+        "var t = 0\nfor i in 0..3 { t = t + i }\nprintln(t)\n",
+        "for i in 0..3 { var j = i\n j = j + 1\n println(j) }\n",
+        # A later `var` of the same name is a different binding, and the
+        # key includes the defining environment so it gets the ordinary
+        # treatment.
+        "for i in 0..3 { println(i) }\nvar i = 5\ni = 6\nprintln(i)\n",
+    ):
+        TypeChecker().check_program(parse(source), {}, source)
+
+
+# M3 and M4 -- a field store needs a mutable, addressable receiver
+
+
+def test_m3_rejects_a_field_store_through_a_let():
+    """A genuine hole rather than a new rule: the MemberExpr branch of
+    `_synth_AssignExpr` performs no mutability check at all, which is
+    why `let p = Player { ... }` then `p.takeDamage(150)` mutates a
+    `let` today. Defensible on a reference type -- the binding is
+    immutable, the object is not -- and not on a value type, where the
+    object *is* the binding."""
+    with pytest.raises(OmniTypeError, match="mutable receiver"):
+        _as_value_classes("class P { x: Int }\nlet p = P { x: 1 }\np.x = 2\n", "P")
+
+
+def test_m3_allows_a_field_store_through_a_var():
+    _as_value_classes("class P { x: Int }\nvar p = P { x: 1 }\np.x = 2\n", "P")
+
+
+def test_m3_is_dormant_on_a_reference_type():
+    _as_value_classes("class P { x: Int }\nlet p = P { x: 1 }\np.x = 2\n")
+
+
+def test_m4_rejects_a_field_store_on_a_temporary():
+    """`f().x = 3` writes an sret temporary natively and a live object
+    under `omni run`. The outputs differ only if the program reads the
+    value back, which is the ADR #53 divergence class: a passing test
+    and different semantics."""
+    with pytest.raises(OmniTypeError, match="temporary value"):
+        _as_value_classes(
+            "class P { x: Int }\ndef f() -> P { return P { x: 1 } }\nf().x = 3\n",
+            "P",
+        )
+
+
+def test_m4_is_dormant_on_a_reference_type():
+    _as_value_classes(
+        "class P { x: Int }\ndef f() -> P { return P { x: 1 } }\nf().x = 3\n"
+    )
+
+
+def test_a_container_element_is_mutable_however_the_container_was_bound():
+    """`Array` and `Map` stay reference types, so `let ps = [...]` makes
+    the handle immutable and leaves the buffer shared and writable.
+    Recursing into the container here would wrongly reject
+    `ps[0].x = 2`, which is as legal as it is today -- and this is the
+    same wart the lint rule in step 8 is for."""
+    _as_value_classes(
+        "class P { x: Int }\nlet ps = [P { x: 1 }]\nps[0].x = 2\n", "P"
+    )
+    _as_value_classes(
+        'class P { x: Int }\nlet m: Map<String, P> = {}\nm["a"].x = 2\n', "P"
+    )
+
+
+# M5 -- a value class cannot contain itself by value
+
+
+def test_m5_rejects_direct_self_containment():
+    """Arithmetic, not policy: an inline struct containing itself inline
+    has no finite size. Swift rejects the same program."""
+    with pytest.raises(OmniTypeError, match="contains itself by value"):
+        _as_value_classes("class N { next: N }\n", "N")
+
+
+def test_m5_counts_an_optional_field():
+    """`class Node { next: Node? }` -- the classic linked list -- is an
+    M5 error as a value class, because `Node?` is a tag plus an inline
+    payload, not a pointer. Swift's Optional is an enum with an inline
+    payload and rejects it too. The fix is one keyword, and it is the
+    right keyword: a linked list is about identity."""
+    with pytest.raises(OmniTypeError, match="contains itself by value"):
+        _as_value_classes("class N { v: Int\n  next: N? }\n", "N")
+
+
+def test_m5_follows_a_cycle_through_another_class():
+    with pytest.raises(OmniTypeError) as caught:
+        _as_value_classes("class A { b: B }\nclass B { a: A }\n", "A", "B")
+    # The chain is reported, because "A contains itself" without the path
+    # is not actionable in a program with thirty classes.
+    assert "A.b -> B.a -> A" in str(caught.value)
+
+
+def test_m5_is_broken_by_a_reference_field():
+    """A reference is one pointer whatever it points at, so a `ref
+    class` field closes the cycle at a finite size. This is the program
+    above, unchanged except for the missing rewrite."""
+    _as_value_classes(
+        "class N { v: Int\n  next: N? }\nlet n = N { v: 1, next: none }\n"
+    )
+
+
+def test_m5_allows_a_container_of_itself():
+    """`Array` and `Map` stay reference types, so a value class may hold
+    a container of itself -- which is also the shape to reach for when
+    M5 rejects the direct field."""
+    _as_value_classes(
+        "class N { v: Int\n  kids: Array<N> }\nvar n = N { v: 1, kids: [] }\n", "N"
+    )
+
+
+# M6 -- `weak`/`unowned` need a reference type at both ends
+
+
+def test_m6_rejects_weak_on_a_value_class():
+    with pytest.raises(OmniTypeError, match="cannot appear on value class"):
+        _as_value_classes(
+            "class T { v: Int }\nclass P { v: Int\n  weak t: T? }\n", "P"
+        )
+
+
+def test_m6_rejects_weak_pointing_at_a_value_class():
+    """The same problem from the other side: there is no header to put a
+    weak count in."""
+    with pytest.raises(OmniTypeError, match="points at value class"):
+        _as_value_classes(
+            "class T { v: Int }\nclass P { v: Int\n  weak t: T? }\n", "T"
+        )
+
+
+def test_m6_rejects_unowned_on_a_value_class():
+    with pytest.raises(OmniTypeError, match="cannot appear on value class"):
+        _as_value_classes(
+            "class T { v: Int }\nclass P { v: Int\n  unowned t: T }\n", "P"
+        )
+
+
+def test_m6_is_dormant_when_both_ends_are_reference_types():
+    _as_value_classes("class T { v: Int }\nclass P { v: Int\n  weak t: T? }\n")
+
+
 # -- step 4: `mutating`, M1 and M2 ---------------------------------------
 #
 # Both rules are gated on `is_ref == False`, and nothing sets that yet, so

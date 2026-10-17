@@ -248,6 +248,18 @@ has the design; `spec/05-traits-and-classes.md` has the rules.
 `ref` is only a keyword immediately before `class`, so a variable named
 `ref` is still fine.
 
+A method that writes `self` on a value type says so with `mutating`, and
+reaching one needs a `var` rather than a `let`. On a `ref class` the
+keyword is accepted and does nothing, so adding `ref` is a way to silence
+the requirement rather than a second thing to fix. See
+`spec/05-traits-and-classes.md`.
+
+**One change applies today, to every program**: a `for` loop's variable
+is immutable, so `for i in 0..n { i = 9 }` is now an error. Reading it,
+declaring a `var` inside the body, and shadowing the name afterwards all
+work as before. The variable is rebound each iteration, so an assignment
+to it was already either dead or a mistake.
+
 ### 3.5 Enums & pattern matching
 
 ```

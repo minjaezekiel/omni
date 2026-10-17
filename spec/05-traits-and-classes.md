@@ -129,6 +129,78 @@ consequences, including the one wart it leaves behind, are in
 `docs/value-types.md`. Until the default flips, the paragraph above is
 still accurate for both spellings.
 
+### What a value type's field store requires
+
+On a **value type**, `p.field = value` needs `p` to be a mutable,
+addressable path:
+
+```
+var p = Point { x: 1, y: 2 }
+p.x = 3                       // ok
+
+let q = Point { x: 1, y: 2 }
+q.x = 3                       // error: q is not mutable
+
+def make() -> Point { ... }
+make().x = 3                  // error: the receiver is a temporary
+```
+
+The last one is rejected rather than merely useless, because a write to a
+returned temporary lands in different places in the two runtimes and the
+difference is invisible unless the program reads the value back.
+
+On a **reference type** none of this applies and nothing changed: the
+binding is immutable, the object it names is not, as in Java and Python.
+
+An element of an `Array` or `Map` is mutable **however the container was
+bound**, because those stay reference types — `let ps = [...]` then
+`ps[0].x = 2` is legal. That is the same wart noted under `mutating`
+above: copies of a value type share any container it holds.
+
+### A value type cannot contain itself by value
+
+```
+class Node { next: Node?  }   // error as a value type
+ref class Node { next: Node? }  // fine
+class Node { kids: Array<Node> }  // also fine
+```
+
+An inline struct containing itself inline has no finite size, so this is
+arithmetic rather than policy. An `Optional` field counts: `Node?` is a
+tag plus an inline payload, not a pointer. A `ref class` field, or an
+`Array`/`Map` of itself, breaks the cycle because a reference is one
+pointer whatever it points at. The error prints the containment chain,
+which matters in a program with thirty classes.
+
+### `weak` and `unowned` need a reference type at both ends
+
+Neither modifier may appear on a value type, and neither may point at
+one. A `weak` reference exists to *not* keep its target alive, and an
+inline struct has no reference count for anyone to hold or drop. See
+[04-memory-model-arc.md](./04-memory-model-arc.md) for what they do.
+
+## `for` binds its variable immutably
+
+```
+for i in 0..n {
+    i = 9        // error
+}
+```
+
+The variable is rebound on every iteration, so assigning to it is either
+dead by the next iteration or a confused attempt to steer the loop. Rust,
+Swift and Go's `range` all bind afresh per iteration.
+
+This rule is **not** limited to value types, and that is deliberate: with
+a mutable binding, `for p in ps { p.x = 1 }` would copy in the compiled
+runtime and alias in the interpreter the moment `p`'s type is a value
+type, and no other rule here would catch it — there is no method and no
+explicit receiver to check. An immutable binding removes the question.
+
+Everything else about loops is unchanged: read the variable freely,
+declare a `var` inside the body for per-iteration state, and declare one
+before the loop for state that carries across iterations.
+
 ## Trait declaration & default methods
 
 ```

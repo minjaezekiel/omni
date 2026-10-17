@@ -241,6 +241,13 @@ class TypeChecker:
         #: What makes `self` writable inside one — the receiver half of
         #: M2, since `self` is bound immutably in the environment.
         self._current_method_mutating: bool = False
+        #: Why a particular binding is immutable, when "it was declared
+        #: with 'let'" would be wrong. Keyed by `(id(defining env),
+        #: name)` rather than by name alone so that shadowing cannot make
+        #: one binding borrow another's explanation. Currently only M7's
+        #: loop variables, for which "use 'var' instead" is actively bad
+        #: advice — there is no `var` form of a `for` binding.
+        self._immutable_reason: dict[tuple[int, str], str] = {}
         #: Which classes are `ref class` — reference types — by name.
         #: The checker's copy of `ClassDecl.is_ref`, so the rules that
         #: only apply to value types can be written without an AST node
@@ -454,6 +461,10 @@ class TypeChecker:
                 self._register_class_signature(stmt)
             elif isinstance(stmt, ast.EnumDecl):
                 self._register_enum(stmt)
+        # M5 — after all of them, because a containment cycle is a
+        # property of the whole set and the last declaration can be the
+        # one that closes it.
+        self._check_value_class_sizes()
 
         # Function signatures and enum variant constructors are hoisted
         # into the same global scope method bodies get checked against
@@ -832,7 +843,35 @@ class TypeChecker:
         see spec/04-memory-model-arc.md."""
         if not (f.weak or f.unowned):
             return
+        # M6 — both ends have to be reference types, and the two
+        # failures are different mistakes.
+        #
+        # On a value class the modifier is meaningless: a weak reference
+        # exists to not keep its target alive, and an inline struct has
+        # no reference count for anyone to hold or drop. Pointing one *at*
+        # a value class is the same problem seen from the other side —
+        # there is no header to put a weak count in.
+        #
+        # Dormant, like M1-M5: nothing is a value class yet.
+        modifier = "weak" if f.weak else "unowned"
+        article = "a" if f.weak else "an"
+        if not self.class_is_ref.get(class_name, True):
+            raise self._error(
+                f"'{modifier}' field '{f.name}' cannot appear on value class "
+                f"'{class_name}' — {article} {modifier} reference exists to not "
+                "keep its target alive, and a value type has no reference count "
+                f"to hold (declare 'ref class {class_name}')"
+            )
         resolved = self.class_fields[class_name][f.name]
+        pointee = resolved.some if isinstance(resolved, OptionType) else resolved
+        if isinstance(pointee, ClassTypeRef) and not self.class_is_ref.get(
+            pointee.name, True
+        ):
+            raise self._error(
+                f"'{modifier}' field '{f.name}' points at value class "
+                f"'{pointee.name}', which has no reference count to hold — "
+                f"declare 'ref class {pointee.name}'"
+            )
         if f.weak:
             if not isinstance(resolved, OptionType) or not isinstance(resolved.some, ClassTypeRef):
                 raise self._error(
@@ -1045,6 +1084,31 @@ class TypeChecker:
                 f"{method.name}(...)', or declare 'ref class {stmt.name}' if "
                 "instances are meant to be shared"
             )
+        # **Trait default bodies too**, for the methods this class does
+        # not override. Those bodies are not otherwise type-checked -- an
+        # existing scope cut -- but they are monomorphized into every
+        # conforming class, so a default body writing `self` writes
+        # *this* value class's storage and owes the same declaration. The
+        # error points at the trait, because that is the line to change.
+        if stmt.trait_name is None:
+            return
+        trait_def = self.traits.get(stmt.trait_name)
+        if trait_def is None:
+            return
+        overridden = {m.name for m in stmt.methods}
+        for method in trait_def.methods:
+            if method.name in overridden or method.mutating:
+                continue
+            if not self._writes_self_storage_anywhere(method.body, stmt.name):
+                continue
+            self._current_stmt = stmt
+            raise self._error(
+                f"'{stmt.trait_name}.{method.name}' assigns to a field of 'self' "
+                f"and '{stmt.name}' inherits that body, but '{stmt.name}' is a "
+                "value type — declare 'mutating def "
+                f"{method.name}(...)' in trait '{stmt.trait_name}', or declare "
+                f"'ref class {stmt.name}'"
+            )
 
     def _writes_self_storage_anywhere(self, node, class_name: str) -> bool:
         """Does anything in this subtree assign into `self`'s own bytes?
@@ -1111,6 +1175,112 @@ class TypeChecker:
             current = field_type.name
         return True
 
+    def _check_field_store_target(
+        self, target: ast.MemberExpr, obj_type: ClassTypeRef, env: TypeEnv
+    ) -> None:
+        """M3 and M4 — `p.x = v` on a **value** class.
+
+        M3 is a genuine hole in today's checker rather than a new rule:
+        the MemberExpr branch of `_synth_AssignExpr` performs no
+        mutability check at all, which is why `let p = Player { ... }`
+        followed by `p.takeDamage(150)` currently mutates a `let`. On a
+        reference type that is defensible — the *binding* is immutable,
+        the object it names is not, which is Java's and Python's rule and
+        what `let` has always meant here. On a value type it is not
+        defensible: the object *is* the binding.
+
+        M4 is the one that matters most. `f().x = 3` writes an `sret`
+        temporary natively and a live object under `omni run`, and the
+        two outputs differ only if the program reads the value back
+        afterwards — the ADR #53 divergence class, where a test passes
+        and the semantics are different. `_immutable_receiver_reason`
+        rejects anything that is not an addressable path, so both rules
+        come from one predicate and cannot disagree.
+
+        Dormant: `class_is_ref` says True for everything until a
+        declaration becomes a value type.
+        """
+        if self.class_is_ref.get(obj_type.name, True):
+            return
+        if isinstance(target.object, ast.Identifier) and target.object.name == "self":
+            # **M1 owns this case.** The condition is identical -- a
+            # write to `self` from a method that did not declare itself
+            # mutating -- but M1's error names the method and offers both
+            # fixes (`mutating def`, or `ref class`), where this one
+            # would only say the receiver is not mutable. Two rules
+            # reporting the same mistake means the worse message wins by
+            # accident of ordering, so this one stands down.
+            return
+        reason = self._immutable_receiver_reason(target.object, env)
+        if reason is not None:
+            raise self._error(
+                f"cannot assign to field '{target.name}' — '{obj_type.name}' is a "
+                f"value type, so the write needs a mutable receiver, but {reason}"
+            )
+
+    def _check_value_class_sizes(self) -> None:
+        """M5 — a value class may not contain itself by value.
+
+        Not a policy but arithmetic: an inline struct that contains
+        itself inline has no finite size, so there is no layout to
+        compute and the compiler would recurse until it ran out of
+        memory. Swift rejects the same program ("value type cannot have
+        a stored property that recursively contains it") and for the same
+        reason.
+
+        **An `Optional` field counts.** `class Node { next: Node? }` —
+        the classic linked list — is an M5 error as a value class, because
+        `Node?` is a tag plus an inline payload, not a pointer. Swift's
+        Optional is an enum with an inline payload and rejects it too.
+        The fix is one keyword, `ref class Node`, which is exactly what
+        such a type wants: a linked list is about identity.
+
+        A field whose type is a `ref class` breaks the cycle, because a
+        reference is one pointer whatever it points at. So does an
+        `Array<T>` or `Map<K, V>` field — those stay reference types, so
+        a value class may contain a container of itself.
+
+        Runs after every class signature is registered, because a cycle
+        is a property of the whole set and the last declaration can be
+        the one that closes it.
+        """
+        for name, is_ref in self.class_is_ref.items():
+            if is_ref:
+                continue
+            path = self._value_containment_path(name, name, frozenset({name}))
+            if path is not None:
+                self._current_stmt = self.classes.get(name)
+                chain = " -> ".join(path) + f" -> {name}"
+                raise self._error(
+                    f"value class '{name}' contains itself by value ({chain}), "
+                    "which has no finite size — declare it 'ref class "
+                    f"{name}', or hold the field in an Array"
+                )
+
+    def _value_containment_path(
+        self, current: str, target: str, seen: frozenset[str]
+    ) -> "tuple[str, ...] | None":
+        """The chain of inline fields leading from `current` back to
+        `target`, or None. `seen` guards against a cycle that does not
+        include `target` — that one is reported when its own class is
+        the target, so following it twice would only duplicate the
+        error."""
+        for field, field_type in self.class_fields.get(current, {}).items():
+            inner = field_type.some if isinstance(field_type, OptionType) else field_type
+            if not isinstance(inner, ClassTypeRef):
+                continue
+            if self.class_is_ref.get(inner.name, True):
+                continue
+            step = f"{current}.{field}"
+            if inner.name == target:
+                return (step,)
+            if inner.name in seen:
+                continue
+            rest = self._value_containment_path(inner.name, target, seen | {inner.name})
+            if rest is not None:
+                return (step,) + rest
+        return None
+
     def _immutable_receiver_reason(self, expr: ast.Expr, env: TypeEnv) -> str | None:
         """Why `expr` cannot be mutated through, or None if it can.
 
@@ -1148,10 +1318,18 @@ class TypeChecker:
             # handle may be immutable while the object it names is not.
             return None
         if isinstance(expr, ast.IndexExpr):
-            # `Array` and `Map` stay reference types, so an element is
-            # mutable however the container was bound. The container
-            # itself still has to be a path rather than a temporary.
-            return self._immutable_receiver_reason(expr.object, env)
+            # **Mutable however the container was bound.** `Array` and
+            # `Map` stay reference types, so `let ps = [...]` makes the
+            # *handle* immutable and leaves the buffer shared and
+            # writable — `ps[0].x = 2` is as legal as it is today, and
+            # recursing into `ps` here would wrongly reject it.
+            #
+            # A temporary container is allowed too, and is not a
+            # divergence: an Array temporary is a refcounted heap object
+            # in both runtimes, so the write lands somewhere real in
+            # both. It is merely useless, which is not this rule's
+            # business.
+            return None
         return (
             "the receiver is a temporary value, so a mutation would be "
             "discarded — assign it to a 'var' first"
@@ -1403,7 +1581,28 @@ class TypeChecker:
         else:
             raise self._error(f"cannot iterate over {iterable_type}")
         body_env = TypeEnv(env)
-        body_env.define(stmt.var_name, loop_var_type, True)
+        # M7 — **the loop variable binds immutably, unconditionally.**
+        #
+        # Not gated on anything, because the divergence it closes is not
+        # about value types specifically: `for p in ps { p.x = 1 }` with a
+        # mutable binding would copy natively and alias under `omni run`
+        # the moment `p`'s type is a value class, and M1-M4 all miss it
+        # because there is no method and no explicit receiver. Making the
+        # binding immutable removes the question instead of answering it.
+        #
+        # It is also the right rule on its own terms: the variable is
+        # rebound by the loop on every iteration, so assigning to it is
+        # either dead on the next iteration or a confused attempt to
+        # steer the loop. Rust, Swift and Go's `range` all bind a fresh
+        # immutable (or freshly-copied) variable per iteration. Zero
+        # programs in the corpus assign to one.
+        body_env.define(stmt.var_name, loop_var_type, False)
+        self._immutable_reason[(id(body_env), stmt.var_name)] = (
+            f"cannot assign to '{stmt.var_name}' — it is a loop variable, rebound "
+            "on every iteration, so the assignment would be overwritten "
+            "immediately (declare a 'var' before the loop for state that "
+            "carries across iterations)"
+        )
         self._check_stmt(stmt.body, body_env, expected_return)
 
     def _check_BreakStmt(self, stmt: ast.BreakStmt, env: TypeEnv, expected_return: Type) -> None:
@@ -1985,8 +2184,14 @@ class TypeChecker:
                 raise self._error(f"undefined variable '{expr.target.name}'")
             target_type, mutable = entry
             if not mutable:
+                defining = env.env_defining(expr.target.name)
+                reason = self._immutable_reason.get(
+                    (id(defining), expr.target.name)
+                ) if defining is not None else None
                 raise self._error(
-                    f"cannot assign to '{expr.target.name}' — it was declared with 'let' "
+                    reason
+                    if reason is not None
+                    else f"cannot assign to '{expr.target.name}' — it was declared with 'let' "
                     f"(use 'var' instead if it needs to change)"
                 )
             if self._purity_boundary is not None:
@@ -2037,6 +2242,7 @@ class TypeChecker:
             if isinstance(obj_type, ClassTypeRef):
                 if expr.target.name not in self.class_fields.get(obj_type.name, {}):
                     raise self._error(f"'{obj_type.name}' has no field '{expr.target.name}'")
+                self._check_field_store_target(expr.target, obj_type, env)
                 field_type = self._member_type(obj_type, expr.target.name)
                 if not assignable(field_type, value_type):
                     raise self._error(

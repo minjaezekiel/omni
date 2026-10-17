@@ -373,10 +373,52 @@ is new behaviour.
 | 2 | `_storage_type` at 14 sites; `_value_class_of`; `_class_field_ref`; `owes_destroy`; `emit_copy_init`/`emit_copy_assign`/`emit_destroy` replacing the 9 inline retain/release pairs. Pure refactor; every new branch dead | 88 of 109 byte-identical, the other 21 **instruction-identical up to order** (`ir_reorder_check.py`); 7 oracles; 1627 tests; bootstrap fixed point — the step that pays for the plan |
 | 3 | `ref` as a **contextual** keyword; `ref class` means what `class` means today | corpus IR unchanged; `ref class` and `class` lower to identical OmniIR *and* byte-identical LLVM; `stress/ref_class.om` through all 7 oracles; 1637 tests |
 | 4 | `mutating` as a **contextual** keyword; M1/M2 gated on `is_ref == False`, dormant; the trait-signature rule **live** | 21 type-error tests against a hand-built value `ClassDecl`; corpus IR unchanged; 7 oracles; bootstrap fixed point |
-| 5 | M5, M6, addressability for M3/M4 — dormant; **M7 live unconditionally** | M7 is a corpus-wide no-op; `bootstrap.sh` fixed point |
+| 5 | M3, M4, M5, M6 — dormant; **M7 live unconditionally**; M1 extended to inherited trait default bodies | M7 is a corpus-wide no-op (0 of 105 programs assign a loop variable; all 109 byte-identical); 23 new rule tests; 7 oracles; regex sweep; bootstrap fixed point |
 | 6 | **`value class` as temporary opt-in**, then convert declarations one at a time | all 7 oracles after **each** conversion |
 | 7 | **the flip**: `class` sets `is_ref=False`; delete `value class` | all 7 oracles, full suite, `bootstrap.sh`, `regex_sweep.py` |
 | 8 | the nine divergence tests; `examples/23_value_types.om`; error fixtures for M1–M7; the `omni lint` rule below | — |
+
+**M3 stands down for `self` so that M1 reports it** (step 5, as built).
+Both rules catch a write to `self` from a non-mutating method — the
+condition is identical — and M1's message is the better one: it names the
+method and offers both fixes. Without an explicit hand-off, which error a
+user sees depends on the order the checker happens to run them in, which
+is not a design.
+
+**M1 also covers the trait default bodies a value class inherits.** Those
+bodies are not otherwise type-checked (an existing scope cut), but they
+are monomorphized into every conforming class, so a default body writing
+`self` writes *this* value class's storage and owes the same
+declaration. The error points at the trait, because that is the line to
+change.
+
+**M5 counts an `Optional` field.** `class Node { next: Node? }` — the
+classic linked list — is an M5 error as a value class, because `Node?` is
+a tag plus an inline payload, not a pointer. Swift's Optional is an enum
+with an inline payload and rejects the same program. The fix is one
+keyword, and it is the right keyword: a linked list is about identity. An
+`Array<Node>` field is fine, because containers stay reference types.
+
+**An element of a container is mutable however the container was bound.**
+`let ps = [...]` then `ps[0].x = 2` is legal, because the `let` makes the
+*handle* immutable and leaves the buffer shared. Recursing into the
+container in `_immutable_receiver_reason` would have wrongly rejected it.
+A temporary container is allowed too and is not a divergence: an Array
+temporary is a refcounted heap object in both runtimes, so the write
+lands somewhere real in both — merely useless, which is not the rule's
+business. This is the same wart the lint rule in step 8 is for.
+
+**M7 is the only rule here that is live, and it is the only breaking
+change in the plan so far.** It is not gated on anything because the
+divergence it closes is not about value types: `for p in ps
+{ p.x = 1 }` with a mutable binding would copy natively and alias under
+`omni run` the moment `p` is a value class, and M1–M4 all miss it — no
+method, no explicit receiver. Measured before landing: 0 of 105 corpus
+programs assign to a loop variable, and the generated IR for all 109 is
+byte-identical. The error does **not** suggest `var`, because there is no
+`var` form of a `for` binding; the custom message is keyed by
+`(id(defining env), name)` so that shadowing cannot make one binding
+borrow another's explanation.
 
 **M1's walk is generic, not a visitor** (step 4, as built). Finding "does
 this method write `self`?" is a walk over the frozen dataclasses, not a
