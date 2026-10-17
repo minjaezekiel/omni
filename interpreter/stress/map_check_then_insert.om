@@ -1,0 +1,66 @@
+// A breadth-first walk over a ring graph — and the smallest program that
+// reproduces the miscompile which keeps LLVM's optimiser switched off.
+//
+// This program is **correct** as Omni ships it (`speed_level=0`,
+// `llvm_codegen._PIPELINE_SPEED_LEVEL`). At any level from 1 to 3 the
+// compiled binary reads garbage and dies. It lives here so the correct
+// behaviour is covered by the seven oracles, and
+// `tests/test_optimiser_miscompile.py` pins the broken behaviour so that
+// whoever fixes it finds out immediately.
+//
+// What narrowing established, by bisection rather than by reading:
+//
+//   * It needs a map `has` followed by an insert of the same key, and an
+//     array grown in the same loop. Remove the map and it passes;
+//     make the insert unconditional and it passes; do the `has` without
+//     inserting and it passes.
+//   * It is size-dependent: fine at 4 nodes, broken from 20. That is the
+//     signature of a reallocation, not of bad arithmetic.
+//   * `let node = frontier[head]` is what reads garbage — the same
+//     garbage value every time, so it is deterministic, not a race.
+//   * It is not the `for ... in` lowering: an indexed `while` over the
+//     same array fails identically.
+//   * **AddressSanitizer makes it pass**, because ASan's allocator does
+//     not reuse freed blocks the way the system one does. So the bug is
+//     a stale pointer or a premature free, and the sanitizer hides it.
+//   * `array_push` reserves before loading `data`, and `map_set`
+//     reserves before probing for a slot — both runtime primitives
+//     already handle the reallocation hazard correctly, so the fault is
+//     above them.
+
+var edges: Map<Int, Array<Int>> = {}
+var i = 0
+while i < 20 {
+    if !has(edges, i) {
+        var a: Array<Int> = []
+        edges[i] = a
+    }
+    var j = (i + 1) % 20
+    if !has(edges, j) {
+        var b: Array<Int> = []
+        edges[j] = b
+    }
+    push(edges[i], j)
+    push(edges[j], i)
+    i = i + 1
+}
+
+var frontier: Array<Int> = []
+var out: Array<Int> = []
+var visited: Map<Int, Bool> = {}
+push(frontier, 0)
+visited[0] = true
+var head = 0
+while head < len(frontier) {
+    let node = frontier[head]
+    head = head + 1
+    push(out, node)
+    for neighbour in edges[node] {
+        if !has(visited, neighbour) {
+            visited[neighbour] = true
+            push(frontier, neighbour)
+        }
+    }
+}
+println("visited ${len(out)}")
+println("first ${out[0]} last ${out[len(out) - 1]}")
