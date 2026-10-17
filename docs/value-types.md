@@ -1,0 +1,411 @@
+# Value types
+
+**Status**: designed, not yet implemented. This is the working document
+for the change; it is written before the code so that it is the thing to
+argue with, not a record of what happened. ADR #66 will be the decision
+once it lands.
+
+Read `interpreter/benchmarks/crosslang/README.md` first for the
+measurements this exists to move, and `docs/performance.md` for how it
+sits against the other three problems.
+
+---
+
+## Why
+
+Every Omni `class` is a reference type with an ARC header, so
+`Array<Node>` is 500,000 pointers to 500,000 separately allocated,
+individually refcounted objects. Rust's `Vec<Node>` is one buffer with
+the objects inline. Measured:
+
+| 500,000 nodes in a growable list | time | peak RSS | allocations |
+|---|---|---|---|
+| Omni, `Array<Node>` | 104.1 ms | 23.5 MB | **500,001** |
+| Rust, `Vec<Rc<Node>>` | 93.2 ms | 23.6 MB | ~500,000 |
+| **Rust, `Vec<Node>`** | **8.4 ms** | **4.5 MB** | **~19** |
+
+Omni is level with Rust when Rust is *forced* into reference semantics,
+and 12.4x behind when it is not — and **Omni cannot express the fast
+version at all.**
+
+It is also the only item on the performance list with a deadline. A
+value/reference split changes what existing programs mean, so it has to
+land while ADR #14 still permits breaking changes between minor
+versions.
+
+## What every comparable language concluded
+
+Two kinds of type, with the cheap one as the default:
+
+- **Swift** — `struct` is a value type, `class` is a reference type with
+  ARC. Apple's guidance is to prefer the struct: a class "requires a
+  heap allocation", and reference semantics cause "unintended sharing of
+  state".
+- **Nim** — `object` is a value "allocated on the stack or inline within
+  other data structures"; `ref object` is heap-allocated under ARC/ORC.
+- **C#** — `struct` versus `class`, plus `Span<T>` for borrowed views.
+- **Rust** — values by default, sharing opt-in via `Rc`/`Box`.
+
+The agreement across languages with very different memory management is
+what makes this the design rather than one option.
+
+## The decision
+
+```
+class Point { x: Int  y: Int }      // a value. Copied. No allocation.
+ref class Node { next: Node? }      // a reference. Shared. ARC.
+```
+
+- **`class` is a value type; `ref class` is the reference type.**
+- **Swift-strict mutation**: a method writing `self` must say
+  `mutating`; calling one on a `let` binding is an error.
+- **`Array` and `Map` stay reference types. No copy-on-write anywhere.**
+  The win comes from inline *elements*, not from value containers, and
+  this keeps ADR #53 closed.
+- **No `inout` in v1.** Mutation through a parameter uses `ref class`.
+
+### Why the default flips rather than adding `struct`
+
+An opt-in `struct` keyword would cost nothing to migrate and leave the
+12.4x unrealised for every program nobody deliberately tuned. A beginner
+writing `class` should not silently get code that allocates half a
+million times. Copy semantics is also what people naively expect — "why
+did my list change?" is reference semantics leaking — so the fast default
+is the easier one to teach, not the harder one.
+
+Honest ratio: of 56 class declarations in the corpus, **~17–20 need
+`ref`** and the rest become value types for free. The migration is
+"annotate the minority", but it is not "annotate the exception".
+
+### Why this is also a memory-safety win
+
+Counter-intuitive but real:
+
+- **A value type cannot form a reference cycle.** Cycles are the one
+  thing pure reference counting cannot reclaim, and the entire reason D5
+  (a backup cycle collector) is on the roadmap. Every type that becomes
+  a value type provably needs no collector.
+- **No aliasing means no action at a distance.** A value passed to a
+  function cannot be mutated behind the caller's back.
+- Fewer allocations and fewer refcount operations is less for any later
+  analysis to get wrong.
+
+---
+
+## The model: a value class is an address, not an SSA struct
+
+Inside a function body, a value-class value is a **pointer to an
+entry-block `alloca`**. The bare struct appears only in *storage*
+positions: array elements, map entry slots, enum payloads, closure
+captures, fields of other classes, globals, and the ABI.
+
+This is SILGen's `alloc_stack` model, and it is what lets `class_new`,
+`field_load`, `field_store`, method dispatch and `__init__` keep working
+**verbatim**. The alternative — a first-class LLVM struct in SSA — needs
+an address for three things it cannot have one for: `field_store` writes
+through a pointer; a `mutating` method is `inout self`; and `__init__`
+already mutates `self` through a pointer and returns it. OmniIR has no
+memory opcodes for locals at all (they are SSA variables), so that design
+would force an lvalue-path abstraction into `ir/lower.py` that does not
+exist.
+
+Backend delta, in full:
+
+| change | where |
+|---|---|
+| `class_new` → `alloca`, no header | `llvm_from_ir.py:1516` |
+| `dup` → alloca + field-wise copy | `llvm_from_ir.py:1503` |
+| `drop` → field-wise destroy, no free | `llvm_from_ir.py:1511` |
+| storage positions take the bare struct (new `_storage_type`) | 12 one-word sites |
+| stores into storage copy instead of retain | `llvm_runtime.py` ×9, `llvm_codegen.py:869` |
+| returns use `sret` | `llvm_from_ir.py:841, 889`, `_emit_ret`, `_emit_call` |
+| `is_managed` consults a new `_is_ref_class` hook | `llvm_codegen.py:763` |
+
+### The bit lives on the declaration
+
+`ClassDecl.is_ref`, `Checker.class_is_ref`, `ClassLayout.is_ref`
+(defaulting `True`, so every hand-built layout in the tests stays
+correct).
+
+**Not on `ClassTypeRef`**, for four reasons each fatal alone: its
+`__str__` is the monomorphization discriminant (`lower.py:562`);
+`assignable` uses the frozen dataclass `__eq__`, so one stale bit makes
+`assignable(Point, Point)` false; 6 of its 13 construction sites have
+only a name in hand and would need a registry anyway; and a stale bit
+fails silently as a use-after-free rather than as a type error.
+
+### Two things need no changes at all
+
+- **`ir/verify.py`.** Read `Ownership.OWNED` as "owes a *destroy
+  obligation*" rather than "is reference counted" and the verifier that
+  found M26b's eight leaks works on day one with no new rules. A missed
+  `dup` is still reported as a missed `dup`.
+- **`ir/core.py:102 is_managed`.** Keeps `ClassTypeRef`
+  unconditionally, for the same reason.
+
+Docstrings change in both; code does not.
+
+### The copy
+
+`_class_copy` is the symmetric twin of the existing field-driven
+`_class_destroy`: one struct copy, then retain every managed field,
+weak-retain every `weak`/`unowned` one, and recurse into nested
+value-class fields. Called from `_emit_dup`. `dup` stays **one opcode** —
+its contract is already "make this mine", and the backend knows the
+mechanism from the type.
+
+Two sites must **move** rather than copy, and the IR already says so via
+`consumes`: `array_pop` and `class_new`'s field operands.
+
+> **The correction that matters.** An earlier draft of this design said a
+> value class would fail `is_managed` and the per-element refcount
+> traffic would simply stop, with zero edits. **That is true only for an
+> all-scalar class.** For `class Player { name: String, … }` it would
+> store the struct *without retaining the String* and drop it without
+> releasing — a use-after-free and a leak in one change. The nine
+> per-element and per-field sites in `llvm_runtime.py` must become
+> **recursive** (`emit_copy_init`/`emit_destroy`, with `is_managed` as
+> their fast path), not disappear.
+
+### ABI: borrowed address in, `sret` out, parameters immutable
+
+A value-class parameter is passed as a bare address with **no copy**, and
+the binding becomes **immutable** — Swift's `func f(p: Point)`. That
+removes the copy entirely, removes an sret-versus-argument aliasing
+hazard, and makes every mutate-through-parameter site in the corpus error
+*at the mutation* rather than compiling and silently doing nothing. Zero
+parameter reassignments exist in the corpus, and `var q = p` is the
+one-token workaround.
+
+`sret` on returns, because an SSA value-class value points into the
+callee's frame. **Omit `noalias` on the sret pointer in v1**: it is a
+real claim, it buys nothing meaningful, and this project has just spent a
+day on a bug caused by the IR asserting something untrue.
+
+---
+
+## The rules
+
+All seven live in `infer.py`, so `omni check` catches them and both
+runtimes agree by construction.
+
+| | rule |
+|---|---|
+| **M1** | A method writing `self` must be declared `mutating`. **Required, not inferred** — but infer it anyway and use the inference to write the error, naming both fixes. |
+| **M2** | Calling a `mutating` method requires a mutable receiver. |
+| **M3** | Assigning a field of a value class requires a mutable receiver. A genuine hole today: `_synth_AssignExpr`'s MemberExpr branch performs **no** mutability check, which is why `let p` then `p.takeDamage(150)` currently mutates a `let`. |
+| **M4** | **The most important rule.** The receiver must be an *addressable path*: a `var` local or global, `self` in a `mutating` method, or a field or element of one. `f().x = 3` is rejected. |
+| **M5** | A value class may not transitively contain itself by value. |
+| **M6** | `weak`/`unowned` require a `ref class` target and may not appear on a value class. |
+| **M7** | The `for`-loop variable binds immutably, **unconditionally**. |
+
+**Why M1 is required rather than inferred.** Inference makes the
+migration silent: `compiler/omnic/parser.om` has 21 `self.pos = …` sites,
+and with inference every one of its methods becomes implicitly
+`mutating`, the class keeps compiling, and the breakage surfaces later
+and further away — at the call sites where `Parser` is passed as a
+parameter. Required puts the error on the assignment itself. The
+diagnostic should name both fixes:
+
+```
+error: 'advance' assigns to 'self.pos', so it must be declared 'mutating'
+  --> compiler/omnic/parser.om:112:9
+      self.pos = self.pos + 1
+      ^^^^^^^^
+  help: write `mutating def advance() -> Token { ... }`
+  note: or declare `Parser` as `ref class Parser` if instances of it are
+        meant to be shared rather than copied
+```
+
+That `note:` is what turns a 59-site migration from archaeology into
+mechanical work.
+
+**Why M4 is the most important.** Without it, `f().x = 3` writes into an
+sret temporary natively and into a live object under `omni run`, and the
+output differs only if the program reads it back. M4 makes it a compile
+error on both paths.
+
+**Why M7 is unconditional.** The for-loop variable is bound mutable
+today, so `for p in ps { p.x = 1 }` would copy natively and alias under
+`omni run` — a divergence M1–M4 do not catch, because the loop variable
+is neither `let` nor `var`. Nothing in the corpus assigns to one, and
+Swift and Rust both bind immutably.
+
+`__init__` is implicitly `mutating` and writing the keyword on it is
+rejected — definite assignment already proves it writes every field.
+Traits: `mutating` is a signature bit; an override may be *less* mutating
+but never more; and M1 must newly run on trait **default bodies**,
+because those get monomorphized into each conforming class.
+
+---
+
+## The divergence register
+
+A copy in one runtime and an alias in the other is precisely the ADR #53
+bug class, where arrays had value semantics under `omni run` and
+reference semantics natively and no test noticed. Each of these needs a
+dedicated differential test, not just corpus coverage.
+
+| # | shape | caught by |
+|---|---|---|
+| D1 | `a[i].x = v` | M4 permits it; needs `array_elem_ptr` so native writes through the element's address. **Test must read back.** |
+| D2 | `f().x = v` | M4 rejects |
+| D3 | `for p in ps { p.x = 1 }` | M7 rejects |
+| D4 | `def f(p: Point) { p.x = 1 }` | the parameter rule rejects |
+| D5 | value class with an `Array` field, copied, then pushed through | *both* share — by design. Test they agree |
+| D6 | value class with an `Option<Point>` field, copied | both share the box |
+| D7 | nested value class, copy the outer, mutate the inner | `copy_instance` recursion vs `_class_copy` recursion |
+| D8 | `let x = Point(…)` in a loop, pushed to an array | native entry-alloca reuse |
+| D9 | `push(arr, p)` then `p.x = 1` | **write this one first** |
+
+### Three sites a naive implementation misses
+
+1. **`ir/opt.py:352 _make_inert_class`** marks an all-scalar value class
+   `inert`, so `result_ownership` reports `TRIVIAL`, so `_as_owned` skips
+   the `dup` — **`var b = a` aliases instead of copying.** It fires on
+   exactly `Point` and `Node { value: Int }`, the shapes this whole
+   change is about, and both runtimes would be consistently wrong so no
+   oracle fires. One-line guard.
+2. **`builtins._array_push`** is a plain function with no interpreter
+   context, so `push(arr, p)` has no copy hook. It needs one at the
+   `NativeFunction` dispatch. This is the site every benchmark
+   exercises, and it is not in any list of "places things alias".
+3. **`a[i].x = v`** is correct only if `array_get` of a value class
+   returns the element's *address*. Designing it as read-modify-write
+   costs a copy per access; deferring it leaves `Array<Point>`
+   write-only.
+
+### The interpreter side
+
+One `_bind` helper in `interpreter.py` at eight sites, and one
+`copy_instance` in `values.py` written to match `_class_copy` field for
+field. Shallow by the same rule the native side is shallow: a `String` is
+immutable, an `Array`/`Map` is a shared handle, a nested value class
+recurses, an `Option`-boxed value class does not. Both lists should be
+reviewed as one table, so a divergence is a diff in that table.
+
+---
+
+## `map_hash` for struct keys: do not build it
+
+`ClassInstance` is a non-frozen dataclass, so it is unhashable
+(verified). **A class instance cannot be a `Map` key under `omni run` at
+all**, so building the native half would create a native-only capability
+with no interpreter output to compare against — silently retiring the
+differential oracle for that feature. Leave `map_hash` raising, and
+promote the refusal to a *checker* error so both runtimes agree the
+program is illegal.
+
+---
+
+## Staging
+
+Steps 1–6 are gated on something stronger than the test suite: **a
+script that compiles every `.om` in `examples/`, `std/`,
+`interpreter/stress/` and `compiler/` and diffs `str(llvm_module)` plus
+`ir/printer.py` output against `HEAD`.** Byte-identical. This is the
+technique the module-system work used (ADR #64) to put most of a risky
+diff under a provable no-op.
+
+| # | step | gate |
+|---|---|---|
+| 1 | the `is_ref` bit in its three places; `_is_ref_class` returning `True`; propagation; a consistency assertion between checker and AST | byte-identical IR corpus-wide |
+| 2 | `_storage_type` at 12 sites; `_value_class_of`; `_class_field_ref`; `emit_copy_init`/`emit_destroy` replacing the 9 inline retain/release pairs. Pure refactor; every new branch dead | **byte-identical IR corpus-wide** — the step that pays for the plan |
+| 3 | `ref` keyword; `ref class` means what `class` means today | byte-identical IR for `class` |
+| 4 | `mutating` keyword; M1/M2 gated on `is_ref == False`, dormant | type-error tests against a hand-built value `ClassDecl` |
+| 5 | M5, M6, addressability for M3/M4 — dormant; **M7 live unconditionally** | M7 is a corpus-wide no-op; `bootstrap.sh` fixed point |
+| 6 | **`value class` as temporary opt-in**, then convert declarations one at a time | all 7 oracles after **each** conversion |
+| 7 | **the flip**: `class` sets `is_ref=False`; delete `value class` | all 7 oracles, full suite, `bootstrap.sh`, `regex_sweep.py` |
+| 8 | the nine divergence tests; `examples/23_value_types.om`; error fixtures for M1–M7; the `omni lint` rule below | — |
+
+**Step 7 is the riskiest and step 6 exists to dissolve it**: one
+17-declaration flip becomes 17 independently bisectable ones.
+`examples/17`'s `Player` goes first — it has a `String` field, an
+`__init__`, a `mutating` method, trait conformance and private fields, so
+it exercises nearly every path alone. `compiler/omnic/lexer.om`'s `Token`
+is second.
+
+**The allocation counter, not the clock, is the regression oracle.**
+Assert as a *test* that `rc_escape` drops from 500,001 allocations to
+under 32. A silent reversion to pointer storage — one `_llvm_type` that
+should have been `_storage_type` — produces identical output and
+identical timing-within-noise, and only the counter sees it.
+
+## Migration budget
+
+56 class declarations across 33 files, but **only 7 files contain field
+assignments at all** — 59 sites:
+
+| file | sites | action |
+|---|---|---|
+| `compiler/omnic/parser.om` | 21 | `ref class` on `Parser`, `Node` |
+| `compiler/omnic/types.om` | 14 | `ref class` on `Checker`, `TypeEnv` |
+| `std/regex.om` | 10 | `ref class` on `Inst`, `Cursor`, `CharClass`, `Threads` |
+| `interpreter/stress/dsa.om` | 6 | `ref class`, or `var` + `mutating` |
+| `compiler/omnic/lexer.om` | 4 | `ref class` on `Lexer`; **`Token` stays a value** |
+| `examples/17_encapsulation.om` | 3 | **stays a value**: `let p` → `var p`, add `mutating` |
+| `examples/05_classes_and_traits.om` | 1 | rewrite — it *teaches* aliasing |
+
+Plus `examples/13` and four `examples/errors/weak_*` fixtures for M6.
+
+Nothing needs restructuring: every hard site is one keyword at the
+declaration. `compiler/build/omnic.om` regenerates via `omni flatten`.
+`bootstrap.sh`'s generated `Widget_i`/`Named_i` pairs are single-`Int`
+value classes with non-mutating trait methods and compile unchanged,
+making bootstrap free coverage for traits on value types.
+
+## The wart that needs a lint
+
+`class Node { fields: Map<String, Any> }` — verbatim
+`compiler/omnic/parser.om:79` — is a value type whose copies **share
+mutable state**, because `Map` stays a reference type. Swift has the same
+wart and is rescued from it by `Array`/`Dictionary` being
+copy-on-write; Omni, by decision, is not.
+
+This is not a reason to reopen ADR #53: copy-on-write reintroduces a
+refcount check on every element write, and `Array<Point>` storing
+`Point`s inline is the 12.4x with or without it. But the wart is real, it
+is silent, it affects **both runtimes identically** so no oracle fires,
+and the type system cannot see it. It needs an `omni lint` rule shipped
+in the same release, a named section in `spec/04-memory-model-arc.md`,
+and a sentence in the manual.
+
+## Expected outcome
+
+| benchmark | today | predicted |
+|---|---|---|
+| `rc_escape` | 104.1 ms, 23.5 MB, 500,001 allocs | **12–20 ms, ~5 MB, ~19 allocs** |
+| `owned` | *inexpressible* | **~12–17 ms** — the headline deliverable |
+| `rc_churn` | 364.8 ms, 6M allocs | **25–60 ms, 0 allocs** |
+| `matrix` | 107.1 ms | **unchanged** — that is Problem 3, not this |
+
+So the 12.4x on `rc_escape` should become roughly 1.5–2.5x and the 5.2x
+memory gap close to near zero. It will not reach Rust's 8.4 ms, because
+that needs inlining and vectorisation beyond what Omni emits — which is
+the optimiser and check elimination, not this.
+
+**Regression risk**: copying is not free. A wide value class returned
+from a function inside a loop pays N stores where it paid one
+retain/release pair; the crossover is roughly 4–8 fields. Every wide type
+in the corpus becomes a `ref class`, so none is expected — but
+`benchmarks/run.py --compare` runs before and after step 7 as the guard.
+
+## Out of scope for v1
+
+| omitted | cost |
+|---|---|
+| `inout` parameters | omnic's `Checker`/`TypeEnv`/`Parser` stay refcounted. Nearly free later: `mutating self` already *is* "pass the address, skip the copy", so `inout` is the same mechanism with a different spelling — v1.1, not v2 |
+| Copy-on-write | the shared-mutable-field wart above; ADR #53 stays closed |
+| Nested inline storage (`Array<Array<T>>`) | worth a measured 1.8x on `matrix`, the smallest of its three contributions; needs fixed-size array types or a flat-view type, neither designed |
+| Struct `Map` keys | inexpressible today, and building it would retire the differential oracle |
+| `weak`/`unowned` on a value class | near zero — meaningless without identity |
+| `__init__` returning void for a value class | one redundant 16-byte struct copy per construction; no effect on the benchmarks, which construct by literal |
+| Value-class codegen in `omnic` | omnic cannot compile a target program using one; consistent with its six other documented scope cuts, and `bootstrap.sh` keeps working because omnic's own source uses `ref class` |
+| D4 class promotion | becomes dead code for value classes — but ADR #58/#59's "a non-escaping object costs zero" must be restated as being about `ref class` |
+
+## Sources
+
+- [Swift: structs vs classes](https://mad2.pages.mi.hdm-stuttgart.de/28-Swift-Struct-vs-Class.html), [why prefer a struct](https://instagit.com/apple/swift/swift-struct-vs-class-why.md)
+- [Nim: objects, refs and destructors](https://nim-lang.org/araq/destructors.html), [destructors spec](https://docs.w3cub.com/nim/destructors)
+- [ARC Optimization for Swift](https://apple-swift.readthedocs.io/en/latest/ARCOptimization.html)
+- ADR #14 (breaking changes pre-1.0), #53 (the runtimes disagreeing about container semantics), #58/#59 (D4 stack promotion), #64 (the byte-identical-IR staging technique), #65 (the optimiser)
