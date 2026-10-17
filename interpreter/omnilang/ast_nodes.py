@@ -357,6 +357,19 @@ class ClassDecl(Stmt):
     methods: tuple[FunctionDecl, ...]
     type_params: tuple[TypeParam, ...] = ()
     exported: bool = False  # M14 — `export class ...` at top level; see spec/03
+    #: Whether instances are reference counted and reached through a
+    #: pointer, or stored inline and copied.
+    #:
+    #: Where this is heading: `class` becomes a *value* type — assigning
+    #: one copies it, and it needs no heap allocation and no ARC header —
+    #: and `ref class` keeps today's behaviour, for the cases that need
+    #: identity, sharing, or a cycle. See docs/value-types.md.
+    #:
+    #: Until the step that flips it, **nothing sets this**: every class is
+    #: a reference type, and the default is the whole story. It is
+    #: declared now so the propagation through the checker, the IR and
+    #: the backend can land as a provable no-op.
+    is_ref: bool = True
 
 
 @dataclass(frozen=True)

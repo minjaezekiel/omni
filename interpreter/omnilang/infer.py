@@ -142,6 +142,7 @@ class TypedProgram:
         "ambiguous",
         "class_fields",
         "class_methods",
+        "class_is_ref",
         "class_init",
         "function_types",
         "stmt_types",
@@ -156,6 +157,7 @@ class TypedProgram:
         ambiguous: frozenset[int],
         class_fields: dict[str, dict[str, Type]] | None = None,
         class_methods: dict[str, dict[str, "FunctionType"]] | None = None,
+        class_is_ref: dict[str, bool] | None = None,
         class_init: dict[str, "FunctionType"] | None = None,
         function_types: dict[str, "FunctionType"] | None = None,
         stmt_types: dict[int, Type] | None = None,
@@ -171,6 +173,7 @@ class TypedProgram:
         # that re-resolved them would be a second implementation of
         # `_resolve_type` free to disagree with the first.
         self.class_fields = class_fields or {}
+        self.class_is_ref = class_is_ref or {}
         self.class_methods = class_methods or {}
         self.class_init = class_init or {}
         self.function_types = function_types or {}
@@ -225,6 +228,11 @@ class TypeChecker:
         self.traits: dict[str, ast.TraitDecl] = {}
         self.class_fields: dict[str, dict[str, Type]] = {}
         self.class_methods: dict[str, dict[str, FunctionType]] = {}
+        #: Which classes are `ref class` — reference types — by name.
+        #: The checker's copy of `ClassDecl.is_ref`, so the rules that
+        #: only apply to value types can be written without an AST node
+        #: in hand. See docs/value-types.md.
+        self.class_is_ref: dict[str, bool] = {}
         # M13 — user-defined enums. enum_variants maps enum name -> variant
         # name -> its payload field types (empty tuple for a payload-less
         # variant like `North`). Non-generic, unlike classes — see
@@ -522,6 +530,7 @@ class TypeChecker:
             frozenset(self._ambiguous_exprs),
             class_fields=self.class_fields,
             class_methods=self.class_methods,
+            class_is_ref=self.class_is_ref,
             class_init=self.class_init,
             function_types=function_types,
             stmt_types=self.stmt_types,
@@ -739,6 +748,7 @@ class TypeChecker:
 
         with self._type_param_scope(stmt.type_params):
             self.class_fields[stmt.name] = {f.name: self._resolve_type(f.type_annotation) for f in stmt.fields}
+            self.class_is_ref[stmt.name] = stmt.is_ref
             for f in stmt.fields:
                 self._check_weak_unowned_field(stmt.name, f)
             # M22 — real encapsulation.

@@ -456,7 +456,20 @@ class ASTToIR:
                     unowned.add(field.name)  # already the target ClassTypeRef
                 fields.append((field.name, field_type))
             self.module.classes[name] = ClassLayout(
-                name, tuple(fields), self._method_names(decl), frozenset(weak), frozenset(unowned)
+                name,
+                tuple(fields),
+                self._method_names(decl),
+                frozenset(weak),
+                frozenset(unowned),
+                is_ref=decl.is_ref,
+            )
+            # The checker and the AST must agree about this, because a
+            # disagreement is a use-after-free rather than a type error:
+            # a layout that wrongly claims to be a reference type makes
+            # the backend retain a header that does not exist. Cheaper to
+            # crash the compiler here than to debug that.
+            assert self.typed.class_is_ref.get(name, decl.is_ref) == decl.is_ref, (
+                f"'{name}': the checker and the AST disagree about ref-ness"
             )
 
     def _declare_enums(self) -> None:
@@ -634,7 +647,9 @@ class ASTToIR:
         # A placeholder first, so a field or method that names this same
         # class (a recursive generic like `Node<T> { next: Node<T>? }`)
         # finds it already registered and does not recurse forever.
-        self.module.classes[mangled] = ClassLayout(mangled, (), self._method_names(decl))
+        self.module.classes[mangled] = ClassLayout(
+            mangled, (), self._method_names(decl), is_ref=decl.is_ref
+        )
         generic_fields = self.typed.class_fields.get(base_name, {})
         outer = self._subst
         self._subst = bindings
@@ -644,7 +659,12 @@ class ASTToIR:
                 for field in decl.fields
                 if field.name in generic_fields
             )
-            self.module.classes[mangled] = ClassLayout(mangled, fields, self._method_names(decl))
+            # A specialization inherits its ref-ness from the generic
+            # declaration: `Box<Int>` is a value type exactly when `Box`
+            # is, and the type argument has no say in it.
+            self.module.classes[mangled] = ClassLayout(
+                mangled, fields, self._method_names(decl), is_ref=decl.is_ref
+            )
             self_type = ClassTypeRef(mangled)
             signatures = self.typed.class_methods.get(base_name, {})
             for method in decl.methods:

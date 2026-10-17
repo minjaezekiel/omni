@@ -571,6 +571,16 @@ class ClassLayout:
     # these sets; a plain strong field is in neither.
     weak_fields: frozenset[str] = frozenset()
     unowned_fields: frozenset[str] = frozenset()
+    #: Whether instances are reference counted and reached through a
+    #: pointer (`ref class`), or stored inline and copied (`class`).
+    #:
+    #: Defaults `True` — today's behaviour — so every `ClassLayout` built
+    #: by hand in the IR tests stays correct without an edit, and so a
+    #: layout that reaches the backend without going through
+    #: `_declare_classes` cannot accidentally claim to be a value type.
+    #: Getting that default the wrong way round would be a
+    #: use-after-free rather than a type error. See docs/value-types.md.
+    is_ref: bool = True
 
     def field_index(self, field_name: str) -> int:
         for index, (name, _) in enumerate(self.fields):

@@ -1564,6 +1564,13 @@ class IRToLLVM(LLVMCodegen):
             )
         return instance
 
+    def _is_ref_class(self, class_name: str) -> bool:
+        module = self._ir_module
+        if module is None:
+            return True
+        layout = module.classes.get(class_name)
+        return True if layout is None else layout.is_ref
+
     def _non_owning_field_indices(self, class_name: str) -> set[int]:
         module = self._ir_module
         if module is None:

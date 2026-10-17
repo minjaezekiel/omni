@@ -884,6 +884,22 @@ class LLVMCodegen:
         `llvm_codegen` importing the IR."""
         return set()
 
+    def _is_ref_class(self, class_name: str) -> bool:
+        """Whether a class is a `ref class` — reference counted, reached
+        through a pointer — rather than a value type stored inline.
+
+        Same seam as `_non_owning_field_indices` above, and for the same
+        reason: the answer lives in `ClassLayout`, which only `IRToLLVM`
+        has. **True here**, so this base class behaves exactly as it
+        always did.
+
+        Returning the wrong answer is a memory-safety bug rather than a
+        type error — claiming a value class is a reference type makes
+        `is_managed` retain a header that does not exist — which is why
+        the default is the conservative one in both this method and
+        `ClassLayout.is_ref`. See docs/value-types.md."""
+        return True
+
     def _class_destroy(self, class_name: str) -> ir.Function:
         """The `destroy` a class instance's header points at: releases
         every field it owns. A class whose fields are all scalars shares
