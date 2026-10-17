@@ -14,11 +14,18 @@ why this needs writing down rather than just doing.
 
 ## Summary
 
-| # | Problem | Size | Nature | When |
+| # | Problem | Size | Nature | Status |
 |---|---|---|---|---|
-| 1 | Every object is a separate heap allocation | **12x** | Language design | **Now, before 1.0** |
-| 2 | LLVM's optimiser miscompiles, so it is switched off | 3x | Correctness bug | Now |
-| 3 | Escape analysis gives up too early | ~1.5x | Compiler analysis | After 1 and 2 |
+| 1 | Every object is a separate heap allocation | **12x** on `rc_escape` | Language design | **Next, and before 1.0** |
+| 2 | LLVM's optimiser was switched off | **3.0x** on `sieve` | Correctness bug | **Done** — ADR #65 |
+| 3 | Per-element checks block vectorisation | **~5x** on `matrix` | Compiler analysis | After 1 |
+| 4 | Escape analysis gives up too early | ~1.5x | Compiler analysis | After 1 |
+
+**Problem 3 replaces what an earlier version of this document said about
+`matrix`.** It claimed value types would fix it, on the grounds that
+`Array<Array<Int>>` is an array of pointers to refcounted rows. Measuring
+it showed otherwise — see below. The claim was wrong, and the correction
+matters because it changes what to build.
 
 Problem 1 is the only one that cannot be fixed later. The other two are
 compiler work that can land at any time; **a value/reference split
@@ -132,76 +139,168 @@ item here with a deadline.
 
 ---
 
-## Problem 2 — the miscompile
+## Problem 2 — the optimiser (solved)
 
-### What is wrong
+### What was wrong
 
-Raising LLVM's optimisation level above 0 breaks working programs.
-Reproduced in 30 lines as `interpreter/stress/map_check_then_insert.om`,
-pinned by `tests/test_optimiser_miscompile.py`.
+`omni build` ran LLVM's pipeline at `speed_level=0`. ADR #36 justified
+that on the grounds the pipeline existed only so `async` coroutines got
+split — true, and it hid the fact that **raising the level miscompiled
+working programs**, so the level could not have been raised anyway.
 
-What bisection established:
+### The cause, which was not where this document predicted
 
-- It needs a map `has` followed by an insert of the same key, **and** an
-  array grown in the same loop. Remove any one and it passes.
-- Size-dependent: correct at 4 nodes, broken from 20 — the signature of
-  a reallocation.
-- `frontier[head]` reads garbage, the same garbage value every run, so
-  it is deterministic rather than a race.
-- Not the `for ... in` lowering: an indexed `while` fails identically.
-- **AddressSanitizer makes it pass.** ASan's allocator does not reuse
-  freed blocks the way the system one does, so the bug is a stale
-  pointer or a premature free and the sanitizer hides it. This also
-  means the ASan oracle cannot be the one that catches it.
-- `array_push` reserves before loading `data`, and `map_set` reserves
-  before probing for a slot — both runtime primitives already handle the
-  reallocation hazard correctly, with comments saying so. The fault is
-  above them, in what the lowering claims.
+This document's first version listed four candidates: false `readnone`
+attributes, a bad `inbounds` GEP, mismatched lifetime markers, and TBAA.
+**None of them was it.** The module simply never declared a target data
+layout — `target datalayout = ""` — so LLVM fell back to defaults that
+were not this target's, and every size, offset and alignment it computed
+was a guess.
 
-### What the literature says to check
+`_sizeof` gets a type's size with the GEP-one-past-null trick, which at
+level 0 survives as real pointer arithmetic the CPU evaluates correctly
+at run time. The moment any optimisation ran, `instcombine` folded it to
+a constant **using the module's data layout**, `malloc` got the wrong
+number of bytes, and the heap was corrupted.
 
-Swift's ARC design notes make the general point sharply: marking runtime
-calls as not touching memory "is misleading, since they write memory",
-and doing it forces every later optimisation to be wrong in the same
-direction. The checks, in the order they are cheapest to make:
+### What found it
 
-1. **Attributes that claim too much.** Omni currently adds only
-   `alwaysinline` and `noreturn`, so it is *not* making a false
-   `readnone`/`readonly` claim — that is already ruled out, and is worth
-   keeping ruled out.
-2. **`inbounds` on a GEP that is not.** LLVM treats an out-of-bounds
-   `inbounds` GEP as undefined behaviour and may delete the code around
-   it. The runtime uses `inbounds=True` throughout; the ARC header sits
-   *behind* the payload, so any header access is a negative offset from
-   the object pointer, which is exactly where an `inbounds` claim is
-   easy to get wrong.
-3. **Lifetime intrinsics versus real lifetimes.** D4b stack-promotes
-   non-escaping objects into entry-block allocas. If a promoted object's
-   lifetime markers do not cover every use, LLVM is entitled to reuse
-   the slot.
-4. **TBAA, if any is ever added.** LLVM's reference is explicit: "if
-   memory accesses alias even though they are noalias according to
-   `!tbaa` metadata, the behavior is undefined." Adding TBAA to a
-   refcounted runtime is a known source of exactly this failure mode
-   (LLVM issues 122537, 123462, 54878 are all TBAA-driven miscompiles in
-   clang itself).
+Not reading the IR. Three things pointed away from the cause and one
+pointed at it:
 
-### The process fix, which matters more than the bug
+- It presented as `stress/map_check_then_insert.om` aborting partway
+  through, size-dependent in a way that looked exactly like a
+  reallocation bug.
+- **AddressSanitizer made it pass**, because ASan's allocator does not
+  reuse freed blocks the way the system one does. The sanitizer oracle
+  could never have caught it.
+- Both `array_push` and `map_set` already reserve before taking a
+  pointer, with comments explaining the hazard — so the obvious suspects
+  were demonstrably innocent.
+- **`clang` compiling the same textual IR at -O1, -O2 and -O3 was always
+  correct**, because clang sets the layout from its target. That
+  comparison located it in one step: identical IR, right under clang,
+  wrong under ours, so the fault was in how we drove LLVM rather than in
+  what we handed it.
 
-The bug survived because **nothing ever compiled the corpus with the
-optimiser on.** `verify.py`'s oracle 2 compares optimised against
-unoptimised output — but that is Omni's *own* IR passes, not LLVM's
-level, and both settings were equally broken here.
+The general lesson is narrower and more useful than "be careful with
+LLVM metadata": **when a compiler and a reference compiler disagree
+about the same IR, the difference is in the driver, not the IR.**
 
-So the durable fix is to put `OMNI_PIPELINE_SPEED_LEVEL` into the
-verification matrix as a reported, non-gating column, so that progress on
-this is visible and a regression is impossible once it is fixed. That is
-the same lesson as ADR #59, #63 and #64: a documented belief that nobody
-runs is not a verified property.
+### The fix, and what it bought
 
----
+One line: set the parsed module's data layout from the target machine
+before running the pipeline. Set on the *parsed* module rather than the
+`ir.Module`, so the textual IR that ~300 codegen tests assert against is
+unchanged.
 
-## Problem 3 — partial escape analysis
+The level is now **2, not 3** — measured, because level 3's extra loop
+transforms cost more than they return on this corpus.
+
+| | level 0 | level 2 | gain |
+|---|---|---|---|
+| `sieve` | 128.4 ms | **42.6 ms** | **3.0x** |
+| `word_frequency` | 98.7 ms | 91.7 ms | 1.08x |
+| `fib`, `matrix`, `rc_churn`, `rc_escape` | — | — | none |
+
+`sieve` is now **level with Go** and within 1.6x of `cpp-O2`, from 3.8x
+behind. And the four that gained nothing are the finding: their gaps are
+not optimiser gaps, which is what Problems 1 and 3 are about.
+
+### The process fix, which outlasts the bug
+
+`OMNI_PIPELINE_SPEED_LEVEL` stays as an override, and `verify.py` can be
+swept across levels with it. The bug survived because nothing ever
+compiled the corpus with LLVM's optimiser on: `verify.py`'s
+opt-vs-no-opt oracle compares Omni's *own* IR passes, and both settings
+were equally broken. Same shape as ADR #59, #63 and #64 — a documented
+belief nobody runs is not a verified property.
+
+## Problem 3 — per-element checks, which is what `matrix` actually needs
+
+### The measurement that corrected this document
+
+`matrix` was attributed to object representation. Building the same
+program four ways shows otherwise:
+
+| version | time | isolates |
+|---|---|---|
+| `cpp-O2`, flat array, unchecked | 10.2 ms | the floor |
+| `cpp-O2`, flat array, **Omni's exact semantics** | **20.1 ms** | Omni's safety costs **2.0x** even with a perfect compiler |
+| **Omni**, flat `Array<Int>` | **56.9 ms** | Omni's codegen is **2.8x** worse than clang on identical semantics |
+| **Omni**, nested `Array<Array<Int>>` | **103.7 ms** | nested representation costs **1.8x** |
+
+The first clue: `cpp-O0` with the *identical* nested representation runs
+at 107.5 ms against Omni's 103.7 — the same. C++ gains 8x from `-O2` on
+that shape and Omni gains nothing. So representation was never the
+problem, and it is the *smallest* of the three contributions.
+
+### LLVM says exactly why
+
+`-Rpass-analysis=loop-vectorize` on Omni's own IR:
+
+```
+loop not vectorized: could not determine number of loop iterations
+loop not vectorized: value that could not be identified as reduction is used outside the loop
+loop not vectorized: control flow cannot be substituted for a select
+```
+
+**Omni lowers its own loop counter through overflow-checked arithmetic**,
+so LLVM cannot compute the trip count — which kills vectorisation,
+unrolling, and hoisting of loop-invariant bound loads. The accumulator
+goes through it too, so `acc = acc + …` is not a recognised reduction.
+Compiling C++ *with Omni's semantics* reproduces the same three
+complaints, which confirms the cause is the semantics as emitted.
+
+Omni's own counters agree: `matrix` performs 372 reference-count
+operations in total and **10,368,012 bounds checks**.
+
+### The fix, in order of measured value
+
+**3a — the compiler's own induction variables.** `for k in 0..n` lowers
+`k + 1` through checked arithmetic. The compiler generated that counter
+and knows its bound, so it can emit plain `add nsw`. Cheapest item with
+the largest expected effect: it restores trip counts, and with them
+unrolling, LICM and vectorisation eligibility.
+
+**3b — ABCD.** Bodík, Gupta & Sarkar, *"ABCD: Eliminating Array Bounds
+Checks on Demand"* (PLDI 2000): a few edges on the SSA value graph plus a
+demand-driven traversal over a sparse representation. Reported ~45% of
+dynamic bounds checks removed, under 10 analysis steps per check. Omni's
+IR is already SSA with block arguments, which is the representation the
+algorithm wants.
+
+**3c — overflow checks by the same range analysis.** If `0 ≤ i < n` and
+`n ≤ len(a)`, then `i * n + k` provably cannot overflow `i64`.
+
+**3d — reductions.** The residual; hardest, and worth measuring before
+building.
+
+### Why no `-Ounchecked` flag, ever
+
+A check is removed **only where it provably cannot fail** — which is
+already this project's stated principle: *"the compiler does the proving
+… it never hands the obligation to the programmer."*
+
+The research supports that independently. Swift's own forums argue
+`-Ounchecked` should **not** remove overflow checks, because treating
+overflow as a precondition makes it unsafe even in correct code, and
+code built with it *produces different results* from other optimisation
+levels. One reported case removed the checks, got vectorisation, and ran
+**slower**.
+
+### Why this is the right shape for long-term support
+
+- **Memory safety is strictly preserved** — a removed check is a
+  proven-redundant check, and the proof is a graph a test can inspect.
+- **No language change, so no migration and no breakage.** Unlike value
+  types it has no deadline and no golden-output churn.
+- **It helps everything**: `matrix` 10.4M checks, `sieve` 5.9M,
+  `array_locals` 900K, `word_frequency` 62K. Value types help only
+  programs with classes.
+- **It composes with value types** rather than competing.
+
+## Problem 4 — partial escape analysis
 
 ### What is wrong
 
@@ -241,27 +340,40 @@ Omni will actually have.
 
 ## Order, and why
 
-1. **Value types** — the 12x, the only one with a deadline, and it
-   shrinks problems 2 and 3 as a side effect (fewer allocations, fewer
-   refcount operations, fewer objects for the optimiser to mis-analyse).
-2. **The miscompile** — a correctness bug worth fixing on its own terms,
-   releasing a measured 3x on arithmetic code, plus the process change so
-   it cannot come back.
-3. **Partial escape analysis** — biggest win per unit of risk, but worth
-   least once 1 is done, and best measured against the final
-   representation.
+**Done: the optimiser (Problem 2).** It was first because it was a
+correctness bug, it was cheap, and nothing else LLVM-side could matter
+until it was fixed. It bought a measured 3.0x on `sieve`.
 
-Then the smaller items already on the roadmap: bounds-check elimination
-(D9/ABCD) and reference-count elision (D3), both of which get easier when
-there are fewer heap objects to reason about.
+**Next: value types (Problem 1).** The 12x on `rc_escape`, and the only
+item with a deadline — it changes what programs mean, so it has to land
+while ADR #14 still permits breaking changes. It also shrinks Problems 3
+and 4 as a side effect: fewer heap objects is less for any analysis to
+reason about.
+
+**Then: check elimination (Problem 3).** What `matrix` actually needs.
+Best of the remaining items on every axis except deadline — no language
+change, no annotation, no flag, no migration, so it cannot break anyone
+and can land at any time.
+
+**Last: partial escape analysis (Problem 4).** Worth least once value
+types land, because an object that was never allocated needs no analysis
+to elide it, and best measured against the representation Omni will
+actually have.
 
 ## What this does not claim
 
-Omni is **not** faster than Rust or C++ today, and none of this work is
-finished. The measurements in `interpreter/benchmarks/crosslang` are the
-record of where it actually stands; this document is the plan, not the
-result. Re-run that suite after each item and the claim either moves or
-it does not.
+Omni is **not** faster than Rust or C++ today. One of the four problems
+is solved and three are not. The measurements in
+`interpreter/benchmarks/crosslang` are the record of where it actually
+stands; this document is the plan plus one result. Re-run that suite
+after each item and the claim either moves or it does not.
+
+This document has now been wrong twice in ways measurement caught: it
+predicted the optimiser bug was a metadata problem (it was a missing data
+layout), and it attributed `matrix` to object representation (that is the
+smallest of three contributions). Both corrections came from building the
+thing and measuring it rather than from reasoning about the code, which
+is the argument for `crosslang` existing at all.
 
 ## Sources
 
@@ -271,4 +383,7 @@ it does not.
 - [Swift: structs vs classes](https://mad2.pages.mi.hdm-stuttgart.de/28-Swift-Struct-vs-Class.html) and [why prefer a struct](https://instagit.com/apple/swift/swift-struct-vs-class-why.md) — heap-allocation cost, unintended sharing, copy-on-write
 - [Nim: objects, refs and destructors](https://nim-lang.org/araq/destructors.html) and [Nim destructors spec](https://docs.w3cub.com/nim/destructors) — the value/reference split under ARC/ORC
 - [Stadler et al., *Partial Escape Analysis and Scalar Replacement for Java*, CGO 2014](https://oberon.ssw.jku.at/Research/Papers/Stadler14/Stadler2014-CGO-PEA.pdf) — the named upgrade for D4
+- [Bodík, Gupta & Sarkar, *ABCD: Eliminating Array Bounds Checks on Demand*, PLDI 2000](https://www.semanticscholar.org/paper/ABCD:-eliminating-array-bounds-checks-on-demand-Bod%C3%ADk-Gupta/183518231e3f4beb1dbe2f52a87a1a8cbcf1dd92) — the named technique for Problem 3
+- [Swift: `-Ounchecked` should not remove overflow checks](https://forums.swift.org/t/retain-overflow-checks-when-compiled-with-ounchecked/54450) and [it changes results](https://forums.swift.org/t/associative-arithmetic-operation-order-matters-in-swift/66571) — why Omni will not have such a flag
+- [Auto-vectorization in LLVM](https://llvm.org/docs/Vectorizers.html) — `-Rpass-analysis=loop-vectorize`, which is how the `matrix` cause was identified
 - [Current state of JVM escape analysis](https://www.jfokus.se/jfokus20-preso/Current-state-of-JVM-Escape-Analysis-and-downstream-optimizations.pdf) — flow-insensitive C2 versus Graal's PEA

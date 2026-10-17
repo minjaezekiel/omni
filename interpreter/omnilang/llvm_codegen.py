@@ -1732,6 +1732,29 @@ def compile_to_object(
     # refuses to link ("Illegal text-relocations"), found by actually
     # linking and running a real binary during M19's setup, not assumed.
     target_machine = target.create_target_machine(reloc="pic", codemodel="small")
+    # **Tell LLVM what machine it is compiling for.** Without this the
+    # module's data layout is the empty string, and LLVM falls back to
+    # defaults that are not this target's — so every size, offset and
+    # alignment it computes is a guess.
+    #
+    # That was a miscompile, not an inefficiency. `_sizeof` gets a type's
+    # size with the GEP-one-past-null trick (llvm_runtime.py), which at
+    # `speed_level=0` survives as real pointer arithmetic the CPU
+    # evaluates correctly at run time. The moment any optimisation runs,
+    # `instcombine` folds it to a constant *using the module's data
+    # layout* — so with no layout it folded to the wrong size, `malloc`
+    # got too few bytes, and the heap was corrupted. It presented as
+    # `stress/map_check_then_insert.om` aborting at every level above 0,
+    # masked by AddressSanitizer (a different allocator), and
+    # size-dependent in a way that looked like a reallocation bug.
+    #
+    # Set on the parsed module rather than on the `ir.Module`, so the
+    # textual IR every codegen test asserts against is unchanged.
+    #
+    # `clang` compiling the same textual IR was always correct, because
+    # it sets the layout from its target. That is the comparison that
+    # found this: identical IR, correct under clang, wrong under ours.
+    mod_ref.data_layout = str(target_machine.target_data)
     run_pass_pipeline(mod_ref, target_machine)
     return target_machine.emit_object(mod_ref)
 
@@ -1744,21 +1767,27 @@ def compile_to_object(
 #: read a number LLVM had already moved, which is exactly the mistake
 #: D2d's benchmark harness was making in the other direction — see
 #: ADR #36. It goes up once there is something to compare it against.
-#: LLVM's own optimisation level, **0 by default and that is the shipped
-#: behaviour**. Overridable by `$OMNI_PIPELINE_SPEED_LEVEL` for one
-#: reason: measuring the headroom. `benchmarks/crosslang` needs to time
-#: the same programs with the optimiser off and on *in one run*, because
-#: this machine drifts about 20% between runs and a cross-run comparison
-#: of a 3x effect would not be trustworthy.
+#: LLVM's own optimisation level. **2**, which is `clang -O2`.
 #:
-#: **It is not a supported configuration.** Any level above 0 currently
-#: miscompiles `interpreter/stress/dsa_graphs.om` — the binary aborts
-#: (SIGABRT) partway through, at every level from 1 to 3, with Omni's own
-#: IR passes on or off. That is a latent bug in what this compiler emits
-#: (most likely a missing aliasing or lifetime guarantee that the
-#: optimiser is entitled to act on), not a bug in LLVM, and it has to be
-#: fixed before the level can be raised. `verify.py` is what found it.
-_PIPELINE_SPEED_LEVEL = int(os.environ.get("OMNI_PIPELINE_SPEED_LEVEL", "0"))
+#: This was 0 for most of the project's life, and ADR #36 justified it on
+#: the grounds that the pipeline existed only so `async` coroutines got
+#: split. That reasoning was sound and it hid something: raising the
+#: level *miscompiled* working programs, so the level could not have been
+#: raised even if someone had wanted to. The cause was never in the IR
+#: this compiler emits — the module simply never declared a target data
+#: layout, so every size and offset LLVM computed was a guess. See
+#: `compile_to_object` for the mechanism and ADR #65.
+#:
+#: **2 rather than 3**, measured rather than assumed: on
+#: `benchmarks/crosslang`, level 2 gives `sieve` 48.4 ms against level
+#: 3's 49.7 and level 0's 130.4, and `word_frequency` 104.7 against
+#: 108.7 and 116.6. Level 3's extra loop transforms cost more than they
+#: return on this corpus.
+#:
+#: Still overridable by `$OMNI_PIPELINE_SPEED_LEVEL`, which is how the
+#: cross-language benchmarks time the same programs at two levels in one
+#: run, and how `verify.py` can be swept across levels.
+_PIPELINE_SPEED_LEVEL = int(os.environ.get("OMNI_PIPELINE_SPEED_LEVEL", "2"))
 
 
 def run_pass_pipeline(mod_ref, target_machine) -> None:

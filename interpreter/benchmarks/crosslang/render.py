@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-TARGETS = ["omni", "rust-O0", "cpp-O0", "omni-O3", "go", "rust-O3", "cpp-O2"]
+TARGETS = ["omni", "omni-O0", "rust-O0", "cpp-O0", "go", "rust-O3", "cpp-O2"]
 RESULTS = json.loads((HERE / "results.json").read_text())
 B = RESULTS["benchmarks"]
 ORDER = [n for n in B if "error" not in B[n]]
@@ -98,7 +98,7 @@ def native_range(names) -> str:
     """
     ratios = []
     for name in names:
-        if name == "owned":
+        if name in ("owned",):
             continue  # Omni has no implementation
         base = ms(name, "omni")
         best = min(
@@ -139,8 +139,12 @@ if __name__ == "__main__":
         # Figures quoted in the prose, so they cannot drift from the tables.
         "{{OWNED_VS_OMNI}}": cross("rc_escape", "omni", "owned", "rust-O3"),
         "{{OWNED_RSS_RATIO}}": f"{rss('rc_escape', 'omni') / rss('owned', 'rust-O3'):.1f}x",
-        "{{SIEVE_GAIN}}": r("sieve", "omni", "omni-O3"),
-        "{{SIEVE_O3_VS_CPP}}": f"{ms('sieve', 'omni-O3'):.1f} vs {ms('sieve', 'cpp-O2'):.1f}",
+        "{{SIEVE_GAIN}}": r("sieve", "omni-O0", "omni"),
+        "{{SIEVE_NOW}}": f"{ms('sieve', 'omni'):.1f}",
+        "{{SIEVE_WAS}}": f"{ms('sieve', 'omni-O0'):.1f}",
+        "{{SIEVE_VS_CPP}}": r("sieve", "omni", "cpp-O2"),
+        "{{SIEVE_VS_GO}}": r("sieve", "omni", "go"),
+        "{{WORDFREQ_GAIN}}": r("word_frequency", "omni-O0", "omni"),
         "{{MATRIX_VS_CPP}}": r("matrix", "omni", "cpp-O2"),
         "{{GO_RC_CHURN}}": f"{ms('rc_churn', 'go'):.1f} ms against Omni's {ms('rc_churn', 'omni'):.0f} ms",
         "{{GO_RC_CHURN_RATIO}}": r("rc_churn", "omni", "go"),

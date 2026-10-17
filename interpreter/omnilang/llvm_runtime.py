@@ -264,9 +264,13 @@ class RuntimeHelpers:
             # an instruction and a branch, and a real call for that would
             # cost more than the check it exists to perform.
             #
-            # This matters because the module pipeline runs at O0 on
-            # purpose (ADR #36), so nothing else will inline them. LLVM
-            # runs the AlwaysInliner even at O0 — verified in
+            # `alwaysinline` rather than relying on the pipeline's own
+            # inliner: LLVM runs the AlwaysInliner even at O0, which is
+            # what made these free back when the pipeline ran at O0 on
+            # purpose (ADR #36). The pipeline now runs at O2 (ADR #65) so
+            # the ordinary inliner would reach them too, but keeping the
+            # attribute means they stay free if the level is ever lowered
+            # again — verified in
             # test_checked_arithmetic_is_inlined_even_at_o0, not assumed.
             fn.attributes.add("alwaysinline")
         # Registered *before* its body is built, so a helper that ends up

@@ -1,32 +1,37 @@
-// A breadth-first walk over a ring graph — and the smallest program that
-// reproduces the miscompile which keeps LLVM's optimiser switched off.
+// A breadth-first walk over a ring graph — and the program that found
+// the missing target data layout (ADR #65).
 //
-// This program is **correct** as Omni ships it (`speed_level=0`,
-// `llvm_codegen._PIPELINE_SPEED_LEVEL`). At any level from 1 to 3 the
-// compiled binary reads garbage and dies. It lives here so the correct
-// behaviour is covered by the seven oracles, and
-// `tests/test_optimiser_miscompile.py` pins the broken behaviour so that
-// whoever fixes it finds out immediately.
+// It used to be correct at `speed_level=0` and to abort at every level
+// above it, which looked like an optimiser bug and was not. The module
+// never declared a target data layout, so LLVM computed every size and
+// offset from defaults that were not this target's. `_sizeof` gets a
+// type's size with the GEP-one-past-null trick, which at level 0
+// survives as real pointer arithmetic the CPU evaluates correctly; the
+// moment any optimisation ran, `instcombine` folded it to a constant
+// using the module's layout, `malloc` got the wrong number of bytes, and
+// the heap was corrupted.
 //
-// What narrowing established, by bisection rather than by reading:
+// Four things about how it was found, all worth keeping:
 //
-//   * It needs a map `has` followed by an insert of the same key, and an
-//     array grown in the same loop. Remove the map and it passes;
-//     make the insert unconditional and it passes; do the `has` without
-//     inserting and it passes.
-//   * It is size-dependent: fine at 4 nodes, broken from 20. That is the
-//     signature of a reallocation, not of bad arithmetic.
-//   * `let node = frontier[head]` is what reads garbage — the same
-//     garbage value every time, so it is deterministic, not a race.
-//   * It is not the `for ... in` lowering: an indexed `while` over the
-//     same array fails identically.
-//   * **AddressSanitizer makes it pass**, because ASan's allocator does
-//     not reuse freed blocks the way the system one does. So the bug is
-//     a stale pointer or a premature free, and the sanitizer hides it.
-//   * `array_push` reserves before loading `data`, and `map_set`
-//     reserves before probing for a slot — both runtime primitives
-//     already handle the reallocation hazard correctly, so the fault is
-//     above them.
+//   * It needed a map `has` followed by an insert of the same key *and*
+//     an array grown in the same loop. Removing any one made it pass,
+//     which sent the investigation at the map and the array — both of
+//     which already reserve before taking a pointer, with comments
+//     saying so. The runtime was never the problem.
+//   * It was size-dependent: fine at 4 nodes, broken from 20. That is
+//     the signature of a reallocation, and it was — just not one in
+//     Omni's code.
+//   * **AddressSanitizer made it pass**, because ASan's allocator does
+//     not reuse freed blocks the way the system one does. The sanitizer
+//     oracle could never have caught this.
+//   * `clang` compiling the *same textual IR* at -O1, -O2 and -O3 was
+//     always correct, because clang sets the layout from its target.
+//     That comparison is what located it: identical IR, right under
+//     clang, wrong under ours — so the fault was in how we drove LLVM,
+//     not in what we handed it.
+//
+// It stays in the corpus as the regression test, exercised at every
+// optimisation level by tests/test_optimiser_miscompile.py.
 
 var edges: Map<Int, Array<Int>> = {}
 var i = 0

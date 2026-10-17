@@ -4,10 +4,11 @@
 Measured, not estimated. Reproduce with `python3 run.py --runs {{RUNS}}`.
 
 Omni's stated goal is to be *faster than C, C++ and Rust*. This directory
-is the first measurement of where it actually stands, and the answer has
-three parts: Omni's **code generation** is already competitive, its
-**optimiser is switched off and currently cannot be switched on**, and
-its **object representation** is the real gap — bigger than either.
+measures where it actually stands. The answer has three independent
+parts, and measuring them separately is most of this document's value:
+Omni's **code generation** is competitive, its **optimiser** was switched
+off by a one-line bug that these benchmarks found and is now on, and its
+**object representation** is the gap that remains.
 
 ---
 
@@ -17,9 +18,9 @@ its **object representation** is the real gap — bigger than either.
 |---|---|
 | vs. unoptimised C++/Rust | Omni is **faster** on 5 of 6 shared workloads |
 | vs. optimised C++/Rust | Omni ranges from **{{VS_NATIVE_RANGE}}**, against whichever of the two is faster per workload |
-| vs. Go | Go is **faster on every workload**, by {{FIB_GO_RATIO}} to {{GO_RC_CHURN_RATIO}} |
-| the optimiser | turning it on makes `sieve` **{{SIEVE_GAIN}} faster**, does nothing for four of six — and **miscompiles a corpus program**, so it ships off |
-| the real gap | every Omni object is a separate heap allocation. Rust storing the same data as owned values is **{{OWNED_VS_OMNI}} faster** and **{{OWNED_RSS_RATIO}} smaller**, and Omni cannot express that |
+| vs. Go | Go is faster on most workloads, by {{FIB_GO_RATIO}} to {{GO_RC_CHURN_RATIO}} — but `sieve` is now level with it |
+| **the optimiser** | **fixed.** It was off because raising it miscompiled working programs; the cause was a missing target data layout, not the IR. `sieve` is **{{SIEVE_GAIN}} faster** ({{SIEVE_WAS}} → {{SIEVE_NOW}} ms) |
+| the gap that remains | every Omni object is a separate heap allocation. Rust storing the same data as owned values is **{{OWNED_VS_OMNI}} faster** and **{{OWNED_RSS_RATIO}} smaller**, and Omni cannot express that |
 
 **"Faster than Rust" is not true today.** It is not obviously unreachable
 either, and these measurements say which of three different problems to
@@ -67,16 +68,15 @@ kinds, same allocation pattern. Specifically:
 
 ### Optimisation levels are reported, not chosen
 
-Omni's backend runs LLVM's pipeline at `speed_level=0`
-(`llvm_codegen._PIPELINE_SPEED_LEVEL`). That is deliberate (ADR #36): the
-pipeline exists so `async` coroutines get split, and is a near-no-op
-otherwise. **So `omni build` emits unoptimised code.**
+Both ends are measured for every language that has them, because timing
+an unoptimised build against `rustc -O3` and calling the difference a
+language difference would be dishonest.
 
-Timing that against `rustc -O3` and calling the difference a language
-difference would be dishonest, so both ends are measured for every
-language that has them. `omni-O3` is Omni with the optimiser forced on via
-`$OMNI_PIPELINE_SPEED_LEVEL`; it is **not a supported configuration** (see
-below). Go has one optimisation level and always uses it.
+`omni` is the **shipped default**, which is LLVM's level 2 (ADR #65).
+`omni-O0` pins level 0 — what Omni emitted for most of its life — so the
+before and after of enabling the optimiser stay visible in the same run,
+on the same machine, in the same conditions. Go has one optimisation
+level and always uses it.
 
 ### Numbers
 
@@ -110,9 +110,8 @@ startup alone, which every other number includes.
 
 § `owned` stores the same 500,000 objects as `rc_escape`, but as owned
 values in one buffer. **Omni has no implementation because it cannot
-express one** — every `class` is a reference type.
-`omni-O3` is not shippable; it miscompiles `stress/dsa_graphs.om`.
-Go's `rc_churn` figure did not perform the allocations; see below.
+express one** — every `class` is a reference type. Go's `rc_churn` figure
+did not perform the allocations; see below.
 
 ### Relative to Omni (lower = faster than Omni)
 
@@ -137,14 +136,14 @@ reference counting buys over a garbage collector. On `rc_escape`, holding
 Compare like with like — unoptimised against unoptimised — and Omni wins
 five of six:
 
-| | omni | cpp-O0 | rust-O0 |
+| | omni-O0 | cpp-O0 | rust-O0 |
 |---|---|---|---|
-| sieve | {{T:sieve:omni}} | {{T:sieve:cpp-O0}} | {{T:sieve:rust-O0}} |
-| matrix | {{T:matrix:omni}} | {{T:matrix:cpp-O0}} | {{T:matrix:rust-O0}} |
-| rc_churn | {{T:rc_churn:omni}} | {{T:rc_churn:cpp-O0}} | {{T:rc_churn:rust-O0}} |
-| rc_escape | {{T:rc_escape:omni}} | {{T:rc_escape:cpp-O0}} | {{T:rc_escape:rust-O0}} |
-| word_frequency | {{T:word_frequency:omni}} | {{T:word_frequency:cpp-O0}} | {{T:word_frequency:rust-O0}} |
-| fib | {{T:fib:omni}} | {{T:fib:cpp-O0}} | {{T:fib:rust-O0}} |
+| sieve | {{T:sieve:omni-O0}} | {{T:sieve:cpp-O0}} | {{T:sieve:rust-O0}} |
+| matrix | {{T:matrix:omni-O0}} | {{T:matrix:cpp-O0}} | {{T:matrix:rust-O0}} |
+| rc_churn | {{T:rc_churn:omni-O0}} | {{T:rc_churn:cpp-O0}} | {{T:rc_churn:rust-O0}} |
+| rc_escape | {{T:rc_escape:omni-O0}} | {{T:rc_escape:cpp-O0}} | {{T:rc_escape:rust-O0}} |
+| word_frequency | {{T:word_frequency:omni-O0}} | {{T:word_frequency:cpp-O0}} | {{T:word_frequency:rust-O0}} |
+| fib | {{T:fib:omni-O0}} | {{T:fib:cpp-O0}} | {{T:fib:rust-O0}} |
 
 This is a real result, and it needs the right interpretation: **`-O0` C++
 and Rust are not honest "unoptimised" baselines for container code.**
@@ -154,34 +153,60 @@ arrays are compiler primitives that lower to a direct index plus an inline
 bounds check, so Omni has no abstraction to pay for. The comparison says
 Omni's lowering is sound, not that Omni's compiler beats clang's.
 
-### 2. The optimiser is off, and it is off for a reason
+### 2. The optimiser was off because of a one-line bug, and these benchmarks found it
 
-Forcing it on changes almost nothing except in one place:
+`omni build` ran LLVM's pipeline at `speed_level=0`. ADR #36 justified
+that on the grounds the pipeline existed only so `async` coroutines got
+split — which was true, and which hid the fact that **raising the level
+miscompiled working programs**, so it could not have been raised even if
+someone had wanted to.
 
-| | off | on | gain |
+The cause was never in the IR this compiler emits. **The module never
+declared a target data layout**, so LLVM fell back to defaults that were
+not this target's and every size, offset and alignment it computed was a
+guess. `_sizeof` gets a type's size with the GEP-one-past-null trick,
+which at level 0 survives as real pointer arithmetic the CPU evaluates
+correctly at run time; the moment any optimisation ran, `instcombine`
+folded it to a constant using the module's data layout, `malloc` got the
+wrong number of bytes, and the heap was corrupted.
+
+Three things made it hard to see, and one found it:
+
+- It presented as one corpus program aborting partway through,
+  size-dependent in a way that looked exactly like a reallocation bug.
+- **AddressSanitizer made it pass**, because ASan's allocator does not
+  reuse freed blocks the way the system one does — so the sanitizer
+  oracle could never have caught it.
+- Both the array and the map runtime already reserve before taking a
+  pointer, with comments saying so, which sent the investigation at the
+  one place that was not at fault.
+- **`clang` compiling the same textual IR at -O1, -O2 and -O3 was always
+  correct**, because clang sets the layout from its target. That
+  comparison located it: identical IR, right under clang, wrong under
+  ours, so the fault was in how we drove LLVM rather than in what we
+  handed it.
+
+What it bought, measured on the same machine in the same run:
+
+| | level 0 | level 2 (shipped) | gain |
 |---|---|---|---|
-| sieve | {{T:sieve:omni}} | {{T:sieve:omni-O3}} | **{{SIEVE_GAIN}}** |
-| word_frequency | {{T:word_frequency:omni}} | {{T:word_frequency:omni-O3}} | small |
-| rc_churn | {{T:rc_churn:omni}} | {{T:rc_churn:omni-O3}} | none |
-| matrix | {{T:matrix:omni}} | {{T:matrix:omni-O3}} | none |
-| rc_escape | {{T:rc_escape:omni}} | {{T:rc_escape:omni-O3}} | none |
-| fib | {{T:fib:omni}} | {{T:fib:omni-O3}} | none |
+| sieve | {{T:sieve:omni-O0}} | {{T:sieve:omni}} | **{{SIEVE_GAIN}}** |
+| word_frequency | {{T:word_frequency:omni-O0}} | {{T:word_frequency:omni}} | {{WORDFREQ_GAIN}} |
+| fib | {{T:fib:omni-O0}} | {{T:fib:omni}} | none |
+| rc_churn | {{T:rc_churn:omni-O0}} | {{T:rc_churn:omni}} | none |
+| rc_escape | {{T:rc_escape:omni-O0}} | {{T:rc_escape:omni}} | none |
+| matrix | {{T:matrix:omni-O0}} | {{T:matrix:omni}} | none |
 
 `sieve` is a tight arithmetic loop over a flat array — exactly what LLVM
-is good at — and one pipeline flag closes most of the gap to `cpp-O2`
-({{SIEVE_O3_VS_CPP}} ms). Everywhere else the optimiser has nothing to
-work with, which means **those gaps are not an optimiser problem**, and
-raising the level would not fix them.
+is good at — and it is now **level with Go** ({{SIEVE_VS_GO}}) and within
+{{SIEVE_VS_CPP}} of `cpp-O2`, from 3.8x behind.
 
-**And the flag cannot be flipped.** At any level from 1 to 3, with Omni's
-own IR passes on or off, `interpreter/stress/dsa_graphs.om` aborts
-(SIGABRT) partway through, leaks, and disagrees with the interpreter.
-`verify.py` found it on the first run. It is almost certainly a missing
-aliasing or lifetime guarantee in what Omni emits — the optimiser is
-entitled to act on what the IR claims, and the IR is claiming something
-untrue. **That bug is the first thing standing between Omni and C-class
-arithmetic performance**, and it is a correctness bug before it is a
-performance one.
+**Level 2, not 3**, measured rather than assumed: level 3's extra loop
+transforms cost more than they return on this corpus.
+
+And the four workloads that gained nothing are the finding, not a
+disappointment: **their gaps are not optimiser gaps**, so raising the
+level was never going to fix them. §3 and §4 are what they are.
 
 ### 3. The real gap is that every object is a heap allocation
 
@@ -207,27 +232,69 @@ buffer*; Omni's `Array<Node>` stores 500,000 pointers to 500,000
 separately allocated, individually refcounted objects.
 
 Omni cannot express the fast version at all. There are no value-type
-classes: every `class` is a reference type with an ARC header. The same
-cause explains `matrix`, the worst result in the suite —
-`Array<Array<Int>>` is an array of pointers to separately allocated
-refcounted rows. It is {{MATRIX_VS_CPP}} slower than `cpp-O2`, and the
-optimiser does not touch it.
+classes: every `class` is a reference type with an ARC header.
 
-So the ranked list of what to fix, taken from the data rather than from
-taste:
+### 4. `matrix` is a different problem, and an earlier draft of this document got it wrong
 
-1. **Value types and inline storage.** A `struct`-like class stored by
-   value, and `Array<T>` storing `T` inline rather than pointers. This is
-   the {{OWNED_VS_OMNI}}, and it is a language design question, not a
-   codegen one.
-2. **The optimiser miscompile.** Blocks a measured {{SIEVE_GAIN}} on
-   arithmetic code, and is a correctness bug regardless of speed.
-3. **Escape analysis (D4) reaching further.** Go elides what Omni does
-   not — see below.
-4. Bounds-check elimination (D9/ABCD) and reference-count elision (D3).
-   `sieve` executes about 6M bounds checks; `rc_escape` 500,000.
+An earlier version said the same cause explained `matrix` —
+`Array<Array<Int>>` being an array of pointers to separately allocated
+refcounted rows. **That was wrong, and measuring it is what showed so.**
+Building the same program four ways:
 
-### 4. Go elided the benchmark, and that is the methodology lesson
+| version | time | isolates |
+|---|---|---|
+| `cpp-O2`, flat array, unchecked | 10.2 | the floor |
+| `cpp-O2`, flat array, **Omni's exact semantics** — overflow-checked arithmetic *and* bounds checks | **20.1** | Omni's safety guarantees cost **2.0x** even with a perfect compiler |
+| **Omni**, flat `Array<Int>` | **56.9** | Omni's codegen is **2.8x** worse than clang on *identical* semantics |
+| **Omni**, nested `Array<Array<Int>>` | **103.7** | the nested representation costs **1.8x** |
+| `cpp-O2`, nested `vector<vector<>>` | 12.1 | — |
+
+The first clue was that `cpp-O0` with the *identical* nested
+representation ({{T:matrix:cpp-O0}} ms) is the same speed as Omni
+({{T:matrix:omni}} ms). C++ gains 8x from `-O2` on that shape; Omni gains
+nothing. So the representation was never the problem.
+
+LLVM says exactly why, when asked with
+`-Rpass-analysis=loop-vectorize` on Omni's own IR:
+
+```
+loop not vectorized: could not determine number of loop iterations
+loop not vectorized: value that could not be identified as reduction is used outside the loop
+loop not vectorized: control flow cannot be substituted for a select
+```
+
+**Omni lowers its own loop counter through overflow-checked arithmetic**,
+so LLVM cannot compute the trip count — which kills vectorisation,
+unrolling, and hoisting of loop-invariant bound loads. The accumulator
+goes through it too, so `acc = acc + …` is not recognised as a reduction.
+Compiling C++ *with Omni's semantics* reproduces the same three
+complaints, which confirms the cause is the semantics as emitted rather
+than anything about the language.
+
+Omni's own counters agree: `matrix` performs 372 reference-count
+operations in total, and **10,368,012 bounds checks**.
+
+So `matrix` is fixed by removing provably-redundant checks — the
+compiler's own induction variables first, then bounds checks by range
+analysis — and **not** by changing how objects are stored. The named
+technique is ABCD (Bodík, Gupta & Sarkar, PLDI 2000), already on the
+roadmap as D9.
+
+### The ranked list, from the data
+
+1. **Value types and inline storage.** `Array<T>` storing `T` inline
+   rather than pointers. This is the {{OWNED_VS_OMNI}} on `rc_escape`,
+   and it is a language design question, not a codegen one. It does
+   **not** help `matrix`.
+2. **Check elimination.** The compiler's own loop counters do not need
+   overflow checks, and most array accesses do not need bounds checks.
+   This is what `matrix` needs, and it needs no language change at all —
+   so no migration, no breakage, and nothing to annotate.
+3. **Escape analysis (D4) reaching further.** Go elides allocations Omni
+   does not — see §5. Worth least once value types land, because an
+   object that was never allocated needs no analysis to elide it.
+
+### 5. Go elided the benchmark, and that is the methodology lesson
 
 Go's `rc_churn` result is **{{GO_RC_CHURN}}** — {{GO_RC_CHURN_RATIO}}.
 That number is not real. Go's escape analysis proved the objects do not
@@ -256,10 +323,11 @@ allocation actually performed it is about 1.1x, not
 {{RC_CHURN_CPP_RATIO}}. Go's analysis is simply stronger than Omni's on
 this shape, which is a concrete measured target for D4.
 
-### 5. Go is faster than Omni on everything
+### 6. Go is faster than Omni on most things
 
 By {{FIB_GO_RATIO}} on `fib` up to {{GO_RC_CHURN_RATIO}} on the elided
-`rc_churn`, and {{WORDFREQ_GO_RATIO}} on the realistic mixed workload.
+`rc_churn`, and {{WORDFREQ_GO_RATIO}} on the realistic mixed workload —
+though `sieve` is now level with it, {{SIEVE_VS_GO}}.
 Go pays for it in memory — see the RSS table — and in a garbage collector
 that this suite's short-lived processes never really exercise. But on
 throughput, a language often described as *not* a systems language is
@@ -282,8 +350,9 @@ well-tuned allocator.
   what those languages can do, as §3 shows with a {{OWNED_VS_OMNI}}
   difference from one change. Wherever a comparison flatters Omni because
   the other language was held to Omni's shape, this document says so.
-- **`omni-O3` is not a product.** It miscompiles a corpus program. Those
-  columns say what is reachable, not what is available.
+- **`omni-O0` is history, not an option.** That column exists to show
+  what enabling the optimiser bought, not to suggest anyone should
+  build that way.
 - **Process wall time includes startup** — about {{STARTUP_OMNI}} ms here,
   {{STARTUP_GO}} ms for Go. On the {{FIB_OMNI}} ms `fib` that is roughly a
   tenth of the number; on the {{OWNED_MS}} ms `owned` it is more than

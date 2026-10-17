@@ -3,7 +3,7 @@
   "benchmarks": [
     {
       "name": "array_locals",
-      "seconds": 0.01668,
+      "seconds": 0.013036,
       "peak_rss_kb": 556,
       "allocations": 0,
       "retains": 0,
@@ -17,8 +17,8 @@
     },
     {
       "name": "containers",
-      "seconds": 0.031661,
-      "peak_rss_kb": 17116,
+      "seconds": 0.027447,
+      "peak_rss_kb": 15776,
       "allocations": 2,
       "retains": 2,
       "releases": 6,
@@ -31,7 +31,7 @@
     },
     {
       "name": "escape_locals",
-      "seconds": 0.011402,
+      "seconds": 0.012865,
       "peak_rss_kb": 556,
       "allocations": 0,
       "retains": 0,
@@ -45,7 +45,7 @@
     },
     {
       "name": "matrix",
-      "seconds": 0.026931,
+      "seconds": 0.034634,
       "peak_rss_kb": 612,
       "allocations": 122,
       "retains": 124,
@@ -59,8 +59,8 @@
     },
     {
       "name": "rc_churn",
-      "seconds": 0.072826,
-      "peak_rss_kb": 636,
+      "seconds": 0.083567,
+      "peak_rss_kb": 640,
       "allocations": 800000,
       "retains": 0,
       "releases": 2000000,
@@ -73,8 +73,8 @@
     },
     {
       "name": "sieve",
-      "seconds": 0.031396,
-      "peak_rss_kb": 1028,
+      "seconds": 0.018729,
+      "peak_rss_kb": 860,
       "allocations": 20,
       "retains": 0,
       "releases": 20,
@@ -87,8 +87,8 @@
     },
     {
       "name": "string_scan",
-      "seconds": 0.076003,
-      "peak_rss_kb": 808,
+      "seconds": 0.08356,
+      "peak_rss_kb": 860,
       "allocations": 604998,
       "retains": 1,
       "releases": 605000,
@@ -101,8 +101,8 @@
     },
     {
       "name": "word_frequency",
-      "seconds": 0.01943,
-      "peak_rss_kb": 596,
+      "seconds": 0.022696,
+      "peak_rss_kb": 600,
       "allocations": 76400,
       "retains": 34401,
       "releases": 116802,

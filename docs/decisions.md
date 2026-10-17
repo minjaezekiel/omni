@@ -5940,6 +5940,128 @@ listed with their costs in spec/14-modules-and-packages.md.
 
 ---
 
+## 65. The optimiser was never broken — the module never said what machine it was for
+
+**Status**: accepted and implemented.
+
+**Context**: `omni build` ran LLVM's pipeline at `speed_level=0`. ADR #36
+justified that narrowly and correctly: the pipeline exists so `async`
+coroutines get split, and is a near-no-op otherwise. What that reasoning
+concealed is that the level could not have been raised anyway — doing so
+miscompiled working programs. `interpreter/benchmarks/crosslang` measured
+the cost of that at a **3.0x** loss on arithmetic-heavy code, which is
+what made it worth chasing.
+
+### The cause was not in the IR, and four predictions about it were wrong
+
+`docs/performance.md` listed the suspects in order of likelihood: a false
+`readnone` attribute, an `inbounds` GEP that is not, lifetime markers
+that do not match real lifetimes, and TBAA. Reasonable, informed by
+Swift's ARC notes and three real clang TBAA miscompiles. **All four were
+wrong.**
+
+The module declared `target datalayout = ""`. With no layout, LLVM falls
+back to defaults that are not the target's, so every size, offset and
+alignment it computes is a guess.
+
+That turns into a miscompile through one specific mechanism.
+`llvm_runtime._sizeof` gets a type's size with the GEP-one-past-null
+trick — deliberately, so the compiler needs no target data (ADR #58 made
+the same choice for `_MAX_STACK_ELEMENTS`, counted in elements). At level
+0 nothing folds it, so it survives as real pointer arithmetic the CPU
+evaluates correctly at run time. The moment any optimisation runs,
+`instcombine` folds it to a constant **using the module's data layout** —
+so with no layout it folded to the wrong size, `malloc` received too few
+bytes, and the heap was corrupted.
+
+The deeper point is that the GEP trick's independence from target data
+was only ever true *before* optimisation. Nobody had reason to notice,
+because the pipeline had never run.
+
+### What found it, and what did not
+
+Three things pointed away from the cause:
+
+- It presented as `stress/map_check_then_insert.om` aborting partway
+  through, and bisection showed it needed a map `has` plus an insert of
+  the same key *and* an array grown in the same loop, and that it was
+  size-dependent — fine at 4 nodes, broken from 20. That is the signature
+  of a reallocation, and it sent the investigation at the array and map
+  runtime.
+- Both `array_push` and `map_set` already reserve before taking a
+  pointer, with comments explaining that exact hazard. The obvious
+  suspects were demonstrably innocent, which is worth something: those
+  comments were written by someone who had thought about it.
+- **AddressSanitizer made it pass.** ASan's allocator does not reuse
+  freed blocks the way the system one does, so the sanitizer oracle — the
+  one built for memory bugs — could never have caught this one.
+
+One thing found it in a single step: **compiling the same textual IR with
+`clang` at -O1, -O2 and -O3, which was always correct**, because clang
+sets the data layout from its target. Identical IR, right under clang,
+wrong under ours. That localises the fault to the driver rather than to
+the IR without reading a line of either.
+
+The generalisable lesson is narrower and more useful than "be careful
+with LLVM metadata": **when your compiler and a reference compiler
+disagree about the same IR, the difference is in how you drove the
+library, not in what you handed it.** A second implementation of the
+back half is as good an oracle as a second implementation of the front
+half, which is the principle ADR #1 already rests on.
+
+### The fix
+
+One line, in `compile_to_object`: set the parsed module's data layout
+from the target machine before running the pipeline. Set on the *parsed*
+module rather than on the `ir.Module`, so the textual IR that roughly
+three hundred codegen tests assert against is byte-for-byte unchanged.
+
+### Level 2, measured, not 3
+
+| | level 0 | level 1 | level 2 | level 3 |
+|---|---|---|---|---|
+| `sieve` | 130.4 | 57.3 | **48.4** | 49.7 |
+| `word_frequency` | 116.6 | 108.7 | **104.7** | 108.7 |
+| `fib` | 52.5 | **45.1** | 48.5 | 50.5 |
+| `matrix` | 114.9 | 117.5 | 119.8 | 112.2 |
+| `rc_churn` | 380.6 | 363.8 | **363.0** | 363.5 |
+
+Level 3's extra loop transforms cost more than they return on this
+corpus. `$OMNI_PIPELINE_SPEED_LEVEL` stays as an override, which is how
+`crosslang` times two levels in one run and how `verify.py` can be swept
+across them.
+
+### Result
+
+All 37 corpus programs pass all seven oracles at every level from 0 to 3.
+On the shipped default, `sieve` goes **128.4 ms → 42.6 ms (3.0x)**, which
+puts it level with Go and within 1.6x of `cpp-O2`, from 3.8x behind.
+`word_frequency` gains 8%.
+
+**Four workloads gained nothing, and that is the finding rather than a
+disappointment.** `fib`, `matrix`, `rc_churn` and `rc_escape` are
+unchanged, which proves their gaps are not optimiser gaps — so the next
+two items of work are not "optimise harder". `rc_escape` needs value
+types; `matrix` needs check elimination, and the measurement that
+established *that* corrected `docs/performance.md`, which had attributed
+it to object representation.
+
+### The process change
+
+The bug survived because **nothing ever compiled the corpus with LLVM's
+optimiser on.** `verify.py`'s opt-vs-no-opt oracle compares Omni's *own*
+IR passes, and both of those settings were equally broken, so the oracle
+that exists to catch exactly this disagreed with nothing.
+
+That is the same shape as ADR #59, #63 and #64, and the fourth time in
+this repository: a documented belief that nobody runs is not a verified
+property. `tests/test_optimiser_miscompile.py` now exercises the
+reproducer at every level from 0 to 3 and asserts the data layout is set,
+because the symptom of it being unset is a wrong answer rather than an
+error.
+
+---
+
 ## Open items (recommended defaults, revisit before the milestone that needs them)
 
 - **Atomic refcounts before native threads (ADR #16, now actionable)**:

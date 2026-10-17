@@ -44,16 +44,14 @@ INTERPRETER = HERE.parents[1]
 #: `opt` says whether the toolchain was asked to optimise, so the table
 #: can be read without knowing each compiler's defaults.
 TARGETS = [
-    ("omni", "Omni", False),
+    # `omni` is the shipped default, whatever that is — no override. The
+    # default is LLVM's level 2 as of ADR #65; it was 0 for most of the
+    # project's life, because raising it miscompiled working programs
+    # until the module started declaring a target data layout.
+    ("omni", "Omni", True),
+    ("omni-O0", "Omni", False),
     ("rust-O0", "Rust", False),
     ("cpp-O0", "C++", False),
-    # `omni-O3` is **not a shippable configuration** — see
-    # `llvm_codegen._PIPELINE_SPEED_LEVEL`: any level above 0 currently
-    # miscompiles `stress/dsa_graphs.om`. It is measured because the
-    # question "how much of the gap to C++ is Omni's optimiser rather
-    # than Omni's code generation" has a number, and that number is
-    # worth knowing before anyone works on either.
-    ("omni-O3", "Omni", True),
     ("go", "Go", True),
     ("rust-O3", "Rust", True),
     ("cpp-O2", "C++", True),
@@ -100,7 +98,12 @@ def build(name: str, target: str) -> "Path | None":
     if target.startswith("omni"):
         source = PROGRAMS / f"{name}.om"
         env = dict(os.environ)
-        env["OMNI_PIPELINE_SPEED_LEVEL"] = "3" if target.endswith("O3") else "0"
+        # `omni` inherits the shipped default so the headline row is what
+        # a user actually gets; `omni-O0` pins level 0 so the before/after
+        # of enabling the optimiser stays visible in the same run.
+        env.pop("OMNI_PIPELINE_SPEED_LEVEL", None)
+        if target == "omni-O0":
+            env["OMNI_PIPELINE_SPEED_LEVEL"] = "0"
         result = _run(
             [sys.executable, "-m", "omnilang.cli", "build", str(source), "-o", str(out)],
             cwd=str(INTERPRETER),

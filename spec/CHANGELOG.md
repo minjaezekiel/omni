@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+- **The native backend now optimises. `sieve` is 3.0x faster.** `omni
+  build` ran LLVM's pipeline at `speed_level=0`; it now runs at 2, which
+  is `clang -O2`. ADR #36 had justified level 0 narrowly and correctly —
+  the pipeline exists so `async` coroutines get split — and that
+  concealed the fact that the level could not have been raised anyway,
+  because raising it miscompiled working programs.
+
+  The cause was not in the IR this compiler emits, and four documented
+  predictions about it were wrong. **The module declared
+  `target datalayout = ""`**, so LLVM fell back to defaults that were not
+  the target's and every size it computed was a guess. `_sizeof` gets a
+  type's size with the GEP-one-past-null trick, which at level 0 survives
+  as real pointer arithmetic the CPU evaluates correctly; the moment any
+  optimisation ran, `instcombine` folded it to a constant using the
+  module's data layout, `malloc` got too few bytes, and the heap was
+  corrupted.
+
+  What found it: compiling the *same textual IR* with `clang` at -O1, -O2
+  and -O3, which was always correct, because clang sets the layout from
+  its target. Identical IR, right under clang, wrong under ours — which
+  localises the fault to the driver without reading either. What did
+  *not* find it: AddressSanitizer, which made the program **pass**,
+  because its allocator does not reuse freed blocks the way the system
+  one does.
+
+  Level 2 rather than 3 is measured: level 3's extra loop transforms cost
+  more than they return on this corpus. All 37 corpus programs pass all
+  seven oracles at every level from 0 to 3. See ADR #65.
+
+- **Corrected: `matrix` was attributed to the wrong cause.**
+  `docs/performance.md` said the `matrix` benchmark's gap was object
+  representation — `Array<Array<Int>>` being an array of pointers to
+  refcounted rows. Measuring it four ways shows the nested representation
+  is the *smallest* of three contributions (1.8x), behind Omni's codegen
+  versus clang on identical semantics (2.8x) and the irreducible cost of
+  Omni's own safety checks (2.0x). `cpp-O0` with the identical nested
+  representation runs at the same speed as Omni.
+
+  LLVM names the cause when asked: Omni lowers its **own loop counter**
+  through overflow-checked arithmetic, so the trip count is not
+  computable, which kills vectorisation, unrolling and the hoisting of
+  loop-invariant bound loads. `matrix` performs 372 reference-count
+  operations in total and 10,368,012 bounds checks. The fix is check
+  elimination (ABCD, PLDI 2000), not a change of representation, and it
+  needs no language change at all.
+
+
 - **Omni has a module system (M43).** `import` was a parse-time textual
   splice into one flat global scope, with no namespacing and no symbol
   mangling. That was ADR #12's documented scope cut, and the shipped
