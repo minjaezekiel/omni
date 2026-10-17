@@ -167,6 +167,40 @@ Two sites must **move** rather than copy, and the IR already says so via
 > **recursive** (`emit_copy_init`/`emit_destroy`, with `is_managed` as
 > their fast path), not disappear.
 
+**As built (step 2)** there are three, not two, because overwriting live
+storage is a third operation and the one with an ordering constraint:
+
+| | what it does | today |
+|---|---|---|
+| `emit_copy_init(builder, slot, value)` | an **empty** slot takes a copy | retain, then store |
+| `emit_copy_assign(builder, slot, value)` | a **live** slot takes a copy | retain, load the old, store, release the old |
+| `emit_destroy(builder, slot)` | a slot's contents are settled; the slot itself is untouched | release what it holds |
+
+All three key on `slot.type.pointee`, never on the value's type: the
+*storage* type is the only thing that decides what a write owes, and for
+a value class the value is an address while the slot is a struct, so only
+the slot distinguishes the two kinds of class. `emit_copy_init` asserts
+the two types agree on the non-value-class path, which is the invariant
+that makes keying on one of them safe.
+
+`owes_destroy` is the fourth piece and the one `is_managed` could not
+be. An inline struct is not itself managed — there is no header to
+decrement — but it owes a release for every managed field it holds, at
+every depth, and a class of nothing but scalars owes nothing at all and
+must keep sharing the no-op destructor rather than getting an empty one
+of its own. It is written recursively and correctly now, because the
+recursion is obvious and terminates on M5; it replaced `is_managed` at
+the six destructor sites (`array_destroy`, `map_destroy`, `map_remove`,
+`_class_destroy`, `_enum_destroy`, `_closure_destroy`).
+
+**The three value-class halves are deliberately unwritten.** They raise
+`LLVMCodegenError` naming step 6. The shape of a field-wise copy is still
+open — one struct copy plus a retain sweep, or a generated per-class copy
+helper that recurses through its own nested value fields — and this
+repository has four ADRs (#59, #63, #64, #65) about a documented belief
+nobody ran. They land in the step that converts the first declaration,
+where the seven oracles run against them the same day.
+
 ### ABI: borrowed address in, `sret` out, parameters immutable
 
 A value-class parameter is passed as a bare address with **no copy**, and
@@ -300,17 +334,43 @@ program is illegal.
 
 ## Staging
 
-Steps 1–6 are gated on something stronger than the test suite: **a
-script that compiles every `.om` in `examples/`, `std/`,
-`interpreter/stress/` and `compiler/` and diffs `str(llvm_module)` plus
-`ir/printer.py` output against `HEAD`.** Byte-identical. This is the
-technique the module-system work used (ADR #64) to put most of a risky
-diff under a provable no-op.
+Steps 1–6 are gated on something stronger than the test suite:
+**`interpreter/tools/ir_snapshot.py`, which compiles every `.om` in
+`examples/`, `std/`, `interpreter/stress/`, the two benchmark
+directories and `compiler/omnic/`, and digests both the OmniIR and the
+LLVM IR.** 109 programs, of which 55 reach the backend. Byte-identical.
+This is the technique the module-system work used (ADR #64) to put most
+of a risky diff under a provable no-op.
+
+**Step 2 could not meet it, and the reason is worth recording.** Nine
+sites wrote a value into storage, and they did not agree about
+instruction order: `array_set` and `map_set` loaded the old value before
+retaining the new one, `_store_into_slot` retained first. Unifying nine
+sites into three functions has to pick one of the two, so 21 of the 109
+programs came out with the same instructions in a different order. The
+order chosen is retain-first, because it is the one that still makes
+sense once a value class arrives: there, the copy *is* the store, and
+there is nothing to sequence a retain after.
+
+So step 2's gate is weaker, and `interpreter/tools/ir_reorder_check.py`
+is what makes it a machine-checked claim rather than a paragraph: for
+every program whose IR text moved, it compares — **per function** — the
+multiset of instructions with SSA numbers erased. All 21 passed, so
+nothing was added, removed or changed in kind anywhere in the corpus.
+Per function rather than per diff hunk because an instruction that
+merely moved reads to `difflib` as a deletion in one hunk and an
+insertion in another, which would report a pure reordering as a change.
+
+That the reordering is *sound* is a separate argument and does not
+follow from the tool: a `getelementptr` is a pure computation, and
+`omni.retain` writes only an object header, which no Omni storage slot
+ever points into. Both orderings already existed in the tree, so neither
+is new behaviour.
 
 | # | step | gate |
 |---|---|---|
 | 1 | the `is_ref` bit in its three places; `_is_ref_class` returning `True`; propagation; a consistency assertion between checker and AST | byte-identical IR corpus-wide |
-| 2 | `_storage_type` at 12 sites; `_value_class_of`; `_class_field_ref`; `emit_copy_init`/`emit_destroy` replacing the 9 inline retain/release pairs. Pure refactor; every new branch dead | **byte-identical IR corpus-wide** — the step that pays for the plan |
+| 2 | `_storage_type` at 14 sites; `_value_class_of`; `_class_field_ref`; `owes_destroy`; `emit_copy_init`/`emit_copy_assign`/`emit_destroy` replacing the 9 inline retain/release pairs. Pure refactor; every new branch dead | 88 of 109 byte-identical, the other 21 **instruction-identical up to order** (`ir_reorder_check.py`); 7 oracles; 1627 tests; bootstrap fixed point — the step that pays for the plan |
 | 3 | `ref` keyword; `ref class` means what `class` means today | byte-identical IR for `class` |
 | 4 | `mutating` keyword; M1/M2 gated on `is_ref == False`, dormant | type-error tests against a hand-built value `ClassDecl` |
 | 5 | M5, M6, addressability for M3/M4 — dormant; **M7 live unconditionally** | M7 is a corpus-wide no-op; `bootstrap.sh` fixed point |

@@ -715,6 +715,46 @@ class LLVMCodegen:
         name = pointee.name[len("Class.") :]
         return name if name in self._classes else None
 
+    def _value_class_of(self, storage_type: ir.Type) -> str | None:
+        """The class name if `storage_type` is a value class in *storage*
+        form — the bare `%Class.X` struct — else None.
+
+        The counterpart of `_class_of`, which answers about the *handle*
+        (`%Class.X*`), and the distinction is the whole value-type model:
+        a value class is an address while it is a local (SILGen's
+        `alloc_stack` model) and a bare struct only where it is stored —
+        an array element, a map entry slot, an enum payload, a closure
+        capture, a field, a global. `_storage_type` produces that form;
+        this recognises it.
+
+        **Always None today**, because nothing produces a bare class
+        struct until `_is_ref_class` starts answering False. The branches
+        it guards are therefore dead, which is the point of the step that
+        introduced them. See docs/value-types.md."""
+        if not isinstance(storage_type, ir.IdentifiedStructType):
+            return None
+        if not storage_type.name.startswith("Class."):
+            return None
+        name = storage_type.name[len("Class.") :]
+        if name not in self._classes or self._is_ref_class(name):
+            return None
+        return name
+
+    def _class_field_ref(
+        self, builder: ir.IRBuilder, instance: ir.Value, index: int
+    ) -> ir.Value:
+        """A pointer to field `index` of a class instance.
+
+        One GEP, and the *same* GEP for both kinds of class: a `ref
+        class` handle and a value class's address are both `%Class.X*`.
+        It is a named seam rather than a bare `struct_field` call because
+        what differs is one level further in — a field whose own type is
+        a value class is inline storage, so reading it yields this
+        pointer instead of a load through it — and every site that
+        touches a field has to agree about that. See
+        docs/value-types.md."""
+        return self.runtime.struct_field(builder, instance, index)
+
     def _class_field_names(self, class_name: str) -> list[str]:
         """This class's fields, in layout order.
 
@@ -791,6 +831,28 @@ class LLVMCodegen:
             or self._is_named_pointer(value_type, "omni.Any")
         )
 
+    def owes_destroy(self, storage_type: ir.Type) -> bool:
+        """Whether a value stored in a slot of this type owes anything on
+        the way out — a release, or a recursive destroy of what it holds.
+
+        `is_managed` is the whole answer today and stays the fast path
+        forever: one pointer, one release. A value class is what makes
+        this a separate question. An inline struct is not itself managed
+        — there is no header to decrement — but it owes a release for
+        every managed field it holds, at every depth, and a class of
+        nothing but scalars owes nothing at all and must keep sharing the
+        no-op destructor rather than getting an empty one of its own.
+
+        The recursion terminates because a value class cannot
+        transitively contain itself by value — that is an infinitely
+        sized struct, rejected by M5 in `infer.py`. See
+        docs/value-types.md."""
+        if self.is_managed(storage_type):
+            return True
+        if self._value_class_of(storage_type) is None:
+            return False
+        return any(self.owes_destroy(element) for element in storage_type.elements)
+
     @staticmethod
     def _is_named_pointer(value_type: ir.Type, prefix: str) -> bool:
         """A pointer to an identified struct whose name starts with
@@ -866,16 +928,10 @@ class LLVMCodegen:
         retained *before* the old one is released, so `x = x` can't free
         the value between the two operations."""
         assert self.builder is not None
-        if not self.is_managed(value.type):
-            self.builder.store(value, slot)
-            return
-        self._emit_retain(value)
         if initialize:
-            self.builder.store(value, slot)
-            return
-        previous = self.builder.load(slot)
-        self.builder.store(value, slot)
-        self._emit_release(previous)
+            self.runtime.emit_copy_init(self.builder, slot, value)
+        else:
+            self.runtime.emit_copy_assign(self.builder, slot, value)
 
     def _non_owning_field_indices(self, class_name: str) -> set[int]:
         """The `weak`/`unowned` field indices of a class (M30) — overridden
@@ -912,7 +968,7 @@ class LLVMCodegen:
         managed = [
             index
             for index, element in enumerate(struct_type.elements)
-            if self.is_managed(element)
+            if self.owes_destroy(element)
         ]
         if not managed:
             return self.runtime.no_op_destroy()
@@ -922,13 +978,18 @@ class LLVMCodegen:
             payload.name = "payload"
             instance = builder.bitcast(payload, struct_type.as_pointer())
             for index in managed:
-                value = builder.load(self.runtime.struct_field(builder, instance, index))
+                field = self._class_field_ref(builder, instance, index)
                 if index in non_owning:
+                    # Not a destroy: a `weak`/`unowned` field never held
+                    # a strong reference, so it drops the target's *weak*
+                    # count, which is what finally frees a target this
+                    # object outlived (M30).
                     builder.call(
-                        self.runtime.weak_release(), [builder.bitcast(value, _I8_PTR)]
+                        self.runtime.weak_release(),
+                        [builder.bitcast(builder.load(field), _I8_PTR)],
                     )
                 else:
-                    self.runtime.emit_release(builder, value)
+                    self.runtime.emit_destroy(builder, field)
             builder.ret_void()
 
         return self.runtime.define_helper(
@@ -1080,7 +1141,7 @@ class LLVMCodegen:
                 parts.append(f"{field_name}: ")
                 parts.append(
                     self.repr_value(
-                        builder.load(self.runtime.struct_field(builder, instance, index))
+                        builder.load(self._class_field_ref(builder, instance, index))
                     )
                 )
             parts.append(" }")
@@ -1114,8 +1175,8 @@ class LLVMCodegen:
             left.name, right.name = "left", "right"
             unequal_block = fn.append_basic_block(name="unequal")
             for index in range(len(field_names)):
-                left_value = builder.load(self.runtime.struct_field(builder, left, index))
-                right_value = builder.load(self.runtime.struct_field(builder, right, index))
+                left_value = builder.load(self._class_field_ref(builder, left, index))
+                right_value = builder.load(self._class_field_ref(builder, right, index))
                 nested = self._class_of(left_value.type)
                 if nested is not None:
                     same = builder.call(self._class_equals(nested), [left_value, right_value])

@@ -748,6 +748,119 @@ class RuntimeHelpers:
     def emit_release(self, builder: ir.IRBuilder, value: ir.Value) -> None:
         builder.call(self.release(), [builder.bitcast(value, _I8_PTR)])
 
+    # -- ARC through a storage slot --------------------------------------
+    #
+    # Three operations cover every site that writes a value into storage
+    # it does not itself own — an array element, a map entry, a class
+    # field, a named slot: initialise an empty slot, overwrite a live
+    # one, destroy a slot's contents without touching the slot.
+    #
+    # They are a named trio because a **value class** makes them stop
+    # being one-liners. Today each is "retain then store", "retain, store,
+    # release the old" and "release the old", because every managed value
+    # is exactly one pointer and one header. A value class is a struct
+    # stored *inline*, so copying it is field-wise and recursive — one
+    # retain per managed field, at every depth — and destroying it
+    # likewise. Routing all nine of those sites through three functions
+    # now means the recursion arrives in three places instead of nine,
+    # and that it arrives as a change to a function with a name rather
+    # than to nine open-coded retain/release pairs.
+    #
+    # Everything is keyed on `slot.type.pointee`. The *storage* type is
+    # the only thing that decides what a write owes, which is why the
+    # slot, not the value, is the argument that is always present: for a
+    # value class the value is an address and the slot is the struct, and
+    # only the slot says which of the two kinds of class this is.
+    #
+    # See docs/value-types.md.
+
+    def emit_copy_init(self, builder: ir.IRBuilder, slot: ir.Value, value: ir.Value) -> None:
+        """Initialise an *empty* storage slot with a copy of `value`.
+
+        Empty means nothing lives there yet — a freshly pushed array
+        element, a new map entry, a field in `__init__`, a slot at its
+        declaration. Nothing is released, because there is nothing there
+        to release, and releasing whatever bits happen to be in the slot
+        is how an uninitialised-memory bug reads as a double free."""
+        class_name = self.cg._value_class_of(slot.type.pointee)
+        if class_name is not None:
+            self._emit_value_class_copy(builder, slot, value, class_name)
+            return
+        assert slot.type.pointee == value.type, (
+            f"a {value.type} into a slot of {slot.type.pointee}: "
+            "the storage type decides what the write owes, so the two "
+            "cannot differ without one of them being wrong"
+        )
+        if self.cg.is_managed(value.type):
+            self.emit_retain(builder, value)
+        builder.store(value, slot)
+
+    def emit_copy_assign(
+        self, builder: ir.IRBuilder, slot: ir.Value, value: ir.Value
+    ) -> None:
+        """Overwrite a *live* storage slot with a copy of `value`.
+
+        The new value is retained **before** the old one is released, so
+        `a[i] = a[i]`, `m[k] = m[k]` and `p.x = p.x` cannot free the
+        value between the two operations. Every site that writes over
+        something live shares that ordering from here."""
+        class_name = self.cg._value_class_of(slot.type.pointee)
+        if class_name is not None:
+            self._emit_value_class_assign(builder, slot, value, class_name)
+            return
+        assert slot.type.pointee == value.type, (
+            f"a {value.type} into a slot of {slot.type.pointee}"
+        )
+        if not self.cg.is_managed(value.type):
+            builder.store(value, slot)
+            return
+        # The retain comes first — before the old value is even read —
+        # which is the order that still makes sense once a value class
+        # arrives, where the copy *is* the store and there is nothing to
+        # sequence a retain after.
+        self.emit_retain(builder, value)
+        previous = builder.load(slot)
+        builder.store(value, slot)
+        self.emit_release(builder, previous)
+
+    def emit_destroy(self, builder: ir.IRBuilder, slot: ir.Value) -> None:
+        """Release whatever a storage slot owns, leaving the slot itself
+        alone: the storage belongs to the container, the object or the
+        frame, and this call only settles the slot's *contents*."""
+        class_name = self.cg._value_class_of(slot.type.pointee)
+        if class_name is not None:
+            self._emit_value_class_destroy(builder, slot, class_name)
+            return
+        if self.cg.is_managed(slot.type.pointee):
+            self.emit_release(builder, builder.load(slot))
+
+    # The value-class halves of the three above. Unreachable until
+    # `_is_ref_class` answers False for something, and left unwritten
+    # deliberately: the shape of a field-wise copy is still open (one
+    # struct copy plus a retain sweep, or a generated per-class copy
+    # helper that recurses through its own nested value fields), and this
+    # repository has been bitten four times by a documented belief that
+    # nothing ran. They land in the step that converts the first
+    # declaration, where the seven oracles run against them the same day.
+
+    def _emit_value_class_copy(self, builder, slot, value, class_name: str) -> None:
+        raise LLVMCodegenError(
+            f"copying the value class '{class_name}' into storage is not "
+            "implemented yet (docs/value-types.md, step 6)"
+        )
+
+    def _emit_value_class_assign(self, builder, slot, value, class_name: str) -> None:
+        raise LLVMCodegenError(
+            f"assigning the value class '{class_name}' into live storage "
+            "is not implemented yet (docs/value-types.md, step 6)"
+        )
+
+    def _emit_value_class_destroy(self, builder, slot, class_name: str) -> None:
+        raise LLVMCodegenError(
+            f"destroying the value class '{class_name}' in place is not "
+            "implemented yet (docs/value-types.md, step 6)"
+        )
+
     def string_alloc(self, builder: ir.IRBuilder, byte_count: ir.Value) -> ir.Value:
         """One ARC-managed character buffer of `byte_count` bytes,
         including its NUL terminator, at refcount 1.
@@ -1256,7 +1369,7 @@ class RuntimeHelpers:
             payload.name = "payload"
             array = builder.bitcast(payload, self.array_ptr_type(elem_type))
             data = self.array_data(builder, array)
-            if self.cg.is_managed(elem_type):
+            if self.cg.owes_destroy(elem_type):
                 length = self.array_len(builder, array)
                 cursor = builder.alloca(_I64, name="i")
                 builder.store(ir.Constant(_I64, 0), cursor)
@@ -1270,9 +1383,7 @@ class RuntimeHelpers:
                 builder.cbranch(builder.icmp_signed("<", index, length), body_block, done_block)
 
                 builder.position_at_end(body_block)
-                self.emit_release(
-                    builder, builder.load(builder.gep(data, [index], inbounds=True))
-                )
+                self.emit_destroy(builder, builder.gep(data, [index], inbounds=True))
                 builder.store(builder.add(index, ir.Constant(_I64, 1)), cursor)
                 builder.branch(cond_block)
 
@@ -1410,16 +1521,9 @@ class RuntimeHelpers:
             array.name, index.name, value.name = "array", "index", "value"
             self._emit_bounds_check(fn, builder, array, index)
             data = self.array_data(builder, array)
-            slot = builder.gep(data, [index], inbounds=True)
-            if self.cg.is_managed(elem_type):
-                # Retain before releasing, so `a[i] = a[i]` can't free the
-                # value between the two operations.
-                previous = builder.load(slot)
-                self.emit_retain(builder, value)
-                builder.store(value, slot)
-                self.emit_release(builder, previous)
-            else:
-                builder.store(value, slot)
+            self.emit_copy_assign(
+                builder, builder.gep(data, [index], inbounds=True), value
+            )
             builder.ret_void()
 
         return self._get_or_define(
@@ -1438,10 +1542,10 @@ class RuntimeHelpers:
             next_length = builder.add(length, ir.Constant(_I64, 1))
             builder.call(self.array_reserve(elem_type), [array, next_length])
             data = self.array_data(builder, array)
-            if self.cg.is_managed(elem_type):
-                # The array takes its own strong reference to the element.
-                self.emit_retain(builder, value)
-            builder.store(value, builder.gep(data, [length], inbounds=True))
+            # The array takes its own strong reference to the element.
+            self.emit_copy_init(
+                builder, builder.gep(data, [length], inbounds=True), value
+            )
             builder.store(next_length, self._field(builder, array, 0))
             builder.ret_void()
 
@@ -1900,7 +2004,7 @@ class RuntimeHelpers:
             payload.name = "payload"
             mapping = builder.bitcast(payload, self.map_ptr_type(key_type, value_type))
             entries = builder.load(self._field(builder, mapping, 3))
-            if self.cg.is_managed(key_type) or self.cg.is_managed(value_type):
+            if self.cg.owes_destroy(key_type) or self.cg.owes_destroy(value_type):
                 entry_len = builder.load(self._field(builder, mapping, 1))
                 cursor = builder.alloca(_I64, name="i")
                 builder.store(ir.Constant(_I64, 0), cursor)
@@ -1923,14 +2027,10 @@ class RuntimeHelpers:
                 )
 
                 builder.position_at_end(live_block)
-                if self.cg.is_managed(key_type):
-                    self.emit_release(
-                        builder, builder.load(self._entry_field(builder, entries, index, 0))
-                    )
-                if self.cg.is_managed(value_type):
-                    self.emit_release(
-                        builder, builder.load(self._entry_field(builder, entries, index, 1))
-                    )
+                if self.cg.owes_destroy(key_type):
+                    self.emit_destroy(builder, self._entry_field(builder, entries, index, 0))
+                if self.cg.owes_destroy(value_type):
+                    self.emit_destroy(builder, self._entry_field(builder, entries, index, 1))
                 builder.branch(step_block)
 
                 builder.position_at_end(step_block)
@@ -2234,27 +2334,21 @@ class RuntimeHelpers:
             # An existing key keeps its position, so insertion order is
             # unchanged by reassignment — matching a Python dict.
             builder.position_at_end(update_block)
-            value_slot = self._entry_field(builder, entries, existing, 1)
-            if self.cg.is_managed(value_type):
-                # Retain before releasing, so `m[k] = m[k]` is safe. The
-                # key isn't touched: the map already owns the equal key
-                # it stored the first time.
-                previous = builder.load(value_slot)
-                self.emit_retain(builder, value)
-                builder.store(value, value_slot)
-                self.emit_release(builder, previous)
-            else:
-                builder.store(value, value_slot)
+            # The key isn't touched: the map already owns the equal key
+            # it stored the first time.
+            self.emit_copy_assign(
+                builder, self._entry_field(builder, entries, existing, 1), value
+            )
             builder.ret_void()
 
             builder.position_at_end(insert_block)
             entry_len = builder.load(self._field(builder, mapping, 1))
-            if self.cg.is_managed(key_type):
-                self.emit_retain(builder, key)
-            if self.cg.is_managed(value_type):
-                self.emit_retain(builder, value)
-            builder.store(key, self._entry_field(builder, entries, entry_len, 0))
-            builder.store(value, self._entry_field(builder, entries, entry_len, 1))
+            self.emit_copy_init(
+                builder, self._entry_field(builder, entries, entry_len, 0), key
+            )
+            self.emit_copy_init(
+                builder, self._entry_field(builder, entries, entry_len, 1), value
+            )
             builder.store(key_hash, self._entry_field(builder, entries, entry_len, 2))
             builder.store(ir.Constant(_I1, 1), self._entry_field(builder, entries, entry_len, 3))
             builder.store(entry_len, builder.gep(index, [slot], inbounds=True))
@@ -2350,13 +2444,13 @@ class RuntimeHelpers:
             # now, rather than leaving them for `map_destroy` — a dead
             # entry is skipped there, and holding on would keep the key
             # and value alive for the map's whole remaining lifetime.
-            if self.cg.is_managed(key_type):
-                self.emit_release(
-                    builder, builder.load(self._entry_field(builder, entries, entry_index, 0))
+            if self.cg.owes_destroy(key_type):
+                self.emit_destroy(
+                    builder, self._entry_field(builder, entries, entry_index, 0)
                 )
-            if self.cg.is_managed(value_type):
-                self.emit_release(
-                    builder, builder.load(self._entry_field(builder, entries, entry_index, 1))
+            if self.cg.owes_destroy(value_type):
+                self.emit_destroy(
+                    builder, self._entry_field(builder, entries, entry_index, 1)
                 )
             builder.store(
                 ir.Constant(_I1, 0), self._entry_field(builder, entries, entry_index, 3)

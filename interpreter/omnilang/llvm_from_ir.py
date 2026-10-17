@@ -166,10 +166,10 @@ class IRToLLVM(LLVMCodegen):
         if isinstance(type_, SizedIntType):
             return ir.IntType(type_.bits)
         if isinstance(type_, ArrayType):
-            return self.runtime.array_ptr_type(self._llvm_type(type_.element))
+            return self.runtime.array_ptr_type(self._storage_type(type_.element))
         if isinstance(type_, MapType):
             return self.runtime.map_ptr_type(
-                self._llvm_type(type_.key), self._llvm_type(type_.value)
+                self._storage_type(type_.key), self._storage_type(type_.value)
             )
         enum = self._enum_layout(type_)
         if enum is not None:
@@ -205,6 +205,31 @@ class IRToLLVM(LLVMCodegen):
             # arity differs between the checker and the layout.
             return _I1
         raise LLVMCodegenError(f"the native backend doesn't support the type {type_} yet")
+
+    def _storage_type(self, type_: Type) -> ir.Type:
+        """The LLVM type of a *storage slot* holding a value of `type_`:
+        an array element, a map key or value, an enum payload field, a
+        closure capture, a class field, a global.
+
+        The same as `_llvm_type` for everything today, and for everything
+        except a value class ever. A value class is an **address** while
+        it is a local — SILGen's `alloc_stack` model, so `_llvm_type`
+        gives `%Class.X*` — and a **bare struct** wherever it is stored,
+        because storing the address instead would store a pointer into a
+        frame that is about to end, which is the use-after-free the whole
+        design exists to avoid.
+
+        One function rather than the rule written out at each site, so
+        that adding a new kind of storage means calling this and a site
+        that forgets to is a type error at the store rather than a
+        pointer into a dead frame. `_value_class_of` is the inverse: it
+        recognises what this produces. See docs/value-types.md.
+        """
+        if isinstance(type_, ClassTypeRef) and not self._is_ref_class(type_.name):
+            struct = self._class_types.get(type_.name)
+            if struct is not None:
+                return struct
+        return self._llvm_type(type_)
 
     # -- M38: the dynamic box --------------------------------------------
     #
@@ -500,7 +525,7 @@ class IRToLLVM(LLVMCodegen):
         if struct is None:
             struct = self.module.context.get_identified_type(f"Enum.{key}")
             struct.set_body(
-                _I64, *(self._llvm_type(field) for field in layout.payload_of(variant))
+                _I64, *(self._storage_type(field) for field in layout.payload_of(variant))
             )
             self._enum_types[key] = struct
         return struct
@@ -524,7 +549,7 @@ class IRToLLVM(LLVMCodegen):
             done = builder.function.append_basic_block("done")
             arms = []
             for index, (variant, fields) in enumerate(layout.variants):
-                if not any(self.is_managed(self._llvm_type(field)) for field in fields):
+                if not any(self.owes_destroy(self._storage_type(field)) for field in fields):
                     continue
                 arms.append((index, variant, fields, builder.function.append_basic_block(variant)))
             switch = builder.switch(tag, done)
@@ -538,10 +563,10 @@ class IRToLLVM(LLVMCodegen):
                     payload, self._variant_struct(layout, variant).as_pointer()
                 )
                 for position, field in enumerate(fields):
-                    if not self.is_managed(self._llvm_type(field)):
+                    if not self.owes_destroy(self._storage_type(field)):
                         continue
-                    self._emit_release(
-                        self.builder.load(_gep_field(self.builder, typed, position + 1))
+                    self.runtime.emit_destroy(
+                        self.builder, _gep_field(self.builder, typed, position + 1)
                     )
                 self.builder.branch(done)
             self.builder = saved
@@ -609,7 +634,7 @@ class IRToLLVM(LLVMCodegen):
         layout = module.closures[symbol]
         struct = self.module.context.get_identified_type(f"Closure.{symbol}")
         if not struct.elements:
-            struct.set_body(_I8_PTR, *(self._llvm_type(t) for t in layout.captures))
+            struct.set_body(_I8_PTR, *(self._storage_type(t) for t in layout.captures))
         return struct
 
     def _closure_fn_ptr_type(self, inst: omniir.Inst) -> ir.Type:
@@ -635,11 +660,9 @@ class IRToLLVM(LLVMCodegen):
             payload.name = "payload"
             typed = builder.bitcast(payload, self._closure_struct(symbol).as_pointer())
             for index, capture_type in enumerate(layout.captures):
-                if not self.is_managed(self._llvm_type(capture_type)):
+                if not self.owes_destroy(self._storage_type(capture_type)):
                     continue
-                self.runtime.emit_release(
-                    builder, builder.load(_gep_field(builder, typed, index + 1))
-                )
+                self.runtime.emit_destroy(builder, _gep_field(builder, typed, index + 1))
             builder.ret_void()
 
         return self.runtime.define_helper(
@@ -778,14 +801,14 @@ class IRToLLVM(LLVMCodegen):
             self._class_types[name] = self.module.context.get_identified_type(f"Class.{name}")
         for name, layout in self._layouts.items():
             self._class_types[name].set_body(
-                *(self._llvm_type(field_type) for _, field_type in layout.fields)
+                *(self._storage_type(field_type) for _, field_type in layout.fields)
             )
 
     # -- globals ---------------------------------------------------------------
 
     def _declare_globals_from_ir(self, module: omniir.Module) -> None:
         for global_ in module.globals.values():
-            llvm_type = self._llvm_type(global_.type)
+            llvm_type = self._storage_type(global_.type)
             variable = ir.GlobalVariable(self.module, llvm_type, name=f".global.{global_.name}")
             variable.linkage = "private"
             # A compile-time-constant initializer becomes the global's
@@ -1589,7 +1612,7 @@ class IRToLLVM(LLVMCodegen):
         obj = self._operands(inst)[0]
         class_name = self._class_operand(obj, "field access")
         index = self._field_index(class_name, inst.attrs["field"])
-        return self.builder.load(self.runtime.struct_field(self.builder, obj, index))
+        return self.builder.load(self._class_field_ref(self.builder, obj, index))
 
     def _emit_field_store(self, inst: omniir.Inst) -> None:
         obj, value = self._operands(inst)
@@ -1599,7 +1622,7 @@ class IRToLLVM(LLVMCodegen):
         # *before* releasing the old one, so `p.x = p.x` cannot free the
         # value between the two.
         self._store_into_slot(
-            self.runtime.struct_field(self.builder, obj, index), value, initialize=False
+            self._class_field_ref(self.builder, obj, index), value, initialize=False
         )
 
     # -- weak / unowned fields (M30) --------------------------------------
@@ -1745,7 +1768,7 @@ class IRToLLVM(LLVMCodegen):
     # arrays ---------------------------------------------------------------------------------
 
     def _emit_array_new(self, inst: omniir.Inst) -> ir.Value:
-        element_type = self._llvm_type(inst.attrs["element"])
+        element_type = self._storage_type(inst.attrs["element"])
         operands = self._operands(inst)
         length = operands[0] if operands else ir.Constant(_I64, 0)
         if inst.attrs.get("stack"):
@@ -1772,7 +1795,7 @@ class IRToLLVM(LLVMCodegen):
     def _emit_array_get(self, inst: omniir.Inst) -> ir.Value:
         array, index = self._operands(inst)
         return self.builder.call(
-            self.runtime.array_get(self._llvm_type(inst.type)), [array, index]
+            self.runtime.array_get(self._storage_type(inst.type)), [array, index]
         )
 
     def _emit_array_at(self, inst: omniir.Inst) -> ir.Value:
@@ -1789,7 +1812,7 @@ class IRToLLVM(LLVMCodegen):
 
     def _emit_array_pop(self, inst: omniir.Inst) -> ir.Value:
         array = self._operands(inst)[0]
-        return self.builder.call(self.runtime.array_pop(self._llvm_type(inst.type)), [array])
+        return self.builder.call(self.runtime.array_pop(self._storage_type(inst.type)), [array])
 
     def _emit_array_contains(self, inst: omniir.Inst) -> ir.Value:
         array, value = self._operands(inst)
@@ -1799,11 +1822,11 @@ class IRToLLVM(LLVMCodegen):
 
     def _map_types(self, type_: Type) -> tuple[ir.Type, ir.Type]:
         assert isinstance(type_, MapType)
-        return self._llvm_type(type_.key), self._llvm_type(type_.value)
+        return self._storage_type(type_.key), self._storage_type(type_.value)
 
     def _emit_map_new(self, inst: omniir.Inst) -> ir.Value:
-        key_type = self._llvm_type(inst.attrs["key"])
-        value_type = self._llvm_type(inst.attrs["value"])
+        key_type = self._storage_type(inst.attrs["key"])
+        value_type = self._storage_type(inst.attrs["value"])
         return self.builder.call(self.runtime.map_new(key_type, value_type), [])
 
     def _emit_map_set(self, inst: omniir.Inst) -> None:
