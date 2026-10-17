@@ -1,0 +1,90 @@
+// `ref class` — the spelling that keeps today's meaning once `class`
+// becomes a value type. See docs/value-types.md.
+//
+// Every assertion here is about **identity**: a `ref class` instance is
+// shared, so a mutation through one binding is visible through every
+// other one. That is exactly what `ref` is for, and it is what this
+// program exists to pin. Today `class` behaves identically, so nothing
+// here is new behaviour — which is the point of the step that added the
+// keyword. At the flip it becomes the regression test that `ref` still
+// means sharing while `class` no longer does.
+//
+// `ref` is a *contextual* keyword: the last section uses it as an
+// ordinary variable name in the same file, which must keep working.
+
+ref class Counter {
+    n: Int
+
+    def bump() -> Int {
+        self.n = self.n + 1
+        return self.n
+    }
+}
+
+// Sharing through a second binding.
+let a = Counter { n: 0 }
+let b = a
+println(a.bump())
+println(b.bump())
+println(a.n)
+
+// Sharing through a function parameter.
+def bumpTwice(c: Counter) -> Int {
+    c.bump()
+    return c.bump()
+}
+println(bumpTwice(a))
+println(a.n)
+
+// Sharing through a container element.
+let counters = [a, Counter { n: 100 }]
+counters[0].bump()
+counters[1].bump()
+println(a.n)
+println(counters[1].n)
+
+// Sharing through a map value.
+let byName: Map<String, Counter> = {}
+byName["shared"] = a
+byName["shared"].bump()
+println(a.n)
+
+// A managed field, so the destructor has something to release, and a
+// trait, because trait dispatch on a `ref class` must keep working.
+trait Named {
+    def label() -> String {
+        return "unnamed"
+    }
+}
+
+ref class Tagged: Named {
+    tag: String
+    hits: Int
+
+    def label() -> String {
+        return self.tag
+    }
+
+    def hit() -> Int {
+        self.hits = self.hits + 1
+        return self.hits
+    }
+}
+
+let t = Tagged { tag: "alpha", hits: 0 }
+let alias = t
+alias.hit()
+t.hit()
+println(t.label())
+println(t.hits)
+
+let tags = [t, Tagged { tag: "beta", hits: 7 }]
+println(tags[0].label())
+println(tags[1].label())
+println(len(tags))
+
+// `ref` as an ordinary name, in the same file as `ref class`.
+let ref = 41
+var refs = [ref, ref + 1]
+println(ref)
+println(refs[1])

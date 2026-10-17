@@ -393,7 +393,7 @@ class Parser:
         #12). M14."""
         tok = self._peek()
         self._advance()  # 'export'
-        if self._peek().type not in _EXPORTABLE_STARTS:
+        if self._peek().type not in _EXPORTABLE_STARTS and not self._at_ref_class():
             raise self._error(
                 "'export' must be followed by a top-level let/var/def/class/trait/enum declaration"
             )
@@ -451,6 +451,26 @@ class Parser:
             self._advance()
             return self._consume(TokenType.IDENT, "expected a name after 'as'").lexeme
         return None
+
+    def _at_ref_class(self) -> bool:
+        """Is the parser looking at `ref class`?
+
+        **`ref` is a contextual keyword, not a reserved word**, for the
+        same reason `as` is (`_match_alias` above): it occurs in exactly
+        one grammar position, and reserving it would break every program
+        that uses `ref` as a variable name — a short, obvious name for a
+        reference — in exchange for nothing. `class` cannot follow an
+        identifier in any other construct, so two tokens of lookahead
+        settle it with no ambiguity to resolve.
+
+        Rust reserved `ref` and had to add raw identifiers (`r#ref`) to
+        give it back. See docs/value-types.md.
+        """
+        return (
+            self._check(TokenType.IDENT)
+            and self._peek().lexeme == "ref"
+            and self._peek_after().type is TokenType.CLASS
+        )
 
     def _record_import(self, index: int) -> None:
         """`import "./other.om"` — recorded, not followed.
@@ -533,6 +553,14 @@ class Parser:
     def _peek(self) -> Token:
         return self.tokens[self.pos]
 
+    def _peek_after(self) -> Token:
+        """The token after the current one, for the grammar's only
+        two-token decision: `ref class` versus `ref` used as a name
+        (`_at_ref_class`). Clamped to the last token, which is EOF, so a
+        file ending mid-declaration asks about EOF rather than raising
+        IndexError from inside a lookahead."""
+        return self.tokens[min(self.pos + 1, len(self.tokens) - 1)]
+
     def _previous(self) -> Token:
         return self.tokens[self.pos - 1]
 
@@ -613,6 +641,9 @@ class Parser:
             return self._var_statement()
         if self._check(TokenType.DEF) or self._check(TokenType.COMPUTE) or self._check(TokenType.ASYNC):
             return self._function_decl()
+        if self._at_ref_class():
+            self._advance()  # the contextual 'ref'
+            return self._class_decl(is_ref=True)
         if self._check(TokenType.CLASS):
             return self._class_decl()
         if self._check(TokenType.TRAIT):
@@ -858,7 +889,14 @@ class Parser:
         ret = self._type_expr()
         return FunctionTypeExpr(tuple(params), ret)
 
-    def _class_decl(self) -> ClassDecl:
+    def _class_decl(self, *, is_ref: bool = True) -> ClassDecl:
+        """`class X { }`, or `ref class X { }`.
+
+        `is_ref` defaults True because that is still what `class` means;
+        the step that flips the default is the last one, and until then
+        the two spellings produce the same declaration. See
+        docs/value-types.md.
+        """
         self._advance()  # 'class'
         name = self._consume(TokenType.IDENT, "expected a class name after 'class'").lexeme
         type_params = self._optional_type_param_list()
@@ -888,7 +926,9 @@ class Parser:
                 fields.append(ClassField(fname, ftype, weak=is_weak, unowned=is_unowned, private=is_private))
                 self._match(TokenType.COMMA)
         self._consume(TokenType.RBRACE, f"expected '}}' to close class '{name}'")
-        return ClassDecl(name, trait_name, tuple(fields), tuple(methods), type_params)
+        return ClassDecl(
+            name, trait_name, tuple(fields), tuple(methods), type_params, is_ref=is_ref
+        )
 
     def _trait_decl(self) -> TraitDecl:
         self._advance()  # 'trait'

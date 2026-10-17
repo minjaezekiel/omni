@@ -17,6 +17,20 @@ continue compute async await spawn import`
 [06-concurrency.md](./06-concurrency.md). `import` is textual-include
 only (Phase B) — see [10-self-hosting.md](./10-self-hosting.md).
 
+### Contextual keywords
+
+`as` and `ref` are **not** in the list above. Each is special in exactly
+one grammar position — `as` after an import path, `ref` immediately
+before `class` — and is an ordinary identifier everywhere else, so
+`let as = 1` and `let ref = 1` are both legal programs. Reserving a word
+takes a name away from every program ever written in the language, which
+is a cost worth paying only when the grammar genuinely cannot be
+disambiguated without it. Rust reserved `ref` and then had to add raw
+identifiers (`r#ref`) to hand it back.
+
+See [14-modules-and-packages.md](./14-modules-and-packages.md) for `as`
+and [05-traits-and-classes.md](./05-traits-and-classes.md) for `ref`.
+
 ## Literals
 - Int: digit sequence, e.g. `42`. Also **hex** (`0xFF`, `0XdeadBEEF`),
   **binary** (`0b1010_0110`) and **octal** (`0o755`) — the base is

@@ -98,6 +98,75 @@ def test_the_backend_reads_ref_ness_from_the_layout():
     assert backend._is_ref_class("NoSuchClass") is True
 
 
+# -- step 3: the `ref` keyword --------------------------------------------
+
+
+def test_ref_class_parses_and_is_a_reference_type():
+    program = parse("ref class Point { x: Int }\n")
+    decl = program.statements[0]
+    assert isinstance(decl, ClassDecl)
+    assert decl.name == "Point"
+    assert decl.is_ref is True
+
+
+def test_plain_class_is_still_a_reference_type():
+    """The default has not flipped yet, so the two spellings are the same
+    declaration. The step that changes this is the last one."""
+    assert parse("class Point { x: Int }\n").statements[0].is_ref is True
+
+
+def test_ref_is_still_usable_as_a_variable_name():
+    """`ref` is a **contextual** keyword, not a reserved word. Reserving
+    it would break every program that uses `ref` as a name -- a short,
+    obvious name for a reference -- in exchange for nothing, since
+    `class` cannot follow an identifier in any other construct."""
+    program = parse("let ref = 1\nvar refs = [ref]\nprintln(ref)\n")
+    assert program.statements[0].name == "ref"
+
+
+def test_a_class_named_by_a_variable_called_ref_still_parses():
+    """The lookahead is two tokens, so `ref` followed by anything other
+    than `class` is an ordinary identifier -- including a call, which is
+    the case that would break if the check consumed `ref` first."""
+    program = parse(
+        "def f(x: Int) -> Int { return x }\nlet ref = 2\nprintln(f(ref))\n"
+    )
+    assert program.statements[1].name == "ref"
+
+
+def test_export_ref_class_is_accepted():
+    """`export` validates what follows it against a tuple of token types,
+    and `ref` is not a token type, so the contextual case had to be
+    added there by hand."""
+    decl = parse("export ref class Pt { x: Int }\n").statements[0]
+    assert isinstance(decl, ClassDecl) and decl.exported and decl.is_ref
+
+
+def test_ref_alone_is_not_a_class_declaration():
+    """`ref Point { ... }` is not a declaration and is not a parse error
+    either: without `class` following it, `ref` is just an identifier, so
+    this is an expression statement and a class literal. A contextual
+    keyword cannot reject it at the parser, and should not -- the type
+    checker rejects it as an undefined variable, which is the right
+    message. Pinned because the tempting implementation consumes `ref`
+    on sight and then reports a confusing error about `Point`."""
+    program = parse("ref Point { x: Int }\n")
+    assert not isinstance(program.statements[0], ClassDecl)
+    assert not any(isinstance(s, ClassDecl) for s in program.statements)
+
+
+def test_ref_class_and_class_lower_to_the_same_ir():
+    """The gate for the step: the keyword exists and changes nothing.
+    Compared as IR text rather than by output, because identical output
+    would also be produced by a `ref class` that was silently dropped."""
+    from omnilang.ir.printer import format_module
+
+    source = "{} Point {{ x: Int }}\nlet p = Point {{ x: 1 }}\nprintln(p.x)\n"
+    plain = _lowered(source.format("class"))[1]
+    reference = _lowered(source.format("ref class"))[1]
+    assert format_module(plain) == format_module(reference)
+
+
 # -- step 2: the storage/handle distinction, and the slot emitters -------
 #
 # Still a no-op -- `_storage_type` and `_llvm_type` agree about every

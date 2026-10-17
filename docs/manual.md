@@ -230,6 +230,24 @@ There is deliberately no inheritance: `class` carries none of the
 class declares which traits it conforms to (`Player: PlayerActions`) and
 either provides its own method body or inherits the trait's default.
 
+`ref class` declares the same thing, explicitly:
+
+```
+ref class Node {
+    value: Int
+}
+```
+
+Writing `ref` changes nothing today — but `class` is becoming a **value
+type**, where assigning one binding to another *copies* it, and `ref
+class` is the spelling that keeps the sharing described above. If a
+declaration needs identity, sharing or a reference cycle, writing `ref`
+on it now means it will not have to change later. `docs/value-types.md`
+has the design; `spec/05-traits-and-classes.md` has the rules.
+
+`ref` is only a keyword immediately before `class`, so a variable named
+`ref` is still fine.
+
 ### 3.5 Enums & pattern matching
 
 ```

@@ -371,12 +371,27 @@ is new behaviour.
 |---|---|---|
 | 1 | the `is_ref` bit in its three places; `_is_ref_class` returning `True`; propagation; a consistency assertion between checker and AST | byte-identical IR corpus-wide |
 | 2 | `_storage_type` at 14 sites; `_value_class_of`; `_class_field_ref`; `owes_destroy`; `emit_copy_init`/`emit_copy_assign`/`emit_destroy` replacing the 9 inline retain/release pairs. Pure refactor; every new branch dead | 88 of 109 byte-identical, the other 21 **instruction-identical up to order** (`ir_reorder_check.py`); 7 oracles; 1627 tests; bootstrap fixed point — the step that pays for the plan |
-| 3 | `ref` keyword; `ref class` means what `class` means today | byte-identical IR for `class` |
+| 3 | `ref` as a **contextual** keyword; `ref class` means what `class` means today | corpus IR unchanged; `ref class` and `class` lower to identical OmniIR *and* byte-identical LLVM; `stress/ref_class.om` through all 7 oracles; 1637 tests |
 | 4 | `mutating` keyword; M1/M2 gated on `is_ref == False`, dormant | type-error tests against a hand-built value `ClassDecl` |
 | 5 | M5, M6, addressability for M3/M4 — dormant; **M7 live unconditionally** | M7 is a corpus-wide no-op; `bootstrap.sh` fixed point |
 | 6 | **`value class` as temporary opt-in**, then convert declarations one at a time | all 7 oracles after **each** conversion |
 | 7 | **the flip**: `class` sets `is_ref=False`; delete `value class` | all 7 oracles, full suite, `bootstrap.sh`, `regex_sweep.py` |
 | 8 | the nine divergence tests; `examples/23_value_types.om`; error fixtures for M1–M7; the `omni lint` rule below | — |
+
+**`ref` is contextual, not reserved** (step 3, as built). It is special
+only immediately before `class`, which `_at_ref_class` settles with two
+tokens of lookahead — `class` cannot follow an identifier in any other
+construct. Reserving the word would take a short, obvious name away from
+every program ever written, for nothing: Rust reserved `ref` and then had
+to add raw identifiers (`r#ref`) to hand it back. The repository already
+had the precedent in `as` (ADR #64's `_match_alias`). Two consequences
+worth knowing: `export` validates what follows it against a tuple of
+*token types*, so the contextual case had to be added there by hand; and
+`ref Point { ... }` is not a parse error but an expression statement
+followed by a class literal, which the checker then rejects as an
+undefined variable. That is the correct behaviour for a contextual
+keyword and is pinned by a test, because the tempting implementation
+consumes `ref` on sight and reports a confusing error about `Point`.
 
 **Step 7 is the riskiest and step 6 exists to dissolve it**: one
 17-declaration flip becomes 17 independently bisectable ones.

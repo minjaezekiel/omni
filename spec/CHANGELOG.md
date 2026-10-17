@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **`ref class` is new syntax.** It declares a reference type: heap,
+  reference counted, shared. `class` currently means the same thing, and
+  the two spellings produce the same declaration, which is deliberate —
+  `class` is becoming a **value type**, and `ref class` is how a
+  declaration keeps today's behaviour for the cases that need identity,
+  sharing or a reference cycle. The keyword ships ahead of the change so
+  code can be written against the final meaning before the default moves.
+
+  `ref` is a **contextual** keyword, not a reserved word: it is special
+  only immediately before `class`, so `let ref = 1` remains a legal
+  program. The grammar needs two tokens of lookahead and no more, because
+  `class` cannot follow an identifier in any other construct. Reserving
+  the word would take a short, obvious name away from every program ever
+  written for nothing — Rust reserved `ref` and had to add raw
+  identifiers (`r#ref`) to give it back.
+
+  Spec: 01 (contextual keywords), 02 (`classDecl`), 05 (`ref class`, and
+  what is still open about field mutation). Design and staging:
+  `docs/value-types.md`.
+
 - **The native backend now optimises. `sieve` is 3.0x faster.** `omni
   build` ran LLVM's pipeline at `speed_level=0`; it now runs at 2, which
   is `clang -O2`. ADR #36 had justified level 0 narrowly and correctly —

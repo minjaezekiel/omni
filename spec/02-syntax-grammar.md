@@ -97,7 +97,14 @@ typeExpr       := IDENT ("<" typeExpr ("," typeExpr)* ">")? "?"?
                   # for Option<T>, desugared here (M6b) — never reaches
                   # the checker/interpreter as anything but Option<T>.
 
-classDecl     := "class" IDENT typeParamList? (":" IDENT)? "{" (classField | functionDecl)* "}"
+classDecl     := "ref"? "class" IDENT typeParamList? (":" IDENT)? "{" (classField | functionDecl)* "}"
+                  # `ref class` declares a reference type: heap, reference
+                  # counted, shared. `class` currently means the same
+                  # thing and is becoming a *value* type — see
+                  # 05-traits-and-classes.md and docs/value-types.md.
+                  # `ref` is a contextual keyword, not reserved:
+                  # `let ref = 1` is a legal program, and `ref` followed
+                  # by anything but `class` is an identifier.
 classField    := ("weak" | "unowned")? IDENT ":" typeExpr ","?
                   # mutually exclusive; non-owning reference modifiers —
                   # "weak" must resolve to an Optional class type,

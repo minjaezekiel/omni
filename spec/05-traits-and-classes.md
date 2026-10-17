@@ -34,12 +34,49 @@ a block body — never as a class literal `x { ... }` used as the condition
 inside parentheses, brackets, and call arguments even within a condition,
 e.g. `if f(Point { x: 1, y: 2 }) { ... }` parses as expected.
 
+## `ref class`
+
+```
+ref class Node {
+    value: Int
+}
+```
+
+A `ref class` is a **reference type**: instances live on the heap, are
+reference counted, and are *shared* — assigning one to a second variable
+gives two handles to the same object, so a mutation through either is
+visible through both.
+
+Today `class` means exactly this too, and the two spellings produce the
+same declaration. That is deliberate and temporary: `class` is becoming a
+**value type**, and `ref class` is the spelling that keeps the current
+meaning for the cases that need identity, sharing or a reference cycle.
+The keyword exists ahead of the change so that code can be written
+against the final meaning before the default moves. See
+`docs/value-types.md` for the design and the staging, and the note under
+*Field access & mutation* below for what is still open.
+
+**`ref` is a contextual keyword, not a reserved word.** It is special only
+immediately before `class`, so `ref` remains usable as an ordinary
+identifier:
+
+```
+let ref = 1          // still a variable named `ref`
+ref class Node { }   // a reference-type declaration
+```
+
 ## Field access & mutation
 
 `obj.field` reads a field. `obj.field = value` mutates it in place — classes
 are reference values at the interpreter level (assigning a class to a new
-variable does not deep-copy it); value-semantics/copy-on-write is an open
-question for Phase B/C, not decided here.
+variable does not deep-copy it).
+
+**This is changing.** `class` becomes a value type, where assignment
+copies; `ref class` (above) is how a declaration keeps the behaviour
+described here. Copy-on-write was considered and rejected — the
+consequences, including the one wart it leaves behind, are in
+`docs/value-types.md`. Until the default flips, the paragraph above is
+still accurate for both spellings.
 
 ## Trait declaration & default methods
 
