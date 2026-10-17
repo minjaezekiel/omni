@@ -41,7 +41,10 @@ let OP_SPLIT = 5    // try `x` first, then `y`
 let OP_BOL = 6      // start of input
 let OP_EOL = 7      // end of input
 
-export class Inst {
+// ref class — Backpatched in place: `let s1 = code[split]` then `s1.x = ...` patches
+// the instruction that is already in the array. A value type would copy
+// it out and lose the patch, which M2 rejects rather than allows.
+export ref class Inst {
     op: Int
     ch: String
     x: Int

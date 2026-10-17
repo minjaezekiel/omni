@@ -11,7 +11,11 @@ trait Describable {
     def describe() -> String { return self.prefix() + self.name() }
 }
 
-class Player: Describable {
+// ref class — A Player has identity: `takeDamage` changes *this* player, and
+// `sameNameAs` compares two of them. Reference semantics is what the
+// rest of this file already assumes — `p.takeDamage(150)` on a `let p`
+// mutates the object the binding names, not a copy of it.
+ref class Player: Describable {
     // Private fields (class-not-file boundary, matching Java): reachable
     // only from Player's own method bodies.
     private name_: String

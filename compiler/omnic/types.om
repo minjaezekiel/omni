@@ -231,7 +231,10 @@ class VarInfo {
     mutable: Bool
 }
 
-class TypeEnv {
+// ref class — A scope chain: `parent` points at the enclosing scope, so the type
+// contains itself and a value type would have no finite size (M5).
+// Lookup walks the chain by identity, which is what a reference is for.
+ref class TypeEnv {
     vars: Map<String, VarInfo>
     parent: Option<TypeEnv>
 }

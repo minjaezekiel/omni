@@ -85,7 +85,11 @@ class Node {
 
 // -- parser -----------------------------------------------------------------
 
-class Parser {
+// ref class — A cursor, like `lexer::Lexer`: `advance_tok` moves the position and
+// every parse method shares the one parser, so the mutation has to be
+// visible through a shared handle (M1). A value type would need
+// `inout`, which v1 does not have.
+ref class Parser {
     tokens: Array<Token>
     pos: Int
     allow_class_literal: Bool

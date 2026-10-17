@@ -204,7 +204,11 @@ def token_to_string(t: Token) -> String {
 
 // -- lexer --------------------------------------------------------------
 
-class Lexer {
+// ref class — A cursor. `advance()` moves the position and the parser holds the
+// same lexer across every call, so the mutation has to be visible
+// through a shared handle (M1). A value type would need `inout`
+// parameters, which v1 does not have — see docs/value-types.md.
+ref class Lexer {
     source: String
     pos: Int
     line: Int

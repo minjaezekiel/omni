@@ -35,7 +35,9 @@ class Stack {
 
 // A ring-free queue: `head` advances instead of shifting every element,
 // so enqueue and dequeue are both O(1) amortized.
-class Queue {
+// ref class — A mutable container: `dequeue` moves the head, through whatever
+// handle the caller is holding (M1).
+ref class Queue {
     items: Array<Int>
     head: Int
 
@@ -64,7 +66,9 @@ class Queue {
 // the null link. Written this way on purpose: it is a real technique
 // (cache-friendly, no per-node allocation), and it keeps the list free
 // of optional references.
-class LinkedList {
+// ref class — A mutable container: `prepend` changes the head through whatever
+// handle the caller holds (M1), the same as `Queue` above.
+ref class LinkedList {
     values: Array<Int>
     next: Array<Int>
     head: Int

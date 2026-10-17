@@ -3,7 +3,10 @@
 // is what happens if you read one after the target's gone: `weak` reads
 // back as `none` automatically, `unowned` is a runtime error.
 
-class Node {
+// ref class — `weak parent` needs a reference count to not hold (M6): a weak
+// reference exists to let its target die, and an inline struct has no
+// count for anyone to drop. This file is about that mechanism.
+ref class Node {
     name: String
     weak parent: Node?
 }
@@ -37,11 +40,16 @@ match leaf_ref {
     case none => println("leaf_ref is none")
 }
 
-class Owner {
+// ref class — The target of `Badge`'s `unowned owner`: a weak or unowned reference
+// needs a reference count on the thing it points *at*, not only on the
+// holder (M6).
+ref class Owner {
     name: String
 }
 
-class Badge {
+// ref class — `unowned owner` needs a reference count to not hold (M6), the same
+// as `Node`'s `weak parent` above.
+ref class Badge {
     label: String
     unowned owner: Owner
 }
