@@ -1,0 +1,22 @@
+class Node {
+    value: Int
+}
+
+def makeNode(v: Int) -> Node {
+    return Node { value: v }
+}
+
+let SCALE = 500000
+var nodes: Array<Node> = []
+var i = 0
+while i < SCALE {
+    push(nodes, makeNode(i))
+    i = i + 1
+}
+var total = 0
+var j = 0
+while j < len(nodes) {
+    total = total + nodes[j].value
+    j = j + 1
+}
+println(total)

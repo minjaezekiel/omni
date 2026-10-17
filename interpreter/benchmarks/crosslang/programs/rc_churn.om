@@ -1,0 +1,28 @@
+class Node {
+    value: Int
+}
+
+class Pair {
+    left: Node
+    right: Node
+}
+
+def makeNode(v: Int) -> Node {
+    return Node { value: v }
+}
+
+def sumPair(p: Pair) -> Int {
+    return p.left.value + p.right.value
+}
+
+var total = 0
+let SCALE = 2000000
+var i = 0
+while i < SCALE {
+    let a = makeNode(i)
+    let b = makeNode(i + 1)
+    let p = Pair { left: a, right: b }
+    total = total + sumPair(p)
+    i = i + 1
+}
+println(total)

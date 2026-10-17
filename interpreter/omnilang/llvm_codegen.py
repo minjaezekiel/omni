@@ -468,6 +468,8 @@ though `llvmlite` owns IR generation and optimization end to end.
 
 from __future__ import annotations
 
+import os
+
 import llvmlite.binding as llvm_binding
 from llvmlite import ir
 
@@ -1742,7 +1744,21 @@ def compile_to_object(
 #: read a number LLVM had already moved, which is exactly the mistake
 #: D2d's benchmark harness was making in the other direction — see
 #: ADR #36. It goes up once there is something to compare it against.
-_PIPELINE_SPEED_LEVEL = 0
+#: LLVM's own optimisation level, **0 by default and that is the shipped
+#: behaviour**. Overridable by `$OMNI_PIPELINE_SPEED_LEVEL` for one
+#: reason: measuring the headroom. `benchmarks/crosslang` needs to time
+#: the same programs with the optimiser off and on *in one run*, because
+#: this machine drifts about 20% between runs and a cross-run comparison
+#: of a 3x effect would not be trustworthy.
+#:
+#: **It is not a supported configuration.** Any level above 0 currently
+#: miscompiles `interpreter/stress/dsa_graphs.om` — the binary aborts
+#: (SIGABRT) partway through, at every level from 1 to 3, with Omni's own
+#: IR passes on or off. That is a latent bug in what this compiler emits
+#: (most likely a missing aliasing or lifetime guarantee that the
+#: optimiser is entitled to act on), not a bug in LLVM, and it has to be
+#: fixed before the level can be raised. `verify.py` is what found it.
+_PIPELINE_SPEED_LEVEL = int(os.environ.get("OMNI_PIPELINE_SPEED_LEVEL", "0"))
 
 
 def run_pass_pipeline(mod_ref, target_machine) -> None:

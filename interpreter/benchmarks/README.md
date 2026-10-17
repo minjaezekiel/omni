@@ -73,6 +73,36 @@ Two properties this deliberately preserves:
 | `string_scan.om` | `while i < len(s)` with `s[i]`, over 200,000 characters — the shape **M42** made linear. Deliberately larger than everything else here: the others run in 20-140 ms, which is inside this suite's noise floor, and a *complexity* change has to be measured where the complexity shows. 7.08s before M42, 0.07s after |
 | `word_frequency.om` | realistic mixed workload: string scanning, array growth, map counting, hand-written sort |
 
+## Against other languages
+
+These benchmarks measure Omni against *itself* over time, which is what
+an optimisation milestone needs. They say nothing about whether "as fast
+as Rust" is true.
+
+[`crosslang/`](./crosslang/README.md) is that measurement: the same
+programs in Omni, Rust, Go and C++, with output verified byte-identical
+before anything is timed, and both optimisation levels reported for every
+language that has them. The summary is that Omni's code generation is
+already competitive, its optimiser is switched off *and currently cannot
+be switched on* (any level above 0 miscompiles `stress/dsa_graphs.om`),
+and the real gap is that every Omni object is a separate heap allocation
+— Rust storing the same data as owned values is 12x faster, and Omni
+cannot express that.
+
+## Against other languages
+
+These measure Omni against *itself* over time, which is what an
+optimisation milestone needs. They say nothing about "as fast as Rust".
+
+[`crosslang/`](./crosslang/README.md) is that measurement: the same
+programs in Omni, Rust, Go and C++, output verified byte-identical before
+anything is timed, both optimisation levels reported. Omni's code
+generation is already competitive; its optimiser is off *and cannot be
+switched on* (any level above 0 miscompiles `stress/dsa_graphs.om`); and
+the real gap is that every Omni object is a separate heap allocation —
+Rust storing the same data as owned values is 12x faster, and Omni cannot
+express that.
+
 ## Reading the baseline
 
 `baseline.json` is committed data, not a generated artifact — it is the

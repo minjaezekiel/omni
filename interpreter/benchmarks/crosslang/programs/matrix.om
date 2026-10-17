@@ -1,0 +1,39 @@
+def makeMatrix(rows: Int, cols: Int, seed: Int) -> Array<Array<Int>> {
+    var m: Array<Array<Int>> = []
+    for r in 0..rows {
+        var row: Array<Int> = []
+        for c in 0..cols {
+            push(row, (r * cols + c + seed) % 7)
+        }
+        push(m, row)
+    }
+    return m
+}
+
+def multiply(x: Array<Array<Int>>, y: Array<Array<Int>>) -> Int {
+    let n = len(x)
+    let inner = len(y)
+    let cols = len(y[0])
+    var checksum = 0
+    for i in 0..n {
+        for j in 0..cols {
+            var acc = 0
+            for k in 0..inner {
+                acc = acc + x[i][k] * y[k][j]
+            }
+            checksum = checksum + acc
+        }
+    }
+    return checksum
+}
+
+let a = makeMatrix(60, 60, 1)
+let b = makeMatrix(60, 60, 2)
+let SCALE = 60
+var total = 0
+var round = 0
+while round < SCALE {
+    total = total + multiply(a, b)
+    round = round + 1
+}
+println(total)
