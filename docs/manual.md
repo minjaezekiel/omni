@@ -254,6 +254,30 @@ keyword is accepted and does nothing, so adding `ref` is a way to silence
 the requirement rather than a second thing to fix. See
 `spec/05-traits-and-classes.md`.
 
+`value class` is the other side of it, and it works today:
+
+```
+value class Point {
+    x: Int
+    y: Int
+}
+
+var a = Point { x: 1, y: 2 }
+var b = a          // a copy, not a second name for the same object
+b.x = 99
+println(a.x)       // 1
+```
+
+A value class needs no heap allocation and no reference counting at all.
+The same 100,000-iteration loop that allocates 100,000 objects as a `ref
+class` allocates **none** as a `value class`.
+
+`value class` is **temporary**: it exists so that `class`'s change of
+meaning can arrive one declaration at a time. Once `class` means this,
+the keyword goes away and such declarations become plain `class`. Write
+`ref class` for anything that should keep sharing — that spelling is
+permanent.
+
 **One change applies today, to every program**: a `for` loop's variable
 is immutable, so `for i in 0..n { i = 9 }` is now an error. Reading it,
 declaring a `var` inside the body, and shadowing the name afterwards all

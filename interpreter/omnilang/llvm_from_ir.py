@@ -594,7 +594,7 @@ class IRToLLVM(LLVMCodegen):
             ir.Constant(_I64, layout.tag_of(variant)), _gep_field(self.builder, typed, 0)
         )
         for position, value in enumerate(self._operands(inst)):
-            self.builder.store(value, _gep_field(self.builder, typed, position + 1))
+            self._init_storage(_gep_field(self.builder, typed, position + 1), value)
         return self.builder.bitcast(raw, self._enum_struct(layout.name).as_pointer())
 
     def _emit_enum_tag(self, inst: omniir.Inst) -> ir.Value:
@@ -608,7 +608,7 @@ class IRToLLVM(LLVMCodegen):
         typed = self.builder.bitcast(
             self._operands(inst)[0], self._variant_struct(layout, variant).as_pointer()
         )
-        return self.builder.load(
+        return self._read_storage(
             _gep_field(self.builder, typed, inst.attrs["index"] + 1), name="payload"
         )
 
@@ -687,7 +687,7 @@ class IRToLLVM(LLVMCodegen):
             self.builder.bitcast(impl, _I8_PTR), _gep_field(self.builder, typed, 0)
         )
         for index, value in enumerate(self._operands(inst)):
-            self.builder.store(value, _gep_field(self.builder, typed, index + 1))
+            self._init_storage(_gep_field(self.builder, typed, index + 1), value)
         return self.builder.bitcast(raw, self._closure_prefix_type().as_pointer())
 
     def _emit_closure_capture(self, inst: omniir.Inst) -> ir.Value:
@@ -695,7 +695,7 @@ class IRToLLVM(LLVMCodegen):
         typed = self.builder.bitcast(
             self._operands(inst)[0], self._closure_struct(symbol).as_pointer()
         )
-        return self.builder.load(
+        return self._read_storage(
             _gep_field(self.builder, typed, inst.attrs["index"] + 1), name="capture"
         )
 
@@ -871,12 +871,19 @@ class IRToLLVM(LLVMCodegen):
             # declares, and the interpreter's `args` global works the
             # same way.
             param_types = [_I32, _I8_PTR.as_pointer()]
+        sret_class = self._returns_value_class(function)
         if function.is_coroutine:
             # M28b — an `async def` returns a coroutine *handle*, not its
             # value. The value lives in the frame's promise, which the
             # caller reads off the handle before destroying it; see
             # `_begin_coroutine`.
             return_type = _I8_PTR
+        elif sret_class is not None:
+            # The caller's storage comes in as a hidden first parameter
+            # and the function returns void — see
+            # `_returns_value_class`.
+            param_types = [self._class_types[sret_class].as_pointer(), *param_types]
+            return_type = ir.VoidType()
         else:
             return_type = self._llvm_type(function.return_type)
         fn_type = ir.FunctionType(return_type, param_types)
@@ -927,10 +934,21 @@ class IRToLLVM(LLVMCodegen):
             else self._llvm_type(function.return_type)
         )
         self._coroutine = None
+        self._sret_slot: "ir.Value | None" = None
         if function.is_coroutine:
             self._coroutine = self._begin_coroutine(function, llvm_fn)
 
-        for param, llvm_param in zip(function.params, llvm_fn.args):
+        # The hidden sret parameter, when there is one. Held aside so
+        # `_emit_ret` can copy into it, and skipped when the declared
+        # parameters are bound, because it is not one of them.
+        self._sret_slot = None
+        declared_args = llvm_fn.args
+        sret_class = self._returns_value_class(function)
+        if sret_class is not None:
+            self._sret_slot = llvm_fn.args[0]
+            self._sret_slot.name = "out"
+            declared_args = llvm_fn.args[1:]
+        for param, llvm_param in zip(function.params, declared_args):
             self._values[id(param)] = llvm_param
         if function.name == "main":
             argc, argv = llvm_fn.args
@@ -1525,6 +1543,18 @@ class IRToLLVM(LLVMCodegen):
 
     def _emit_dup(self, inst: omniir.Inst) -> ir.Value:
         value = self._operands(inst)[0]
+        class_name = self._value_class_handle(value)
+        if class_name is not None:
+            # **A new address, not the same one.** For a reference type a
+            # `dup` is a retain and the two values are the same pointer;
+            # for a value class "make this mine" means a distinct copy,
+            # so the result is fresh frame storage with the bytes copied
+            # into it. `dup` stays one opcode -- its contract was already
+            # "make this mine" and the backend knows the mechanism from
+            # the type.
+            copy = self._value_class_storage(class_name)
+            self.runtime.emit_copy_init(self.builder, copy, value)
+            return copy
         self._emit_retain(value)
         # The +1 and the +0 are the same machine pointer; they differ
         # only in what the holder owes, which OmniIR tracked and LLVM has
@@ -1532,21 +1562,86 @@ class IRToLLVM(LLVMCodegen):
         return value
 
     def _emit_drop(self, inst: omniir.Inst) -> None:
-        self._emit_release(self._operands(inst)[0])
+        value = self._operands(inst)[0]
+        class_name = self._value_class_handle(value)
+        if class_name is not None:
+            # Field-wise, and **no free**: the storage is the frame's.
+            self.runtime._emit_value_class_destroy(self.builder, value, class_name)
+            return
+        self._emit_release(value)
+
+    def _returns_value_class(self, function: "omniir.Function") -> "str | None":
+        """The class name if this function returns a value class by
+        **sret**, else None.
+
+        A value class is an address while it is a local, and a local's
+        address dies with the frame, so `return Point { ... }` cannot
+        hand one back: the caller would read bytes that the next call
+        overwrites. It is a real bug and it survives casual testing,
+        because the dead frame is usually still intact until something
+        else uses the stack -- `var r = make()` reads it in time and
+        `println(make().x)` does not, which is how this was found.
+
+        So the caller allocates the storage and passes its address as a
+        hidden **first** parameter; the function copies into it and
+        returns void. C's struct-return ABI, and SILGen's.
+
+        **No `noalias` on the out-pointer.** It is a real claim about the
+        caller's storage, it buys nothing this backend can currently use,
+        and the one miscompile this project has had came from the IR
+        asserting something that was not true -- with LLVM's pipeline now
+        on at -O2, a false `noalias` would be acted upon rather than
+        ignored.
+        """
+        if function.is_coroutine:
+            # An `async def` returns a *handle*; the value lives in the
+            # promise, and that path is already indirect.
+            return None
+        type_ = function.return_type
+        if not isinstance(type_, ClassTypeRef):
+            return None
+        return None if self._is_ref_class(type_.name) else type_.name
+
+    def _value_class_handle(self, value: ir.Value) -> "str | None":
+        """The class name if `value` is a *handle to* a value class —
+        `%Class.X*` where `X` is one — else None.
+
+        The inverse question from `_value_class_of`, which asks about the
+        bare struct in storage. Both are needed because the two forms
+        exist at once: an address while the value is a local, a struct
+        where it is stored."""
+        class_name = self._class_of(value.type)
+        if class_name is None or self._is_ref_class(class_name):
+            return None
+        return class_name
 
     # objects ---------------------------------------------------------------------------
 
     def _emit_class_new(self, inst: omniir.Inst) -> ir.Value:
         class_name = inst.attrs["class"]
-        # D4 — `ir/opt.py` proved this object never leaves the frame, so
-        # it is an `alloca` rather than a `malloc`. Everything below is
-        # identical either way: a promoted instance carries the same ARC
-        # header at the same offset.
-        instance = (
-            self._stack_allocate_instance(class_name)
-            if inst.attrs.get("stack")
-            else self._allocate_instance(class_name)
-        )
+        if not self._is_ref_class(class_name):
+            # **A value class is always frame storage**, with no ARC
+            # header and no `malloc`, whatever `ir/opt.py` concluded
+            # about escape: there is nothing to escape, because the value
+            # is copied into whatever outlives the frame. That is the
+            # entire performance claim of this milestone, so it is also
+            # where a regression would hide -- hence the allocation
+            # counter is the test rather than the clock.
+            #
+            # Everything after this point is shared, and must be: the
+            # zeroing and the field initialisation below are what make
+            # `Point { x: 1, y: 2 }` hold 1 and 2.
+            instance = self._value_class_storage(class_name)
+        else:
+            # D4 — `ir/opt.py` proved this object never leaves the
+            # frame, so it is an `alloca` rather than a `malloc`.
+            # Everything below is identical either way: a promoted
+            # instance carries the same ARC header at the same offset.
+            instance = (
+                self._stack_allocate_instance(class_name)
+                if inst.attrs.get("stack")
+                else self._allocate_instance(class_name)
+            )
         operands = self._operands(inst)
         struct_type = self._class_types[class_name]
         if len(operands) < len(struct_type.elements):
@@ -1582,10 +1677,67 @@ class IRToLLVM(LLVMCodegen):
             # analysis to tell them apart.
             self.builder.store(ir.Constant(struct_type, None), instance)
         for index, value in enumerate(operands):
-            self.builder.store(
-                value, self.runtime.struct_field(self.builder, instance, index)
+            # `emit_copy_init` rather than a bare store, so a field whose
+            # own type is a value class is *copied* into the inline slot
+            # rather than having an address written into it. Identical to
+            # the store it replaces for every reference-typed field,
+            # which is every field until a declaration becomes a value
+            # type (`emit_copy_init` retains, and `class_new`'s operands
+            # arrive already owned -- see the `consumes` note below).
+            self._init_storage(
+                self._class_field_ref(self.builder, instance, index), value
             )
         return instance
+
+    def _init_storage(self, slot: ir.Value, value: ir.Value) -> None:
+        """Write an already-owned operand into a fresh storage slot — a
+        class field at construction, an enum payload, a closure capture,
+        an array-literal element.
+
+        A **plain store** for every reference type, because OmniIR marks
+        these operands `consumes`: the +1 the slot needs was already
+        taken by the `dup` that produced the operand, so retaining again
+        would leak one reference per field. That is why this is not just
+        `emit_copy_init`.
+
+        For a **value class** there is no +1 to inherit, because the
+        operand is an address and the slot is bytes: the struct has to be
+        copied in, and the copy's own managed fields each need a
+        reference of their own. `emit_copy_init` does exactly that.
+
+        The counterpart of `_read_storage`, and one function for the same
+        reason: four sites write a fresh storage slot, and four copies of
+        the rule is four chances for one to be a store that should have
+        been a copy. A store where a copy was needed is the divergence
+        that only shows up if the program reads the original back.
+        """
+        if self._value_class_of(slot.type.pointee) is None:
+            self.builder.store(value, slot)
+        else:
+            self.runtime.emit_copy_init(self.builder, slot, value)
+
+    def _value_class_storage(self, class_name: str) -> ir.Value:
+        """One entry-block `alloca` holding a value class's bytes.
+
+        The bare struct, with **no ARC header**: nothing retains or
+        releases these bytes, and the frame owns them. `_llvm_type`
+        gives `%Class.X*` for a value class precisely so that every
+        existing `field_load`, `field_store`, method call and `__init__`
+        keeps working on this pointer unchanged -- SILGen's `alloc_stack`
+        model, and the reason this milestone is a backend change rather
+        than an OmniIR one.
+
+        **In the entry block**, so a value class constructed inside a
+        loop is one slot reused rather than a frame that grows per
+        iteration. Reuse is sound for the same reason it is for D4's
+        promoted objects: the previous occupant was destroyed at the end
+        of its scope, and a value that crosses a loop back edge is
+        copied into whatever holds it.
+        """
+        assert self._entry_builder is not None, "a value class needs an entry block"
+        return self._entry_builder.alloca(
+            self._class_types[class_name], name=f"{class_name.lower()}.storage"
+        )
 
     def _is_ref_class(self, class_name: str) -> bool:
         module = self._ir_module
@@ -1612,7 +1764,27 @@ class IRToLLVM(LLVMCodegen):
         obj = self._operands(inst)[0]
         class_name = self._class_operand(obj, "field access")
         index = self._field_index(class_name, inst.attrs["field"])
-        return self.builder.load(self._class_field_ref(self.builder, obj, index))
+        return self._read_storage(self._class_field_ref(self.builder, obj, index))
+
+    def _read_storage(self, slot: ir.Value, name: str = "") -> ir.Value:
+        """The value held in a storage slot, as the IR expects it.
+
+        A load for everything today, and for every reference type ever.
+        For a **value class** it is the slot *address* itself, unloaded:
+        the storage is the value, `_llvm_type` says a value class is an
+        address, and loading would produce a bare struct where the IR
+        wants a pointer -- then whoever needed an address again would
+        have to take one, handing out a pointer to a temporary.
+
+        The counterpart of `_storage_type`, and the reason it is one
+        function: every place that reads storage — a class field, a
+        global, an array element, an enum payload, a closure capture —
+        has to make the same choice, and five copies of the rule is five
+        chances for one to be a load that should not be.
+        """
+        if self._value_class_of(slot.type.pointee) is not None:
+            return slot
+        return self.builder.load(slot, name=name) if name else self.builder.load(slot)
 
     def _emit_field_store(self, inst: omniir.Inst) -> None:
         obj, value = self._operands(inst)
@@ -1642,7 +1814,7 @@ class IRToLLVM(LLVMCodegen):
             ir.Constant(_I64, layout.tag_of(variant)), _gep_field(self.builder, typed, 0)
         )
         for position, value in enumerate(values):
-            self.builder.store(value, _gep_field(self.builder, typed, position + 1))
+            self._init_storage(_gep_field(self.builder, typed, position + 1), value)
         return self.builder.bitcast(raw, self._enum_struct(layout.name).as_pointer())
 
     def _option_payload_or_null(
@@ -1759,7 +1931,7 @@ class IRToLLVM(LLVMCodegen):
     # globals -----------------------------------------------------------------------------
 
     def _emit_global_load(self, inst: omniir.Inst) -> ir.Value:
-        return self.builder.load(self._operands(inst)[0])
+        return self._read_storage(self._operands(inst)[0])
 
     def _emit_global_store(self, inst: omniir.Inst) -> None:
         slot, value = self._operands(inst)
@@ -1786,11 +1958,34 @@ class IRToLLVM(LLVMCodegen):
         # Straight into the data buffer: `array_new` already reserved
         # this index, so there is nothing to check and nothing to grow.
         data = self.runtime.array_data(self.builder, array)
-        self.builder.store(value, self.builder.gep(data, [index], inbounds=True))
+        # `emit_copy_init` rather than a bare store: an element slot is
+        # storage, so a value-class element is copied into it. Identical
+        # to the store it replaces for a reference type, except that it
+        # would also retain -- and `array_init`'s operands arrive already
+        # owned, so the retain has to be skipped. Hence the slot-write is
+        # explicit here and only the value-class case delegates.
+        self._init_storage(self.builder.gep(data, [index], inbounds=True), value)
 
     def _emit_array_push(self, inst: omniir.Inst) -> None:
         array, value = self._operands(inst)
-        self.builder.call(self.runtime.array_push(value.type), [array, value])
+        self.builder.call(
+            self.runtime.array_push(self._element_storage(inst.operands[1].type)),
+            [array, value],
+        )
+
+    def _element_storage(self, type_: Type) -> ir.Type:
+        """The storage type of a container element, from the *element's*
+        OmniIR type rather than from the lowered value's LLVM type.
+
+        They differ for a value class and only for a value class: the
+        lowered value is an address (`%Class.X*`) while the element in
+        the buffer is the bare struct (`%Class.X`), and the runtime
+        helpers are keyed and mangled on the latter. Reading it off
+        `value.type` is what produced `%Array.p.Class_Point*` where
+        `%Array.Class_Point*` was wanted — two different arrays for one
+        Omni type.
+        """
+        return self._storage_type(type_)
 
     def _emit_array_get(self, inst: omniir.Inst) -> ir.Value:
         array, index = self._operands(inst)
@@ -1801,22 +1996,35 @@ class IRToLLVM(LLVMCodegen):
     def _emit_array_at(self, inst: omniir.Inst) -> ir.Value:
         array, index = self._operands(inst)
         data = self.runtime.array_data(self.builder, array)
-        return self.builder.load(self.builder.gep(data, [index], inbounds=True))
+        return self._read_storage(self.builder.gep(data, [index], inbounds=True))
 
     def _emit_array_set(self, inst: omniir.Inst) -> None:
         array, index, value = self._operands(inst)
-        self.builder.call(self.runtime.array_set(value.type), [array, index, value])
+        self.builder.call(
+            self.runtime.array_set(self._element_storage(inst.operands[2].type)),
+            [array, index, value],
+        )
 
     def _emit_array_len(self, inst: omniir.Inst) -> ir.Value:
         return self.runtime.array_len(self.builder, self._operands(inst)[0])
 
     def _emit_array_pop(self, inst: omniir.Inst) -> ir.Value:
         array = self._operands(inst)[0]
-        return self.builder.call(self.runtime.array_pop(self._storage_type(inst.type)), [array])
+        element = self._storage_type(inst.type)
+        arguments = [array]
+        if self._value_class_of(element) is not None:
+            # The helper copies the popped element out into storage the
+            # caller owns, rather than returning a pointer past the end
+            # of the buffer — see `array_pop` for why.
+            arguments.append(self._value_class_storage(self._class_of(self._llvm_type(inst.type))))
+        return self.builder.call(self.runtime.array_pop(element), arguments)
 
     def _emit_array_contains(self, inst: omniir.Inst) -> ir.Value:
         array, value = self._operands(inst)
-        return self.builder.call(self.runtime.array_contains(value.type), [array, value])
+        return self.builder.call(
+            self.runtime.array_contains(self._element_storage(inst.operands[1].type)),
+            [array, value],
+        )
 
     # maps ------------------------------------------------------------------------------------
 
@@ -1831,8 +2039,9 @@ class IRToLLVM(LLVMCodegen):
 
     def _emit_map_set(self, inst: omniir.Inst) -> None:
         map_value, key, value = self._operands(inst)
+        key_type, value_type = self._map_types(inst.operands[0].type)
         self.builder.call(
-            self.runtime.map_set(key.type, value.type), [map_value, key, value]
+            self.runtime.map_set(key_type, value_type), [map_value, key, value]
         )
 
     def _emit_map_get(self, inst: omniir.Inst) -> ir.Value:
@@ -1976,8 +2185,20 @@ class IRToLLVM(LLVMCodegen):
         target = self._functions_by_name.get(callee.func_name)
         if target is None:
             target = self._class_helper(callee.func_name)
-        result = self.builder.call(target, self._operands(inst)[1:])
         ir_callee = self._ir_module.functions.get(callee.func_name) if self._ir_module else None
+        arguments = self._operands(inst)[1:]
+        sret_class = (
+            self._returns_value_class(ir_callee) if ir_callee is not None else None
+        )
+        if sret_class is not None:
+            # The caller owns the result's storage. Frame storage, in the
+            # entry block, so a call inside a loop reuses one slot -- the
+            # previous result was copied into whatever holds it (or
+            # destroyed) before the next iteration reaches here.
+            out = self._value_class_storage(sret_class)
+            self.builder.call(target, [out, *arguments])
+            return out
+        result = self.builder.call(target, arguments)
         if ir_callee is not None and ir_callee.is_coroutine:
             return self._drive_to_completion(result, ir_callee)
         return None if isinstance(result.type, ir.VoidType) else result
@@ -2264,6 +2485,16 @@ class IRToLLVM(LLVMCodegen):
                 # `main`'s reported counters go out just before it
                 # returns, and only when instrumenting.
                 self._emit_stat_report()
+            self.builder.ret_void()
+            return
+        if self._sret_slot is not None:
+            # **Copy into the caller's storage, then `ret void`.** This
+            # is the whole reason the hidden parameter exists: the value
+            # being returned is an address into *this* frame, which stops
+            # existing the moment this function returns.
+            self.runtime.emit_copy_init(
+                self.builder, self._sret_slot, self._value(inst.operands[0])
+            )
             self.builder.ret_void()
             return
         value = self._value(inst.operands[0])

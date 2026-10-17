@@ -107,6 +107,39 @@ class ClassInstance:
     fields: dict[str, Any]
 
 
+def copy_instance(instance: "ClassInstance", is_value_class) -> "ClassInstance":
+    """A fresh instance holding the same field values — what assigning a
+    **value class** does.
+
+    **Shallow for every reference-typed field** and recursive for one
+    that is itself a value class. A String, an Array, a Map or a `ref
+    class` handle is a pointer to something this struct does not own, so
+    the copy points at the same thing: two copies of a value class share
+    any container either holds, which is the wart `docs/value-types.md`
+    records and the reason step 8 ships a lint rule for it. Swift has the
+    same wart and is rescued by copy-on-write, which Omni deliberately
+    does not have.
+
+    A value-class field, by contrast, is part of *this* value's storage
+    rather than a pointer to someone else's, so it has to be copied too
+    — and recursively, at every depth. M5 guarantees the recursion
+    terminates by rejecting a value class that contains itself.
+
+    `is_value_class` is a predicate rather than a registry so this stays
+    a free function: `values.py` cannot import the checker, and the
+    interpreter and the ARC simulator both need to call it.
+    """
+    fields = {
+        name: (
+            copy_instance(value, is_value_class)
+            if isinstance(value, ClassInstance) and is_value_class(value.class_name)
+            else value
+        )
+        for name, value in instance.fields.items()
+    }
+    return ClassInstance(instance.class_name, fields)
+
+
 @dataclass
 class EnumInstance:
     """A user-defined `enum`'s runtime value — M13. `values` holds the

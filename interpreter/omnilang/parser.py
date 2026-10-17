@@ -393,7 +393,11 @@ class Parser:
         #12). M14."""
         tok = self._peek()
         self._advance()  # 'export'
-        if self._peek().type not in _EXPORTABLE_STARTS and not self._at_ref_class():
+        if (
+            self._peek().type not in _EXPORTABLE_STARTS
+            and not self._at_ref_class()
+            and not self._at_value_class()
+        ):
             raise self._error(
                 "'export' must be followed by a top-level let/var/def/class/trait/enum declaration"
             )
@@ -452,25 +456,42 @@ class Parser:
             return self._consume(TokenType.IDENT, "expected a name after 'as'").lexeme
         return None
 
-    def _at_ref_class(self) -> bool:
-        """Is the parser looking at `ref class`?
+    def _at_class_modifier(self, word: str) -> bool:
+        """Is the parser looking at `<word> class`?
 
-        **`ref` is a contextual keyword, not a reserved word**, for the
-        same reason `as` is (`_match_alias` above): it occurs in exactly
-        one grammar position, and reserving it would break every program
-        that uses `ref` as a variable name — a short, obvious name for a
-        reference — in exchange for nothing. `class` cannot follow an
-        identifier in any other construct, so two tokens of lookahead
-        settle it with no ambiguity to resolve.
+        **`ref` and `value` are contextual keywords, not reserved
+        words**, for the same reason `as` is (`_match_alias` above):
+        each occurs in exactly one grammar position, and reserving
+        either would break every program that uses it as a name. `ref`
+        is a short, obvious name for a reference; `value` appears 183
+        times in this repository's own Omni source, mostly as a field
+        name. `class` cannot follow an identifier in any other
+        construct, so two tokens of lookahead settle it with no
+        ambiguity to resolve.
 
         Rust reserved `ref` and had to add raw identifiers (`r#ref`) to
         give it back. See docs/value-types.md.
         """
         return (
             self._check(TokenType.IDENT)
-            and self._peek().lexeme == "ref"
+            and self._peek().lexeme == word
             and self._peek_after().type is TokenType.CLASS
         )
+
+    def _at_ref_class(self) -> bool:
+        return self._at_class_modifier("ref")
+
+    def _at_value_class(self) -> bool:
+        """`value class X { }` — **temporary**, and the whole reason step
+        7 is not a seventeen-declaration leap of faith.
+
+        It opts one declaration into value semantics while `class` still
+        means a reference type, so the migration is seventeen
+        independently bisectable changes with all seven oracles run after
+        each. The keyword is **deleted** at the flip, when `class` means
+        this and the spelling becomes redundant. See docs/value-types.md.
+        """
+        return self._at_class_modifier("value")
 
     def _match_mutating(self) -> bool:
         """`mutating` before a method's `def`/`compute`/`async`, if it is
@@ -679,6 +700,9 @@ class Parser:
         if self._at_ref_class():
             self._advance()  # the contextual 'ref'
             return self._class_decl(is_ref=True)
+        if self._at_value_class():
+            self._advance()  # the contextual, temporary 'value'
+            return self._class_decl(is_ref=False)
         if self._check(TokenType.CLASS):
             return self._class_decl()
         if self._check(TokenType.TRAIT):

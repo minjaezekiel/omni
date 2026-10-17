@@ -35,6 +35,7 @@ from .values import (
     TaskValue,
     UndefinedVariable,
     as_bytes,
+    copy_instance,
     equals,
     from_bytes,
     repr_value,
@@ -238,10 +239,36 @@ class Interpreter:
         for name, (arity, fn) in BUILTINS.items():
             self.globals.define(name, NativeFunction(name, arity, fn), mutable=False)
 
+        # `push` is the one builtin that takes a caller's value and
+        # *stores* it, and `builtins.py` is a plain module with no
+        # interpreter context, so the copy hook has to be installed from
+        # here. It is also the site every benchmark exercises: without
+        # it, `push(arr, p)` followed by `p.x = 1` aliases under
+        # `omni run` and copies in the compiled program.
+        def _push(arr: Any, value: Any) -> None:
+            return BUILTINS["push"][1](arr, self._copied(value))
+
+        self.globals.define("push", NativeFunction("push", 2, _push), mutable=False)
+
+        # `values` hands back a *new* Array built from the map's own
+        # elements, so each one is being stored a second time. `keys` is
+        # not wrapped: a value class cannot be a Map key (see
+        # docs/value-types.md on `map_hash`).
+        def _values(m: Any) -> Any:
+            return self._stored_elements(BUILTINS["values"][1](m))
+
+        self.globals.define("values", NativeFunction("values", 1, _values), mutable=False)
+
         async def _map(arr: Any, fn: Any) -> Any:
             if not isinstance(arr, list):
                 raise OmniRuntimeError(f"'map' expects an Array, got {_type_name(arr)}")
-            return [await self._call(fn, [item], _CALLBACK_CALL_EXPR) for item in arr]
+            # Each result is stored into a *new* Array, so a
+            # value-class element is copied into it (see
+            # `_stored_elements`).
+            return [
+                self._copied(await self._call(fn, [item], _CALLBACK_CALL_EXPR))
+                for item in arr
+            ]
 
         async def _filter(arr: Any, fn: Any) -> Any:
             if not isinstance(arr, list):
@@ -252,7 +279,7 @@ class Interpreter:
                 if not isinstance(keep, bool):
                     raise OmniRuntimeError(f"'filter' callback must return a Bool, got {_type_name(keep)}")
                 if keep:
-                    result.append(item)
+                    result.append(self._copied(item))
             return result
 
         async def _reduce(arr: Any, fn: Any, initial: Any) -> Any:
@@ -329,17 +356,93 @@ class Interpreter:
         finally:
             self.arc.pop_frame()
 
+    def _is_value_class(self, class_name: str) -> bool:
+        """Whether instances of this class are stored inline and copied.
+
+        Reads the declaration the interpreter already registered, so the
+        two runtimes cannot disagree about which classes are value
+        types: there is one source, `ClassDecl.is_ref`, and the checker,
+        the IR and this all read it."""
+        decl = self.classes.get(class_name)
+        return decl is not None and not decl.is_ref
+
+    def _copied(self, value: Any) -> Any:
+        """A value about to be put in storage, **copied but not
+        retained**.
+
+        The copy and the retain are separate because the two halves apply
+        at different sites. A container does *not* own its elements in
+        this ARC model — `arc.py`'s `_owned_contents` says so
+        deliberately: nothing retains an element on the way in, so
+        releasing one on the way out would count down what was never
+        counted up. Retaining here instead would make every array
+        literal leak in the model, which is exactly what it did when
+        this was one function (`21_regex.om`, the only test that
+        noticed).
+
+        So: container elements, pushed elements and index assignments
+        are copied and not retained; a `let`/`var` binding, a variable
+        assignment and a field store are copied *and* retained, because
+        those already retained before value types existed. `_stored` is
+        that second form.
+        """
+        if isinstance(value, ClassInstance) and self._is_value_class(value.class_name):
+            return copy_instance(value, self._is_value_class)
+        return value
+
+    def _stored(self, value: Any, reason: str) -> Any:
+        """The value a *storage* slot should hold, with its reference
+        taken. Returns what to store.
+
+        Every place a value outlives the expression that produced it
+        goes through here — a `let`/`var` binding, an assignment, a
+        field store, a container element, a pushed element. For a
+        reference type that is a retain and the same object, exactly as
+        before. For a **value class** it is a *copy*, because that is
+        what assigning a value type means, and the copy is what gets
+        retained.
+
+        One function rather than the rule at each site, because the
+        native backend has exactly one counterpart (`emit_copy_init`)
+        and a site that forgets this one is a site where `omni run`
+        aliases while the compiled program copies. That divergence is
+        invisible unless the program reads the original back
+        afterwards, which is the ADR #53 bug class.
+
+        **Not** applied where a value is merely *read* or *borrowed*: a
+        function parameter, a loop variable, a method receiver. Those
+        are immutable bindings (M7 makes the loop variable one, and a
+        value-class parameter is immutable by design), so aliasing is
+        unobservable and copying would be pure cost.
+        """
+        value = self._copied(value)
+        if self.arc:
+            self.arc.retain(value, reason)
+        return value
+
+    def _stored_elements(self, container: Any) -> Any:
+        """A container's elements, each taken into *this* container.
+
+        For a builtin that builds a **new** container out of an existing
+        one's elements — `values`, `filter`, `map` — the result is new
+        storage, so a value-class element has to be copied into it or the
+        two containers would share it and a write through one would be
+        visible through the other. The native backend copies the bytes,
+        so without this the two runtimes disagree.
+
+        A no-op for every reference type, which is everything today.
+        """
+        if isinstance(container, list):
+            return [self._copied(item) for item in container]
+        return container
+
     async def _exec_LetStmt(self, stmt: ast.LetStmt, env: Environment) -> None:
         value = _coerce_int_to_declared_float(await self._eval(stmt.value, env), stmt.type_annotation)
-        if self.arc:
-            self.arc.retain(value, f"bind let '{stmt.name}'")
-        env.define(stmt.name, value, mutable=False)
+        env.define(stmt.name, self._stored(value, f"bind let '{stmt.name}'"), mutable=False)
 
     async def _exec_VarStmt(self, stmt: ast.VarStmt, env: Environment) -> None:
         value = _coerce_int_to_declared_float(await self._eval(stmt.value, env), stmt.type_annotation)
-        if self.arc:
-            self.arc.retain(value, f"bind var '{stmt.name}'")
-        env.define(stmt.name, value, mutable=True)
+        env.define(stmt.name, self._stored(value, f"bind var '{stmt.name}'"), mutable=True)
 
     async def _exec_ExprStmt(self, stmt: ast.ExprStmt, env: Environment) -> None:
         await self._eval(stmt.expr, env)
@@ -503,7 +606,11 @@ class Interpreter:
             if v.fields:
                 env.define(
                     v.name,
-                    NativeFunction(v.name, len(v.fields), _enum_constructor(stmt.name, v.name)),
+                    NativeFunction(
+                        v.name,
+                        len(v.fields),
+                        _enum_constructor(stmt.name, v.name, self._copied),
+                    ),
                     mutable=False,
                 )
             else:
@@ -591,9 +698,13 @@ class Interpreter:
 
         if isinstance(expr.target, ast.Identifier):
             name = expr.target.name
+            # The copy happens *before* the slot is written, so `a = a`
+            # on a value class reads the old contents rather than a slot
+            # already half-overwritten.
+            stored = self._stored(value, f"reassign '{name}'")
             try:
                 old_value = env.get(name)
-                env.assign(name, value)
+                env.assign(name, stored)
             except UndefinedVariable:
                 raise OmniRuntimeError(f"undefined variable '{name}'")
             except ImmutableAssignment:
@@ -603,14 +714,17 @@ class Interpreter:
                 )
             if self.arc:
                 self.arc.release(old_value, f"reassign '{name}'")
-                self.arc.retain(value, f"reassign '{name}'")
-            return value
+            return stored
 
         if isinstance(expr.target, ast.IndexExpr):
             container = await self._eval(expr.target.object, env)
             index = await self._eval(expr.target.index, env)
-            _assign_index(container, index, value)
-            return value
+            # Copied, not retained: see `_copied`. An index assignment
+            # released nothing and retained nothing before value types,
+            # and still does not.
+            stored = self._copied(value)
+            _assign_index(container, index, stored)
+            return stored
 
         if isinstance(expr.target, ast.MemberExpr):
             receiver = await self._eval(expr.target.object, env)
@@ -631,20 +745,20 @@ class Interpreter:
                 pass  # non-owning — no retain/release either way
             else:
                 self.arc.release(old_value, f"overwrite field '{field_name}'")
-                self.arc.retain(value, f"store into field '{field_name}'")
+                value = self._stored(value, f"store into field '{field_name}'")
             receiver.fields[field_name] = value
             return value
 
         raise OmniRuntimeError("invalid assignment target")  # pragma: no cover - parser guards this
 
     async def _eval_ArrayLiteral(self, expr: ast.ArrayLiteral, env: Environment) -> Any:
-        return [await self._eval(elem, env) for elem in expr.elements]
+        return [self._copied(await self._eval(elem, env)) for elem in expr.elements]
 
     async def _eval_MapLiteral(self, expr: ast.MapLiteral, env: Environment) -> Any:
         result: dict[Any, Any] = {}
         for key_expr, value_expr in expr.pairs:
-            key = await self._eval(key_expr, env)
-            value = await self._eval(value_expr, env)
+            key = self._copied(await self._eval(key_expr, env))
+            value = self._copied(await self._eval(value_expr, env))
             _map_insert(result, key, value)
         return result
 
@@ -697,7 +811,15 @@ class Interpreter:
             elif kind == "unowned":
                 pass  # non-owning — no retain; checked for aliveness at read time
             else:
-                self.arc.retain(field_value, reason)
+                # A field is storage, so a value-class field value is
+                # *copied* into it. This matters most for a `ref class`
+                # holding a value-class field: nothing else copies on
+                # the way in, and the native backend lays the field out
+                # inline, so `Box { p: q }` would alias here and copy
+                # the bytes there. A value class holding one is covered
+                # twice over, because binding the outer struct copies it
+                # recursively -- which is how this was found.
+                provided[field_name] = self._stored(field_value, reason)
         return instance
 
     async def _eval_TryExpr(self, expr: ast.TryExpr, env: Environment) -> Any:
@@ -1180,9 +1302,15 @@ class Interpreter:
         return _coerce_int_to_declared_float(result, decl.return_type)
 
 
-def _enum_constructor(enum_name: str, variant_name: str) -> Any:
+def _enum_constructor(enum_name: str, variant_name: str, copied) -> Any:
     def _construct(*args: Any) -> EnumInstance:
-        return EnumInstance(enum_name, variant_name, args)
+        # **A payload is storage**, so a value-class argument is copied
+        # into it: the native backend writes the struct's bytes into the
+        # variant's inline payload, so aliasing here would make
+        # `At(p)` followed by `p.x = 1` print different numbers in the
+        # two runtimes. Found by `stress/value_class.om`, which is why
+        # that program is a differential one and not a unit test.
+        return EnumInstance(enum_name, variant_name, tuple(copied(a) for a in args))
 
     return _construct
 

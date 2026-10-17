@@ -774,6 +774,28 @@ class RuntimeHelpers:
     #
     # See docs/value-types.md.
 
+    def value_param(self, storage_type: ir.Type) -> ir.Type:
+        """How a value of `storage_type` crosses a runtime helper's
+        signature — as itself, or as a pointer to itself.
+
+        Every type today is passed as itself. A **value class** is
+        passed and returned as an **address**, for the same reason it is
+        an address as a local: the bytes live in storage that somebody
+        owns, and the helpers that write them (`array_set`, `array_push`,
+        `map_set`) have to copy rather than take, while the helpers that
+        read them (`array_get`, `map_get`) have to hand back the
+        *interior* address so that `a[i].x = v` writes the element
+        rather than a copy of it.
+
+        The exception is `array_pop`, which is documented at its own
+        definition: an interior pointer into a buffer whose length just
+        shrank is only valid until the next push, so its caller copies
+        out instead.
+        """
+        if self.cg._value_class_of(storage_type) is not None:
+            return storage_type.as_pointer()
+        return storage_type
+
     def emit_copy_init(self, builder: ir.IRBuilder, slot: ir.Value, value: ir.Value) -> None:
         """Initialise an *empty* storage slot with a copy of `value`.
 
@@ -834,32 +856,72 @@ class RuntimeHelpers:
         if self.cg.is_managed(slot.type.pointee):
             self.emit_release(builder, builder.load(slot))
 
-    # The value-class halves of the three above. Unreachable until
-    # `_is_ref_class` answers False for something, and left unwritten
-    # deliberately: the shape of a field-wise copy is still open (one
-    # struct copy plus a retain sweep, or a generated per-class copy
-    # helper that recurses through its own nested value fields), and this
-    # repository has been bitten four times by a documented belief that
-    # nothing ran. They land in the step that converts the first
-    # declaration, where the seven oracles run against them the same day.
+    # The value-class halves of the three above.
+    #
+    # **One struct copy plus a reference sweep**, rather than a
+    # field-by-field copy: the whole struct moves in a single
+    # load/store that LLVM lowers to the best sequence for the layout,
+    # and only the fields that *owe* a reference are then walked. A
+    # field-by-field copy would write every field twice for the managed
+    # ones and add an instruction per scalar for nothing.
+    #
+    # `value` is an **address** in all three (a value class is a pointer
+    # to its storage while it is a local -- SILGen's `alloc_stack`
+    # model), and `slot` is a pointer to the bare struct in storage. They
+    # therefore have *different* LLVM types, which is why the assertion
+    # in `emit_copy_init` only guards the reference-type path.
 
     def _emit_value_class_copy(self, builder, slot, value, class_name: str) -> None:
-        raise LLVMCodegenError(
-            f"copying the value class '{class_name}' into storage is not "
-            "implemented yet (docs/value-types.md, step 6)"
-        )
+        builder.store(builder.load(value), slot)
+        self._emit_value_class_retain_fields(builder, slot, class_name)
 
     def _emit_value_class_assign(self, builder, slot, value, class_name: str) -> None:
-        raise LLVMCodegenError(
-            f"assigning the value class '{class_name}' into live storage "
-            "is not implemented yet (docs/value-types.md, step 6)"
-        )
+        """Overwrite a live slot, **retaining before releasing**.
+
+        The order is what makes `p = p` and `a[i] = a[i]` correct when
+        the source and the slot are the same address: the sweep takes
+        each managed field to 2, the destroy brings it back to 1, and
+        the struct copy writes the same bytes back. Destroying first
+        would release fields the copy then re-stores, leaving dangling
+        pointers at a refcount that says they are live."""
+        self._emit_value_class_retain_fields(builder, value, class_name)
+        self._emit_value_class_destroy(builder, slot, class_name)
+        builder.store(builder.load(value), slot)
 
     def _emit_value_class_destroy(self, builder, slot, class_name: str) -> None:
-        raise LLVMCodegenError(
-            f"destroying the value class '{class_name}' in place is not "
-            "implemented yet (docs/value-types.md, step 6)"
+        """Release what the struct's fields own. **The storage itself is
+        not freed** -- it belongs to the frame, the container or the
+        object that holds it, and that is the whole difference between
+        this and a `ref class`'s destructor."""
+        struct_type = self.cg._class_types[class_name]
+        for index, element in enumerate(struct_type.elements):
+            if not self.cg.owes_destroy(element):
+                continue
+            # `emit_destroy` dispatches again, so a nested value-class
+            # field recurses and a managed one is released.
+            self.emit_destroy(builder, self.cg._class_field_ref(builder, slot, index))
+
+    def _emit_value_class_retain_fields(self, builder, slot, class_name: str) -> None:
+        """One reference taken per field that owes one, at every depth.
+
+        Called after the bytes are already in place, so a nested
+        value-class field needs only its *own* managed fields swept --
+        its bytes came across with the struct copy.
+        """
+        struct_type = self.cg._class_types[class_name]
+        assert not self.cg._non_owning_field_indices(class_name), (
+            f"'{class_name}' is a value class with a weak/unowned field, "
+            "which M6 rejects: there is no header to hold a weak count in"
         )
+        for index, element in enumerate(struct_type.elements):
+            if not self.cg.owes_destroy(element):
+                continue
+            field = self.cg._class_field_ref(builder, slot, index)
+            nested = self.cg._value_class_of(element)
+            if nested is not None:
+                self._emit_value_class_retain_fields(builder, field, nested)
+            else:
+                self.emit_retain(builder, builder.load(field))
 
     def string_alloc(self, builder: ir.IRBuilder, byte_count: ir.Value) -> ir.Value:
         """One ARC-managed character buffer of `byte_count` bytes,
@@ -1507,11 +1569,19 @@ class RuntimeHelpers:
             array.name, index.name = "array", "index"
             self._emit_bounds_check(fn, builder, array, index)
             data = self.array_data(builder, array)
-            builder.ret(builder.load(builder.gep(data, [index], inbounds=True)))
+            slot = builder.gep(data, [index], inbounds=True)
+            # **The interior address for a value class**, which is what
+            # makes `a[i].x = v` write the element in the buffer rather
+            # than a copy of it that is then discarded. The caller copies
+            # when it needs an independent value, exactly as it does for
+            # a field read.
+            builder.ret(slot if self.cg._value_class_of(elem_type) else builder.load(slot))
 
         return self._get_or_define(
             f"omni.array.get.{mangle_type(elem_type)}",
-            ir.FunctionType(elem_type, [self.array_ptr_type(elem_type), _I64]),
+            ir.FunctionType(
+                self.value_param(elem_type), [self.array_ptr_type(elem_type), _I64]
+            ),
             build,
         )
 
@@ -1529,7 +1599,8 @@ class RuntimeHelpers:
         return self._get_or_define(
             f"omni.array.set.{mangle_type(elem_type)}",
             ir.FunctionType(
-                ir.VoidType(), [self.array_ptr_type(elem_type), _I64, elem_type]
+                ir.VoidType(),
+                [self.array_ptr_type(elem_type), _I64, self.value_param(elem_type)],
             ),
             build,
         )
@@ -1551,7 +1622,9 @@ class RuntimeHelpers:
 
         return self._get_or_define(
             f"omni.array.push.{mangle_type(elem_type)}",
-            ir.FunctionType(ir.VoidType(), [self.array_ptr_type(elem_type), elem_type]),
+            ir.FunctionType(
+                ir.VoidType(), [self.array_ptr_type(elem_type), self.value_param(elem_type)]
+            ),
             build,
         )
 
@@ -1579,11 +1652,31 @@ class RuntimeHelpers:
             # Ownership *transfers* to the caller: the array gives up its
             # strong reference and the caller receives one, so the
             # refcount is unchanged and there is no retain/release pair.
-            builder.ret(builder.load(builder.gep(data, [last], inbounds=True)))
+            slot = builder.gep(data, [last], inbounds=True)
+            if self.cg._value_class_of(elem_type) is not None:
+                # **Unlike `array_get`, this one does not hand back an
+                # interior address.** The length has just been
+                # decremented, so the slot is past the end and the next
+                # `push` overwrites it — a caller that held the pointer
+                # across one would read someone else's element. The
+                # transfer is still a transfer and still takes no
+                # reference: the caller's slot inherits the one the array
+                # gave up, which is why this is a raw struct copy and not
+                # `emit_copy_init`.
+                out = fn.args[1]
+                out.name = "out"
+                builder.store(builder.load(slot), out)
+                builder.ret(out)
+            else:
+                builder.ret(builder.load(slot))
 
         return self._get_or_define(
             f"omni.array.pop.{mangle_type(elem_type)}",
-            ir.FunctionType(elem_type, [self.array_ptr_type(elem_type)]),
+            ir.FunctionType(
+                self.value_param(elem_type),
+                [self.array_ptr_type(elem_type)]
+                + ([elem_type.as_pointer()] if self.cg._value_class_of(elem_type) else []),
+            ),
             build,
         )
 
@@ -1613,7 +1706,11 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(body_block)
-            element = builder.load(builder.gep(data, [index], inbounds=True))
+            slot = builder.gep(data, [index], inbounds=True)
+            # `emit_equals` already compares two class *handles*
+            # structurally, and a value class's handle is this address,
+            # so the only difference is not loading first.
+            element = slot if self.cg._value_class_of(elem_type) else builder.load(slot)
             builder.cbranch(
                 self.cg.emit_equals(element, needle), found_block, next_block
             )
@@ -1630,7 +1727,9 @@ class RuntimeHelpers:
 
         return self._get_or_define(
             f"omni.array.contains.{mangle_type(elem_type)}",
-            ir.FunctionType(_I1, [self.array_ptr_type(elem_type), elem_type]),
+            ir.FunctionType(
+                _I1, [self.array_ptr_type(elem_type), self.value_param(elem_type)]
+            ),
             build,
         )
 
@@ -2366,7 +2465,12 @@ class RuntimeHelpers:
         return self._get_or_define(
             f"omni.map.set.{self._map_suffix(key_type, value_type)}",
             ir.FunctionType(
-                ir.VoidType(), [self.map_ptr_type(key_type, value_type), key_type, value_type]
+                ir.VoidType(),
+                [
+                    self.map_ptr_type(key_type, value_type),
+                    key_type,
+                    self.value_param(value_type),
+                ],
             ),
             build,
         )
@@ -2395,11 +2499,17 @@ class RuntimeHelpers:
 
             builder.position_at_end(found_block)
             entries = builder.load(self._field(builder, mapping, 3))
-            builder.ret(builder.load(self._entry_field(builder, entries, entry_index, 1)))
+            slot = self._entry_field(builder, entries, entry_index, 1)
+            # The interior address for a value class, so `m[k].x = v`
+            # writes the entry — same reasoning as `array_get`.
+            builder.ret(slot if self.cg._value_class_of(value_type) else builder.load(slot))
 
         return self._get_or_define(
             f"omni.map.get.{self._map_suffix(key_type, value_type)}",
-            ir.FunctionType(value_type, [self.map_ptr_type(key_type, value_type), key_type]),
+            ir.FunctionType(
+                self.value_param(value_type),
+                [self.map_ptr_type(key_type, value_type), key_type],
+            ),
             build,
         )
 

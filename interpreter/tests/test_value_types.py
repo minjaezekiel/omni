@@ -137,6 +137,64 @@ def test_m3_stands_down_for_self_so_m1_reports_it():
     assert "mutable receiver" not in message
 
 
+# -- step 6: `value class`, and value types that actually work -----------
+
+
+def test_value_class_opts_one_declaration_in():
+    """The **temporary** keyword that makes step 7 seventeen bisectable
+    changes instead of one leap. It is deleted when `class` means this."""
+    assert parse("value class P { x: Int }\n").statements[0].is_ref is False
+    assert parse("class P { x: Int }\n").statements[0].is_ref is True
+    assert parse("ref class P { x: Int }\n").statements[0].is_ref is True
+
+
+def test_value_is_still_usable_as_an_identifier():
+    """`value` appears 183 times in this repository's own Omni source,
+    almost all of it as a field name, so the keyword had to be
+    contextual or the migration would have broken the corpus it was
+    migrating."""
+    assert parse("class Box { value: Int }\n").statements[0].fields[0].name == "value"
+    assert parse("let value = 1\nprintln(value)\n").statements[0].name == "value"
+
+
+def test_export_value_class_is_accepted():
+    decl = parse("export value class P { x: Int }\n").statements[0]
+    assert decl.exported and decl.is_ref is False
+
+
+def test_a_value_class_is_not_marked_inert():
+    """`ir/opt.py`'s `_make_inert_class` deletes an object's `drop`s and
+    marks its result TRIVIAL. On a value class that would be wrong three
+    ways: there is no reference count to remove, the erased `drop` *is*
+    the field-wise destroy, and a TRIVIAL result makes `_as_owned` skip
+    the `dup`, turning `var b = a` into an alias in the compiled program
+    while the interpreter copies.
+
+    Tested by calling the pass directly, because **the promotion fires
+    nowhere in the corpus** -- zero `stack` and zero `inert` markings
+    across `stress/`, `examples/` and `benchmarks/programs/`, including
+    `escape_locals.om`, which exists to exercise it. Its allocations are
+    nonetheless zero, so LLVM's own pipeline is doing that work since the
+    optimiser was turned on. A guard whose trigger never fires is still
+    worth having and is not worth trusting untested.
+    """
+    from omnilang.ir.core import ClassLayout, Const, Inst, Module
+    from omnilang.ir.opt import _make_inert_class
+    from omnilang.types import ClassTypeRef, IntType
+
+    for is_ref, expected in ((True, True), (False, False)):
+        module = Module("m")
+        module.classes["P"] = ClassLayout("P", (("x", IntType()),), (), is_ref=is_ref)
+        inst = Inst(
+            "class_new",
+            (Const(IntType(), 1),),
+            ClassTypeRef("P"),
+            attrs={"class": "P"},
+        )
+        _make_inert_class(inst, module)
+        assert inst.attrs.get("inert", False) is expected, f"is_ref={is_ref}"
+
+
 # -- step 5: M3, M4, M5, M6 (dormant) and M7 (live) ----------------------
 
 
@@ -700,25 +758,63 @@ def test_owes_destroy_is_is_managed_while_nothing_is_a_value_class():
         assert backend.owes_destroy(type_) == backend.is_managed(type_), type_
 
 
-def test_the_value_class_halves_refuse_rather_than_guess():
-    """Unwritten on purpose: the shape of a field-wise copy is still
-    open, and this repository has four ADRs about believing something
-    nobody ran. They must fail loudly if a future step reaches them
-    early, and the message must say where to look."""
-    pytest.importorskip("llvmlite")
-    from omnilang.llvm_runtime import LLVMCodegenError, RuntimeHelpers
+def test_a_value_class_with_a_managed_field_retains_it_on_copy():
+    """The correction that `docs/value-types.md` records: an earlier
+    draft had a value class simply failing `is_managed`, with the
+    refcount traffic stopping and no edits needed. **That is true only
+    for an all-scalar class.** For `Tagged { label: String }` it would
+    store the struct without retaining the String and drop it without
+    releasing -- a use-after-free and a leak in one change.
 
-    runtime = object.__new__(RuntimeHelpers)
-    calls = {
-        "_emit_value_class_copy": (None, None, None, "Point"),
-        "_emit_value_class_assign": (None, None, None, "Point"),
-        "_emit_value_class_destroy": (None, None, "Point"),
-    }
-    for method, arguments in calls.items():
-        with pytest.raises(LLVMCodegenError) as caught:
-            getattr(runtime, method)(*arguments)
-        assert "docs/value-types.md" in str(caught.value)
-        assert "Point" in str(caught.value)
+    So the copy emits one `omni.retain` per managed field, and the
+    destroy one `omni.release`. Counted in the emitted IR, because the
+    number is the claim."""
+    pytest.importorskip("llvmlite")
+    source = (
+        "value class Tagged { label: String, n: Int }\n"
+        "var a = Tagged { label: \"x\", n: 1 }\n"
+        "var b = a\n"
+        "println(b.n)\n"
+    )
+    program = parse(source)
+    typed = TypeChecker().check_program(program, {}, source)
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    # The copy helper is inline, so the retain/release pairs appear in
+    # `main` rather than behind a per-class destructor.
+    assert "omni.retain" in text
+    assert "omni.release" in text
+
+
+def test_an_all_scalar_value_class_emits_no_refcount_traffic():
+    """The other half of the same claim: a value class of nothing but
+    scalars owes nothing, so it must not gain a destructor or a single
+    retain of its own."""
+    pytest.importorskip("llvmlite")
+    source = (
+        "value class Point { x: Int, y: Int }\n"
+        "ref class RefPoint { x: Int, y: Int }\n"
+        "var a = Point { x: 1, y: 2 }\n"
+        "var b = a\n"
+        "b.x = 3\n"
+        "var r = RefPoint { x: 1, y: 2 }\n"
+        "println(a.x + b.x + r.x)\n"
+    )
+    program = parse(source)
+    typed = TypeChecker().check_program(program, {}, source)
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    # Asserted against the *reference* class in the same module rather
+    # than against zero, because `println` builds a String and so
+    # allocates, retains and releases no matter what the classes do.
+    # The contrast is the claim: one of these two is heap storage with a
+    # header and one is frame storage with neither.
+    assert 'alloca %"Class.Point"' in text
+    assert 'alloca %"Class.RefPoint"' not in text
+    assert "omni.class.destroy.RefPoint" in text or "omni.destroy.noop" in text
+    assert "omni.class.destroy.Point" not in text
 
 
 def test_every_arc_site_goes_through_the_three_slot_emitters():

@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Value types work, behind a temporary `value class` keyword.** A
+  `value class` is stored inline and copied on assignment: no heap
+  allocation, no reference count, no ARC header. The same program —
+  100,000 iterations of construct, copy, read a field — goes from
+  100,000 allocations and 300,000 refcount operations as a `ref class`
+  to **zero of each**.
+
+  `value class` is **temporary and will be removed.** It exists so the
+  change of `class`'s meaning arrives one declaration at a time, each
+  independently testable, rather than all at once. `ref class` is the
+  permanent spelling for the reference behaviour. `value` is contextual,
+  like `ref`: a field named `value` is still legal, which matters because
+  it is one of the most common field names there is.
+
+  What this covers: a second binding, a mutating method, a borrowed and
+  immutable parameter, a return (through the caller's storage), an array
+  element, a map value, `push`, a nested value class copied recursively,
+  a managed `String` field retained per copy, a reference type holding a
+  value-class field, an enum payload, and a closure capture.
+  `interpreter/stress/value_class.om` asserts all of it differentially —
+  every assertion is that a mutation through one holder is *not* visible
+  through another — and it goes through all seven oracles.
+
 - **Breaking: a `for` loop's variable is now immutable.** `for i in 0..n
   { i = 9 }` was accepted and is now a compile error. Nothing else about
   loops changed — reading the variable, declaring a `var` inside the

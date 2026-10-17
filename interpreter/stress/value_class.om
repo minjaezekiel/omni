@@ -1,0 +1,153 @@
+// Value types, through every path that can tell a copy from an alias.
+//
+// `value class` is the **temporary** opt-in keyword (docs/value-types.md):
+// it makes one declaration a value type while `class` still means a
+// reference type, so the migration is one bisectable change at a time
+// instead of one leap. The keyword is deleted when `class` means this.
+//
+// Every assertion here is that a mutation through one holder is *not*
+// visible through another. The interpreter aliases by nature and the
+// compiled backend copies bytes, so each one is a place the two runtimes
+// could disagree -- which is the ADR #53 bug class, and the reason this
+// file exists rather than a unit test.
+
+value class Point {
+    x: Int
+    y: Int
+
+    mutating def shift(dx: Int) -> Int {
+        self.x = self.x + dx
+        return self.x
+    }
+
+    def sum() -> Int {
+        return self.x + self.y
+    }
+}
+
+// -- a second binding copies ------------------------------------------
+var a = Point { x: 1, y: 2 }
+var b = a
+b.x = 99
+println(a.x)
+println(b.x)
+
+// -- a mutating method writes the receiver, and only it ----------------
+var c = a
+println(c.shift(10))
+println(a.x)
+println(c.sum())
+
+// -- a parameter is borrowed, and immutable ----------------------------
+def readSum(p: Point) -> Int {
+    return p.sum()
+}
+println(readSum(a))
+
+// -- a return comes back through the caller's storage ------------------
+def makePoint(n: Int) -> Point {
+    return Point { x: n, y: n * 2 }
+}
+var d = makePoint(5)
+d.x = 50
+println(d.x)
+println(makePoint(5).x)
+println(makePoint(7).sum())
+
+// -- an array element is storage; `push` copies into it ----------------
+var ps: Array<Point> = []
+push(ps, a)
+push(ps, b)
+a.y = 222
+println(ps[0].y)
+println(len(ps))
+
+ps[0].x = 1000
+println(ps[0].x)
+println(a.x)
+
+let literal = [Point { x: 1, y: 1 }, d]
+println(literal[1].x)
+
+// -- a map value is storage too ----------------------------------------
+var byName: Map<String, Point> = {}
+byName["first"] = a
+a.x = 777
+println(byName["first"].x)
+byName["first"].y = 31
+println(byName["first"].y)
+println(a.y)
+
+// -- a value class with a managed field, so the copy must retain -------
+value class Tagged {
+    label: String
+    p: Point
+
+    def describe() -> String {
+        return self.label
+    }
+}
+
+var t = Tagged { label: "alpha", p: Point { x: 3, y: 4 } }
+var u = t
+u.p.x = 33
+println(t.p.x)
+println(u.p.x)
+println(t.describe())
+println(u.describe())
+
+// The String field survives being copied into a container and read back
+var tags: Array<Tagged> = []
+push(tags, t)
+push(tags, u)
+println(tags[0].describe())
+println(tags[1].p.x)
+println(len(tags))
+
+// -- a reference type holding a value-class field -----------------------
+// The field is inline storage, so construction copies into it.
+ref class Holder {
+    inner: Point
+    name: String
+}
+
+var h = Holder { inner: d, name: "holder" }
+d.y = 999
+println(h.inner.y)
+let sameHolder = h
+sameHolder.inner.x = 42
+println(h.inner.x)
+
+// -- a value class in an enum payload ----------------------------------
+enum Shape {
+    At(Point),
+    Nowhere,
+}
+
+let where = At(a)
+a.x = 888
+match where {
+    case At(p) => { println(p.x) }
+    case Nowhere => { println(-1) }
+}
+
+// -- loops: the variable binds immutably (M7), so reads only -----------
+var total = 0
+for p in ps {
+    total = total + p.sum()
+}
+println(total)
+
+// -- many short-lived values, none of which may allocate ---------------
+var running = 0
+for i in 0..500 {
+    var tmp = Point { x: i, y: i }
+    var copy = tmp
+    running = running + copy.shift(1)
+}
+println(running)
+
+// -- a closure capturing a value class ----------------------------------
+let captured = Point { x: 12, y: 13 }
+let get = def () -> Int { return captured.sum() }
+println(get())

@@ -369,6 +369,28 @@ def _make_inert_class(inst: Inst, module: Module) -> None:
     layout = module.classes.get(inst.attrs["class"])
     if layout is None or any(is_managed(type_) for _, type_ in layout.fields):
         return
+    if not layout.is_ref:
+        # **Never a value class**, for three separate reasons, any one of
+        # which would be enough:
+        #
+        # There is nothing to remove. A value class has no header and no
+        # reference count, so the retains and releases this exists to
+        # delete were never emitted -- the optimisation's whole benefit
+        # is already unconditional.
+        #
+        # Erasing its `drop`s would skip its *destroy*. For a reference
+        # type a `drop` is a release that happens to run a destructor;
+        # for a value class it is the field-wise destroy itself, and
+        # "all fields trivial" above is checked against `is_managed`,
+        # which does not see through a nested value-class field.
+        #
+        # And `inert` makes `result_ownership` report TRIVIAL, which
+        # makes `_as_owned` skip the `dup` -- turning `var b = a` into an
+        # alias in the compiled program while the interpreter copies.
+        # That divergence is silent unless the program reads `a` back,
+        # which is the ADR #53 bug class. See docs/value-types.md's
+        # divergence register, which predicted this one.
+        return
     inst.attrs["inert"] = True
     for use in list(dict.fromkeys(inst.uses)):
         if use.op == "drop":

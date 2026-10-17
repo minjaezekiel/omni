@@ -97,7 +97,12 @@ typeExpr       := IDENT ("<" typeExpr ("," typeExpr)* ">")? "?"?
                   # for Option<T>, desugared here (M6b) — never reaches
                   # the checker/interpreter as anything but Option<T>.
 
-classDecl     := "ref"? "class" IDENT typeParamList? (":" IDENT)? "{" (classField | classMethod)* "}"
+classDecl     := ("ref" | "value")? "class" IDENT typeParamList? (":" IDENT)? "{" (classField | classMethod)* "}"
+                  # `value class` is **temporary**: it opts one
+                  # declaration into value semantics while `class` still
+                  # means a reference type, and is deleted when `class`
+                  # means it. `value` is contextual too — a field named
+                  # `value` is legal, and common.
 classMethod   := "private"? "mutating"? functionDecl
                   # In that order. `mutating` says the method writes
                   # `self`; it is required on a value class's method that

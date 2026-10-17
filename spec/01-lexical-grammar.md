@@ -19,11 +19,14 @@ only (Phase B) — see [10-self-hosting.md](./10-self-hosting.md).
 
 ### Contextual keywords
 
-`as`, `ref` and `mutating` are **not** in the list above. Each is special
-in exactly one grammar position — `as` after an import path, `ref`
-immediately before `class`, `mutating` immediately before a method's
-`def` — and is an ordinary identifier everywhere else, so `let as = 1`,
-`let ref = 1` and a field named `mutating` are all legal. Reserving a word
+`as`, `ref`, `value` and `mutating` are **not** in the list above. Each
+is special in exactly one grammar position — `as` after an import path,
+`ref` and `value` immediately before `class`, `mutating` immediately
+before a method's `def` — and is an ordinary identifier everywhere else,
+so `let as = 1`, `let ref = 1`, `let value = 1` and a field named
+`mutating` are all legal. `value` makes the case on its own: it is one of
+the most common field names there is, and appears 183 times in this
+repository's own Omni source. Reserving a word
 takes a name away from every program ever written in the language, which
 is a cost worth paying only when the grammar genuinely cannot be
 disambiguated without it. Rust reserved `ref` and then had to add raw

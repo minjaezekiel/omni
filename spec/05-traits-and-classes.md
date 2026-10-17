@@ -65,6 +65,31 @@ let ref = 1          // still a variable named `ref`
 ref class Node { }   // a reference-type declaration
 ```
 
+## `value class` (temporary)
+
+```
+value class Point {
+    x: Int
+    y: Int
+}
+```
+
+`value class` opts **one declaration** into value semantics while `class`
+still means a reference type: assigning one copies it, it needs no heap
+allocation and no reference count, and the rules under `mutating` below
+apply to it.
+
+**It is temporary and will be removed.** It exists so that the change of
+`class`'s meaning arrives one declaration at a time, each independently
+testable, instead of all at once. When `class` becomes a value type the
+keyword becomes redundant and is deleted; code written with it today
+should become plain `class` then. New code that wants the *reference*
+behaviour should say `ref class`, which is permanent.
+
+Like `ref`, `value` is a **contextual** keyword — a field or variable
+named `value` is still legal, which matters because `value` is one of the
+most common field names there is.
+
 ## `mutating`
 
 ```

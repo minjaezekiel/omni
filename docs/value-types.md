@@ -374,9 +374,95 @@ is new behaviour.
 | 3 | `ref` as a **contextual** keyword; `ref class` means what `class` means today | corpus IR unchanged; `ref class` and `class` lower to identical OmniIR *and* byte-identical LLVM; `stress/ref_class.om` through all 7 oracles; 1637 tests |
 | 4 | `mutating` as a **contextual** keyword; M1/M2 gated on `is_ref == False`, dormant; the trait-signature rule **live** | 21 type-error tests against a hand-built value `ClassDecl`; corpus IR unchanged; 7 oracles; bootstrap fixed point |
 | 5 | M3, M4, M5, M6 — dormant; **M7 live unconditionally**; M1 extended to inherited trait default bodies | M7 is a corpus-wide no-op (0 of 105 programs assign a loop variable; all 109 byte-identical); 23 new rule tests; 7 oracles; regex sweep; bootstrap fixed point |
-| 6 | **`value class` as temporary opt-in**, then convert declarations one at a time | all 7 oracles after **each** conversion |
+| 6a | **`value class` as temporary opt-in**, and value types that actually work: `alloca` storage, the three copy/destroy emitters, sret returns, container element storage, the interpreter's copy-on-store | `stress/value_class.om` (30 differential assertions) through all 7 oracles; corpus IR unchanged; 0 allocations for an all-scalar value class against 100,000 for the same program as a `ref class` |
+| 6b | convert declarations one at a time | all 7 oracles after **each** conversion |
 | 7 | **the flip**: `class` sets `is_ref=False`; delete `value class` | all 7 oracles, full suite, `bootstrap.sh`, `regex_sweep.py` |
 | 8 | the nine divergence tests; `examples/23_value_types.om`; error fixtures for M1–M7; the `omni lint` rule below | — |
+
+### Step 6a, as built
+
+**The headline number, measured.** The same program, 100,000 iterations
+of "construct, copy, read a field", differing only in one keyword:
+
+| | allocs | frees | retains | releases |
+|---|---|---|---|---|
+| `ref class` | 100,000 | 100,000 | 100,000 | 200,000 |
+| `value class` | **0** | **0** | **0** | **0** |
+
+**Two functions carry the whole backend change**, and they are a pair:
+
+- `_read_storage(slot)` — what reading a storage slot produces. A load
+  for every reference type; for a value class the slot *address*,
+  unloaded, because the storage is the value. Five sites read storage (a
+  class field, a global, an array element, an enum payload, a closure
+  capture) and five copies of that rule would be five chances for one to
+  be a load that should not be.
+- `_init_storage(slot, value)` — what writing a *fresh* storage slot
+  takes. A plain store for every reference type, because OmniIR marks
+  these operands `consumes` and the +1 was already taken by the `dup`
+  that produced them; for a value class, `emit_copy_init`, because there
+  is no +1 to inherit — the operand is an address and the slot is bytes.
+
+Four sites write fresh storage, and the fourth was found by hitting the
+same `cannot store %Class.Point* to %Class.Point*` three times in a row.
+That repetition was the signal to stop patching sites and write the
+function.
+
+**`sret` is not optional, and the bug it fixes passes a casual test.** A
+value class is an address, and a local's address dies with the frame, so
+`return Point { ... }` hands back bytes the next call overwrites. `var r
+= make()` reads them in time and prints the right answer; `println(make().x)`
+does not, because `print`'s own frame clobbers them first. So the caller
+allocates the storage and passes its address as a hidden first parameter
+and the callee returns void. **No `noalias` on that pointer** — it is a
+real claim, it buys nothing this backend can use, and with LLVM's
+pipeline now on at -O2 a false one would be acted upon rather than
+ignored (ADR #65).
+
+**Container elements are passed by address, with one exception that is
+the interesting one.** `array_get` and `map_get` return the element's
+*interior* address, which is what makes `a[i].x = v` write the element
+rather than a copy of it. `array_pop` deliberately does **not**: it has
+just decremented the length, so an interior pointer is past the end and
+the next `push` overwrites it. It copies out into caller-provided storage
+instead. The transfer is still a transfer and still takes no reference —
+the caller's slot inherits the one the array gave up — which is why that
+one is a raw struct copy and not `emit_copy_init`.
+
+**The interpreter needed the copy and the retain to be separate
+functions**, and discovering that cost a test. `arc.py`'s
+`_owned_contents` deliberately does not own container elements: nothing
+retains an element on the way in, so releasing one on the way out would
+count down what was never counted up. Routing array literals, `push`,
+`values`, `map` and `filter` through one copy-and-retain helper therefore
+made every array literal leak in the model. `21_regex.om` was the only
+test that noticed. So `_copied` copies, `_stored` copies and retains, and
+which one a site uses is decided by whether that site retained before
+value types existed.
+
+**The differential oracle earned its keep immediately.** `At(a)` — a
+value class in an enum payload — aliased in the interpreter and copied
+natively, so `a.x = 888` afterwards printed 888 under `omni run` and 777
+compiled. Nothing in the type system could see it. It was found by
+`stress/value_class.om` on its first run, which is the argument for that
+file being a differential program rather than a unit test.
+
+**`_make_inert_class` now refuses a value class**, for three independent
+reasons: there is no reference count to remove, the erased `drop` *is*
+the field-wise destroy, and `inert` makes `result_ownership` report
+TRIVIAL, which makes `_as_owned` skip the `dup` — turning `var b = a`
+into an alias compiled and a copy interpreted. The divergence register
+predicted this one.
+
+> **An aside that is not this milestone's business but should not be
+> lost.** While testing that guard: **D4's escape analysis promotes
+> nothing in the entire corpus.** Zero `stack` and zero `inert` markings
+> across `stress/`, `examples/` and `benchmarks/programs/` — including
+> `escape_locals.om`, which exists to exercise it and whose header says
+> so. Its allocation count is nonetheless zero, so LLVM's own pipeline
+> has been doing that work since ADR #65 turned the optimiser on. The
+> guard above is therefore correct and unreachable. Worth a look of its
+> own; recorded here rather than chased.
 
 **M3 stands down for `self` so that M1 reports it** (step 5, as built).
 Both rules catch a write to `self` from a non-mutating method — the

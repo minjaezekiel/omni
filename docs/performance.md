@@ -387,3 +387,25 @@ is the argument for `crosslang` existing at all.
 - [Swift: `-Ounchecked` should not remove overflow checks](https://forums.swift.org/t/retain-overflow-checks-when-compiled-with-ounchecked/54450) and [it changes results](https://forums.swift.org/t/associative-arithmetic-operation-order-matters-in-swift/66571) — why Omni will not have such a flag
 - [Auto-vectorization in LLVM](https://llvm.org/docs/Vectorizers.html) — `-Rpass-analysis=loop-vectorize`, which is how the `matrix` cause was identified
 - [Current state of JVM escape analysis](https://www.jfokus.se/jfokus20-preso/Current-state-of-JVM-Escape-Analysis-and-downstream-optimizations.pdf) — flow-insensitive C2 versus Graal's PEA
+
+## Noted, not chased: D4's escape analysis promotes nothing
+
+Found while adding a guard to `ir/opt.py` for value types, and recorded
+here because it is a performance fact rather than a value-types one.
+
+`ir/opt.py` marks a `class_new` or `array_new` `stack` when it proves the
+object never leaves the frame, and then marks an all-scalar one `inert`
+to delete its reference counting. Across `interpreter/stress/`,
+`examples/` and `benchmarks/programs/` the count of each is **zero** —
+including `benchmarks/programs/escape_locals.om`, which exists to
+exercise exactly this and whose own header says the instances in it
+"should stop being heap allocations entirely".
+
+`escape_locals`'s allocation count *is* zero, so the optimisation is
+happening — LLVM's own pipeline has been doing it since ADR #65 turned
+the optimiser on, and the benchmark cannot tell which layer did the work.
+That makes this a question about whether D4's IR-level pass still earns
+its complexity, not a correctness problem and not a regression. It is
+the fifth time in this repository that a documented, believed property
+turned out never to run (ADRs #59, #63, #64, #65), so it is written down
+rather than remembered.
