@@ -372,11 +372,41 @@ is new behaviour.
 | 1 | the `is_ref` bit in its three places; `_is_ref_class` returning `True`; propagation; a consistency assertion between checker and AST | byte-identical IR corpus-wide |
 | 2 | `_storage_type` at 14 sites; `_value_class_of`; `_class_field_ref`; `owes_destroy`; `emit_copy_init`/`emit_copy_assign`/`emit_destroy` replacing the 9 inline retain/release pairs. Pure refactor; every new branch dead | 88 of 109 byte-identical, the other 21 **instruction-identical up to order** (`ir_reorder_check.py`); 7 oracles; 1627 tests; bootstrap fixed point — the step that pays for the plan |
 | 3 | `ref` as a **contextual** keyword; `ref class` means what `class` means today | corpus IR unchanged; `ref class` and `class` lower to identical OmniIR *and* byte-identical LLVM; `stress/ref_class.om` through all 7 oracles; 1637 tests |
-| 4 | `mutating` keyword; M1/M2 gated on `is_ref == False`, dormant | type-error tests against a hand-built value `ClassDecl` |
+| 4 | `mutating` as a **contextual** keyword; M1/M2 gated on `is_ref == False`, dormant; the trait-signature rule **live** | 21 type-error tests against a hand-built value `ClassDecl`; corpus IR unchanged; 7 oracles; bootstrap fixed point |
 | 5 | M5, M6, addressability for M3/M4 — dormant; **M7 live unconditionally** | M7 is a corpus-wide no-op; `bootstrap.sh` fixed point |
 | 6 | **`value class` as temporary opt-in**, then convert declarations one at a time | all 7 oracles after **each** conversion |
 | 7 | **the flip**: `class` sets `is_ref=False`; delete `value class` | all 7 oracles, full suite, `bootstrap.sh`, `regex_sweep.py` |
 | 8 | the nine divergence tests; `examples/23_value_types.om`; error fixtures for M1–M7; the `omni lint` rule below | — |
+
+**M1's walk is generic, not a visitor** (step 4, as built). Finding "does
+this method write `self`?" is a walk over the frozen dataclasses, not a
+visitor per node type, and the reason is asymmetric risk: a visitor that
+forgot a node type added later would *silently miss* a mutation, and a
+missed M1 is a method that writes the caller's copy without saying so. A
+generic walk cannot be wrong about a node it has never heard of. It finds
+writes nested arbitrarily deep and inside closures, both tested.
+
+The predicate it uses is `self`-storage, not `self`-anything.
+`self.n = 1` writes these bytes; `self.items[0] = 1` does not, because
+`Array` stays a reference type; `self.inner.x = 1` does when `inner` is a
+value-class field and does not when it is a `ref class` field. The second
+of those is the wart named below, and the reason Swift's rule catches a
+case Omni's cannot.
+
+**The trait-signature rule is live today**, unlike M1 and M2: it compares
+two declarations and needs no value type to be meaningful. An override
+may be *less* mutating, never more — a caller that reached the method
+through the trait was checked against the trait's bit, so an override
+that newly mutates would write a receiver the caller was told it could
+hold immutably. A class that takes the trait's default body inherits the
+bit, which means M2 applies at its call sites even though the class
+declares nothing.
+
+**`_immutable_receiver_reason` is M2's predicate and M3/M4's too.**
+Written once in step 4 for M2, wired to the assignment rules in step 5:
+"can this expression be mutated through" is the same question whether
+what follows is a `mutating` call or a field store, and two
+implementations of it would be two chances to disagree.
 
 **`ref` is contextual, not reserved** (step 3, as built). It is special
 only immediately before `class`, which `_at_ref_class` settles with two

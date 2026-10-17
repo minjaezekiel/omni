@@ -472,6 +472,41 @@ class Parser:
             and self._peek_after().type is TokenType.CLASS
         )
 
+    def _match_mutating(self) -> bool:
+        """`mutating` before a method's `def`/`compute`/`async`, if it is
+        there.
+
+        **Contextual, like `ref` and `as`** (see `_at_ref_class`). Inside
+        a class body a field is `IDENT ":" type` and a method is
+        `[private] [mutating] def ...`, so two tokens settle it: a
+        `mutating` followed by `:` is a field with an unfortunate name
+        and keeps working.
+
+        `private` is a reserved word and this is not, which is an
+        inconsistency worth naming: `private` predates the rule written
+        down in spec/01, and un-reserving it is a separate change with
+        its own compatibility question.
+        """
+        if not (self._check(TokenType.IDENT) and self._peek().lexeme == "mutating"):
+            return False
+        following = self._peek_after().type
+        if following in (TokenType.DEF, TokenType.COMPUTE, TokenType.ASYNC):
+            self._advance()
+            return True
+        if following is TokenType.COLON:
+            # `mutating: Int` — a field that happens to be called
+            # `mutating`, which is the whole point of the keyword being
+            # contextual. Not consumed.
+            return False
+        # Anything else is a misplaced modifier, and saying so beats the
+        # error the field branch would otherwise produce ("expected ':'
+        # after field name 'mutating'"), which points at the right line
+        # and describes the wrong problem.
+        raise self._error(
+            "'mutating' goes immediately before 'def' — write "
+            "'private mutating def ...' when both apply"
+        )
+
     def _record_import(self, index: int) -> None:
         """`import "./other.om"` — recorded, not followed.
 
@@ -752,7 +787,7 @@ class Parser:
         self._skip_optional_semicolon()
         return ExprStmt(expr)
 
-    def _function_decl(self, private: bool = False) -> FunctionDecl:
+    def _function_decl(self, private: bool = False, mutating: bool = False) -> FunctionDecl:
         compute_modifier = self._optional_compute_modifier()
         is_async = bool(self._match(TokenType.ASYNC))
         self._consume(TokenType.DEF, "expected 'def'")
@@ -766,7 +801,15 @@ class Parser:
             return_type = self._type_expr()
         body = self._block()
         return FunctionDecl(
-            name, tuple(params), return_type, body, compute_modifier, is_async, type_params, private=private
+            name,
+            tuple(params),
+            return_type,
+            body,
+            compute_modifier,
+            is_async,
+            type_params,
+            private=private,
+            mutating=mutating,
         )
 
     def _function_expr(self) -> FunctionExpr:
@@ -911,8 +954,14 @@ class Parser:
             # one is decided by what follows it, same as `weak`/`unowned`
             # already only make sense on fields.
             is_private = bool(self._match(TokenType.PRIVATE))
+            is_mutating = self._match_mutating()
             if self._check(TokenType.DEF) or self._check(TokenType.COMPUTE) or self._check(TokenType.ASYNC):
-                methods.append(self._function_decl(private=is_private))
+                method = self._function_decl(private=is_private, mutating=is_mutating)
+                if is_mutating and method.name == "__init__":
+                    raise self._error(
+                        "'__init__' is already mutating — remove the keyword"
+                    )
+                methods.append(method)
             else:
                 # M15 — `weak`/`unowned` field modifiers, mutually
                 # exclusive; see spec/04-memory-model-arc.md. Orthogonal
@@ -941,7 +990,12 @@ class Parser:
             # trait's own other default method bodies, never part of the
             # public contract implementers/callers see. See infer.py.
             is_private = bool(self._match(TokenType.PRIVATE))
-            methods.append(self._function_decl(private=is_private))
+            # M1 — `mutating` is part of a trait method's *signature*, so
+            # a conforming class's override has to agree about it. The
+            # trait's own default body is checked against it too, since
+            # those bodies get monomorphized into each conforming class.
+            is_mutating = self._match_mutating()
+            methods.append(self._function_decl(private=is_private, mutating=is_mutating))
         self._consume(TokenType.RBRACE, f"expected '}}' to close trait '{name}'")
         return TraitDecl(name, tuple(methods))
 

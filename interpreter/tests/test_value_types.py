@@ -16,11 +16,13 @@ default to the conservative answer, and both defaults are pinned here.
 
 from __future__ import annotations
 
+import dataclasses
 import pathlib
 
 import pytest
 
 from omnilang.ast_nodes import ClassDecl
+from omnilang.errors import OmniTypeError
 from omnilang.infer import TypeChecker
 from omnilang.ir.core import ClassLayout
 from omnilang.ir.lower import lower_program
@@ -96,6 +98,248 @@ def test_the_backend_reads_ref_ness_from_the_layout():
     # than raise: the backend asks about LLVM type names, which include
     # types no `ClassLayout` describes.
     assert backend._is_ref_class("NoSuchClass") is True
+
+
+# -- step 4: `mutating`, M1 and M2 ---------------------------------------
+#
+# Both rules are gated on `is_ref == False`, and nothing sets that yet, so
+# they can only be tested against a **hand-built** value `ClassDecl`.
+# `_as_value_classes` is that harness: it rewrites the declaration the
+# parser produced, which is exactly what step 7 will do for real. Writing
+# the rules now and testing them this way means the flip is a one-line
+# change to a rule that already works, rather than the first time it runs.
+
+
+def _as_value_classes(source: str, *names: str):
+    """Check `source` with the named classes rewritten to value types."""
+    program = parse(source)
+    program = dataclasses.replace(
+        program,
+        statements=tuple(
+            dataclasses.replace(stmt, is_ref=False)
+            if isinstance(stmt, ClassDecl) and stmt.name in names
+            else stmt
+            for stmt in program.statements
+        ),
+    )
+    return TypeChecker().check_program(program, {}, source)
+
+
+_GROW = "class P {{ x: Int\n  {}def grow() {{ self.x = self.x + 1 }} }}\n"
+_MUTATING_GROW = "class P { x: Int\n  mutating def grow() { self.x = 1 } }\n"
+
+
+# the keyword itself
+
+
+def test_mutating_sets_the_bit_and_plain_def_does_not():
+    decl = parse(_GROW.format("mutating ")).statements[0]
+    assert decl.methods[0].mutating is True
+    assert parse(_GROW.format("")).statements[0].methods[0].mutating is False
+
+
+def test_mutating_is_a_contextual_keyword():
+    """A field named `mutating` keeps working, and so does a variable.
+    Same reasoning as `ref`: inside a class body a field is
+    `IDENT ":" type` and a method is `[private] [mutating] def`, so two
+    tokens of lookahead settle it."""
+    assert parse("class C { mutating: Int }\n").statements[0].fields[0].name == "mutating"
+    assert parse("let mutating = 1\nprintln(mutating)\n").statements[0].name == "mutating"
+
+
+def test_mutating_is_rejected_on_init():
+    """`__init__` exists to assign every field, so it is implicitly
+    mutating; letting it also *say* so would be noise with no
+    alternative spelling."""
+    from omnilang.errors import OmniError
+
+    with pytest.raises(OmniError, match="already mutating"):
+        parse("class C { n: Int\n  mutating def __init__(x: Int) { self.n = x } }\n")
+
+
+def test_a_misplaced_mutating_says_what_it_means():
+    """Without this the field branch takes over and reports "expected
+    ':' after field name 'mutating'" -- the right line, the wrong
+    problem. The order is `private mutating def`, and the error says so
+    rather than leaving it to be guessed."""
+    from omnilang.errors import OmniError
+
+    for source in (
+        "class C { n: Int\n  mutating n2: Int }\n",
+        "class C { n: Int\n  mutating private def f() { println(1) } }\n",
+    ):
+        with pytest.raises(OmniError, match="immediately before 'def'"):
+            parse(source)
+
+
+def test_private_mutating_def_is_the_accepted_order():
+    decl = parse(
+        "class C { n: Int\n  private mutating def f() { self.n = 1 } }\n"
+    ).statements[0]
+    assert decl.methods[0].private and decl.methods[0].mutating
+
+
+def test_mutating_works_on_a_trait_method():
+    decl = parse("trait T { mutating def go() -> Int { return 1 } }\n").statements[0]
+    assert decl.methods[0].mutating is True
+
+
+# M1 -- a method writing `self` must say so
+
+
+def test_m1_fires_on_a_value_class():
+    with pytest.raises(OmniTypeError, match="not declared 'mutating'"):
+        _as_value_classes(_GROW.format(""), "P")
+
+
+def test_m1_names_both_fixes():
+    """Which fix is right depends on what the type is *for*, and the
+    compiler cannot tell, so the error offers both."""
+    with pytest.raises(OmniTypeError) as caught:
+        _as_value_classes(_GROW.format(""), "P")
+    message = str(caught.value)
+    assert "mutating def grow" in message
+    assert "ref class P" in message
+
+
+def test_m1_is_dormant_on_a_reference_type():
+    _as_value_classes(_GROW.format(""))  # no class rewritten
+
+
+def test_m1_is_satisfied_by_the_keyword():
+    _as_value_classes(_GROW.format("mutating "), "P")
+
+
+def test_m1_finds_a_write_nested_three_deep():
+    """The walk is generic over the frozen dataclasses rather than a
+    visitor per node type, so nesting depth and node kind are both
+    irrelevant to it. A visitor that forgot a node type added later
+    would silently miss a mutation."""
+    with pytest.raises(OmniTypeError, match="not declared 'mutating'"):
+        _as_value_classes(
+            "class P { x: Int\n"
+            "  def grow() { if true { while false { self.x = 1 } } } }\n",
+            "P",
+        )
+
+
+def test_m1_finds_a_write_inside_a_closure():
+    """`self.x = 1` inside a `def () { }` in a method body still writes
+    `self`, so the walk descends into closures on purpose."""
+    with pytest.raises(OmniTypeError, match="not declared 'mutating'"):
+        _as_value_classes(
+            "class P { x: Int\n"
+            "  def grow() { let f = def () -> Int { self.x = 2\n"
+            " return 1 }\n println(f()) } }\n",
+            "P",
+        )
+
+
+def test_m1_ignores_a_write_through_a_reference_type_field():
+    """`self.items[0] = 1` does not write this struct's bytes: `Array`
+    stays a reference type, so the write lands in a shared buffer. This
+    is the wart docs/value-types.md names, and the reason Swift's rule
+    catches a case Omni's cannot -- Swift's Array is a value type too."""
+    _as_value_classes(
+        "class P { items: Array<Int>\n  def grow() { self.items[0] = 1 } }\n", "P"
+    )
+
+
+def test_init_is_implicitly_mutating():
+    _as_value_classes(
+        "class P { x: Int\n  def __init__(n: Int) { self.x = n } }\n", "P"
+    )
+
+
+# M2 -- reaching a mutating method needs a mutable receiver
+
+
+def test_m2_rejects_a_let_receiver():
+    with pytest.raises(OmniTypeError, match="mutable receiver"):
+        _as_value_classes(_MUTATING_GROW + "let p = P { x: 1 }\np.grow()\n", "P")
+
+
+def test_m2_accepts_a_var_receiver():
+    _as_value_classes(_MUTATING_GROW + "var p = P { x: 1 }\np.grow()\n", "P")
+
+
+def test_m2_is_dormant_on_a_reference_type():
+    _as_value_classes(_MUTATING_GROW + "let p = P { x: 1 }\np.grow()\n")
+
+
+def test_m2_rejects_a_temporary_receiver():
+    """A mutation of an sret temporary is discarded natively and lands on
+    a live object under `omni run` -- the ADR #53 divergence class. The
+    output only differs if the program reads it back, so the rule has to
+    reject the expression rather than hope."""
+    with pytest.raises(OmniTypeError, match="temporary value"):
+        _as_value_classes(
+            _MUTATING_GROW
+            + "def make() -> P { return P { x: 1 } }\nmake().grow()\n",
+            "P",
+        )
+
+
+def test_m2_allows_a_mutating_method_to_call_another():
+    _as_value_classes(
+        "class P { x: Int\n"
+        "  mutating def a() { self.b() }\n"
+        "  mutating def b() { self.x = 1 } }\n"
+        "var p = P { x: 1 }\np.a()\n",
+        "P",
+    )
+
+
+def test_m2_rejects_a_mutating_call_from_a_non_mutating_method():
+    """`self` is bound immutably in the environment, and what makes it
+    writable is the enclosing method's own `mutating` bit."""
+    with pytest.raises(OmniTypeError, match="'self' is not mutable here"):
+        _as_value_classes(
+            "class P { x: Int\n"
+            "  def a() { self.b() }\n"
+            "  mutating def b() { self.x = 1 } }\n"
+            "var p = P { x: 1 }\np.a()\n",
+            "P",
+        )
+
+
+# traits -- `mutating` is part of the signature
+
+
+def test_a_trait_override_may_not_mutate_more():
+    """A caller that reached the method through the trait was checked
+    against the trait's bit, so an override that newly mutates would
+    write a receiver the caller was told it could hold immutably."""
+    with pytest.raises(OmniTypeError, match="cannot mutate more"):
+        _as_value_classes(
+            "trait T { def go() { println(1) } }\n"
+            "class P: T { x: Int\n  mutating def go() { self.x = 1 } }\n",
+            "P",
+        )
+
+
+def test_a_trait_override_may_mutate_less():
+    """Safe and useful: a conforming class whose version happens not to
+    write `self` still satisfies a caller prepared for one that does."""
+    _as_value_classes(
+        "trait T { mutating def go() { println(1) } }\n"
+        "class P: T { x: Int\n  def go() { println(2) } }\n"
+        "var p = P { x: 1 }\np.go()\n",
+        "P",
+    )
+
+
+def test_a_class_inherits_mutating_from_a_trait_default_body():
+    """The trait's default body becomes the class's method, so its bit
+    comes with it -- which means M2 applies at the call site even though
+    the class declares nothing."""
+    with pytest.raises(OmniTypeError, match="mutable receiver"):
+        _as_value_classes(
+            "trait T { mutating def go() { println(1) } }\n"
+            "class P: T { x: Int }\n"
+            "let p = P { x: 1 }\np.go()\n",
+            "P",
+        )
 
 
 # -- step 3: the `ref` keyword --------------------------------------------

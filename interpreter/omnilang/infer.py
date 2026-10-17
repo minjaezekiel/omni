@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from contextlib import contextmanager
 from typing import Any
 
@@ -228,6 +229,18 @@ class TypeChecker:
         self.traits: dict[str, ast.TraitDecl] = {}
         self.class_fields: dict[str, dict[str, Type]] = {}
         self.class_methods: dict[str, dict[str, FunctionType]] = {}
+        #: Which methods of each class are declared `mutating`, by class
+        #: name. The checker's copy of `FunctionDecl.mutating`, needed at
+        #: a *call site*, which has only the receiver's type in hand and
+        #: no AST node for the method. Merged with the trait's bits,
+        #: because a method a class inherits from a trait's default body
+        #: is as mutating as the trait declared it. See
+        #: docs/value-types.md's M1 and M2.
+        self.class_method_mutating: dict[str, frozenset[str]] = {}
+        #: Is the method body being checked right now declared `mutating`?
+        #: What makes `self` writable inside one — the receiver half of
+        #: M2, since `self` is bound immutably in the environment.
+        self._current_method_mutating: bool = False
         #: Which classes are `ref class` — reference types — by name.
         #: The checker's copy of `ClassDecl.is_ref`, so the rules that
         #: only apply to value types can be written without an AST node
@@ -755,6 +768,11 @@ class TypeChecker:
             self.class_field_privacy[stmt.name] = {f.name for f in stmt.fields if f.private}
 
             method_types: dict[str, FunctionType] = {}
+            # M1 — `mutating` is part of a trait method's *signature*,
+            # inherited by a class that takes the trait's default body
+            # and binding on one that overrides it.
+            trait_mutating: dict[str, bool] = {}
+            mutating: set[str] = set()
             if stmt.trait_name is not None:
                 trait_def = self.traits.get(stmt.trait_name)
                 if trait_def is not None:
@@ -768,6 +786,9 @@ class TypeChecker:
                         if m.private:
                             continue
                         method_types[m.name] = self._function_type(m)
+                        trait_mutating[m.name] = m.mutating
+                        if m.mutating:
+                            mutating.add(m.name)
             for m in stmt.methods:
                 if m.name == "__init__":
                     # M22 — a constructor, not an ordinary method: kept
@@ -776,7 +797,30 @@ class TypeChecker:
                     self.class_init[stmt.name] = self._function_type(m)
                     continue
                 method_types[m.name] = self._function_type(m)
+                # **An override may be less mutating, never more.** A
+                # caller that reached this method through the trait was
+                # type-checked against the trait's bit, so an override
+                # that newly mutates would write a receiver the caller
+                # was told it could hold immutably. The other direction
+                # is safe and useful: a conforming class whose own
+                # version happens not to write `self` still satisfies a
+                # caller prepared for one that does.
+                if m.mutating and trait_mutating.get(m.name) is False:
+                    raise self._error(
+                        f"'{stmt.name}.{m.name}' is declared 'mutating', but "
+                        f"'{stmt.trait_name}.{m.name}' is not — a conforming "
+                        "method cannot mutate more than the trait it satisfies "
+                        f"(declare '{stmt.trait_name}.{m.name}' mutating too)"
+                    )
+                if m.mutating:
+                    mutating.add(m.name)
+                elif m.name in mutating:
+                    # The class's own non-mutating version replaces the
+                    # trait's default body, so the inherited bit goes
+                    # with it.
+                    mutating.discard(m.name)
             self.class_methods[stmt.name] = method_types
+            self.class_method_mutating[stmt.name] = frozenset(mutating)
             self.class_method_privacy[stmt.name] = {m.name for m in stmt.methods if m.private}
 
     def _check_weak_unowned_field(self, class_name: str, f: ast.ClassField) -> None:
@@ -835,7 +879,12 @@ class TypeChecker:
                 self._current_expected_return = ret_type
                 self._purity_boundary = body_env if m.compute == "pure" else None
                 self._is_async_context = m.is_async
+                # `__init__` exists to assign every field, so it is
+                # implicitly mutating (the parser rejects the keyword on
+                # it). See `_check_mutating` for the rest of M1.
+                self._current_method_mutating = m.mutating or m.name == "__init__"
                 self._check_stmt(m.body, body_env, ret_type)
+                self._current_method_mutating = False
                 if m.name == "__init__":
                     self._check_init_definite_assignment(stmt, m)
                 else:
@@ -845,6 +894,11 @@ class TypeChecker:
                     self._check_returns_on_every_path(m, ret_type)
             self._purity_boundary = None
             self._is_async_context = False
+            # After the bodies, so an M1 error never pre-empts a plain
+            # type error in the same method: "you assigned a String to an
+            # Int field" is more useful than "this method should be
+            # mutating" when both are true.
+            self._check_mutating(stmt)
         self._current_class = None
 
     # -- M22: __init__ definite-assignment ---------------------------------
@@ -946,6 +1000,161 @@ class TypeChecker:
             and isinstance(expr.target, ast.MemberExpr)
             and isinstance(expr.target.object, ast.Identifier)
             and expr.target.object.name == "self"
+        )
+
+    # -- M1/M2: `mutating` (docs/value-types.md) --------------------------
+    #
+    # Both rules are **gated on `is_ref == False`** and so are dormant
+    # until a declaration becomes a value type. They are written now, and
+    # tested against a hand-built value `ClassDecl`, because the step
+    # that flips the default should be a one-line change to a rule that
+    # already works rather than the first time it runs.
+    #
+    # Why they exist at all: on a value class `self` is an inline struct
+    # the caller owns, so a method writing it writes the *caller's* copy
+    # and the caller has to be holding something writable. On a `ref
+    # class` every handle already reaches a shared mutable object, so
+    # neither rule applies -- which is what makes `ref class` a way to
+    # silence the error rather than a second thing to fix.
+
+    def _check_mutating(self, stmt: ast.ClassDecl) -> None:
+        """M1 -- a method of a value class that writes `self` must say so.
+
+        **Required, not inferred**, and the inference is used only to
+        write the error. Inferring the bit would make a method's contract
+        change when its body changes: add an assignment, and a caller
+        three files away stops compiling with an error pointing at the
+        call rather than at the line that caused it. Swift made the same
+        choice for the same reason.
+
+        The error names *both* fixes, because which one is right depends
+        on what the type is for and the compiler cannot tell.
+        """
+        if stmt.is_ref:
+            return
+        for method in stmt.methods:
+            if method.name == "__init__" or method.mutating:
+                continue
+            if not self._writes_self_storage_anywhere(method.body, stmt.name):
+                continue
+            self._current_stmt = method
+            raise self._error(
+                f"'{stmt.name}.{method.name}' assigns to a field of 'self', but "
+                f"'{stmt.name}' is a value type and the method is not declared "
+                "'mutating' — write 'mutating def "
+                f"{method.name}(...)', or declare 'ref class {stmt.name}' if "
+                "instances are meant to be shared"
+            )
+
+    def _writes_self_storage_anywhere(self, node, class_name: str) -> bool:
+        """Does anything in this subtree assign into `self`'s own bytes?
+
+        A **generic** walk over the frozen dataclasses rather than a
+        visitor per node type, and deliberately so: a visitor that
+        forgot a node type added later would silently miss a mutation,
+        and a missed M1 is a method that writes the caller's copy without
+        saying it does. A generic walk cannot be wrong about a node it
+        has never heard of. It descends into closures on purpose --
+        `self.x = 1` inside a `def () { }` in a method body still writes
+        `self`.
+        """
+        stack = [node]
+        while stack:
+            current = stack.pop()
+            if isinstance(current, ast.AssignExpr) and self._writes_self_storage(
+                current.target, class_name
+            ):
+                return True
+            if dataclasses.is_dataclass(current) and not isinstance(current, type):
+                stack.extend(
+                    getattr(current, field.name)
+                    for field in dataclasses.fields(current)
+                )
+            elif isinstance(current, (tuple, list)):
+                stack.extend(current)
+        return False
+
+    def _writes_self_storage(self, target: ast.Expr, class_name: str) -> bool:
+        """Does assigning to `target` write this class's own storage?
+
+        `self.n = 1` does. `self.items[0] = 1` does **not**: `items` is
+        an `Array`, which stays a reference type, so that write lands in
+        a shared buffer rather than in this struct's bytes. That is the
+        wart docs/value-types.md names and the reason Swift's answer
+        differs here -- its `Array` is a value type too, so Swift's rule
+        catches that case and Omni's cannot.
+
+        `self.inner.x = 1` *does* when `inner` is a value-class field,
+        because `inner` is stored inline and the write lands in these
+        bytes. It does not when `inner` is a `ref class` field, which is
+        a pointer to someone else's object.
+        """
+        if not isinstance(target, ast.MemberExpr):
+            return False
+        chain = []
+        node: ast.Expr = target
+        while isinstance(node, ast.MemberExpr):
+            chain.append(node.name)
+            node = node.object
+        if not (isinstance(node, ast.Identifier) and node.name == "self"):
+            return False
+        # `chain` is outermost-first, so walking it in reverse walks
+        # outwards from `self`. The last element is the field being
+        # written and is not traversed -- only the path to it.
+        current = class_name
+        for field in reversed(chain[1:]):
+            field_type = self.class_fields.get(current, {}).get(field)
+            if not isinstance(field_type, ClassTypeRef):
+                return False
+            if self.class_is_ref.get(field_type.name, True):
+                return False
+            current = field_type.name
+        return True
+
+    def _immutable_receiver_reason(self, expr: ast.Expr, env: TypeEnv) -> str | None:
+        """Why `expr` cannot be mutated through, or None if it can.
+
+        The receiver side of M2, and the predicate M3/M4 will share: a
+        value class is mutated *in place*, so the mutation has to reach
+        storage that outlives the expression and that the holder is
+        allowed to write.
+        """
+        if isinstance(expr, ast.Identifier):
+            if expr.name == "self":
+                if self._current_method_mutating:
+                    return None
+                return (
+                    "'self' is not mutable here — declare the enclosing method "
+                    "'mutating'"
+                )
+            entry = env.lookup(expr.name)
+            if entry is None:
+                return None  # an undefined name is reported by the caller
+            if not entry[1]:
+                return (
+                    f"'{expr.name}' was declared with 'let' — use 'var' if it "
+                    "needs to change"
+                )
+            return None
+        if isinstance(expr, ast.MemberExpr):
+            obj_type = self.expr_types.get(id(expr.object))
+            if isinstance(obj_type, ClassTypeRef) and not self.class_is_ref.get(
+                obj_type.name, True
+            ):
+                # Inline storage: writing the field writes the object,
+                # so the object itself has to be mutable.
+                return self._immutable_receiver_reason(expr.object, env)
+            # A `ref class` field, or a type we have no record for: the
+            # handle may be immutable while the object it names is not.
+            return None
+        if isinstance(expr, ast.IndexExpr):
+            # `Array` and `Map` stay reference types, so an element is
+            # mutable however the container was bound. The container
+            # itself still has to be a path rather than a temporary.
+            return self._immutable_receiver_reason(expr.object, env)
+        return (
+            "the receiver is a temporary value, so a mutation would be "
+            "discarded — assign it to a 'var' first"
         )
 
     @staticmethod
@@ -2129,12 +2338,38 @@ class TypeChecker:
     def _synth_MemberExpr(self, expr: ast.MemberExpr, env: TypeEnv) -> Type:
         obj_type = self._synth(expr.object, env)
         if isinstance(obj_type, ClassTypeRef):
+            self._check_mutating_receiver(expr, obj_type, env)
             return self._member_type(obj_type, expr.name)
         if isinstance(obj_type, TypeVar):
             return self._bounded_type_var_member(obj_type, expr.name)
         if isinstance(obj_type, AnyType):
             return AnyType()
         raise self._error(f"cannot access '.{expr.name}' on a {obj_type} value")
+
+    def _check_mutating_receiver(
+        self, expr: ast.MemberExpr, obj_type: ClassTypeRef, env: TypeEnv
+    ) -> None:
+        """M2 — reaching a `mutating` method needs a mutable receiver.
+
+        Dormant: `class_is_ref` says True for everything until a
+        declaration becomes a value type, and on a `ref class` every
+        handle already reaches a shared mutable object.
+
+        Checked at member *access* rather than at the call, so that
+        taking a mutating method off an immutable receiver is rejected
+        too — the value would be a bound method that writes a copy
+        nobody can see. See docs/value-types.md's M2.
+        """
+        if self.class_is_ref.get(obj_type.name, True):
+            return
+        if expr.name not in self.class_method_mutating.get(obj_type.name, ()):
+            return
+        reason = self._immutable_receiver_reason(expr.object, env)
+        if reason is not None:
+            raise self._error(
+                f"'{obj_type.name}.{expr.name}' is 'mutating', so it needs a "
+                f"mutable receiver, but {reason}"
+            )
 
     def _member_type(self, obj_type: ClassTypeRef, name: str) -> Type:
         """Field/method lookup for a (possibly generic) class type,

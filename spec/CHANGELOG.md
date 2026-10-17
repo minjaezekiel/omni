@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **`mutating` is new syntax.** It declares that a method writes `self`,
+  and it is what makes a value class safe to mutate: on a value class
+  `self` is an inline struct the caller owns, so a method writing it
+  writes the caller's copy and the caller has to be holding something
+  writable. Three rules — a value class's method that assigns a field of
+  `self` must say `mutating`; reaching such a method needs a mutable
+  receiver rather than a `let` or a temporary; and on a trait the bit is
+  part of the signature, so an override may be *less* mutating but never
+  more. `__init__` is implicitly mutating and the keyword is rejected on
+  it.
+
+  No class is a value type yet, so the first two rules are **dormant**,
+  and on a `ref class` the keyword is accepted and ignored — which is
+  what makes converting a declaration to `ref class` a way to *silence*
+  the error rather than a second thing to fix. The trait rule is live
+  today. Writing `mutating` now means a declaration survives the flip.
+
+  `mutating` is **contextual**, like `ref`: a field named `mutating` is
+  still legal. The order, where both apply, is `private mutating def`.
+
+  Spec: 01 (contextual keywords), 02 (`classMethod`, `traitDecl`), 05
+  (the three rules, and the one case `mutating` deliberately does not
+  cover). Design: `docs/value-types.md`.
+
 - **`ref class` is new syntax.** It declares a reference type: heap,
   reference counted, shared. `class` currently means the same thing, and
   the two spellings produce the same declaration, which is deliberate —

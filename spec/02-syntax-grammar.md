@@ -97,7 +97,15 @@ typeExpr       := IDENT ("<" typeExpr ("," typeExpr)* ">")? "?"?
                   # for Option<T>, desugared here (M6b) — never reaches
                   # the checker/interpreter as anything but Option<T>.
 
-classDecl     := "ref"? "class" IDENT typeParamList? (":" IDENT)? "{" (classField | functionDecl)* "}"
+classDecl     := "ref"? "class" IDENT typeParamList? (":" IDENT)? "{" (classField | classMethod)* "}"
+classMethod   := "private"? "mutating"? functionDecl
+                  # In that order. `mutating` says the method writes
+                  # `self`; it is required on a value class's method that
+                  # does, and accepted and ignored on a `ref class`,
+                  # where every handle already reaches a shared object.
+                  # Rejected on `__init__`, which is implicitly mutating.
+                  # Contextual, like `ref`: `mutating: Int` is a field.
+                  # See 05-traits-and-classes.md, docs/value-types.md.
                   # `ref class` declares a reference type: heap, reference
                   # counted, shared. `class` currently means the same
                   # thing and is becoming a *value* type — see
@@ -110,7 +118,11 @@ classField    := ("weak" | "unowned")? IDENT ":" typeExpr ","?
                   # "weak" must resolve to an Optional class type,
                   # "unowned" to a non-Optional one. M15, see
                   # 04-memory-model-arc.md.
-traitDecl      := "trait" IDENT "{" functionDecl* "}"
+traitDecl      := "trait" IDENT "{" classMethod* "}"
+                  # `mutating` is part of a trait method's signature: a
+                  # conforming class's override may be *less* mutating,
+                  # never more — a caller that reached the method through
+                  # the trait was checked against the trait's bit.
 
 enumDecl       := "enum" IDENT "{" (enumVariant ",")* enumVariant? "}"
 enumVariant    := IDENT ("(" typeExpr ("," typeExpr)* ")")?

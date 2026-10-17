@@ -65,6 +65,57 @@ let ref = 1          // still a variable named `ref`
 ref class Node { }   // a reference-type declaration
 ```
 
+## `mutating`
+
+```
+ref class Account {
+    balance: Int
+
+    mutating def deposit(amount: Int) {
+        self.balance = self.balance + amount
+    }
+}
+```
+
+`mutating` declares that a method writes `self`. It matters on a **value
+class**, where `self` is an inline struct the caller owns — writing it
+writes the caller's own copy, so the caller has to be holding something
+writable. On a `ref class` the keyword is accepted and has no effect,
+because every handle already reaches a shared mutable object.
+
+Three rules, all enforced by the type checker:
+
+1. A **value class's** method that assigns to a field of `self` must be
+   declared `mutating`. It is **required, never inferred**: inferring it
+   would make a method's contract change when its body changes, so
+   adding one assignment could stop a caller in another file from
+   compiling, with the error pointing at the call rather than at the
+   line that caused it.
+2. Reaching a `mutating` method needs a **mutable receiver**: a `var`, a
+   mutable path through one, or `self` inside another `mutating` method.
+   A temporary is rejected — `make().deposit(1)` would mutate a value
+   nothing can observe afterwards.
+3. On a trait, `mutating` is part of the method's **signature**. A
+   conforming class's override may be *less* mutating, never more: a
+   caller that reached the method through the trait was checked against
+   the trait's bit.
+
+`__init__` is implicitly mutating and the keyword is **rejected** on it:
+it exists to assign every field, so saying so would be noise with no
+alternative spelling.
+
+What `mutating` does *not* cover: `self.items[0] = 1` where `items` is an
+`Array` or a `Map`. Those stay reference types, so that write lands in a
+shared buffer rather than in this struct's bytes, and it needs no
+`mutating`. Swift's rule catches this case because Swift's `Array` is a
+value type too; Omni's cannot, and `docs/value-types.md` records it as a
+known wart with a lint rather than pretending otherwise.
+
+Order, where several modifiers apply: `private mutating def`.
+
+Like `ref`, `mutating` is a **contextual** keyword — a field named
+`mutating` is still legal.
+
 ## Field access & mutation
 
 `obj.field` reads a field. `obj.field = value` mutates it in place — classes

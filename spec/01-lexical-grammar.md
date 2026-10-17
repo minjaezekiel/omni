@@ -19,17 +19,23 @@ only (Phase B) — see [10-self-hosting.md](./10-self-hosting.md).
 
 ### Contextual keywords
 
-`as` and `ref` are **not** in the list above. Each is special in exactly
-one grammar position — `as` after an import path, `ref` immediately
-before `class` — and is an ordinary identifier everywhere else, so
-`let as = 1` and `let ref = 1` are both legal programs. Reserving a word
+`as`, `ref` and `mutating` are **not** in the list above. Each is special
+in exactly one grammar position — `as` after an import path, `ref`
+immediately before `class`, `mutating` immediately before a method's
+`def` — and is an ordinary identifier everywhere else, so `let as = 1`,
+`let ref = 1` and a field named `mutating` are all legal. Reserving a word
 takes a name away from every program ever written in the language, which
 is a cost worth paying only when the grammar genuinely cannot be
 disambiguated without it. Rust reserved `ref` and then had to add raw
 identifiers (`r#ref`) to hand it back.
 
+`private` *is* reserved, which is an inconsistency worth naming rather
+than hiding: it predates this rule, and un-reserving it is a separate
+change with its own compatibility question.
+
 See [14-modules-and-packages.md](./14-modules-and-packages.md) for `as`
-and [05-traits-and-classes.md](./05-traits-and-classes.md) for `ref`.
+and [05-traits-and-classes.md](./05-traits-and-classes.md) for `ref` and
+`mutating`.
 
 ## Literals
 - Int: digit sequence, e.g. `42`. Also **hex** (`0xFF`, `0XdeadBEEF`),

@@ -297,6 +297,27 @@ class FunctionDecl(Stmt):
     # including why `protected` was deliberately not added (no
     # subclassing exists for it to mean anything).
     private: bool = False
+    #: `mutating def take(amount: Int)` — this method writes `self`.
+    #:
+    #: Meaningful only on a method of a **value** class, where `self` is
+    #: an inline struct the caller owns: writing it writes the caller's
+    #: copy, so the caller has to be holding something writable. On a
+    #: `ref class` the keyword is accepted and ignored, because every
+    #: handle already reaches a shared, mutable object — the same
+    #: position Swift takes, and the reason converting a declaration to
+    #: `ref class` is a way to *silence* the error rather than a second
+    #: thing to fix.
+    #:
+    #: **Required, never inferred.** Inferring it would make a method's
+    #: contract change when its body changes, so a caller three files
+    #: away stops compiling because someone added an assignment. The
+    #: checker infers it anyway, and uses the inference only to write the
+    #: error. See docs/value-types.md's M1.
+    #:
+    #: `__init__` is implicitly mutating and the keyword is rejected on
+    #: it: it exists to assign every field, so making it say so would be
+    #: noise with no alternative spelling.
+    mutating: bool = False
 
 
 @dataclass(frozen=True)
