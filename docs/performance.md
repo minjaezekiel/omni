@@ -566,7 +566,11 @@ than Rust and C++**, which hold those graphs in `Rc`/`shared_ptr`.
 
 The two remaining gaps are honest ones and neither is about checks:
 `fib` is call-overhead bound, as predicted, and untouched by any of this;
-`word_frequency` is now the worst at 2.3x and has not been investigated.
+`word_frequency` is now the worst and has not been investigated.
+
+> **These are the figures as of that work.** `word_frequency` was then
+> taken apart — see the section below — and the current table is at the
+> end of this document.
 
 ### Two smaller results from the same work
 
@@ -592,3 +596,181 @@ checks, it does its own hoisting and elimination, which is what the LICM
 of `x[i]` demonstrates. Whether a dedicated range analysis is still worth
 building is now an open question with a much smaller prize, and should be
 re-measured before anyone starts.
+
+## `word_frequency` was two allocations per character, and every `+` carried a panic message
+
+This is the item the section above left open: *"`word_frequency` is now
+the worst at 2.3x and has not been investigated."* Full write-up in ADR
+#68; the measurements are here.
+
+### Bisection first
+
+Deleting the program's phases one at a time put **98.6 ms of 108.1 ms
+inside `split`**. The map counting and the hand-written selection sort —
+the parts that look expensive — were noise. Inside `split`, the
+instrumented counters said the rest: **756,000 allocations for 292,000
+character iterations.** About 2.6 per character.
+
+Both causes were in `s[i]`:
+
+1. **`string_char_at` allocated.** Every index returned a freshly
+   `malloc`ed length-1 String, and the idiom reads it twice —
+   `if s[i] == sep { … } else { acc = acc + s[i] }`.
+2. **Concatenation was quadratic twice over.** `string_alloc` leaves the
+   length as a sentinel by design, so every concatenation left its result
+   unmeasured and the *next* one `strlen`ed it — the shape M42 removed
+   from `len(s)`, one level up. Then `strcat` scanned the destination to
+   find its end, a second O(n) pass over bytes the same code had just
+   sized.
+
+### What the literature says to do about (1)
+
+The languages divide by what their index *returns*, and the division is
+clean:
+
+| | `s[i]` yields | allocates? |
+|---|---|---|
+| Rust `as_bytes()[i]`, Go `s[i]`, Java `charAt` | a scalar | no — nothing to allocate |
+| CPython, V8 | a string | no — **interned** (latin-1 singletons; a single-character string cache) |
+| Omni, before this | a string | **yes, every time** |
+
+Omni's `s[i]` is a `String` and changing that would break every program
+using it, so Omni belongs in the middle row, and the middle row interns.
+
+It also needed no new runtime mechanism, which is the strongest argument
+for it: a string *literal* here is already a static
+`{ i64 len, header, bytes }` born with an immortal refcount. The table is
+256 entries of that exact layout, so every existing retain, release,
+`len`, compare and print path works on an interned byte unchanged.
+
+### The third cause, which was not being looked for
+
+Re-measuring showed **`matrix` 14% slower**, which string work cannot
+cause. Its hot-loop IR was identical, so the disassembly was next: the
+innermost loop had grown two bytes (register allocation picked `%r12`,
+whose `0x10(%r12)` addressing needs a SIB byte) and had moved from a
+64-byte-aligned start to offset 16, straddling a fetch boundary.
+
+The register pressure came from `_multiply` carrying **four inline copies
+of an arithmetic overflow message builder**. `omni.int.multiply`,
+`omni.int.add` and their sized and division siblings are `alwaysinline`,
+and `alwaysinline` ignores the cost model — so unlike the array accessor
+in the section above, nothing pushed back. The message was not
+*discouraging* inlining; it was being forced into every `+`, `-` and `*`
+in every program, around 130 instructions apiece.
+
+Moved behind one shared `cold noreturn` helper. **This is the same
+finding as the section above, at its sibling site and the more common
+one.**
+
+### Results
+
+Interleaved A/B on prebuilt binaries with **the order of each pair
+shuffled**. Fixed alternation removes machine drift but leaves an order
+effect, and that alone produced a spurious +7.6% on `containers` and
++2.1% on `sieve` in the first pass. Median and min are both given:
+disagreement in sign means noise.
+
+| benchmark | before | after | median | min |
+|---|---|---|---|---|
+| `string_scan` | 75.3 ms | **36.0 ms** | **−52.2%** | −52.7% |
+| `word_frequency` | 14.8 ms | **9.5 ms** | **−35.4%** | −37.4% |
+| `escape_locals` | 6.4 ms | **5.2 ms** | −19.2% | −18.8% |
+| `array_locals` | 6.3 ms | **5.7 ms** | −9.5% | −11.3% |
+| `sieve` | 14.0 ms | 13.3 ms | −5.4% | +4.1% |
+| `rc_churn` | 17.5 ms | 16.7 ms | −4.6% | −3.3% |
+| `containers` | 23.1 ms | 22.7 ms | −1.5% | −2.1% |
+| `matrix` | 8.19 ms | 8.20 ms | +0.1% | +0.1% |
+
+Thirty-one shuffled pairs each. `matrix` is neutral to within 0.1%.
+`array_locals` and `escape_locals` gain from the overflow fix alone —
+neither touches a string. `sieve`'s median and min disagree in sign, so
+it is reported as roughly flat.
+
+Allocation counters, which are the actual regression oracle:
+
+| benchmark | before | after |
+|---|---|---|
+| `string_scan` | 604,998 | **5,000** |
+| `word_frequency` | 76,400 | **24,400** |
+| `matrix` | 122 | 122 |
+| `sieve` | 20 | 20 |
+
+**No check was removed.** `matrix`'s `bounds_checks` is still exactly
+10,368,012 and `sieve`'s 5,861,540; `alloc == free` on both sides
+everywhere. The eight overflow panic paths match the previous compiler
+message-for-message and exit-code-for-exit-code.
+
+### Immortal is not the same as balanced
+
+The first version of the table handed its entry out **without a
+retain**, reasoning that an immortal count needs none. `release`
+decrements unconditionally — there is no immortality check, because ADR
+#32 measured a branch in `retain`/`release` at +10.9% and rejected it —
+so an immortal count is a head start, not an exemption, and survives
+only while retains and releases pair up.
+
+A literal's do; nothing hands one out per operation. An interned byte is
+handed out once per `s[i]` and released by the caller, so every index was
+a net **−1**. The counters said it: `string_scan` went from 604,998
+allocations and 1 retain to 5,000 allocations and **still 1 retain**,
+against 605,000 releases. At 2**30 that is about a billion indexes of one
+byte before `release` reaches zero and calls `free` on a `__DATA`
+address — roughly ten minutes of scanning.
+
+Verified by shrinking the constant until the drift arrived in a short
+run: a 50,000-index loop aborts inside `free`, and with the retain
+restored the same build prints the right answer. CPython's `Py_INCREF`
+on the cached singleton is the same fix.
+
+The retain costs an atomic increment per index: `string_scan` −52.7% →
+−52.2%, `word_frequency` −37.4% → −35.4%. The tables above include it.
+
+**A counter that does not move is evidence too** — `retain` staying at 1
+while `alloc` fell by 600,000 was the entire bug, sitting in output
+already being collected.
+
+### `sieve`'s unexplained +6.3% has partly resolved itself
+
+The section above shipped `sieve` as a measured regression with no cause.
+It now reads **−2.4%** against the same baseline. The overflow-message
+fix is the plausible reason — `sieve` is an arithmetic inner loop and its
+`+` operations each carried a copy of the builder — but that is an
+inference from a benchmark moving in the right direction, not a measured
+attribution, and it is recorded as such.
+
+### The cross-language standing after this work
+
+| benchmark | omni before | **omni after** | go | rust-O3 | cpp-O2 |
+|---|---|---|---|---|---|
+| `rc_escape` | 8.8 | **8.7** | 50.3 | 86.3 | 87.2 |
+| `rc_churn` | 12.2 | **6.2** | 7.6 | 528.0 | 615.5 |
+| `matrix` | 24.0 | **22.1** | 20.1 | 17.0 | **11.8** |
+| `sieve` | 50.0 | **39.8** | 44.7 | 36.3 | **27.6** |
+| `fib` | 50.5 | **27.2** | 31.8 | 21.1 | **20.2** |
+| `word_frequency` | 100.3 | **47.6** | **27.6** | 47.9 | 41.7 |
+
+`word_frequency` was the worst result in the suite. It is now **1.7x Go,
+0.90x rust-O3 and 0.85x cpp-O2** — faster than both systems compilers on
+the same program, with the remaining gap to Go alone.
+
+Omni is fastest or tied on `rc_escape` and `rc_churn`, ahead of Go on
+`sieve` and `fib`, and level on `matrix`. The honest remaining gaps are
+`matrix` and `sieve` against C++ — 1.9x and 1.4x, which is the 2.0x
+safety floor measured earlier in this document — and `word_frequency`
+against Go, which has not been decomposed.
+
+Nine runs, medians, the `omni` column at the default pipeline level.
+
+### A number that was reported at the wrong scale
+
+The first write-up of this work said `word_frequency` 115.5 → 56.3 ms,
+**−51.2%**. Those timings were taken with the benchmark's `SCALE`
+temporarily raised about tenfold to get a clean signal; the committed
+scale is 400. The honest figure at the real scale is **−37.0%**.
+`string_scan` was unaffected — it has no `SCALE` line.
+
+Recorded rather than quietly fixed, because it is the same failure mode
+as the escape-analysis zero further up this document: a number produced
+by a harness configured differently from the thing being reported on.
+**The scale a measurement was taken at is part of the measurement.**

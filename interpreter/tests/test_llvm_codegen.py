@@ -1676,13 +1676,18 @@ def test_string_literal_is_a_general_value_not_just_print_s_own_arg():
     assert re.search(r'%"\.\d+" = call i8\* @"f"\(\)', ir_text), ir_text
 
 
-def test_string_concatenation_lowers_to_malloc_strcpy_strcat():
+def test_string_concatenation_lowers_to_malloc_and_memcpy():
+    """Was `malloc`/`strcpy`/`strcat` through M42. `strcat` scans the
+    destination to find its end -- a second O(n) pass over bytes the
+    concatenation just chose the length of, with both lengths already in
+    hand. See `_concat_strings`."""
     program = parse('let s = "a" + "b"')
     module = _module(program)
     ir_text = str(module)
     llvm_binding.parse_assembly(ir_text).verify()
-    for name in ("malloc", "strcpy", "strcat"):
+    for name in ("malloc", "memcpy"):
         assert f'@"{name}"' in ir_text
+    assert '@"strcat"' not in ir_text, "strcat rescans the destination"
 
 
 def test_string_equality_lowers_to_strcmp_not_pointer_comparison():
@@ -6303,3 +6308,333 @@ def test_the_check_is_two_signed_compares_not_one_unsigned():
     body = getter.group(0)
     assert "icmp slt" in body, "the `index < 0` half"
     assert "icmp sge" in body, "the `index >= length` half"
+
+
+# -- M42b: `s[i]` interns, and `+` stops being quadratic ----------------
+#
+# `word_frequency` spent 98.6 of its 108.1 ms inside `split`, and the
+# counters said why: 756,000 allocations for 292,000 character
+# iterations, about 2.6 per character. Two causes, both reached through
+# `s[i]`:
+#
+# 1. `string_char_at` returned a freshly `malloc`ed length-1 String, and
+#    `if s[i] == sep { } else { acc = acc + s[i] }` reads it twice per
+#    character. Fixed by interning: 256 immortal one-byte Strings, the
+#    same mechanism a string *literal* already uses. CPython caches the
+#    latin-1 singletons and V8 keeps a single-character string cache for
+#    exactly this reason; the languages that need no cache are the ones
+#    whose index yields a scalar, which Omni's cannot.
+# 2. `string_alloc` leaves the length unmeasured by design, so every
+#    concatenation left its result unknown and the *next* one `strlen`ed
+#    it -- the quadratic shape M42 removed from `len(s)`, one level up.
+#    Fixed by recording the length the concatenation already computed,
+#    and by `memcpy` at known offsets instead of `strcat`, which scans
+#    the destination to find an end this code just chose.
+#
+# Measured interleaved: word_frequency 115.5 -> 56.3 ms, string_scan
+# 93.9 -> 42.9 ms, allocations 764,000 -> 244,000. These tests pin the
+# *mechanism*, because every failure mode here is silent -- revert
+# either change and the output stays byte-identical while the benchmark
+# quietly loses half its speed.
+
+_CHAR_SCAN = """let s = "abcdefghij"
+var n = 0
+for i in 0..len(s) { if s[i] == "e" { n = n + 1 } }
+println(n)
+"""
+
+
+def test_indexing_a_string_allocates_nothing():
+    """**The headline, as a counter rather than a clock.** Ten indexing
+    operations used to mean ten `malloc`s. The loop still allocates for
+    its own reasons, so this asserts the count does not *grow with the
+    number of indexes* -- which is the property that was broken."""
+    counters = _stat_counters(_CHAR_SCAN, optimize=True)
+    assert counters["alloc"] < 10, (
+        f"{counters['alloc']} allocations for 10 string indexes; "
+        "`s[i]` is supposed to return an interned byte, not a fresh String"
+    )
+
+
+def test_the_char_accessor_does_not_allocate():
+    """The same claim at the IR level, where it is unambiguous: no
+    `malloc` reachable from `omni.string.char_at` at all."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    typed = TypeChecker().check_program(parse(_CHAR_SCAN), {}, _CHAR_SCAN)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    accessor = re.search(r'define[^\n]*@"omni\.string\.char_at"\(.*?\n\}', text, re.S)
+    assert accessor is not None, "no char accessor was emitted"
+    assert '@"malloc"' not in accessor.group(0), accessor.group(0)
+    assert '@"omni.str.bytes"' in accessor.group(0), "it must read the interned table"
+
+
+def test_the_interned_table_holds_256_immortal_one_byte_strings():
+    """One entry per possible byte value, so the lookup is an index and
+    never a bounds-checked search. Each is laid out exactly like a
+    literal -- `{ i64 len, header, bytes }` with a cached length of 1 --
+    so every existing retain, release, `len`, compare and print path
+    works on one without knowing it is interned."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+    from omnilang.llvm_runtime import IMMORTAL_REFCOUNT
+
+    typed = TypeChecker().check_program(parse(_CHAR_SCAN), {}, _CHAR_SCAN)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    llvm_binding.parse_assembly(text).verify()
+    table = next(l for l in text.splitlines() if l.startswith('@"omni.str.bytes"'))
+    assert "[256 x" in table, table
+    # Immortal, which is what makes sharing one safe: release writes to
+    # the count, and the count never reaches zero.
+    assert str(IMMORTAL_REFCOUNT) in table, "entries must be born immortal"
+    # **Not `constant`** -- for the same reason a literal is not. Release
+    # writes to the count; immortal means that write is harmless, not
+    # that it does not happen. Marking the table constant would make
+    # every release of an interned byte undefined behaviour.
+    assert " constant " not in table, table
+
+
+def test_the_table_index_is_zero_extended_not_sign_extended():
+    """A byte above 0x7F sign-extends to a *negative* index, which reads
+    8 KiB before the table. Every multi-byte character in any UTF-8
+    source has such a byte, so this is not a corner case -- it is every
+    accented letter in the corpus. Pinned because `sext` is what the
+    surrounding code uses for every other integer widening."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    typed = TypeChecker().check_program(parse(_CHAR_SCAN), {}, _CHAR_SCAN)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    accessor = re.search(r'define[^\n]*@"omni\.string\.char_at"\(.*?\n\}', text, re.S)
+    body = accessor.group(0)
+    assert "zext i8" in body, body
+    assert "sext i8" not in body, "a byte over 0x7F would index before the table"
+
+
+def test_a_multi_byte_character_indexes_the_right_interned_byte():
+    """The `zext` claim, end to end and against the oracle: `é` is two
+    bytes over 0x7F, so a sign-extended index would read 8 KiB *before*
+    the table for both of them.
+
+    The two bytes are rejoined before printing rather than printed one
+    at a time. Each alone is not valid UTF-8 -- correctly so, since
+    Omni's `s[i]` is a byte -- and a lone one makes the harness's own
+    `text=True` decode fail, which is a fact about this test and not
+    about the compiler."""
+    source = """let s = "héllo"
+println(len(s))
+println(s[1] + s[2])
+println(s[1] == s[2])
+println(s[1] == "h")
+"""
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_concatenation_records_its_result_length():
+    """**The other half of the fix, and the one that is easy to lose.**
+    `string_alloc` stores a sentinel so that a producer need know nothing
+    about the length cache -- a deliberate choice, and the right default.
+    But it makes `acc = acc + piece` in a loop quadratic: each
+    concatenation leaves its result unmeasured, so the next one `strlen`s
+    it.
+
+    Concatenation is the one producer that must not take the default,
+    and it is safe there for a specific reason: the stored length and the
+    allocation size come from the same two cached lengths, so a mismatch
+    cannot be silent -- it is an out-of-bounds write that the sanitizer
+    and scribbling-allocator oracles both catch."""
+    pytest.importorskip("llvmlite")
+    from omnilang.llvm_runtime import RuntimeHelpers
+
+    program = parse('let a = "ab"\nlet b = "cd"\nlet s = a + b\nprintln(s)\n')
+    text = str(_module(program))
+    llvm_binding.parse_assembly(text).verify()
+    main = re.search(r'define[^\n]*@"main"\(.*?\n\}', text, re.S).group(0)
+    sentinel = f"store i64 {RuntimeHelpers.STRING_LEN_UNKNOWN},"
+    assert sentinel not in main, (
+        "the concatenation left its length unmeasured, so the next "
+        "concatenation will `strlen` this result -- the quadratic shape "
+        "M42 removed from `len(s)`"
+    )
+
+
+def test_repeated_concatenation_matches_the_interpreter():
+    """The accumulate-in-a-loop shape itself, against the oracle. This is
+    the program whose cost the two changes were made for, so its *output*
+    is what must not have moved."""
+    source = """var acc = ""
+let s = "mississippi"
+for i in 0..len(s) { if s[i] != "s" { acc = acc + s[i] } }
+println(acc)
+println(len(acc))
+"""
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_the_string_index_message_is_built_out_of_line_too():
+    """**`alwaysinline` ignores the cost model, so this one is not
+    merely an optimisation.** Interning made `string_char_at` cheap
+    enough to inline, and inlining it is most of the point -- but with
+    the panic message still built inline, each of a program's `s[i]`
+    sites would be forced to carry a hundred instructions for a path
+    that ends in `exit`. ADR #67 moved the Array message out of line to
+    *earn* inlining; here it is to keep inlining from backfiring."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    typed = TypeChecker().check_program(parse(_CHAR_SCAN), {}, _CHAR_SCAN)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    accessor = re.search(r'define[^\n]*@"omni\.string\.char_at"\(.*?\n\}', text, re.S)
+    # 20 lines as measured; the message alone is 129, so the accessor was
+    # ~147 with it inline. The bound is loose on purpose -- the claim is
+    # the order of magnitude, not an instruction count that churns.
+    assert len(accessor.group(0).splitlines()) < 30, accessor.group(0)
+    helpers = _array_helpers('let s = "abc"\nprintln(s[1])\n')
+    assert helpers["omni.string.oob"] > 50, "the message must be the big one"
+    declaration = next(
+        line for line in text.splitlines() if '@"omni.string.oob"' in line and "define" in line
+    )
+    assert "noreturn" in declaration, declaration
+    assert "cold" in declaration, declaration
+
+
+def test_the_two_out_of_range_helpers_keep_their_separate_wording():
+    """They share one builder; the noun is the only difference, and it is
+    the part a user reads. Pinned because a shared helper is exactly
+    where a wording regression hides."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    source = 'let a = [1]\nlet s = "x"\nprintln(a[0])\nprintln(s[0])\n'
+    typed = TypeChecker().check_program(parse(source), {}, source)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    llvm_binding.parse_assembly(text).verify()
+    assert "out of range for Array of length " in text
+    assert "out of range for String of length " in text
+
+
+def test_checked_arithmetic_keeps_its_panic_message_out_of_line():
+    """**`alwaysinline` ignores the cost model**, so an inline message
+    here is not a missed optimisation -- it is ~130 instructions forced
+    into every `+`, `-` and `*` in the program.
+
+    It was, and `matrix` paid for it: `multiply` carried four copies of
+    the message builder, and the register pressure left its innermost
+    loop two bytes longer and straddling a fetch boundary. Perturbing
+    that cold code by an unrelated change moved the benchmark 14%, which
+    is how this was found. ADR #67 made the same move for the array
+    bounds check; this is its sibling site, and the more common one."""
+    pytest.importorskip("llvmlite")
+    source = "var t = 0\nfor i in 0..3 { t = t + i * 2 }\nprintln(t)\n"
+    helpers = _array_helpers(source)
+    for verb in ("add", "multiply"):
+        name = f"omni.int.{verb}"
+        assert name in helpers, f"{name} was not emitted"
+        assert helpers[name] < 20, (
+            f"{name} is {helpers[name]} lines; it was ~140 with the overflow "
+            "message inline, and it is `alwaysinline`, so every arithmetic "
+            "operation in the program carried a copy"
+        )
+    # The message is its own function, and the big one.
+    builders = [k for k in helpers if k.startswith("omni.overflow.")]
+    assert builders, "the overflow message must be built out of line"
+    assert max(helpers[k] for k in builders) > 50
+
+
+def test_the_overflow_helpers_are_cold_and_noreturn():
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    source = "var t = 0\nfor i in 0..3 { t = t + i * 2 }\nprintln(t)\n"
+    typed = TypeChecker().check_program(parse(source), {}, source)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    declarations = [
+        line
+        for line in text.splitlines()
+        if "define" in line and '@"omni.overflow.' in line
+    ]
+    assert declarations, "no overflow helper was emitted"
+    for declaration in declarations:
+        assert "noreturn" in declaration, declaration
+        assert "cold" in declaration, declaration
+
+
+def test_every_overflow_check_still_runs():
+    """**The safety claim.** Moving the message does not remove a check.
+    The wording is pinned by the panic tests above; this pins that the
+    arithmetic still goes through the checking intrinsic at all."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    source = "var t = 0\nfor i in 0..3 { t = t + i * 2 }\nprintln(t)\n"
+    typed = TypeChecker().check_program(parse(source), {}, source)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    assert "llvm.sadd.with.overflow.i64" in text
+    assert "llvm.smul.with.overflow.i64" in text
+
+
+def test_indexing_retains_the_interned_byte_so_its_count_stays_balanced():
+    """**The bug that interning nearly shipped.**
+
+    `release` decrements unconditionally — there is no immortality check,
+    because ADR #32 measured a branch in `retain`/`release` at +10.9% and
+    rejected it. So an immortal count survives only while retains and
+    releases pair up. A literal's do, because nothing hands one out per
+    operation. An interned byte is handed out once per `s[i]` and the
+    caller releases it, so without a retain each index is a net **-1** on
+    that entry: the count walks down to zero, `release` runs the
+    destructor, and then `free` is called on a `__DATA` address.
+
+    Reachable, not theoretical: `IMMORTAL_REFCOUNT` is 2**30, and
+    `string_scan` performs ~600,000 releases of interned bytes per run.
+    Shrinking the constant so the drift arrives sooner turns a scan loop
+    into a `SIGABRT` inside `free` — which is how this was found, and the
+    only reason it was found before release.
+
+    Pinned at the IR level because the real failure needs a billion
+    iterations to show up: no test anyone would run can catch the
+    regression, so the mechanism has to be asserted directly."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    typed = TypeChecker().check_program(parse(_CHAR_SCAN), {}, _CHAR_SCAN)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    accessor = re.search(r'define[^\n]*@"omni\.string\.char_at"\(.*?\n\}', text, re.S)
+    body = accessor.group(0)
+    assert '@"omni.retain"' in body, (
+        "`s[i]` returns +1, so it must retain the shared entry; without "
+        "this every index is a net -1 on an immortal count that nothing "
+        "ever increments"
+    )
+
+
+def test_a_long_string_scan_does_not_drive_an_interned_count_to_zero():
+    """The same claim end to end, at a scale a test can afford: enough
+    indexes that an unbalanced count would be visibly drifting, compared
+    against `omni run`. It cannot reach 2**30, so it is a smoke test for
+    the retain rather than proof -- the proof is the IR assertion above
+    and the shrunken-constant run recorded in ADR #68."""
+    source = """let s = "aaaaaaaaaa"
+var n = 0
+var i = 0
+while i < 400 {
+    var j = 0
+    while j < len(s) {
+        if s[j] == "a" { n = n + 1 }
+        j = j + 1
+    }
+    i = i + 1
+}
+println(n)
+"""
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+    assert _compiled_source_output(source).strip() == "4000"

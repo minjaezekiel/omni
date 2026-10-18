@@ -603,7 +603,6 @@ class LLVMCodegen:
         # _lower_string_binary.
         self._malloc_fn: ir.Function | None = None
         self._strcpy_fn: ir.Function | None = None
-        self._strcat_fn: ir.Function | None = None
         self._strcmp_fn: ir.Function | None = None
         self._strstr_fn: ir.Function | None = None
         # M33 (the String library) externs. Every one of these is a
@@ -1258,10 +1257,37 @@ class LLVMCodegen:
         # it is about to copy.
         left_len = self.runtime.string_length(self.builder, left)
         right_len = self.runtime.string_length(self.builder, right)
-        total_len = self.builder.add(self.builder.add(left_len, right_len), ir.Constant(_I64, 1))
-        buf = self.runtime.string_alloc(self.builder, total_len)
-        self.builder.call(self._strcpy(), [buf, left])
-        self.builder.call(self._strcat(), [buf, right])
+        joined = self.builder.add(left_len, right_len)
+        buf = self.runtime.string_alloc(
+            self.builder,
+            self.builder.add(joined, ir.Constant(_I64, 1)),
+            # **The result's length, written now.** Left lazy, every
+            # concatenation leaves its result unmeasured and the *next*
+            # one `strlen`s it, which makes `acc = acc + piece` in a loop
+            # quadratic -- the same shape M42 removed from `len(s)`. Safe
+            # to assert here because `joined` is also what sized the
+            # buffer: if it were wrong the allocation would be wrong too,
+            # so a mismatch is an out-of-bounds write the sanitizer
+            # catches, not a silent truncation. See `string_alloc`.
+            known_length=joined,
+        )
+        # **`memcpy` at known offsets, not `strcpy`/`strcat`.** `strcat`
+        # scans the destination to find its end, which is a second O(n)
+        # pass over bytes this function just chose the length of -- and
+        # both lengths are already in hand. `memcpy` also vectorises,
+        # where the library scans cannot.
+        self.builder.call(self._memcpy(), [buf, left, left_len])
+        self.builder.call(
+            self._memcpy(),
+            [
+                self.builder.gep(buf, [left_len], inbounds=True),
+                right,
+                # +1 to carry the right operand's NUL, which terminates
+                # the result. Every String in this backend is
+                # NUL-terminated so that libc calls still work on one.
+                self.builder.add(right_len, ir.Constant(_I64, 1)),
+            ],
+        )
         return buf
 
     def fold_strings(self, accumulated: ir.Value, piece: ir.Value) -> ir.Value:
@@ -1505,12 +1531,6 @@ class LLVMCodegen:
             strcpy_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
             self._strcpy_fn = declare_c(self.module, "strcpy", strcpy_ty)
         return self._strcpy_fn
-
-    def _strcat(self) -> ir.Function:
-        if self._strcat_fn is None:
-            strcat_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR])
-            self._strcat_fn = declare_c(self.module, "strcat", strcat_ty)
-        return self._strcat_fn
 
     def _strstr(self) -> ir.Function:
         # Backs `sub in s` — substring matching, which is what `in`

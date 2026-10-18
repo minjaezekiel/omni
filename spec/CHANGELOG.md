@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **`s[i]` no longer allocates.** Indexing a String returned a freshly
+  heap-allocated one-character String, so a character-at-a-time scan
+  allocated about two objects per character. The 256 one-byte Strings are
+  now interned — a static table with an immortal refcount, the same
+  mechanism string literals already use — so `s[i]` allocates nothing.
+  Observable behaviour is unchanged, including byte semantics for
+  multi-byte characters: `s[i]` is still a `String` of length 1 holding
+  one byte.
+
+  `benchmarks/programs/string_scan.om` drops from 604,998 allocations to
+  **5,000** and runs 52% faster; `word_frequency.om` drops from 76,400 to
+  24,400 and runs 35% faster.
+
+- **Concatenation is linear again.** `a + b` recorded no length on its
+  result, so accumulating in a loop (`acc = acc + piece`) made every
+  concatenation re-measure the previous one — the quadratic shape M42
+  removed from `len(s)`, one level up. It now records the length it
+  already computed and copies with `memcpy` at known offsets rather than
+  `strcpy`/`strcat`, the latter of which rescanned the destination.
+
+- **Checked arithmetic no longer carries its panic message inline.**
+  `+`, `-` and `*` are `alwaysinline` helpers, and each built its
+  "does not fit in an Int" message in its own body — about 130
+  instructions forced into *every* arithmetic operation in a program.
+  The message now lives in one `cold noreturn` helper per wording. No
+  check was removed and every message and exit code is byte-identical;
+  `array_locals` and `escape_locals` run 10-19% faster as a result.
+
 - **`omni lint --audit-shared-containers`** reports every copy of a value
   type that shares an `Array` or `Map` field with the original — the one
   wart value types leave behind. Opt-in, because whether a copy is a bug

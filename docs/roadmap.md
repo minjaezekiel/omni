@@ -2885,7 +2885,11 @@ reasoning in **ADR #58**.
   reached — with **no branch added to `retain`/`release`**, which ADR
   #32 measured at +10.9% on `word_frequency` and rejected. An immortal
   refcount was the obvious alternative and is wrong: it never reaches
-  zero, so a promoted object holding a `String` would leak it.
+  zero, so a promoted object holding a `String` would leak it. (That is
+  a statement about *promoted objects*, not about immortal counts in
+  general: an object with no managed field has nothing to leak, which is
+  what string literals have always relied on and what ADR #68's interned
+  one-byte Strings use.)
 - [x] **The inert case takes it to literally zero.** A promoted object
   with no managed field has a destructor with no work and a count nobody
   reads, so its `drop`s go and `result_ownership` reports `TRIVIAL` —

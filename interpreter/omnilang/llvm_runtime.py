@@ -176,9 +176,15 @@ class RuntimeHelpers:
         self._map_structs: dict[str, ir.IdentifiedStructType] = {}
         self._map_struct_names: set[str] = set()
         self._panic_fn: ir.Function | None = None
-        #: `omni.array.oob` — see `array_out_of_range` for why the
-        #: bounds check's message is built in a function of its own.
-        self._array_oob_fn: ir.Function | None = None
+        #: `omni.array.oob` / `omni.string.oob`, by slug — see
+        #: `array_out_of_range` for why an out-of-range message is built
+        #: in a function of its own.
+        self._oob_fns: dict[str, ir.Function] = {}
+        #: `omni.overflow.*`, by key — see `_overflow_panic`. Same
+        #: reason as `_oob_fns`, at the far more common site.
+        self._overflow_fns: dict[str, ir.Function] = {}
+        #: The interned one-byte Strings — see `_byte_string_table`.
+        self._byte_strings: "ir.GlobalVariable | None" = None
         # M26b (ARC) — the shared object header; see `header_type`.
         self._header_type: ir.IdentifiedStructType | None = None
         # D1 (benchmarks) — dynamic counters, only when instrumenting.
@@ -284,6 +290,15 @@ class RuntimeHelpers:
             # rather than a call: the checked-arithmetic ones expand to
             # an instruction and a branch, and a real call for that would
             # cost more than the check it exists to perform.
+            #
+            # **That claim is only true while the panic path stays out of
+            # line**, and for a while it was not: each of these carried
+            # its overflow message inline, so `alwaysinline` forced about
+            # 130 instructions into every `+`, `-` and `*` in the
+            # program. `alwaysinline` ignores the cost model, so nothing
+            # pushed back. See `_overflow_panic`, and keep any new
+            # `inline=True` helper's failure path behind a `cold
+            # noreturn` call.
             #
             # `alwaysinline` rather than relying on the pipeline's own
             # inliner: LLVM runs the AlwaysInliner even at O0, which is
@@ -970,7 +985,12 @@ class RuntimeHelpers:
             else:
                 self.emit_retain(builder, builder.load(field))
 
-    def string_alloc(self, builder: ir.IRBuilder, byte_count: ir.Value) -> ir.Value:
+    def string_alloc(
+        self,
+        builder: ir.IRBuilder,
+        byte_count: ir.Value,
+        known_length: "ir.Value | None" = None,
+    ) -> ir.Value:
         """One ARC-managed character buffer of `byte_count` bytes,
         including its NUL terminator, at refcount 1.
 
@@ -997,6 +1017,23 @@ class RuntimeHelpers:
         length here is a silently truncated string rather than a crash.
         Measuring on demand means a new producer needs to know nothing
         about the cache at all.
+
+        **`known_length` is the one exception, and it is safe for a
+        specific reason.** Lazy measurement makes `acc = acc + c` in a
+        loop quadratic all over again: every concatenation leaves its
+        result's length unknown, so the *next* one `strlen`s it. That is
+        the same bug M42 fixed for `len(s)`, reintroduced one level up,
+        and it was most of what remained of `word_frequency` after
+        interning.
+
+        The reason passing a length is safe *here* and would not be in
+        general: `_concat_strings` derives the length and the allocation
+        size from the same two cached lengths. If the length were wrong
+        the buffer would be the wrong size too, so a mismatch cannot be
+        silent — it would be an out-of-bounds write, which the sanitizer
+        and scribbling-allocator oracles both catch. A producer that does
+        not know its length still passes nothing and still gets the
+        sentinel.
         """
         prefix = ir.Constant(_I64, self.STRING_PREFIX_SIZE)
         header_size = self._sizeof(builder, self.header_type())
@@ -1006,7 +1043,9 @@ class RuntimeHelpers:
             [builder.add(builder.add(prefix, header_size), byte_count)],
         )
         builder.store(
-            ir.Constant(_I64, self.STRING_LEN_UNKNOWN),
+            known_length
+            if known_length is not None
+            else ir.Constant(_I64, self.STRING_LEN_UNKNOWN),
             builder.bitcast(base, _I64.as_pointer()),
         )
         header = builder.bitcast(
@@ -1586,8 +1625,8 @@ class RuntimeHelpers:
         """`omni.array.oob(index, length)` — builds the message and
         panics. **Out of line, and that is the entire point.**
 
-        The message is four concatenations, two integer formatters, a
-        `malloc` each and a `strcpy`/`strcat` pair: around a hundred
+        The message is four concatenations, two integer formatters and
+        a `malloc` plus two `memcpy` calls each: around a hundred
         instructions. Built inline in `_emit_bounds_check`, it made
         `omni.array.get` about that long too, which is far past LLVM's
         inlining threshold — so **every array access stayed an opaque
@@ -1611,13 +1650,34 @@ class RuntimeHelpers:
         dead end rather than a second loop exit, and `cold` keeps it out
         of the hot path's cache lines.
         """
-        if self._array_oob_fn is None:
+        return self._out_of_range("array", "Array")
+
+    def string_out_of_range(self) -> ir.Function:
+        """`omni.string.oob(index, length)` — `s[i]`'s half of the same
+        split, and needed for the same reason twice over.
+
+        `string_char_at` is `alwaysinline` now that it allocates nothing
+        (see `_byte_string_table`), and `alwaysinline` ignores the cost
+        model. So an inline message builder would not merely *discourage*
+        inlining as it did for `omni.array.get` — it would be forced into
+        **every** `s[i]` site in the program, a hundred instructions each
+        for a path that ends in `exit`. Out of line, `s[i]` inlines to a
+        compare, a branch, a `zext` and a `getelementptr`.
+        """
+        return self._out_of_range("string", "String")
+
+    def _out_of_range(self, slug: str, noun: str) -> ir.Function:
+        """`omni.<slug>.oob(index, length)`, one per program — the
+        wording is the only thing that differs between the Array and
+        String forms, and both arguments are plain `i64`."""
+        existing = self._oob_fns.get(slug)
+        if existing is None:
             fn_type = ir.FunctionType(ir.VoidType(), [_I64, _I64])
-            fn = ir.Function(self.module, fn_type, name="omni.array.oob")
+            fn = ir.Function(self.module, fn_type, name=f"omni.{slug}.oob")
             fn.linkage = "internal"
             fn.attributes.add("noreturn")
             fn.attributes.add("cold")
-            self._array_oob_fn = fn
+            self._oob_fns[slug] = fn
             with self._building(fn) as builder:
                 index, length = fn.args
                 index.name, length.name = "index", "length"
@@ -1626,11 +1686,12 @@ class RuntimeHelpers:
                     self.cg.build_message(
                         "error: index ",
                         self.cg._stringify_int(index),
-                        " out of range for Array of length ",
+                        f" out of range for {noun} of length ",
                         self.cg._stringify_int(length),
                     ),
                 )
-        return self._array_oob_fn
+            existing = self._oob_fns[slug]
+        return existing
 
     def _emit_bounds_check(self, fn, builder, array, index) -> None:
         """Panics unless `0 <= index < len`, with `interpreter.py`'s own
@@ -2849,8 +2910,13 @@ class RuntimeHelpers:
     # `s[i] = "x"`, no slicing, since Omni has no separate Char type).
 
     def string_char_at(self) -> ir.Function:
-        """`s[i]` — a freshly allocated length-1 String, bounds-checked
-        with `interpreter.py`'s own `_read_index` wording."""
+        """`s[i]` — the shared one-byte String for that byte,
+        bounds-checked with `interpreter.py`'s own `_read_index`
+        wording.
+
+        Allocates nothing (`_byte_string_table`) and panics out of line
+        (`string_out_of_range`), which together leave it small enough to
+        inline at every index site."""
 
         def build(fn, builder):
             text, index = fn.args
@@ -2871,29 +2937,145 @@ class RuntimeHelpers:
             builder.cbranch(out_of_range, fail_block, ok_block)
 
             builder.position_at_end(fail_block)
-            self.emit_panic(
-                builder,
-                self.cg.build_message(
-                    "error: index ",
-                    self.cg._stringify_int(index),
-                    " out of range for String of length ",
-                    self.cg._stringify_int(length),
-                ),
-            )
+            # Out of line, and load-bearing here: this function is
+            # `alwaysinline`. See `string_out_of_range`.
+            builder.call(self.string_out_of_range(), [index, length])
+            builder.unreachable()
 
             builder.position_at_end(ok_block)
-            buffer = self.string_alloc(builder, ir.Constant(_I64, 2))
-            builder.store(
-                builder.load(builder.gep(text, [index], inbounds=True)),
-                builder.gep(buffer, [ir.Constant(_I64, 0)], inbounds=True),
-            )
-            builder.store(
-                ir.Constant(_I8, 0), builder.gep(buffer, [ir.Constant(_I64, 1)], inbounds=True)
-            )
-            builder.ret(buffer)
+            # **Interned, not allocated.** See `_byte_string_table`.
+            byte = builder.load(builder.gep(text, [index], inbounds=True))
+            interned = self._interned_byte_string(builder, byte)
+            # **Retained, because this function returns +1.**
+            #
+            # Every caller releases what `s[i]` handed it, so returning
+            # the shared entry *without* a retain makes each index a net
+            # -1 on that entry's count — and a count that only ever
+            # decreases is not immortal, just slow to die. At
+            # `IMMORTAL_REFCOUNT` that is a billion indexes of the same
+            # byte, which a long-running scan reaches: the count hits
+            # zero, `release` runs the destructor and then `free` on a
+            # `__DATA` address.
+            #
+            # Not theoretical — verified by shrinking the constant so the
+            # drift is reachable in a short run, at which point a scan
+            # loop aborts exactly there. `tests/test_llvm_codegen.py`
+            # pins the retain for that reason.
+            #
+            # A literal never had this problem because nothing hands one
+            # out per operation. CPython does the same thing here, for
+            # the same reason: `Py_INCREF` on the cached singleton before
+            # returning it.
+            self.emit_retain(builder, interned)
+            builder.ret(interned)
 
         return self._get_or_define(
-            "omni.string.char_at", ir.FunctionType(_I8_PTR, [_I8_PTR, _I64]), build
+            "omni.string.char_at",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I64]),
+            build,
+            inline=True,
+        )
+
+    #: One immortal String per possible byte value. 256 of them, so an
+    #: index is a shift rather than a bounds-checked lookup.
+    _BYTE_STRINGS = 256
+
+    def _byte_string_table(self) -> ir.GlobalVariable:
+        """A static table of the 256 one-byte Strings, so that `s[i]`
+        allocates nothing.
+
+        **This was the single largest cost in `word_frequency`.** `s[i]`
+        returned a freshly `malloc`ed length-1 String, and a
+        character-at-a-time scan does that once per character — often
+        twice, since `if s[i] == sep { } else { acc = acc + s[i] }` reads
+        it on both paths. Measured on that benchmark: 756,000 allocations
+        for 292,000 character iterations, about 2.6 per character, and
+        90% of the program's runtime was in the one function doing it.
+
+        Every language with a `String`-valued index does this. CPython
+        caches the latin-1 singletons, so `s[i]` for a byte under 256
+        returns a shared object; V8 keeps a single-character string
+        cache. The languages that do *not* need a cache are the ones
+        whose index yields a scalar instead — Rust's `as_bytes()[i]`,
+        Go's `s[i]`, Java's `charAt` — which is a different language
+        design, not an option here: Omni's `s[i]` is a `String` and
+        changing that would break every program that uses it.
+
+        **Why this is safe rather than a lifetime trick.** Omni's string
+        *literals* already work exactly this way: a static
+        `{ i64 len, header, bytes }` whose header is born
+        `IMMORTAL_REFCOUNT`-strong, so it can be retained and released
+        as freely as any heap String and can never be freed (M26b-2).
+        These entries are built with the same layout and the same
+        immortal count, so every existing retain, release, `len`, compare
+        and print path works on one without knowing it is interned.
+
+        **Immortal is not the same as unbalanced, and that distinction
+        is load-bearing here.** `release` decrements unconditionally —
+        there is no immortality check, because ADR #32 measured a branch
+        in `retain`/`release` at +10.9% and rejected it. So an immortal
+        count survives only while retains and releases *pair up*. A
+        literal's do: nothing hands one out per operation. An interned
+        byte is handed out once per `s[i]`, and the caller releases it,
+        so `string_char_at` must retain before returning or the count
+        walks down to zero and the entry is `free`d. See the retain
+        there, and the test that pins it.
+
+        The table costs 8 KiB of `__DATA` and is emitted only in a module
+        that indexes a string.
+        """
+        if self._byte_strings is None:
+            header_ty = self.header_type()
+            # `{ i64 len, header, [2 x i8] }` -- the literal layout, so
+            # `string_length` reads the cached 1 and `_header_of` finds
+            # the header at the same negative offset it always does.
+            entry_ty = ir.LiteralStructType([_I64, header_ty, ir.ArrayType(_I8, 2)])
+            table_ty = ir.ArrayType(entry_ty, self._BYTE_STRINGS)
+            table = ir.GlobalVariable(self.module, table_ty, name="omni.str.bytes")
+            table.linkage = "private"
+            table.align = 8
+            # **Not `constant`**, for the same reason a literal is not:
+            # release writes to the count. Immortal means the write is
+            # harmless, not that it does not happen.
+            table.global_constant = False
+            table.initializer = ir.Constant(
+                table_ty,
+                [
+                    ir.Constant(
+                        entry_ty,
+                        [
+                            ir.Constant(_I64, 1),
+                            ir.Constant(
+                                header_ty,
+                                [
+                                    ir.Constant(_I32, IMMORTAL_REFCOUNT),
+                                    ir.Constant(_I32, 0),
+                                    self.string_destroy(),
+                                ],
+                            ),
+                            ir.Constant(ir.ArrayType(_I8, 2), bytearray([b, 0])),
+                        ],
+                    )
+                    for b in range(self._BYTE_STRINGS)
+                ],
+            )
+            self._byte_strings = table
+        return self._byte_strings
+
+    def _interned_byte_string(self, builder: ir.IRBuilder, byte: ir.Value) -> ir.Value:
+        """The shared one-byte String for `byte`, as an ordinary `i8*`
+        pointing at its characters — the same thing a literal's
+        `_string_constant` hands back."""
+        table = self._byte_string_table()
+        # Zero-extended: the index is a *byte value*, so it must land in
+        # 0..255 and never be sign-extended into a negative index. A
+        # signed widening here is how a table like this reads out of
+        # bounds for every byte above 0x7F.
+        slot = builder.zext(byte, _I64)
+        return builder.gep(
+            table,
+            [ir.Constant(_I32, 0), slot, ir.Constant(_I32, 2), ir.Constant(_I32, 0)],
+            inbounds=True,
         )
 
     # -- loop shapes, for the helpers below --------------------------------
@@ -3963,6 +4145,63 @@ class RuntimeHelpers:
         "*": ("smul", "multiply"),
     }
 
+    def _overflow_panic(
+        self, key: str, parts: tuple, *, unsigned: bool = False
+    ) -> ir.Function:
+        """`omni.overflow.<key>(…)` — an overflow message, built out of
+        line. `parts` is the wording with `None` where each `i64`
+        argument's digits go.
+
+        **This is ADR #67's finding at the site where it costs most.**
+        That ADR moved the array bounds check's message out of
+        `omni.array.get` because the message made the accessor too big to
+        inline. Checked arithmetic has the identical problem and one
+        worse property: `omni.int.multiply` and friends are
+        `alwaysinline`, which ignores the cost model entirely. So the
+        message was not merely discouraging inlining — it was being
+        **forced into every `+`, `-` and `*` in the program**, around 130
+        instructions apiece for a path that ends in `exit`.
+
+        `_get_or_define`'s own docstring says these helpers "expand to an
+        instruction and a branch". With the message inline that was not
+        true, and `matrix`'s `multiply` was the proof: it carried four
+        copies of the message builder, whose register pressure pushed the
+        innermost loop's allocation around and left a two-byte-longer
+        loop body straddling a fetch boundary.
+
+        Out of line, the claim becomes true — the helper really is the
+        `with.overflow` intrinsic, a flag test, and a `cold noreturn`
+        call on the edge that never fires.
+        """
+        existing = self._overflow_fns.get(key)
+        if existing is None:
+            arity = sum(1 for part in parts if part is None)
+            fn = ir.Function(
+                self.module,
+                ir.FunctionType(ir.VoidType(), [_I64] * arity),
+                name=f"omni.overflow.{key}",
+            )
+            fn.linkage = "internal"
+            fn.attributes.add("noreturn")
+            fn.attributes.add("cold")
+            self._overflow_fns[key] = fn
+            with self._building(fn) as builder:
+                for i, arg in enumerate(fn.args):
+                    arg.name = ("left", "right")[i] if arity == 2 else "value"
+                render = self.cg._stringify_uint if unsigned else self.cg._stringify_int
+                remaining = iter(fn.args)
+                self.emit_panic(
+                    builder,
+                    self.cg.build_message(
+                        *(
+                            render(next(remaining)) if part is None else part
+                            for part in parts
+                        )
+                    ),
+                )
+            existing = self._overflow_fns[key]
+        return existing
+
     def int_arith(self, op: str) -> ir.Function:
         """`+`, `-` and `*` on two `Int`s, checked.
 
@@ -4004,16 +4243,20 @@ class RuntimeHelpers:
             builder.cbranch(overflowed, fail_block, ok_block)
 
             builder.position_at_end(fail_block)
-            self.emit_panic(
-                builder,
-                self.cg.build_message(
-                    f"error: overflow in '{op}': ",
-                    self.cg._stringify_int(left),
-                    f" {op} ",
-                    self.cg._stringify_int(right),
-                    f" does not fit in an Int",
+            builder.call(
+                self._overflow_panic(
+                    f"int.{verb}",
+                    (
+                        f"error: overflow in '{op}': ",
+                        None,
+                        f" {op} ",
+                        None,
+                        " does not fit in an Int",
+                    ),
                 ),
+                (left, right),
             )
+            builder.unreachable()
 
             builder.position_at_end(ok_block)
             builder.ret(result)
@@ -4058,20 +4301,23 @@ class RuntimeHelpers:
             builder.position_at_end(fail_block)
             if signed:
                 lext, rext = builder.sext(left, _I64), builder.sext(right, _I64)
-                render = self.cg._stringify_int
             else:
                 lext, rext = builder.zext(left, _I64), builder.zext(right, _I64)
-                render = self.cg._stringify_uint
-            self.emit_panic(
-                builder,
-                self.cg.build_message(
-                    f"error: overflow in '{op}': ",
-                    render(lext),
-                    f" {op} ",
-                    render(rext),
-                    f" does not fit in {typename}",
+            builder.call(
+                self._overflow_panic(
+                    f"{typename}.{stem}",
+                    (
+                        f"error: overflow in '{op}': ",
+                        None,
+                        f" {op} ",
+                        None,
+                        f" does not fit in {typename}",
+                    ),
+                    unsigned=not signed,
                 ),
+                (lext, rext),
             )
+            builder.unreachable()
 
             builder.position_at_end(ok_block)
             builder.ret(result)
@@ -4128,14 +4374,18 @@ class RuntimeHelpers:
             if op == "%":
                 builder.ret(ir.Constant(ity, 0))  # `MIN % -1` is 0, as for plain Int
             else:
-                self.emit_panic(
-                    builder,
-                    self.cg.build_message(
-                        f"error: overflow in '{op}': ",
-                        self.cg._stringify_int(builder.sext(left, _I64)),
-                        f" {op} -1 does not fit in {typename}",
+                builder.call(
+                    self._overflow_panic(
+                        f"{typename}.{symbol}",
+                        (
+                            f"error: overflow in '{op}': ",
+                            None,
+                            f" {op} -1 does not fit in {typename}",
+                        ),
                     ),
+                    (builder.sext(left, _I64),),
                 )
+                builder.unreachable()
             builder.position_at_end(ok_block)
             builder.ret(builder.sdiv(left, right) if op == "/" else builder.srem(left, right))
 
@@ -4286,14 +4536,18 @@ class RuntimeHelpers:
                 # answering costs nothing over refusing. ADR #45.
                 builder.ret(ir.Constant(_I64, 0))
             else:
-                self.emit_panic(
-                    builder,
-                    self.cg.build_message(
-                        f"error: overflow in '{op}': ",
-                        self.cg._stringify_int(left),
-                        f" {op} -1 is not an Int",
+                builder.call(
+                    self._overflow_panic(
+                        f"int.{symbol}",
+                        (
+                            f"error: overflow in '{op}': ",
+                            None,
+                            f" {op} -1 is not an Int",
+                        ),
                     ),
+                    (left,),
                 )
+                builder.unreachable()
 
             builder.position_at_end(ok_block)
             builder.ret(
