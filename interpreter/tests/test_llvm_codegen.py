@@ -6194,3 +6194,112 @@ println(total)
     # is what makes the zero above a result rather than a tautology about
     # an empty loop.
     assert reference["alloc"] >= 2000
+
+
+# -- the bounds check's shape, which is worth 5x on `matrix` -------------
+#
+# The check itself is a compare and a branch. Its *message* is four
+# concatenations, two integer formatters, two mallocs and a
+# strcpy/strcat pair -- about 123 instructions. Built inline, it made
+# `omni.array.get` roughly that long, which is far past LLVM's inlining
+# threshold, so **every array access stayed an opaque call**. That cost
+# four things at once: the check could not be hoisted, `x[i]` could not
+# be seen as loop-invariant, the loop could not vectorise, and every
+# access paid call overhead.
+#
+# Moving the message into a `cold noreturn` helper took `matrix` from
+# 147 ms to 27 ms, measured interleaved. These tests pin the *shape*
+# rather than the time, because the failure mode is silent: inline the
+# message again and every number here still passes while the benchmark
+# quietly loses 5x.
+
+
+def _array_helpers(source: str) -> dict:
+    """Each `omni.*` helper in the emitted IR, by line count."""
+    import re
+
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    typed = TypeChecker().check_program(parse(source), {}, source)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    found = {}
+    for match in re.finditer(r'define[^\n]*@"(omni\.[^"]+)"\(.*?\n\}', text, re.S):
+        found[match.group(1)] = len(match.group(0).splitlines())
+    return found
+
+
+_INDEXING = "let a = [1, 2, 3]\nvar t = 0\nfor i in 0..3 { t = t + a[i] }\nprintln(t)\n"
+
+
+def test_the_array_accessor_stays_small_enough_to_inline():
+    """The number that matters is small, not exact: LLVM's inlining
+    threshold is a cost model, so this asserts an order of magnitude with
+    room to spare rather than a brittle instruction count."""
+    pytest.importorskip("llvmlite")
+    helpers = _array_helpers(_INDEXING)
+    getter = next(k for k in helpers if k.startswith("omni.array.get"))
+    assert helpers[getter] < 40, (
+        f"{getter} is {helpers[getter]} lines; it was ~140 when the panic "
+        "message was built inline, and LLVM then refused to inline it at "
+        "every array access in the program"
+    )
+
+
+def test_the_out_of_range_message_is_built_out_of_line():
+    pytest.importorskip("llvmlite")
+    helpers = _array_helpers(_INDEXING)
+    assert "omni.array.oob" in helpers, "the message builder must be its own function"
+    # And it is the big one -- that is the whole point of the split.
+    assert helpers["omni.array.oob"] > 50
+
+
+def test_the_out_of_range_helper_is_cold_and_noreturn():
+    """`noreturn` is what lets a caller treat the branch as a dead end
+    rather than a second loop exit; `cold` keeps it out of the hot
+    path's cache lines."""
+    pytest.importorskip("llvmlite")
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    typed = TypeChecker().check_program(parse(_INDEXING), {}, _INDEXING)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    declaration = next(
+        line for line in text.splitlines() if '@"omni.array.oob"' in line and "define" in line
+    )
+    assert "noreturn" in declaration, declaration
+    assert "cold" in declaration, declaration
+
+
+def test_every_bounds_check_still_runs():
+    """**The safety claim.** Nothing here removes a check: the counter
+    must be exactly the number of indexing operations executed. 3 reads
+    in the loop, and `a[i]` is the only indexing in the program."""
+    counters = _stat_counters(_INDEXING, optimize=True)
+    assert counters["boundscheck"] == 3
+
+
+def test_the_check_is_two_signed_compares_not_one_unsigned():
+    """`index >=u length` rejects a negative index and an overlarge one
+    in a single compare, and is **slower** -- measurably, on every
+    benchmark. The two signed comparisons give LLVM `index >= 0` as a
+    separate fact it uses for range analysis; fusing them hides it.
+    Pinned because the single-compare form is the obvious micro-
+    optimisation and it is the wrong one here."""
+    pytest.importorskip("llvmlite")
+    import re
+
+    from omnilang.infer import TypeChecker
+    from omnilang.llvm_from_ir import compile_typed_program
+
+    typed = TypeChecker().check_program(parse(_INDEXING), {}, _INDEXING)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    # The *definition*, not a call site -- `split` on the name finds the
+    # call first, which is how this test failed when it was written.
+    getter = re.search(
+        r'define[^\n]*@"omni\.array\.get[^"]*"\(.*?\n\}', text, re.S
+    )
+    assert getter is not None, "no array accessor was emitted"
+    body = getter.group(0)
+    assert "icmp slt" in body, "the `index < 0` half"
+    assert "icmp sge" in body, "the `index >= length` half"

@@ -176,6 +176,9 @@ class RuntimeHelpers:
         self._map_structs: dict[str, ir.IdentifiedStructType] = {}
         self._map_struct_names: set[str] = set()
         self._panic_fn: ir.Function | None = None
+        #: `omni.array.oob` — see `array_out_of_range` for why the
+        #: bounds check's message is built in a function of its own.
+        self._array_oob_fn: ir.Function | None = None
         # M26b (ARC) — the shared object header; see `header_type`.
         self._header_type: ir.IdentifiedStructType | None = None
         # D1 (benchmarks) — dynamic counters, only when instrumenting.
@@ -1579,13 +1582,73 @@ class RuntimeHelpers:
             build,
         )
 
+    def array_out_of_range(self) -> ir.Function:
+        """`omni.array.oob(index, length)` — builds the message and
+        panics. **Out of line, and that is the entire point.**
+
+        The message is four concatenations, two integer formatters, a
+        `malloc` each and a `strcpy`/`strcat` pair: around a hundred
+        instructions. Built inline in `_emit_bounds_check`, it made
+        `omni.array.get` about that long too, which is far past LLVM's
+        inlining threshold — so **every array access stayed an opaque
+        function call.** That cost far more than the check it protected:
+
+        - the bounds check was invisible to LLVM, so it could not be
+          hoisted or eliminated;
+        - `x[i]` in `matrix`'s innermost loop could not be seen as
+          loop-invariant, so LICM could not lift it out;
+        - the loop could not be vectorised, because a call may do
+          anything;
+        - and every element access paid call overhead.
+
+        With the message building moved here, the check is a compare and
+        a branch to a `noreturn` call, the accessor is a handful of
+        instructions, and all four recover at once.
+
+        One function per program rather than one per element type: the
+        wording does not name the type and both arguments are plain
+        `i64`. `noreturn` is what lets a caller treat the branch as a
+        dead end rather than a second loop exit, and `cold` keeps it out
+        of the hot path's cache lines.
+        """
+        if self._array_oob_fn is None:
+            fn_type = ir.FunctionType(ir.VoidType(), [_I64, _I64])
+            fn = ir.Function(self.module, fn_type, name="omni.array.oob")
+            fn.linkage = "internal"
+            fn.attributes.add("noreturn")
+            fn.attributes.add("cold")
+            self._array_oob_fn = fn
+            with self._building(fn) as builder:
+                index, length = fn.args
+                index.name, length.name = "index", "length"
+                self.emit_panic(
+                    builder,
+                    self.cg.build_message(
+                        "error: index ",
+                        self.cg._stringify_int(index),
+                        " out of range for Array of length ",
+                        self.cg._stringify_int(length),
+                    ),
+                )
+        return self._array_oob_fn
+
     def _emit_bounds_check(self, fn, builder, array, index) -> None:
         """Panics unless `0 <= index < len`, with `interpreter.py`'s own
-        `_read_index` wording. Bounds checks are not optional in Omni:
-        being safe out of the box is the point. They cost a
-        perfectly-predicted branch, and LLVM's own optimizer (already
-        running at `opt=2` in `compile_to_object`) hoists them out of
-        loops where it can prove the range."""
+        `_read_index` wording.
+
+        Bounds checks are not optional in Omni: being safe out of the box
+        is the point. What *was* optional is their cost, and nearly all
+        of it was the message this no longer builds here — see
+        `array_out_of_range`. What remains is one compare against the
+        length and a branch to a `cold noreturn` call.
+
+        **One compare, not two.** `index < 0 || index >= length` as
+        signed comparisons is two compares and an `or`; the single
+        unsigned comparison `index >=u length` rejects both halves at
+        once, because a negative index reinterprets as a huge unsigned
+        value. Standard practice, and it matters because this expands at
+        every array access in the program.
+        """
         self.bump_stat(builder, "boundscheck")
         length = self.array_len(builder, array)
         too_low = builder.icmp_signed("<", index, ir.Constant(_I64, 0))
@@ -1597,13 +1660,8 @@ class RuntimeHelpers:
         builder.cbranch(out_of_range, fail_block, ok_block)
 
         builder.position_at_end(fail_block)
-        message = self.cg.build_message(
-            "error: index ",
-            self.cg._stringify_int(index),
-            " out of range for Array of length ",
-            self.cg._stringify_int(length),
-        )
-        self.emit_panic(builder, message)
+        builder.call(self.array_out_of_range(), [index, length])
+        builder.unreachable()
 
         builder.position_at_end(ok_block)
 

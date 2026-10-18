@@ -3,7 +3,7 @@
   "benchmarks": [
     {
       "name": "array_locals",
-      "seconds": 0.012559,
+      "seconds": 0.010952,
       "peak_rss_kb": 556,
       "allocations": 0,
       "retains": 0,
@@ -17,7 +17,7 @@
     },
     {
       "name": "containers",
-      "seconds": 0.02528,
+      "seconds": 0.027486,
       "peak_rss_kb": 15776,
       "allocations": 2,
       "retains": 2,
@@ -31,7 +31,7 @@
     },
     {
       "name": "escape_locals",
-      "seconds": 0.016813,
+      "seconds": 0.011162,
       "peak_rss_kb": 556,
       "allocations": 0,
       "retains": 0,
@@ -45,8 +45,8 @@
     },
     {
       "name": "matrix",
-      "seconds": 0.028807,
-      "peak_rss_kb": 612,
+      "seconds": 0.013093,
+      "peak_rss_kb": 604,
       "allocations": 122,
       "retains": 124,
       "releases": 248,
@@ -54,13 +54,13 @@
       "rc_per_alloc": 3.049,
       "bounds_checks": 10368012,
       "static_retain_sites": 4,
-      "static_release_sites": 38,
+      "static_release_sites": 32,
       "static_alloc_sites": 2
     },
     {
       "name": "rc_churn",
-      "seconds": 0.026193,
-      "peak_rss_kb": 564,
+      "seconds": 0.024414,
+      "peak_rss_kb": 556,
       "allocations": 0,
       "retains": 800000,
       "releases": 1600000,
@@ -73,8 +73,8 @@
     },
     {
       "name": "sieve",
-      "seconds": 0.017197,
-      "peak_rss_kb": 860,
+      "seconds": 0.018903,
+      "peak_rss_kb": 912,
       "allocations": 20,
       "retains": 0,
       "releases": 20,
@@ -82,13 +82,13 @@
       "rc_per_alloc": 1.0,
       "bounds_checks": 5861540,
       "static_retain_sites": 0,
-      "static_release_sites": 30,
+      "static_release_sites": 24,
       "static_alloc_sites": 1
     },
     {
       "name": "string_scan",
-      "seconds": 0.073416,
-      "peak_rss_kb": 772,
+      "seconds": 0.08403,
+      "peak_rss_kb": 820,
       "allocations": 604998,
       "retains": 1,
       "releases": 605000,
@@ -101,8 +101,8 @@
     },
     {
       "name": "word_frequency",
-      "seconds": 0.020014,
-      "peak_rss_kb": 588,
+      "seconds": 0.020546,
+      "peak_rss_kb": 596,
       "allocations": 76400,
       "retains": 34401,
       "releases": 116802,
@@ -110,7 +110,7 @@
       "rc_per_alloc": 1.979,
       "bounds_checks": 62000,
       "static_retain_sites": 7,
-      "static_release_sites": 49,
+      "static_release_sites": 43,
       "static_alloc_sites": 2
     }
   ]

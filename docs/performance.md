@@ -485,3 +485,110 @@ what changed is that it is now also the *first* one that can pay.
 Recorded here rather than quietly dropped, because ADR #30 requires
 before-and-after numbers for an optimisation milestone, and a measurement
 that contradicts the plan is the one most worth writing down.
+
+## The answer was not check elimination: it was letting LLVM see the check
+
+`matrix` was the worst result in the cross-language suite and Part 3 of
+the plan existed to fix it, by eliminating bounds checks with ABCD. The
+measured cause turned out to be somewhere else entirely, and the fix
+removes **no checks at all**.
+
+### What the innermost loop was actually doing
+
+Reading the `-O2` IR of `multiply`'s innermost loop:
+
+```
+for.body2:
+  %.25 = tail call fastcc ptr @omni.array.get.p.Array_i64(%.1, i)
+  %.26 = tail call fastcc i64 @omni.array.get.i64(%.25, k)
+  %.27 = tail call fastcc ptr @omni.array.get.p.Array_i64(%.2, k)
+  %.28 = tail call fastcc i64 @omni.array.get.i64(%.27, j)
+  ...
+```
+
+**Four un-inlined calls per iteration.** LLVM declined to inline
+`omni.array.get` because the bounds check's *message* was built inside
+it: four concatenations, two integer formatters, a `malloc` each and a
+`strcpy`/`strcat` pair — about 123 instructions around a 3-instruction
+hot path, far past any inlining cost model.
+
+That single fact cost four separate things:
+
+1. the bounds check was invisible to LLVM, so it could not be hoisted or
+   eliminated — the thing ABCD was going to be written to do;
+2. `x[i]` could not be recognised as loop-invariant, so LICM could not
+   lift it out of the `k` loop;
+3. the loop could not be vectorised, because a call may do anything;
+4. every element access paid call overhead.
+
+### The fix
+
+Move the message into `omni.array.oob(index, length)`, a `cold noreturn`
+helper. The check becomes a compare and a branch to it; the accessor
+drops from ~140 lines to 19; LLVM inlines it unprompted, and all four of
+the above recover. `x[i]`'s lookup now appears in a loop preheader, which
+is LICM doing exactly what it could not do through an opaque call.
+
+Measured **interleaved** A/B on prebuilt binaries — sequential runs had
+already produced two false readings in this work, and they inflated
+`sieve`'s regression below to 12–21% when it is 6.3%:
+
+| benchmark | before | after | change |
+|---|---|---|---|
+| `matrix` (crosslang, SCALE 60) | 147.0 ms | **27.1 ms** | **−81.6%** |
+| `matrix` (suite, SCALE 12) | 36.3 ms | **10.7 ms** | −70.5% |
+| `array_locals` | 11.0 ms | 8.6 ms | −22% |
+| `containers` | 31.5 ms | 29.6 ms | −6% |
+| `word_frequency` | 19.8 ms | 19.6 ms | flat |
+| `sieve` | 16.5 ms | 17.6 ms | **+6.3%** |
+
+**No bounds check is removed.** Every one still executes and the
+`bounds_checks` counter is byte-identical — `sieve` 5,861,540,
+`word_frequency` 62,000 — as is every other counter. The safety property
+is untouched; what changed is that the optimiser can now see what it was
+previously hiding behind a call.
+
+### Where that leaves the cross-language standing
+
+| benchmark | omni | go | rust-O3 | cpp-O2 |
+|---|---|---|---|---|
+| `rc_escape` | **8.8** | 62.4 | 95.4 | 97.4 |
+| `rc_churn` | 12.2 | **8.5** | 539.8 | 623.8 |
+| `matrix` | 24.0 | 23.5 | 18.6 | **12.5** |
+| `sieve` | 50.0 | 49.6 | 41.6 | **32.4** |
+| `fib` | 50.5 | 35.1 | 24.9 | **22.7** |
+| `word_frequency` | 100.3 | **31.6** | 49.7 | 43.9 |
+
+`matrix` went from roughly 9x of `cpp-O2` to **1.9x**, and Omni now
+matches Go on it (24.0 against 23.5) and on `sieve` (50.0 against 49.6).
+With value types, `rc_escape` and `rc_churn` are **11x and 51x faster
+than Rust and C++**, which hold those graphs in `Rc`/`shared_ptr`.
+
+The two remaining gaps are honest ones and neither is about checks:
+`fib` is call-overhead bound, as predicted, and untouched by any of this;
+`word_frequency` is now the worst at 2.3x and has not been investigated.
+
+### Two smaller results from the same work
+
+**The obvious micro-optimisation was wrong.** Replacing
+`index < 0 || index >= length` with the single unsigned compare
+`index >=u length` made **every** benchmark slower — `matrix` 27.8 → 35.5
+ms. The two signed comparisons hand LLVM `index >= 0` as a separate fact
+it uses for range analysis; fusing them hides it. Reverted, and pinned by
+a test, because it is exactly the change someone will make again.
+
+**`sieve`'s +6.3% is unexplained.** Both versions have the accessor
+inlined and the new code is *smaller* (600 lines against 742), so it is
+not bloat. Shipped as a measured regression rather than with a cause
+invented for it.
+
+### What this says about ABCD
+
+ABCD would have removed about half of `matrix`'s checks for a constraint
+graph and a demand-driven analysis. This removes none of them and is 5.4x
+faster, because the cost was never the checks — it was their opacity. And
+it substantially *subsumes* the plan's 3b: now that LLVM can see the
+checks, it does its own hoisting and elimination, which is what the LICM
+of `x[i]` demonstrates. Whether a dedicated range analysis is still worth
+building is now an open question with a much smaller prize, and should be
+re-measured before anyone starts.

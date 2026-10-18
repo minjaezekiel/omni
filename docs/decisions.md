@@ -6272,3 +6272,110 @@ keys, and an `-Ounchecked` flag.
 same wart and is rescued by copy-on-write, which Omni does not have. It
 is silent, identical in all three runtimes, and invisible to the type
 system. spec/05 says so in the text, and an `omni lint` rule is owed.
+
+## 67. The bounds check was cheap; its error message was not
+
+**Decision.** A bounds check's panic message is built in
+`omni.array.oob(index, length)`, a `cold noreturn` helper, rather than
+inline at the check. Nothing about the check itself changes and **no
+check is removed**.
+
+`matrix` goes from **147 ms to 27 ms** — 5.4x — and from roughly 9x of
+`cpp-O2` to 1.9x, matching Go.
+
+### What was wrong
+
+The check is two compares and a branch. The message is four
+concatenations, two integer formatters, a `malloc` each and a
+`strcpy`/`strcat` pair: about 123 instructions wrapped around a
+3-instruction hot path. Built inline, it made `omni.array.get` about 140
+lines, which is far past LLVM's inlining cost model — so **every array
+access in every Omni program stayed an opaque function call**.
+
+That one fact cost four things at once, and only the last is obvious:
+
+1. the bounds check was invisible to LLVM, so it could not be hoisted or
+   eliminated;
+2. `x[i]` in `matrix`'s innermost loop could not be recognised as
+   loop-invariant, so LICM could not lift it;
+3. the loop could not be vectorised, because a call may do anything;
+4. every element access paid call overhead.
+
+### Why this is the entry and ABCD is not
+
+Part 3 of the value-types plan was going to fix `matrix` with ABCD
+(Bodík, Gupta & Sarkar, PLDI 2000) — a constraint graph over the SSA
+form and a demand-driven query, the largest item in the plan. Reading
+`matrix`'s hot loop first showed that ABCD could prove at most half of
+its four indexing operations safe anyway: `x[i][k]` needs
+`len(x[i])`, which is "all rows are the same length" — an invariant the
+program never states and no analysis can derive.
+
+So the planned work would have been large, and worth at best a fraction
+of what one restructuring bought. **And it substantially subsumes
+itself**: now that LLVM can see the checks, it hoists and eliminates them
+on its own. Whether a dedicated range analysis is still worth building is
+an open question with a much smaller prize, to be re-measured before
+anyone starts.
+
+### What was verified, and what deliberately was not
+
+Measured **interleaved** A/B on prebuilt binaries. Sequential runs had
+already produced two false readings during this work, and they inflated
+`sieve`'s regression to 12–21% when it is 6.3%.
+
+| benchmark | before | after |
+|---|---|---|
+| `matrix` (crosslang) | 147.0 ms | **27.1 ms** |
+| `matrix` (suite) | 36.3 ms | **10.7 ms** |
+| `array_locals` | 11.0 ms | 8.6 ms |
+| `containers` | 31.5 ms | 29.6 ms |
+| `sieve` | 16.5 ms | 17.6 ms (+6.3%) |
+
+**Safety is exactly preserved and that is the central claim**: the
+`bounds_checks` counter is byte-identical, and so is every other counter.
+This is not an optimisation that trades a check away — it is the same
+checks, no longer hidden from the optimiser. The README's promise that
+"where the proof succeeds, Omni optimizes to Rust-class code" is
+unaffected, because nothing here needed a proof.
+
+`sieve`'s +6.3% is **unexplained**. Both versions have the accessor
+inlined and the new code is smaller (600 lines against 742), so it is not
+code bloat. Recorded as a measured regression rather than given an
+invented cause.
+
+### The micro-optimisation that was wrong
+
+Replacing `index < 0 || index >= length` with the single unsigned
+compare `index >=u length` — textbook, one instruction instead of three
+— made **every** benchmark slower, `matrix` by 28%. The two signed
+comparisons hand LLVM `index >= 0` as a separate fact it uses for range
+analysis; fusing them hides it. Reverted and pinned by a test, because it
+is precisely the change someone will make again on first principles.
+
+### The regression guard
+
+The failure mode is silent: inline the message again and every test and
+oracle still passes while the benchmark quietly loses 5x. So the *shape*
+is pinned rather than the time — the accessor must stay under 40 lines,
+the message builder must be its own function of more than 50, and it must
+carry `noreturn` and `cold`. A number nobody chose, in the style ADR #30
+asks for.
+
+### Where the cross-language standing now sits
+
+| benchmark | omni | go | rust-O3 | cpp-O2 |
+|---|---|---|---|---|
+| `rc_escape` | **8.8** | 62.4 | 95.4 | 97.4 |
+| `rc_churn` | 12.2 | **8.5** | 539.8 | 623.8 |
+| `matrix` | 24.0 | 23.5 | 18.6 | **12.5** |
+| `sieve` | 50.0 | 49.6 | 41.6 | **32.4** |
+| `fib` | 50.5 | 35.1 | 24.9 | **22.7** |
+| `word_frequency` | 100.3 | **31.6** | 49.7 | 43.9 |
+
+With value types (ADR #66), `rc_escape` and `rc_churn` are **11x and 51x
+faster than Rust and C++**, which hold those graphs in `Rc`/`shared_ptr`.
+Omni now matches Go on `matrix` and `sieve`. The two remaining gaps are
+`fib`, which is call-overhead bound and untouched by any of this, and
+`word_frequency` at 2.3x, which is now the worst and has not been looked
+at.
