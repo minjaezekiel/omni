@@ -1,0 +1,16 @@
+// M2/M4 - a temporary is rejected rather than merely useless: the
+// write lands in different places in the two runtimes, and the
+// difference is invisible unless the program reads the value back.
+class Counter {
+    n: Int
+
+    mutating def bump() {
+        self.n = self.n + 1
+    }
+}
+
+def make() -> Counter {
+    return Counter { n: 0 }
+}
+
+make().bump()

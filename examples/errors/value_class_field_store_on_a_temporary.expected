@@ -1,0 +1,4 @@
+error: cannot assign to field 'x' — 'Point' is a value type, so the write needs a mutable receiver, but the receiver is a temporary value, so a mutation would be discarded — assign it to a 'var' first
+  --> line 12, column 1
+make().x = 3
+^

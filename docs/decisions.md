@@ -6240,10 +6240,26 @@ native allocation counter is the authority and is correct, so this is a
 model/reality gap in a debugging tool, not a correctness bug. Named here
 rather than left for someone to discover.
 
-**Also found and not chased**: D4's escape analysis promotes nothing in
-the corpus — zero `stack` and zero `inert` markings, including in
-`escape_locals.om`, which exists to exercise it. LLVM's own pipeline has
-been doing that work since ADR #65. See docs/performance.md.
+> **Corrected.** This entry originally reported, as an aside, that D4's
+> escape analysis promoted nothing in the corpus — zero `stack` and zero
+> `inert` markings — and described the value-class guard below as correct
+> but unreachable on that basis. **The measurement was broken**, not the
+> pass: `optimize_module` is called from `compile_typed_program`, not from
+> `lower_program`, and the harness lowered each program and counted the
+> attributes without ever running the pass. Measured correctly over 55
+> programs it promotes **40** objects and marks **18** inert.
+>
+> So the guard is reachable, and load-bearing: it declines **8 real value
+> classes**, including `rc_churn.om`'s `Pair` and `escape_locals.om`'s
+> `Point`. Without it those eight would have had their `drop`s erased and
+> their results marked TRIVIAL, which makes `_as_owned` skip the `dup` —
+> an alias compiled where the interpreter copies.
+>
+> The lesson is the one ADR #65 recorded about the optimiser and #63
+> about Linux: **a measurement that reports zero deserves the same
+> scrutiny as one that reports a win.** A pass that does nothing and a
+> harness that never ran it produce identical numbers. See
+> docs/performance.md for the corrected figures.
 
 **Still deliberately out of scope** (docs/value-types.md has the costs):
 `inout` parameters, copy-on-write, nested inline storage, struct `Map`

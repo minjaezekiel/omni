@@ -388,24 +388,100 @@ is the argument for `crosslang` existing at all.
 - [Auto-vectorization in LLVM](https://llvm.org/docs/Vectorizers.html) — `-Rpass-analysis=loop-vectorize`, which is how the `matrix` cause was identified
 - [Current state of JVM escape analysis](https://www.jfokus.se/jfokus20-preso/Current-state-of-JVM-Escape-Analysis-and-downstream-optimizations.pdf) — flow-insensitive C2 versus Graal's PEA
 
-## Noted, not chased: D4's escape analysis promotes nothing
+## Corrected: D4's escape analysis does promote, and the measurement that said otherwise was broken
 
-Found while adding a guard to `ir/opt.py` for value types, and recorded
-here because it is a performance fact rather than a value-types one.
+An earlier version of this section reported that `ir/opt.py`'s escape
+analysis promoted **nothing** across the corpus — zero `stack` and zero
+`inert` markings, including in `escape_locals.om`, which exists to
+exercise it. That claim was wrong, and the way it was wrong is worth
+keeping.
 
-`ir/opt.py` marks a `class_new` or `array_new` `stack` when it proves the
-object never leaves the frame, and then marks an all-scalar one `inert`
-to delete its reference counting. Across `interpreter/stress/`,
-`examples/` and `benchmarks/programs/` the count of each is **zero** —
-including `benchmarks/programs/escape_locals.om`, which exists to
-exercise exactly this and whose own header says the instances in it
-"should stop being heap allocations entirely".
+`optimize_module` is called from `compile_typed_program`, **not** from
+`lower_program`. The measurement lowered each program and then counted
+the attributes, so the pass it was measuring had never run. Every number
+in it was zero because nothing had been asked to do anything.
 
-`escape_locals`'s allocation count *is* zero, so the optimisation is
-happening — LLVM's own pipeline has been doing it since ADR #65 turned
-the optimiser on, and the benchmark cannot tell which layer did the work.
-That makes this a question about whether D4's IR-level pass still earns
-its complexity, not a correctness problem and not a regression. It is
-the fifth time in this repository that a documented, believed property
-turned out never to run (ADRs #59, #63, #64, #65), so it is written down
-rather than remembered.
+Measured again with the pass actually run, over 55 programs:
+
+| | count |
+|---|---|
+| objects stack-promoted (`stack`) | **40** |
+| objects marked `inert` | **18** |
+
+`dsa_graphs.om` alone promotes 11 and marks 9. So D4 works, and the
+question that section raised — whether the pass still earns its
+complexity now that LLVM's own pipeline is on — does not arise.
+
+**The correction also strengthens a guard added for value types.** ADR
+#66 declined to mark a *value* class `inert`, and described that guard as
+correct but unreachable on the strength of this bad measurement. It is
+reachable: the guard declines **8 real value classes** across the corpus,
+including `rc_churn.om`'s `Pair` and `escape_locals.om`'s `Point`. Without
+it those eight would have had their `drop`s erased and their results
+marked TRIVIAL, which makes `_as_owned` skip the `dup` — an alias in the
+compiled program where the interpreter copies.
+
+The lesson, which is the same one ADR #65 recorded about the optimiser
+and #63 about Linux: **a measurement that reports zero deserves the same
+scrutiny as one that reports a win.** A pass that does nothing and a
+harness that never ran the pass produce identical numbers, and only one
+of them is a finding.
+
+## 3a, measured: the loop counter was not the blocker
+
+The plan for check elimination opened with the induction variable, on the
+hypothesis that a counted loop's own `+ 1` going through
+overflow-checked arithmetic was what made LLVM report *"could not
+determine number of loop iterations"* — and that fixing it would restore
+trip counts, and with them unrolling, LICM of the bound load, and
+vectorisation eligibility. It was called the "cheapest item with the
+largest expected effect".
+
+**It is cheap. The effect is zero.** The change is in and is sound: a
+counted loop's increment now carries `no_overflow` and lowers to
+`add nsw` rather than a call to `omni.int.add`. The proof is total — the
+increment runs only when `index < limit` held, so `index + 1 <= limit`,
+which is a representable `Int`, and the counter is a compiler-generated
+SSA variable written at exactly two places, so no program can invalidate
+the premise.
+
+What it bought, measured rather than predicted:
+
+| measurement | before 3a | after 3a |
+|---|---|---|
+| `matrix`, `-Rpass-analysis=loop-vectorize` complaints | 4 trip-count, 3 instruction, 2 reduction, 2 control-flow, 2 call | **byte-identical** |
+| loops newly vectorised anywhere | — | **none** |
+| `bounds_checks` on any benchmark | — | **unchanged** |
+
+### Why the hypothesis was wrong
+
+Isolating it with single-loop kernels:
+
+| loop body | trip count computable? |
+|---|---|
+| `t = t + 1` | **yes** |
+| `t = t + i` | no |
+| `t = a[i]` | yes |
+| `a[i] = i` | no |
+
+So a *pure* counted loop does become fully countable — that part of the
+change works, and is visible. But any loop whose body contains a check
+that can fail is still not countable, and that is nearly every loop worth
+vectorising. Reading the optimised IR shows why: the overflow path
+expands inline to **two `malloc`s and a `snprintf`** building the panic
+message, inside the loop body. The blocker is the checks in the *body*,
+not the counter in the step.
+
+### What this means for the rest of Part 3
+
+3a is a prerequisite rather than a win, and it is worth keeping on those
+terms: it gives LLVM strictly more information, it costs a call per
+iteration less, and the loops it does unblock are exactly the ones later
+steps will leave check-free. But the `matrix` number does not move until
+the per-element checks go, which is **3b (ABCD)** — the constraint graph
+and the demand-driven analysis. That was always the plan's largest item;
+what changed is that it is now also the *first* one that can pay.
+
+Recorded here rather than quietly dropped, because ADR #30 requires
+before-and-after numbers for an optimisation milestone, and a measurement
+that contradicts the plan is the one most worth writing down.

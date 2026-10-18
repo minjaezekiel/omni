@@ -1,0 +1,4 @@
+error: cannot assign to 'i' — it is a loop variable, rebound on every iteration, so the assignment would be overwritten immediately (declare a 'var' before the loop for state that carries across iterations)
+  --> line 5, column 5
+    i = 9
+    ^

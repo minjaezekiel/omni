@@ -1,0 +1,16 @@
+// M1 on traits - `mutating` is part of the signature. An override
+// may be *less* mutating, never more: a caller that reached the
+// method through the trait was checked against the trait's bit.
+trait Resettable {
+    def reset() {
+        println("nothing to do")
+    }
+}
+
+class Counter: Resettable {
+    n: Int
+
+    mutating def reset() {
+        self.n = 0
+    }
+}

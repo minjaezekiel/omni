@@ -263,13 +263,18 @@ def test_a_value_class_is_not_marked_inert():
     the `dup`, turning `var b = a` into an alias in the compiled program
     while the interpreter copies.
 
-    Tested by calling the pass directly, because **the promotion fires
-    nowhere in the corpus** -- zero `stack` and zero `inert` markings
-    across `stress/`, `examples/` and `benchmarks/programs/`, including
-    `escape_locals.om`, which exists to exercise it. Its allocations are
-    nonetheless zero, so LLVM's own pipeline is doing that work since the
-    optimiser was turned on. A guard whose trigger never fires is still
-    worth having and is not worth trusting untested.
+    Tested by calling the pass directly because that is the tightest way
+    to state it, **not** because the promotion is rare: measured over 55
+    programs with `optimize_module` actually run, D4 promotes 40 objects
+    and marks 18 inert, and this guard declines **8 real value classes**
+    -- `rc_churn.om`'s `Pair` and `escape_locals.om`'s `Point` among
+    them. Without it those eight would alias in the compiled program
+    where the interpreter copies.
+
+    (An earlier version of this docstring said the promotion "fires
+    nowhere in the corpus". That came from a harness that counted the
+    attributes after `lower_program` without running the pass, which is
+    called from `compile_typed_program`. See the correction in ADR #66.)
     """
     from omnilang.ir.core import ClassLayout, Const, Inst, Module
     from omnilang.ir.opt import _make_inert_class

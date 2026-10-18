@@ -1281,6 +1281,20 @@ class IRToLLVM(LLVMCodegen):
         """
         left, right = self._operands(inst)
         op = self._CHECKED_INT_OP[inst.op]
+        if inst.attrs.get("no_overflow"):
+            # **The check was proved redundant**, not turned off: see
+            # `ir/lower.py`'s `_NO_OVERFLOW` for the proof and for why
+            # there is no flag that does this.
+            #
+            # `nsw` is the whole point. Without it LLVM has to assume the
+            # add can wrap, and a loop counter that might wrap has no
+            # computable trip count -- which costs unrolling, hoisting
+            # the bound load out of the loop, and vectorisation
+            # eligibility. Emitting a plain `add` without `nsw` would
+            # remove the call and keep the pessimism.
+            return getattr(self.builder, _INT_ARITH[inst.op])(
+                left, right, flags=("nsw",)
+            )
         if isinstance(inst.type, SizedIntType):
             # M40 — checked at the sized width, signed or unsigned.
             return self.builder.call(

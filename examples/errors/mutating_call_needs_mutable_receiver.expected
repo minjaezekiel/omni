@@ -1,0 +1,4 @@
+error: 'Counter.bump' is 'mutating', so it needs a mutable receiver, but 'c' was declared with 'let' — use 'var' if it needs to change
+  --> line 11, column 1
+c.bump()
+^

@@ -1,0 +1,4 @@
+error: 'mutating' goes immediately before 'def' — write 'private mutating def ...' when both apply
+  --> line 6, column 5
+    mutating private def bump() {
+    ^

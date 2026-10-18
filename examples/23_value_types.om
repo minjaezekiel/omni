@@ -1,0 +1,105 @@
+// Value types, and when to reach for `ref class` instead.
+//
+// A `class` is a **value type**: assigning one copies it. It costs no
+// heap allocation and no reference counting at all — the loop at the end
+// of this file builds 200,000 of them and allocates nothing. See
+// spec/05-traits-and-classes.md and docs/decisions.md ADR #66.
+
+class Point {
+    x: Int
+    y: Int
+
+    // A method that writes `self` says so. Without `mutating` this is a
+    // compile error naming both fixes, because on a value type `self`
+    // is the caller's own copy.
+    mutating def shift(dx: Int, dy: Int) {
+        self.x = self.x + dx
+        self.y = self.y + dy
+    }
+
+    def magSq() -> Int {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+// -- a copy is a copy -------------------------------------------------
+var origin = Point { x: 0, y: 0 }
+var moved = origin
+moved.shift(3, 4)
+println(origin.x)          // 0 — untouched
+println(moved.x)           // 3
+println(moved.magSq())     // 25
+
+// Reaching a `mutating` method needs a mutable receiver, so this is a
+// `var`. A `let` would be a compile error, and so would
+// `Point { x: 0, y: 0 }.shift(1, 1)` — mutating a temporary nothing can
+// observe afterwards.
+
+// -- a parameter is borrowed, and immutable ----------------------------
+def distanceSq(a: Point, b: Point) -> Int {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    return dx * dx + dy * dy
+}
+println(distanceSq(origin, moved))
+
+// -- containers hold them inline, with no allocation per element -------
+var path: Array<Point> = []
+push(path, origin)
+push(path, moved)
+origin.shift(100, 100)     // the pushed copy is unaffected
+println(path[0].x)         // 0
+println(len(path))
+
+// An element is storage, so writing through one writes the element
+// rather than a copy of it.
+path[0].shift(1, 1)
+println(path[0].x)         // 1
+
+// -- `ref class` is for types that need identity ------------------------
+// A tree node points at its children and is reached from several places;
+// copying it would copy the subtree's handles and detach the identity
+// the structure depends on. `ref class` also makes the self-reference
+// legal: an inline struct containing itself has no finite size.
+ref class TreeNode {
+    label: String
+    kids: Array<TreeNode>
+}
+
+let leaf = TreeNode { label: "leaf", kids: [] }
+let root = TreeNode { label: "root", kids: [leaf] }
+let alsoRoot = root
+println(root.label)
+println(len(root.kids))
+println(alsoRoot.label)    // the same node, not a copy
+
+// -- the one thing to know about copies ---------------------------------
+// The copy is **shallow**: an Array or Map field is a reference, so two
+// copies of a value type share the container. `omni lint
+// --audit-shared-containers` reports every place that happens.
+class Tally {
+    name: String
+    counts: Array<Int>
+}
+
+var first = Tally { name: "a", counts: [0] }
+var second = first         // a copy of the Tally...
+second.counts[0] = 7       // ...but the same Array
+println(first.counts[0])   // 7 — shared
+println(second.name)
+
+// If each copy needs its own, build the container per copy.
+var third = Tally { name: "c", counts: [0] }
+third.counts[0] = 9
+println(first.counts[0])   // still 7
+println(third.counts[0])   // 9
+
+// -- the cost, or the absence of it -------------------------------------
+var total = 0
+for i in 0..100000 {
+    var p = Point { x: i, y: i }
+    var q = p
+    q.shift(1, 1)
+    total = total + (q.x - p.x)
+}
+println(total)             // 100000 — and zero heap allocations

@@ -279,6 +279,38 @@ class _Cleanup:
         return self.value is not None
 
 
+#: Marks an arithmetic instruction whose overflow check the compiler has
+#: **proved** redundant. The semantics are unchanged -- it is still the
+#: same addition -- so this is not an `unsafe` escape hatch and there is
+#: no flag that turns it on. Omni's README promises "the compiler does the
+#: proving"; this is the attribute that records one.
+#:
+#: Used so far for a counted loop's own induction variable, where the
+#: proof is short and total. The loop is
+#:
+#:     index = start
+#:     header: if index < limit goto body else after
+#:     step:   index = index + 1; goto header
+#:
+#: so the increment runs only when `index < limit` held, which gives
+#: `index + 1 <= limit`. `limit` is an `Int`, so `index + 1` is
+#: representable and the addition cannot overflow. `index` is a
+#: compiler-generated SSA variable (`_fresh`) written only at the
+#: initialisation and the step, so no user code can invalidate the
+#: premise -- that is the load-bearing part, and it is why this applies
+#: to the loop's own counter and not to a counter a program maintains by
+#: hand.
+#:
+#: **What it buys**, and the reason it is the first item in Phase D's
+#: check-elimination work: a call to a checked-arithmetic helper is
+#: opaque to LLVM, so the trip count of every `for` loop in Omni was
+#: *not computable* -- which `-Rpass-analysis=loop-vectorize` reports as
+#: "could not determine number of loop iterations", and which costs
+#: unrolling, LICM of the bound load, and vectorisation eligibility all
+#: at once. See docs/performance.md.
+_NO_OVERFLOW = {"no_overflow": True}
+
+
 class ASTToIR:
     def __init__(self, typed: TypedProgram, module_name: str = "omni_module") -> None:
         self.typed = typed
@@ -1679,6 +1711,7 @@ class ASTToIR:
         self.builder.position_at(after)
 
     def _lower_for(self, stmt: ast.ForStmt) -> None:
+        # (see `_NO_OVERFLOW` for why this loop's own `+ 1` is unchecked)
         """`for x in 0..n`, `for x in someArray`, `for k in someMap`.
 
         All three are the same counted loop over an Int induction
@@ -1794,7 +1827,12 @@ class ASTToIR:
         self.builder.position_at(step)
         self.builder.write_variable(
             index_key,
-            self.builder.emit("iadd", (self.builder.read_variable(index_key), Const(INT, 1)), INT),
+            self.builder.emit(
+                "iadd",
+                (self.builder.read_variable(index_key), Const(INT, 1)),
+                INT,
+                _NO_OVERFLOW,
+            ),
         )
         self.builder.br(header)
         self.builder.seal(header)
@@ -2819,7 +2857,10 @@ class ASTToIR:
 
         b.seal(step)
         b.position_at(step)
-        b.write_variable(index_key, b.emit("iadd", (b.read_variable(index_key), Const(INT, 1)), INT))
+        b.write_variable(
+            index_key,
+            b.emit("iadd", (b.read_variable(index_key), Const(INT, 1)), INT, _NO_OVERFLOW),
+        )
         b.br(header)
         b.seal(header)
 

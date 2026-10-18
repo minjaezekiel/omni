@@ -1,0 +1,12 @@
+// M4 - the rule that matters most. `f().x = 3` writes an sret
+// temporary natively and a live object under `omni run`, and the
+// outputs differ only if the program reads the value back.
+class Point {
+    x: Int
+}
+
+def make() -> Point {
+    return Point { x: 1 }
+}
+
+make().x = 3

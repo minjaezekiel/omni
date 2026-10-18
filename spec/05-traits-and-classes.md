@@ -101,6 +101,16 @@ If a value type needs an independent container per copy, build one
 explicitly; if it needs shared mutable state, say `ref class` and make
 the sharing visible at the declaration.
 
+`omni lint --audit-shared-containers` reports every copy of a value type
+that shares a container with its original. It is **opt-in rather than on
+by default**, and the reason is worth stating: whether a given copy is a
+*bug* depends on whether anything later writes through the container,
+which no linter can know. Measured on this repository it finds 47 sites,
+essentially all of them benign table-building — a warning that fires 47
+times on working code is one people switch off. So it is an audit to run
+when this hazard is what you are looking for, not a warning you receive
+while doing something else.
+
 ## `mutating`
 
 ```

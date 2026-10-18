@@ -546,3 +546,136 @@ def test_linting_never_changes_what_a_program_prints(tmp_path, capsys):
     capsys.readouterr()
     assert main(["run", str(program)]) == 0
     assert capsys.readouterr().out == "ran\n"
+
+
+# -- the shared-container audit (ADR #66) ---------------------------------
+#
+# A value type's `Array` or `Map` field is a *reference*, so copies of the
+# value share the container. The rule that reports it is **opt-in**, and
+# the shape it ended up with is the point of these tests: a first version
+# warned at the *declaration* and produced 22 findings across 7 files of
+# correct code, six in `std/regex.om`, which the corpus test above
+# requires to be clean. Warning at the *copy* instead needs types, which
+# is why the rule is off unless they are supplied.
+
+
+def _audit(source: str) -> list[str]:
+    """Lint `source` with the type-dependent rules switched on."""
+    from omnilang.infer import TypeChecker
+    from omnilang.lint import class_info_from
+
+    parser = Parser(tokenize(source), source)
+    program = parser.parse_program()
+    checker = TypeChecker()
+    checker.check_program(program, parser.positions, source)
+    return [
+        d.code
+        for d in lint_program(
+            program,
+            source,
+            parser.positions,
+            parser.imports,
+            class_info=class_info_from(checker),
+        )
+    ]
+
+
+_SHARED = "shared-container-in-value-type"
+
+_COPY_OF_A_VALUE_TYPE_WITH_A_MAP = """class Node {
+    fields: Map<String, Int>
+    n: Int
+}
+var a = Node { fields: {}, n: 1 }
+var b = a
+println(a.n + b.n)
+"""
+
+
+def test_the_audit_reports_a_copy_that_shares_a_container():
+    assert _audit(_COPY_OF_A_VALUE_TYPE_WITH_A_MAP).count(_SHARED) == 1
+
+
+def test_the_audit_is_off_unless_types_are_supplied():
+    """`omni lint` promises to work on code mid-edit, so it cannot
+    *require* a type check. The rule is simply absent without one."""
+    assert _SHARED not in _codes(_COPY_OF_A_VALUE_TYPE_WITH_A_MAP)
+
+
+def test_the_audit_ignores_a_fresh_value():
+    """A literal is not a copy of anything, so it shares nothing. This is
+    what the declaration-level version could not tell apart, and why it
+    fired on correct code."""
+    source = """class Node {
+    fields: Map<String, Int>
+    n: Int
+}
+var a = Node { fields: {}, n: 1 }
+var fresh = Node { fields: {}, n: 2 }
+println(a.n + fresh.n)
+"""
+    assert _SHARED not in _audit(source)
+
+
+def test_the_audit_ignores_a_value_type_with_no_container():
+    source = """class Point {
+    x: Int
+}
+var a = Point { x: 1 }
+var b = a
+println(a.x + b.x)
+"""
+    assert _SHARED not in _audit(source)
+
+
+def test_the_audit_ignores_a_reference_type():
+    """A `ref class` shares *everything* by design, which is the point of
+    saying `ref` — there is no surprise to report."""
+    source = """ref class Node {
+    fields: Map<String, Int>
+    n: Int
+}
+var a = Node { fields: {}, n: 1 }
+var b = a
+println(a.n + b.n)
+"""
+    assert _SHARED not in _audit(source)
+
+
+def test_the_audit_names_both_fixes():
+    from omnilang.infer import TypeChecker
+    from omnilang.lint import class_info_from
+
+    source = _COPY_OF_A_VALUE_TYPE_WITH_A_MAP
+    parser = Parser(tokenize(source), source)
+    program = parser.parse_program()
+    checker = TypeChecker()
+    checker.check_program(program, parser.positions, source)
+    found = [
+        d
+        for d in lint_program(
+            program,
+            source,
+            parser.positions,
+            parser.imports,
+            class_info=class_info_from(checker),
+        )
+        if d.code == _SHARED
+    ]
+    assert len(found) == 1
+    notes = " ".join(note.message for note in found[0].notes)
+    # Both fixes are offered, because which one applies depends on
+    # whether the sharing was intended and the compiler cannot tell.
+    assert "say so at the declaration" in notes
+    assert "build the container per copy" in notes
+    # `ref class` is carried as the *suggestion* rather than in the prose,
+    # so an editor can offer the edit instead of only describing it.
+    assert any(note.suggestion == "ref class Node" for note in found[0].notes)
+
+
+def test_the_corpus_is_clean_without_the_audit():
+    """The gate the declaration-level rule failed. `omni lint` exits 1 on
+    any finding so CI can gate on it, which a rule firing 47 times on
+    working code would make useless."""
+    regex = Path(__file__).resolve().parents[2] / "std" / "regex.om"
+    assert _SHARED not in [d.code for d in _lint(regex.read_text(), regex)]

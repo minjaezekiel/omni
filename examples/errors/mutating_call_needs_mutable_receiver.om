@@ -1,0 +1,11 @@
+// M2 - reaching a `mutating` method needs a mutable receiver.
+class Counter {
+    n: Int
+
+    mutating def bump() {
+        self.n = self.n + 1
+    }
+}
+
+let c = Counter { n: 0 }
+c.bump()

@@ -1,0 +1,10 @@
+// M1 - a value type's method that assigns a field of `self` must
+// say `mutating`. Required rather than inferred: inferring it would
+// make a method's contract change when its body changes.
+class Counter {
+    n: Int
+
+    def bump() {
+        self.n = self.n + 1
+    }
+}

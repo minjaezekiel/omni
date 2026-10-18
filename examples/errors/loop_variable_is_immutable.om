@@ -1,0 +1,6 @@
+// M7 - a `for` loop's variable is rebound on every iteration, so
+// assigning to it would be overwritten immediately. The only rule
+// in the value-type design that applies to every program.
+for i in 0..3 {
+    i = 9
+}

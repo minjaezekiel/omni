@@ -6030,3 +6030,167 @@ def test_a_promoted_array_in_a_loop_is_one_stack_slot():
     counters = _stat_counters(source)
     assert counters["alloc"] == 0
     assert _compiled_source_output(source).strip() != ""
+
+
+# -- the value-type divergence register (ADR #66) -------------------------
+#
+# Every case here is a place the two runtimes could *silently* disagree:
+# the interpreter aliases by nature and the compiled backend copies bytes,
+# so a site that forgets to copy in one of them produces a program whose
+# output differs only if it reads the original back afterwards. That is
+# the ADR #53 bug class, and it is why these are differential tests rather
+# than assertions about emitted IR.
+#
+# `interpreter/stress/value_class.om` covers the same ground through all
+# seven oracles. These exist as well, not instead: they run in seconds, so
+# a divergence introduced mid-edit is caught before the oracle sweep.
+#
+# Six of the nine were found *by* these shapes rather than predicted:
+# D2 (push), D5 (an enum payload), D6 (a reference type holding a value
+# field), D7 (sret), D8 (consumed operands) and D9 (the dup/drop fusion).
+
+
+_DIVERGENCE_CASES = {
+    # D1 -- a second binding. `_make_inert_class` would have marked an
+    # all-scalar value class inert, making `_as_owned` skip the `dup`,
+    # which aliases compiled and copies interpreted.
+    "d1_second_binding": """class P { x: Int }
+var a = P { x: 1 }
+var b = a
+b.x = 99
+println(a.x)
+println(b.x)
+""",
+    # D2 -- `push`. `builtins._array_push` is a plain function with no
+    # interpreter context, so it had no copy hook at all; this is the
+    # site every benchmark exercises.
+    "d2_push_then_mutate": """class P { x: Int }
+var ps: Array<P> = []
+var p = P { x: 1 }
+push(ps, p)
+p.x = 50
+println(ps[0].x)
+println(p.x)
+""",
+    # D3 -- `a[i].x = v`, which is correct only if reading an element
+    # yields the element's *address* rather than a copy of it.
+    "d3_write_through_an_element": """class P { x: Int }
+var ps: Array<P> = [P { x: 1 }]
+ps[0].x = 7
+println(ps[0].x)
+""",
+    # D4 -- a nested value class, which has to be copied recursively.
+    "d4_nested_copy": """class Inner { n: Int }
+class Outer { inner: Inner, tag: String }
+var a = Outer { inner: Inner { n: 1 }, tag: "a" }
+var b = a
+b.inner.n = 42
+println(a.inner.n)
+println(b.inner.n)
+""",
+    # D5 -- an enum payload is storage. Found by `stress/value_class.om`
+    # on its first run: `At(a)` aliased interpreted and copied compiled.
+    "d5_enum_payload": """class P { x: Int }
+enum Holder { At(P), Nowhere }
+var a = P { x: 1 }
+let h = At(a)
+a.x = 888
+match h {
+    case At(inner) => { println(inner.x) }
+    case Nowhere => { println(-1) }
+}
+""",
+    # D6 -- a *reference* type holding a value-class field. The field is
+    # inline storage, so construction copies into it; nothing else does.
+    "d6_ref_class_holding_a_value_field": """class P { x: Int }
+ref class Box { p: P }
+var q = P { x: 7 }
+let b = Box { p: q }
+q.x = 70
+println(b.p.x)
+""",
+    # D7 -- a return. A value class is an address and a local's address
+    # dies with the frame, so this needs the caller's storage. It passes
+    # casually: `var r = make()` reads the dead frame in time and
+    # `println(make().x)` does not.
+    "d7_return_by_value": """class P { x: Int }
+def make(n: Int) -> P { return P { x: n } }
+var r = make(5)
+r.x = 55
+println(r.x)
+println(make(5).x)
+println(make(7).x)
+""",
+    # D8 -- a managed field through every storage kind at once. The
+    # retain/release balance is what `alloc == free` checks; the output
+    # is what this checks.
+    "d8_managed_field_everywhere": """class T { label: String, n: Int }
+var a = T { label: "alpha", n: 1 }
+var b = a
+b.n = 2
+var ts: Array<T> = []
+push(ts, a)
+push(ts, b)
+var m: Map<String, T> = {}
+m["k"] = a
+println(a.label)
+println(b.label)
+println(ts[0].label)
+println(ts[1].n)
+println(m["k"].n)
+""",
+    # D9 -- the shape whose dup/drop fusion segfaulted `std/regex.om`:
+    # two locals copied into a constructor inside a loop.
+    "d9_copies_into_a_constructor_in_a_loop": """class Node { value: Int, tag: String }
+class Pair { left: Node, right: Node }
+def make(v: Int) -> Node { return Node { value: v, tag: "n" } }
+var total = 0
+var i = 0
+while i < 50 {
+    let a = make(i)
+    let b = make(i + 1)
+    let p = Pair { left: a, right: b }
+    total = total + p.left.value + p.right.value
+    i = i + 1
+}
+println(total)
+""",
+}
+
+
+@pytest.mark.parametrize("name", sorted(_DIVERGENCE_CASES))
+def test_a_value_type_behaves_identically_in_both_runtimes(name: str):
+    """Compiled output must equal `omni run`, byte for byte."""
+    source = _DIVERGENCE_CASES[name]
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0, f"`omni run` itself failed on {name}"
+    assert _compiled_source_output(source) == expected
+
+
+def test_a_value_type_costs_no_allocations_in_a_loop():
+    """The counter, not the clock, is the regression oracle for this
+    milestone: a silent reversion to pointer storage produces identical
+    output and identical timing-within-noise, and only the allocation
+    count sees it.
+
+    The reference-type version of the same program is measured beside it
+    rather than against a fixed number, so the test states a *ratio* that
+    stays meaningful if the loop bound or the runtime changes."""
+    loop = """{} P {{ x: Int, y: Int }}
+var total = 0
+for i in 0..2000 {{
+    var p = P {{ x: i, y: i }}
+    var q = p
+    total = total + q.x
+}}
+println(total)
+"""
+    value = _stat_counters(loop.format("class"), optimize=True)
+    reference = _stat_counters(loop.format("ref class"), optimize=True)
+
+    assert value["alloc"] == 0, "a value type must not reach the heap"
+    assert value["retain"] == 0 and value["release"] == 0
+    # The same program as a reference type allocates per iteration, which
+    # is what makes the zero above a result rather than a tautology about
+    # an empty loop.
+    assert reference["alloc"] >= 2000

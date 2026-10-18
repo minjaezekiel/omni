@@ -29,7 +29,7 @@ from pathlib import Path
 from .ast_nodes import Program
 from .errors import Diagnostic, OmniError, Severity, Span
 from .lexer import tokenize
-from .lint import lint_program
+from .lint import class_info_from, lint_program
 from .parser import Parser
 
 #: LSP's `DiagnosticSeverity`: 1 = Error, 2 = Warning.
@@ -87,6 +87,13 @@ def analyze(source: str, path: "Path | None" = None, lint: bool = True) -> list[
                 parser.positions,
                 parser.imports,
                 filename,
+                # **Not passed**, so the shared-container audit stays
+                # off here too: an editor draws these as squiggles, and
+                # 47 of them across a working repository is noise in the
+                # place noise is least welcome. `omni lint
+                # --audit-shared-containers` is how you ask for it. See
+                # `cmd_lint` for the measurement behind that choice.
+                class_info=None,
             )
         )
 

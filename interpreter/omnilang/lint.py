@@ -111,6 +111,50 @@ class _Scope:
 _EXITING_BUILTINS = ("panic", "exit")
 
 
+class ClassInfo:
+    """What the type checker knows that the linter needs.
+
+    The linter is deliberately type-*optional* (see `lint_program` and
+    `cli.cmd_lint`): most of its rules are structural and work on code
+    that does not type-check yet, which is when a linter is most useful.
+    One rule is not structural — "does this copy share a container?"
+    needs to know the expression's type — so the types arrive through
+    here when they are available and the rule stays quiet when they are
+    not.
+
+    A narrow object rather than the whole `TypeChecker`, so that the
+    linter cannot start depending on checker internals: three lookups,
+    named for what the rule asks.
+    """
+
+    #: The container types that stay **reference** types, so a value
+    #: class holding one shares it with every copy of itself. Matched by
+    #: name because these are built in rather than user-declarable
+    #: (spec/09).
+    SHARED_CONTAINERS = ("Array", "Map")
+
+    __slots__ = ("expr_types", "class_fields", "class_is_ref")
+
+    def __init__(self, expr_types, class_fields, class_is_ref) -> None:
+        self.expr_types = expr_types
+        self.class_fields = class_fields
+        self.class_is_ref = class_is_ref
+
+    def shared_containers_of(self, expr) -> "tuple[str, list[tuple[str, str]]] | None":
+        """`(class name, [(field, kind)])` if `expr` is a **value
+        class** with at least one container field, else None."""
+        type_ = self.expr_types.get(id(expr))
+        name = getattr(type_, "name", None)
+        if name is None or self.class_is_ref.get(name, True):
+            return None
+        fields = [
+            (field, type(field_type).__name__[: -len("Type")])
+            for field, field_type in self.class_fields.get(name, {}).items()
+            if type(field_type).__name__ in ("ArrayType", "MapType")
+        ]
+        return (name, fields) if fields else None
+
+
 class Linter:
     def __init__(
         self,
@@ -118,12 +162,18 @@ class Linter:
         positions: dict[int, tuple[int, int]] | None = None,
         imports: "tuple | list" = (),
         filename: str = "",
+        class_info: "ClassInfo | None" = None,
     ) -> None:
         self.source_lines = source.splitlines()
         self.positions = positions or {}
         self.imports = list(imports)
         self.filename = filename
+        self.class_info = class_info
         self.diagnostics: list[Diagnostic] = []
+        #: The statement being walked, so a warning raised from inside an
+        #: expression lands on the statement's own line. `_warn` takes a
+        #: statement because that is the granularity `positions` records.
+        self._current_stmt: "ast.Stmt | None" = None
         #: Every name the program reads anywhere, for the import check —
         #: which is about a *file's* contribution rather than about one
         #: binding, so it cannot use the scope chain.
@@ -176,9 +226,11 @@ class Linter:
     def _statement(self, stmt: ast.Stmt, scope: _Scope) -> None:
         if id(stmt) in self.positions:
             self._here = self.positions[id(stmt)]
+        self._current_stmt = stmt
 
         if isinstance(stmt, (ast.LetStmt, ast.VarStmt)):
             self._expr(stmt.value, scope)
+            self._check_shared_container_copy(stmt, stmt.value)
             if not stmt.exported:
                 self._define(scope, stmt.name, "let" if isinstance(stmt, ast.LetStmt) else "var")
             return
@@ -294,6 +346,7 @@ class Linter:
             # free: `x = x + 1`'s value expression contains the read.
             # A `MemberExpr`/`IndexExpr` target *is* a use, because
             # storing through one dereferences the object.
+            self._check_shared_container_copy(self._current_stmt, expr.value)
             if not isinstance(expr.target, ast.Identifier):
                 self._expr(expr.target, scope)
             else:
@@ -398,6 +451,81 @@ class Linter:
                 )
             )
 
+    def _check_shared_container_copy(self, stmt: ast.Stmt, value: ast.Expr) -> None:
+        """The one wart value types leave behind, warned about **at the
+        copy** rather than at the declaration.
+
+        A `class` is a value type: copying one copies its fields. But an
+        `Array` or `Map` field is a *reference*, so the copies share the
+        container, and a write through either is visible through both:
+
+            class Node { fields: Map<String, Any> }
+
+            var a = Node { fields: {} }
+            var b = a            // a copy of the Node...
+            b.fields["k"] = 1    // ...but the same Map
+
+        Nothing else catches it. The type system cannot — both programs
+        are well typed. The differential oracle cannot — all three
+        runtimes agree, because all three share the container. Swift has
+        the identical wart and is rescued by copy-on-write, which Omni
+        deliberately does not have (ADR #66).
+
+        **Why this fires at the copy and not at the declaration.** The
+        first version of this rule warned on any value class with a
+        container field, and produced **22 warnings across 7 files of
+        correct code** — six of them in `std/regex.om`, which CI requires
+        to be warning-free. Every one was structurally true and
+        practically inert: `Threads`, `Cursor` and `Regex` are built once
+        and borrowed, never copied, so there were no two copies to
+        disagree. A lint that fires twenty-two times on working code is
+        one people switch off, which is worse than not having it.
+        Silencing it by adding `ref class` would have been worse still:
+        it would have put the heap allocations back into the most
+        allocation-heavy program in the corpus, undoing the milestone on
+        the file that benefits most from it.
+
+        So the trigger is a binding or assignment taking its value from
+        an **existing path** — a variable, a field, an element — which is
+        where a copy of a live value actually happens, and the one place
+        a reader can act on it. A fresh literal or a call result is not a
+        copy of anything and says nothing.
+
+        A **warning**, not an error: sharing is sometimes exactly what is
+        wanted (a cache, a registry every copy should see), and which fix
+        applies depends on which it is. Both are named in the notes.
+        """
+        if self.class_info is None:
+            return  # no types available -- see `lint_program`
+        if not isinstance(value, (ast.Identifier, ast.MemberExpr, ast.IndexExpr)):
+            # Not a copy of an existing value: a literal, a call result
+            # or an operator result is freshly made and shares nothing.
+            return
+        shared = self.class_info.shared_containers_of(value)
+        if shared is None:
+            return
+        class_name, fields = shared
+        listed = ", ".join(f"'{name}' ({kind})" for name, kind in fields)
+        self._warn(
+            stmt,
+            "shared-container-in-value-type",
+            f"this copy of '{class_name}' shares {listed} with the original",
+            Note(
+                f"'{class_name}' is a value type, so this copies it — but an "
+                "Array or Map field is a reference, so both copies point at "
+                "the same container and a write through either is visible "
+                "through both"
+            ),
+            Note(
+                "if the sharing is intended, say so at the declaration",
+                suggestion=f"ref class {class_name}",
+            ),
+            Note(
+                "if each copy needs its own, build the container per copy "
+                "rather than copying the struct"
+            ),
+        )
+
     def _check_imports(self) -> None:
         for record in self.imports:
             if record.duplicate:
@@ -458,8 +586,8 @@ class Linter:
     def _emit(self, diagnostic: Diagnostic) -> None:
         self.diagnostics.append(diagnostic)
 
-    def _warn(self, stmt: ast.Stmt, code: str, message: str, *notes: Note) -> None:
-        line, column = self._position(stmt)
+    def _warn(self, stmt: "ast.Stmt | None", code: str, message: str, *notes: Note) -> None:
+        line, column = self._position(stmt) if stmt is not None else self._here
         self._emit(
             Diagnostic(
                 message=message,
@@ -584,12 +712,32 @@ def _always_exits(stmt: ast.Stmt) -> bool:
     return False
 
 
+def class_info_from(checker) -> "ClassInfo | None":
+    """A `ClassInfo` from a checker that ran successfully, or None.
+
+    One function so that `cmd_lint` and `diagnostics.analyze` cannot
+    disagree about which three tables the type-dependent rule needs."""
+    if checker is None:
+        return None
+    return ClassInfo(
+        checker.expr_types, checker.class_fields, checker.class_is_ref
+    )
+
+
 def lint_program(
     program: ast.Program,
     source: str = "",
     positions: dict[int, tuple[int, int]] | None = None,
     imports: "tuple | list" = (),
     filename: str = "",
+    class_info: "ClassInfo | None" = None,
 ) -> list[Diagnostic]:
-    """Every warning for `program`, ordered by position."""
-    return Linter(source, positions, imports, filename).run(program)
+    """Every warning for `program`, ordered by position.
+
+    `class_info` is optional, and what it switches on is the one rule
+    here that cannot be answered structurally —
+    `shared-container-in-value-type`, which has to know whether an
+    expression's type is a value class. Pass it when the program
+    type-checks; omit it and that rule stays quiet while every other
+    rule still reports. See `ClassInfo`."""
+    return Linter(source, positions, imports, filename, class_info).run(program)

@@ -377,7 +377,7 @@ is new behaviour.
 | 6a | **`value class` as temporary opt-in**, and value types that actually work: `alloca` storage, the three copy/destroy emitters, sret returns, container element storage, the interpreter's copy-on-store | `stress/value_class.om` (30 differential assertions) through all 7 oracles; corpus IR unchanged; 0 allocations for an all-scalar value class against 100,000 for the same program as a `ref class` |
 | 6b | convert declarations one at a time | all 7 oracles after **each** conversion |
 | 7 | **the flip**: `class` sets `is_ref=False`; `value class` deleted; omnic taught value semantics | all 39 programs × 7 oracles; bootstrap fixed point; regex_sweep's 4,836 cases; `rc_churn` 800,000 allocations → 0 and −67% — and **six runtime bugs the audit could not see** |
-| 8 | the nine divergence tests; `examples/23_value_types.om`; error fixtures for M1–M7; the `omni lint` rule below | — |
+| 8 | the nine divergence tests; `examples/23_value_types.om`; twelve error fixtures for M1–M7; the `omni lint` **audit** below | 9 differential cases both runtimes; the allocation-counter assertion; 55 error fixtures; the new example through all 7 oracles |
 
 ### Step 7, as built: the flip
 
@@ -448,6 +448,58 @@ the weak/unowned fixtures across four files became `ref class` because M6
 now rejects the combination (and M5/M6 got three `examples/errors/`
 fixtures of their own, which they had none of); and `test_value_types`
 was rewritten to assert the final semantics rather than the dormant ones.
+
+### Step 8, as built: the lint rule had to change shape
+
+The plan said "ship an `omni lint` rule for the shared-mutable-field
+wart". Building it found that the obvious rule cannot be the shipped one.
+
+**First attempt: warn at the declaration.** Any value class with an
+`Array` or `Map` field. Result: **22 warnings across 7 files of correct
+code**, six of them in `std/regex.om`, which CI requires to be
+warning-free. Every one was structurally true and practically inert —
+`Threads`, `Cursor` and `Regex` are built once and borrowed, never
+copied, so there were never two copies to disagree.
+
+**Silencing them was the wrong fix, and that is the interesting part.**
+Adding `ref class` to those declarations would have put the heap
+allocations back into the most allocation-heavy program in the corpus —
+undoing this milestone on the file that benefits from it most. So the
+rule had to become precise rather than the code become slower.
+
+**Second attempt: warn at the copy.** A binding or assignment taking its
+value from an existing *path* — a variable, a field, an element — which
+is where a copy of a live value actually happens. A fresh literal or call
+result is not a copy of anything. This needs the expression's **type**,
+which the linter deliberately does not have: `cmd_lint` is documented as
+not type-checking first, because a linter is most useful mid-edit. The
+resolution is that it now *attempts* a check and the one type-dependent
+rule runs only if it succeeded; every structural rule still reports
+either way, which is what that promise was about.
+
+Result: **47 warnings** — *more* than the declaration rule. That is the
+finding. These programs really do copy value classes holding containers,
+often, and the copies are real; they are simply harmless, because the
+shared container is never written through afterwards. Telling a hazard
+from a benign copy needs aliasing analysis a linter does not have.
+
+**So it ships opt-in**, behind `omni lint --audit-shared-containers`.
+That is not a retreat from the rule but an honest classification of it:
+it is an *audit* to run when this hazard is what you are looking for, not
+a "probably a mistake" warning, and `cmd_lint`'s contract is that
+findings gate CI. A rule that fires 47 times on working code cannot gate
+anything, and would be switched off.
+
+The other three pieces of the step went as planned:
+`examples/23_value_types.om` (through all 7 oracles, 7 allocations, none
+of them from the 200,000 values its loop builds); **twelve**
+`examples/errors/` fixtures covering M1–M7, the trait-signature rule and
+both `mutating` placement errors, each with its message checked in; and
+nine differential tests plus an allocation-counter assertion, which run
+in seconds so a divergence introduced mid-edit is caught before the
+oracle sweep. Six of those nine shapes were found *by* the work rather
+than predicted: push, enum payloads, a reference type holding a value
+field, sret, consumed operands, and the dup/drop fusion.
 
 ### Known and not done
 
@@ -541,15 +593,27 @@ TRIVIAL, which makes `_as_owned` skip the `dup` — turning `var b = a`
 into an alias compiled and a copy interpreted. The divergence register
 predicted this one.
 
-> **An aside that is not this milestone's business but should not be
-> lost.** While testing that guard: **D4's escape analysis promotes
-> nothing in the entire corpus.** Zero `stack` and zero `inert` markings
-> across `stress/`, `examples/` and `benchmarks/programs/` — including
-> `escape_locals.om`, which exists to exercise it and whose header says
-> so. Its allocation count is nonetheless zero, so LLVM's own pipeline
-> has been doing that work since ADR #65 turned the optimiser on. The
-> guard above is therefore correct and unreachable. Worth a look of its
-> own; recorded here rather than chased.
+> **A correction, kept because the mistake is instructive.** This aside
+> originally reported that D4's escape analysis promoted *nothing* in the
+> corpus — zero `stack` and zero `inert` markings — and concluded the
+> guard above was correct but unreachable.
+>
+> **The measurement was broken.** `optimize_module` is called from
+> `compile_typed_program`, not from `lower_program`, and the harness
+> lowered each program and counted attributes without ever running the
+> pass. Measured correctly over 55 programs: **40** objects promoted,
+> **18** marked inert, 11 and 9 of them in `dsa_graphs.om` alone.
+>
+> So the guard is reachable and load-bearing: it declines **8 real value
+> classes**, `rc_churn.om`'s `Pair` and `escape_locals.om`'s `Point`
+> among them. Without it those eight would alias in the compiled program
+> where the interpreter copies — which is the divergence this register
+> exists to catch, and it was nearly dismissed as theoretical on the
+> strength of a zero that meant nothing.
+>
+> **A measurement that reports zero deserves the same scrutiny as one
+> that reports a win.** A pass that does nothing and a harness that never
+> ran the pass produce identical output.
 
 **M3 stands down for `self` so that M1 reports it** (step 5, as built).
 Both rules catch a write to `self` from a non-mutating method — the

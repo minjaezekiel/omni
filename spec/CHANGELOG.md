@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **`omni lint --audit-shared-containers`** reports every copy of a value
+  type that shares an `Array` or `Map` field with the original — the one
+  wart value types leave behind. Opt-in, because whether a copy is a bug
+  depends on whether anything later writes through the container, which a
+  linter cannot know: it finds 47 sites in this repository and
+  essentially all of them are benign.
+
+  The linter now also *attempts* a type check and uses the result when it
+  succeeds. Nothing else changes: every structural rule still reports on
+  code that does not type-check, which is what `omni lint` has always
+  promised.
+
+- **`examples/23_value_types.om`** walks through value types end to end:
+  copies, `mutating`, borrowed parameters, containers holding values
+  inline, `ref class` for identity, the shallow-copy wart, and a loop
+  that builds 200,000 values with zero allocations. Twelve
+  `examples/errors/` fixtures cover the rules M1-M7, each with its
+  checked-in message.
+
 - **Breaking, and the big one: `class` is now a value type.** Assigning
   one copies it. It costs no heap allocation, no reference count and no
   ARC header. `ref class` is the reference type — heap, counted, shared —

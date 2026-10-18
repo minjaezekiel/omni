@@ -380,7 +380,9 @@ def cmd_symbols(path: str) -> int:
     return 0
 
 
-def cmd_lint(path: str, as_json: bool = False) -> int:
+def cmd_lint(
+    path: str, as_json: bool = False, audit_shared_containers: bool = False
+) -> int:
     """`omni lint file.om` — warnings for legal Omni that is probably a
     mistake. See `lint.py` for what is checked and what deliberately is
     not.
@@ -395,11 +397,22 @@ def cmd_lint(path: str, as_json: bool = False) -> int:
     That is not the same as a warning being an error: `omni run` and
     `omni build` are unaffected and still compile the program, which is
     the whole distinction between this and `omni check`.
+
+    `--audit-shared-containers` turns on one extra rule that is **off by
+    default on purpose**, and the reason is the gate above. A value type
+    holding an `Array` or `Map` shares that container with every copy of
+    itself (ADR #66), which is real and surprising — but whether a given
+    copy is a *bug* depends on whether anything later writes through the
+    container, which needs aliasing analysis a linter does not have.
+    Measured on this repository: 47 copy sites, essentially all of them
+    benign table-building. A rule that fires 47 times on working code
+    cannot gate CI and would simply be switched off, so it is an audit
+    you ask for rather than a warning you receive.
     """
     import json
 
     from .diagnostics import to_json
-    from .lint import lint_program
+    from .lint import class_info_from, lint_program
 
     source = _read_source(path)
     try:
@@ -420,12 +433,30 @@ def cmd_lint(path: str, as_json: bool = False) -> int:
     # blank because the line does not exist. `omni lint` is also how CI
     # gates the corpus file by file, so a warning has to belong to the
     # file it names.
+    # **A type check is attempted, not required.** The docstring above
+    # promises this works on code mid-edit, and it still does: one rule
+    # (`shared-container-in-value-type`) cannot be answered without
+    # knowing an expression's type, so the check is tried and that rule
+    # runs only if it succeeded. Every other rule reports either way,
+    # which is the behaviour the docstring is about.
+    checker = None
+    try:
+        from .infer import TypeChecker
+
+        checker = TypeChecker()
+        checker.check_program(
+            program, parser.positions, source, owners=parser.statement_files
+        )
+    except Exception:
+        checker = None
+
     diagnostics = lint_program(
         Program(parser.own_statements),
         source,
         parser.positions,
         parser.imports,
         filename=path,
+        class_info=class_info_from(checker) if audit_shared_containers else None,
     )
     if as_json:
         print(json.dumps(to_json(diagnostics, Path(path))))
@@ -590,6 +621,15 @@ def main(argv: list[str] | None = None) -> int:
     lint_p.add_argument(
         "--json", action="store_true", help="emit findings as LSP JSON (for editors and CI)"
     )
+    lint_p.add_argument(
+        "--audit-shared-containers",
+        action="store_true",
+        help=(
+            "also report every copy of a value type that shares an Array or "
+            "Map field with the original (off by default: correct, but only a "
+            "human can tell a hazard from an intended cache)"
+        ),
+    )
 
     exec_p = sub.add_parser(
         "exec",
@@ -648,7 +688,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "check":
         return cmd_check(args.file, as_json=args.json)
     if args.command == "lint":
-        return cmd_lint(args.file, as_json=args.json)
+        return cmd_lint(
+            args.file,
+            as_json=args.json,
+            audit_shared_containers=args.audit_shared_containers,
+        )
     if args.command == "analyze":
         return cmd_analyze(args.file)
     if args.command == "symbols":

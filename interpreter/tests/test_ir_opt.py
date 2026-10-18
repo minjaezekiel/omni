@@ -685,3 +685,96 @@ def test_an_escaping_array_is_not_promoted():
         """
     )
     assert not any(inst.attrs.get("stack") for inst in _array_news(module))
+
+
+# -- 3a: the induction variable's overflow check -------------------------
+#
+# A counted loop's own `+ 1` carries `no_overflow`, which the backend
+# lowers to `add nsw` instead of a call to the checked helper. The proof
+# is in `ir/lower.py`'s `_NO_OVERFLOW`: the increment runs only when
+# `index < limit` held, so `index + 1 <= limit`, which is a valid Int.
+#
+# **The load-bearing premise is that the counter is the compiler's**, not
+# the program's: `index` is a `_fresh` SSA variable written at exactly two
+# places. A test that only checked the emitted instruction would pass if
+# that stopped being true, so the premise is checked here directly.
+
+
+def _loop_module(source: str):
+    from omnilang.infer import TypeChecker
+    from omnilang.ir.lower import lower_program
+    from omnilang.parser import parse
+
+    typed = TypeChecker().check_program(parse(source), {}, source)
+    return lower_program(typed, "m")
+
+
+def _adds(module):
+    return [
+        inst
+        for fn in module.functions.values()
+        for block in fn.blocks
+        for inst in block.instructions
+        if inst.op == "iadd"
+    ]
+
+
+def test_a_counted_loops_own_increment_is_proved_not_to_overflow():
+    module = _loop_module("var t = 0\nfor i in 0..10 {\n    t = t + i\n}\nprintln(t)\n")
+    proved = [inst for inst in _adds(module) if inst.attrs.get("no_overflow")]
+    assert len(proved) == 1, "exactly the loop's own counter"
+
+
+def test_the_programs_own_arithmetic_stays_checked():
+    """The user wrote `t + i`; nothing has proved anything about it, and a
+    wrapped result is the one way a correct-looking program can produce a
+    number that is not the answer (M39)."""
+    module = _loop_module("var t = 0\nfor i in 0..10 {\n    t = t + i\n}\nprintln(t)\n")
+    unproved = [inst for inst in _adds(module) if not inst.attrs.get("no_overflow")]
+    assert len(unproved) == 1, "the body's `t + i`"
+
+
+def test_a_hand_written_counter_is_not_proved():
+    """The same loop written with `while` keeps its check. The proof is
+    about a counter the *compiler* generated and controls both writes of;
+    a program's own variable can be assigned anywhere, so the premise
+    does not hold and the check stays."""
+    module = _loop_module(
+        "var t = 0\nvar i = 0\nwhile i < 10 {\n    t = t + i\n    i = i + 1\n}\nprintln(t)\n"
+    )
+    assert not any(inst.attrs.get("no_overflow") for inst in _adds(module))
+
+
+def test_the_loop_index_is_written_in_exactly_two_places():
+    """The premise itself. If a third write to the index ever appeared,
+    `index < limit` would no longer bound the value being incremented and
+    the proof would be void -- so this asserts the shape of the lowering
+    rather than its output."""
+    import re
+
+    source = (
+        Path(__file__).resolve().parents[1] / "omnilang" / "ir" / "lower.py"
+    ).read_text()
+    body = source.split("def _lower_for", 1)[1].split("\n    def ", 1)[0]
+    writes = re.findall(r"write_variable\(\s*index_key", body)
+    assert len(writes) == 2, (
+        f"the loop index is written {len(writes)} times, not 2 \u2014 the "
+        "`no_overflow` proof in `_NO_OVERFLOW` assumes the initialisation "
+        "and the step are the only two, so a third write voids it"
+    )
+
+
+def test_the_backend_emits_add_nsw_for_the_proved_increment():
+    """`nsw` is the whole point: a plain `add` would remove the call and
+    keep LLVM's assumption that the counter can wrap."""
+    pytest.importorskip("llvmlite")
+    from omnilang.llvm_from_ir import compile_typed_program
+    from omnilang.infer import TypeChecker
+    from omnilang.parser import parse
+
+    source = "var t = 0\nfor i in 0..10 {\n    t = t + i\n}\nprintln(t)\n"
+    typed = TypeChecker().check_program(parse(source), {}, source)
+    text = str(compile_typed_program(typed, "m", optimize=False))
+    assert "add nsw i64" in text
+    # And the body's own add is still the checked helper.
+    assert 'call i64 @"omni.int.add"' in text

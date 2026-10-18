@@ -270,7 +270,12 @@ keyword is accepted and does nothing.
 
 **One thing to know about copies**: the copy is shallow, so a `String`,
 `Array` or `Map` field is shared between copies — containers stay
-reference types. If each copy needs its own container, build one.
+reference types. If each copy needs its own container, build one; if the
+sharing is intended, `ref class` says so at the declaration.
+`omni lint --audit-shared-containers` lists every place it happens.
+
+`examples/23_value_types.om` walks through all of this, including the
+loop at the end that builds 200,000 values and allocates nothing.
 
 **And one change that applies to every program**: a `for` loop's variable
 is immutable, so `for i in 0..n { i = 9 }` is an error. Reading it,

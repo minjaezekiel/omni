@@ -1,0 +1,9 @@
+// `__init__` exists to assign every field, so it is implicitly
+// mutating and saying so would be noise with no alternative.
+class Counter {
+    n: Int
+
+    mutating def __init__(start: Int) {
+        self.n = start
+    }
+}

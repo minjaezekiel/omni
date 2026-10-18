@@ -1,0 +1,9 @@
+// `mutating` goes immediately before `def`. Without this error the
+// field branch reports "expected ':' after field name 'mutating'",
+// which points at the right line and names the wrong problem.
+class Counter {
+    n: Int
+    mutating private def bump() {
+        self.n = self.n + 1
+    }
+}

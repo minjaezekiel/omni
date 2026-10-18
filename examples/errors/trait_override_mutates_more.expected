@@ -1,0 +1,4 @@
+error: 'Counter.reset' is declared 'mutating', but 'Resettable.reset' is not — a conforming method cannot mutate more than the trait it satisfies (declare 'Resettable.reset' mutating too)
+  --> line 10, column 1
+class Counter: Resettable {
+^

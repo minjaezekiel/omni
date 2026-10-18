@@ -1,0 +1,4 @@
+error: cannot assign to field 'x' — 'Point' is a value type, so the write needs a mutable receiver, but 'p' was declared with 'let' — use 'var' if it needs to change
+  --> line 9, column 1
+p.x = 2
+^

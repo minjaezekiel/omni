@@ -1,0 +1,4 @@
+error: '__init__' is already mutating — remove the keyword
+  --> line 9, column 1
+}
+^

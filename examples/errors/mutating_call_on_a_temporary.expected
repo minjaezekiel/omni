@@ -1,0 +1,4 @@
+error: 'Counter.bump' is 'mutating', so it needs a mutable receiver, but the receiver is a temporary value, so a mutation would be discarded — assign it to a 'var' first
+  --> line 16, column 1
+make().bump()
+^

@@ -1,0 +1,9 @@
+// M3 - a value type's field store needs a mutable receiver. On a
+// reference type the binding is immutable and the object is not;
+// on a value type the object *is* the binding.
+class Point {
+    x: Int
+}
+
+let p = Point { x: 1 }
+p.x = 2
