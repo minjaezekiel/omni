@@ -1,0 +1,9 @@
+// `weak` needs a reference count to not hold, and a value type
+// has none. See docs/value-types.md's M6.
+ref class Target {
+    name: String
+}
+
+class Holder {
+    weak target: Target?
+}

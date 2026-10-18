@@ -34,27 +34,44 @@ a block body — never as a class literal `x { ... }` used as the condition
 inside parentheses, brackets, and call arguments even within a condition,
 e.g. `if f(Point { x: 1, y: 2 }) { ... }` parses as expected.
 
-## `ref class`
+## `class` is a value type; `ref class` is a reference type
 
 ```
-ref class Node {
+class Point {            // a value type
+    x: Int
+    y: Int
+}
+
+ref class Node {         // a reference type
     value: Int
+    next: Node?
 }
 ```
 
-A `ref class` is a **reference type**: instances live on the heap, are
-reference counted, and are *shared* — assigning one to a second variable
-gives two handles to the same object, so a mutation through either is
-visible through both.
+**A `class` is a value type.** Assigning one *copies* it, so a change
+through one binding is not visible through another. It needs no heap
+allocation, no reference count and no ARC header: a value class lives in
+the frame while it is a local, and inline wherever it is stored — an
+array element, a map entry, a field, a global.
 
-Today `class` means exactly this too, and the two spellings produce the
-same declaration. That is deliberate and temporary: `class` is becoming a
-**value type**, and `ref class` is the spelling that keeps the current
-meaning for the cases that need identity, sharing or a reference cycle.
-The keyword exists ahead of the change so that code can be written
-against the final meaning before the default moves. See
-`docs/value-types.md` for the design and the staging, and the note under
-*Field access & mutation* below for what is still open.
+```
+var a = Point { x: 1, y: 2 }
+var b = a                 // a copy
+b.x = 99
+print(a.x)                // 1
+```
+
+**A `ref class` is a reference type.** Instances live on the heap, are
+reference counted, and are *shared*: assigning one gives a second handle
+to the same object, so a mutation through either is visible through both.
+Reach for it when a type needs **identity** (a cursor every caller
+advances, a node in a graph), needs to **contain itself** (M5 rejects that
+by value), or needs `weak`/`unowned` (M6 requires a reference count at
+both ends).
+
+The copy is **shallow**: a `String`, `Array` or `Map` field is a
+reference, so two copies of a value class share whatever container either
+holds. See *The container wart* below.
 
 **`ref` is a contextual keyword, not a reserved word.** It is special only
 immediately before `class`, so `ref` remains usable as an ordinary
@@ -65,30 +82,24 @@ let ref = 1          // still a variable named `ref`
 ref class Node { }   // a reference-type declaration
 ```
 
-## `value class` (temporary)
+### The container wart
 
 ```
-value class Point {
-    x: Int
-    y: Int
+class Node {
+    fields: Map<String, Any>
 }
 ```
 
-`value class` opts **one declaration** into value semantics while `class`
-still means a reference type: assigning one copies it, it needs no heap
-allocation and no reference count, and the rules under `mutating` below
-apply to it.
+`Node` is a value type, so a copy of one is a distinct `Node` — but both
+copies share the same `Map`, because containers remain reference types.
+Writing through either is visible through both. This is silent, identical
+in every runtime, and invisible to the type system.
 
-**It is temporary and will be removed.** It exists so that the change of
-`class`'s meaning arrives one declaration at a time, each independently
-testable, instead of all at once. When `class` becomes a value type the
-keyword becomes redundant and is deleted; code written with it today
-should become plain `class` then. New code that wants the *reference*
-behaviour should say `ref class`, which is permanent.
-
-Like `ref`, `value` is a **contextual** keyword — a field or variable
-named `value` is still legal, which matters because `value` is one of the
-most common field names there is.
+Swift has the same wart and is rescued by copy-on-write, which Omni
+deliberately does not have (`docs/value-types.md` records the reasoning).
+If a value type needs an independent container per copy, build one
+explicitly; if it needs shared mutable state, say `ref class` and make
+the sharing visible at the declaration.
 
 ## `mutating`
 
@@ -143,16 +154,16 @@ Like `ref`, `mutating` is a **contextual** keyword — a field named
 
 ## Field access & mutation
 
-`obj.field` reads a field. `obj.field = value` mutates it in place — classes
-are reference values at the interpreter level (assigning a class to a new
-variable does not deep-copy it).
+`obj.field` reads a field. `obj.field = value` mutates it in place. What
+"in place" means depends on which kind of class it is, and the two cases
+are set out below: on a **value type** the write lands in the storage the
+receiver names, so the receiver has to be a mutable, addressable path; on
+a **reference type** it lands in the shared object, so the binding's
+mutability is irrelevant — the Java and Python rule, unchanged.
 
-**This is changing.** `class` becomes a value type, where assignment
-copies; `ref class` (above) is how a declaration keeps the behaviour
-described here. Copy-on-write was considered and rejected — the
-consequences, including the one wart it leaves behind, are in
-`docs/value-types.md`. Until the default flips, the paragraph above is
-still accurate for both spellings.
+Copy-on-write was considered and rejected; `docs/value-types.md` records
+the reasoning and the one wart it leaves behind, which *The container
+wart* above describes.
 
 ### What a value type's field store requires
 
@@ -185,7 +196,7 @@ above: copies of a value type share any container it holds.
 ### A value type cannot contain itself by value
 
 ```
-class Node { next: Node?  }   // error as a value type
+class Node { next: Node? }       // error as a value type
 ref class Node { next: Node? }  // fine
 class Node { kids: Array<Node> }  // also fine
 ```

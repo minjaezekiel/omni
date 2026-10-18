@@ -72,12 +72,12 @@ def _counts(text: str) -> tuple[int, int]:
 #: `global_store` is a use of the value — so the locals are what this
 #: transform is about.
 RC_CHURN = """
-class Node {
+ref class Node {
     value: Int
     tag: String
 }
 
-class Pair {
+ref class Pair {
     left: Node
     right: Node
 }
@@ -132,7 +132,7 @@ def test_a_value_a_function_returns_is_not_dropped_and_not_duplicated():
     """
     module, stats = _optimized(
         """
-        class Node {
+        ref class Node {
             value: Int
         }
 
@@ -192,7 +192,7 @@ def test_ownership_is_not_forwarded_into_a_weak_store():
     `none` where the program prints `root`.
     """
     source = """
-    class Node {
+    ref class Node {
         name: String
         weak parent: Node?
     }
@@ -233,11 +233,11 @@ def test_a_borrow_between_the_dup_and_the_drop_blocks_forwarding():
     # is read through it. That is a third kind of use, so `left` is not
     # a candidate — which is the condition the pass counts uses for.
     source = """
-    class Node {
+    ref class Node {
         value: Int
     }
 
-    class Pair {
+    ref class Pair {
         left: Node
         right: Node
     }
@@ -300,7 +300,7 @@ def test_no_owned_value_is_left_borrowed_or_trivial_by_the_pass():
 
 
 ESCAPE_LOCALS = """
-class Point {
+ref class Point {
     x: Int
     y: Int
 }
@@ -374,7 +374,7 @@ def test_a_call_argument_is_only_safe_because_the_callee_was_checked():
 def test_a_returned_object_is_not_promoted():
     module, stats = _optimized(
         """
-        class Node {
+        ref class Node {
             value: Int
         }
 
@@ -418,7 +418,7 @@ def test_an_object_a_weak_field_points_at_is_not_promoted():
     """
     module, _ = _optimized(
         """
-        class Node {
+        ref class Node {
             name: String
             weak parent: Node?
         }
@@ -450,7 +450,7 @@ def test_a_value_crossing_a_loop_back_edge_is_not_promoted():
     """
     module, stats = _optimized(
         """
-        class Node {
+        ref class Node {
             value: Int
         }
 
@@ -474,7 +474,7 @@ def test_nothing_inside_a_coroutine_is_promoted():
     # A coroutine's stack frame does not survive its own suspension.
     module, stats = _optimized(
         """
-        class Point {
+        ref class Point {
             x: Int
             y: Int
         }

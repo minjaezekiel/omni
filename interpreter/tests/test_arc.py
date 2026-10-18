@@ -59,7 +59,7 @@ def test_class_refcount_hits_zero_at_block_scope_exit():
 def test_returned_class_survives_its_function_scope_exit():
     interp = run_with_arc(
         """
-        class Box { value: Int }
+        ref class Box { value: Int }
         def make() -> Box {
             let b = Box { value: 1 }
             return b
@@ -67,6 +67,13 @@ def test_returned_class_survives_its_function_scope_exit():
         let kept = make()
         """
     )
+    # `ref class`, because the +1-returned convention this test is about
+    # is a *reference*-counting convention: a value type is copied out
+    # through the caller's storage and has no count to carry across the
+    # scope exit. See docs/value-types.md on the ARC simulator, which
+    # still models a value class as a heap object -- which is why only
+    # this one test in the file noticed the flip, and is recorded there
+    # as known and not yet done.
     # Exactly one Box alive — the one bound to `kept` at module scope — even
     # though it was born inside make()'s now-exited local scope. Under the
     # +1-returned convention its count never dips through zero on the way

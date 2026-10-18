@@ -956,27 +956,35 @@ def test_payload_less_variant_is_a_plain_value_of_the_enum_type():
 
 
 # -- M15: weak / unowned ----------------------------------------------------
+#
+# Every fixture here is a `ref class`, and has to be: `weak` and
+# `unowned` exist to *not* keep a target alive, and a value type has no
+# reference count for anyone to hold or drop, so M6 rejects the
+# combination outright (see test_value_types.py). These tests are about
+# the *shape* rules -- weak must be Optional-of-a-class, unowned must be
+# a non-Optional one -- which only have anything to say once both ends
+# are reference types.
 
 
 def test_weak_field_must_be_optional_class_type():
-    check("class Node { weak parent: Node? }")
+    check("ref class Node { weak parent: Node? }")
 
 
 def test_weak_field_on_non_optional_is_an_error():
     with pytest.raises(OmniTypeError, match="'weak' field 'parent' must be an Optional class type"):
-        check("class Node { weak parent: Node }")
+        check("ref class Node { weak parent: Node }")
 
 
 def test_weak_field_on_optional_scalar_is_an_error():
     with pytest.raises(OmniTypeError, match="'weak' field 'x' must be an Optional class type"):
-        check("class Node { weak x: Int? }")
+        check("ref class Node { weak x: Int? }")
 
 
 def test_unowned_field_must_be_non_optional_class_type():
     check(
         """
-        class Owner { name: String }
-        class Dependent { unowned owner: Owner }
+        ref class Owner { name: String }
+        ref class Dependent { unowned owner: Owner }
         """
     )
 
@@ -985,15 +993,15 @@ def test_unowned_field_on_optional_is_an_error():
     with pytest.raises(OmniTypeError, match="'unowned' field 'owner' must be a \\(non-Optional\\) class type"):
         check(
             """
-            class Owner { name: String }
-            class Dependent { unowned owner: Owner? }
+            ref class Owner { name: String }
+            ref class Dependent { unowned owner: Owner? }
             """
         )
 
 
 def test_unowned_field_on_scalar_is_an_error():
     with pytest.raises(OmniTypeError, match="'unowned' field 'x' must be a \\(non-Optional\\) class type"):
-        check("class Node { unowned x: Int }")
+        check("ref class Node { unowned x: Int }")
 
 
 # -- M16: exit() -------------------------------------------------------------

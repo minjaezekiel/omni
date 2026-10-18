@@ -3,7 +3,7 @@
   "benchmarks": [
     {
       "name": "array_locals",
-      "seconds": 0.013036,
+      "seconds": 0.012559,
       "peak_rss_kb": 556,
       "allocations": 0,
       "retains": 0,
@@ -17,7 +17,7 @@
     },
     {
       "name": "containers",
-      "seconds": 0.027447,
+      "seconds": 0.02528,
       "peak_rss_kb": 15776,
       "allocations": 2,
       "retains": 2,
@@ -31,7 +31,7 @@
     },
     {
       "name": "escape_locals",
-      "seconds": 0.012865,
+      "seconds": 0.016813,
       "peak_rss_kb": 556,
       "allocations": 0,
       "retains": 0,
@@ -45,7 +45,7 @@
     },
     {
       "name": "matrix",
-      "seconds": 0.034634,
+      "seconds": 0.028807,
       "peak_rss_kb": 612,
       "allocations": 122,
       "retains": 124,
@@ -59,21 +59,21 @@
     },
     {
       "name": "rc_churn",
-      "seconds": 0.083567,
-      "peak_rss_kb": 640,
-      "allocations": 800000,
-      "retains": 0,
-      "releases": 2000000,
-      "rc_ops": 2000000,
-      "rc_per_alloc": 2.5,
+      "seconds": 0.026193,
+      "peak_rss_kb": 564,
+      "allocations": 0,
+      "retains": 800000,
+      "releases": 1600000,
+      "rc_ops": 2400000,
+      "rc_per_alloc": 0.0,
       "bounds_checks": 0,
-      "static_retain_sites": 0,
+      "static_retain_sites": 2,
       "static_release_sites": 13,
-      "static_alloc_sites": 1
+      "static_alloc_sites": 0
     },
     {
       "name": "sieve",
-      "seconds": 0.018729,
+      "seconds": 0.017197,
       "peak_rss_kb": 860,
       "allocations": 20,
       "retains": 0,
@@ -87,8 +87,8 @@
     },
     {
       "name": "string_scan",
-      "seconds": 0.08356,
-      "peak_rss_kb": 860,
+      "seconds": 0.073416,
+      "peak_rss_kb": 772,
       "allocations": 604998,
       "retains": 1,
       "releases": 605000,
@@ -101,8 +101,8 @@
     },
     {
       "name": "word_frequency",
-      "seconds": 0.022696,
-      "peak_rss_kb": 600,
+      "seconds": 0.020014,
+      "peak_rss_kb": 588,
       "allocations": 76400,
       "retains": 34401,
       "releases": 116802,

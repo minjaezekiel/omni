@@ -1154,7 +1154,7 @@ def test_match_arm_bindings_do_not_leak_into_outer_scope(capsys):
 def test_weak_field_reads_back_normally_while_target_is_alive(capsys):
     run(
         """
-        class Node { name: String, weak parent: Node? }
+        ref class Node { name: String, weak parent: Node? }
         let root = Node { name: "root", parent: none }
         let leaf = Node { name: "leaf", parent: Some(root) }
         match leaf.parent {
@@ -1169,7 +1169,7 @@ def test_weak_field_reads_back_normally_while_target_is_alive(capsys):
 def test_weak_field_auto_nils_after_target_deallocates(capsys):
     run(
         """
-        class Node { name: String, weak parent: Node? }
+        ref class Node { name: String, weak parent: Node? }
         var leaf_ref: Node? = none
         def build() {
             let root = Node { name: "root", parent: none }
@@ -1196,7 +1196,7 @@ def test_weak_field_does_not_keep_its_target_alive(capsys):
     interp.run_sync(
         parse(
             """
-            class Node { name: String, weak parent: Node? }
+            ref class Node { name: String, weak parent: Node? }
             let root = Node { name: "root", parent: none }
             let leaf = Node { name: "leaf", parent: Some(root) }
             """
@@ -1214,8 +1214,8 @@ def test_weak_field_does_not_keep_its_target_alive(capsys):
 def test_unowned_field_reads_back_normally_while_target_is_alive(capsys):
     run(
         """
-        class Owner { name: String }
-        class Badge { unowned owner: Owner }
+        ref class Owner { name: String }
+        ref class Badge { unowned owner: Owner }
         let owner = Owner { name: "Aria" }
         let badge = Badge { owner: owner }
         println(badge.owner.name)
@@ -1228,8 +1228,8 @@ def test_unowned_field_read_after_target_deallocates_is_a_runtime_error():
     with pytest.raises(OmniRuntimeError, match="accessed 'unowned' field 'owner' after its target was already deallocated"):
         run(
             """
-            class Owner { name: String }
-            class Badge { unowned owner: Owner }
+            ref class Owner { name: String }
+            ref class Badge { unowned owner: Owner }
             var leak: Badge? = none
             def build() {
                 let owner = Owner { name: "Aria" }

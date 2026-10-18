@@ -165,6 +165,26 @@ def python_prelude() -> String {
     push(lines, "    def __init__(self, err_value):")
     push(lines, "        self.err_value = err_value")
     push(lines, "")
+    // Value semantics, in a language that has none. An Omni `class` is
+    // a value type: assigning one copies it. Python objects are
+    // references, so the copy has to be emitted, and it is emitted at
+    // every *binding* and *assignment* -- exactly where the reference
+    // interpreter's own `_copied` runs.
+    //
+    // A `ref class` is emitted without the marker, so `_omni_copy`
+    // hands it straight back and sharing works as before. Shallow, like
+    // the other two runtimes: a String, an Array or a Map field is a
+    // reference the copies share, which is the wart recorded in
+    // docs/value-types.md and the same answer `values.copy_instance`
+    // gives.
+    push(lines, "class _OmniValue:")
+    push(lines, "    pass")
+    push(lines, "")
+    push(lines, "def _omni_copy(v):")
+    push(lines, "    if isinstance(v, _OmniValue):")
+    push(lines, "        return type(v)(**{f: _omni_copy(getattr(v, f)) for f in v.__dataclass_fields__})")
+    push(lines, "    return v")
+    push(lines, "")
     push(lines, "def omni_try(result):")
     push(lines, "    if isinstance(result, ErrValue):")
     push(lines, "        raise _OmniPropagateErr(result)")
@@ -614,7 +634,7 @@ def emit_assign_stmt(e: Node, level: Int) -> Result<Array<String>, String> {
     // separate "assignable target" emission logic is needed.
     let target_str = emit_expr(target)?
     var out: Array<String> = []
-    push(out, indent_str(level) + "${target_str} = ${value_str}")
+    push(out, indent_str(level) + "${target_str} = _omni_copy(${value_str})")
     return Ok(out)
 }
 
@@ -698,14 +718,21 @@ def emit_class_decl(stmt: Node, level: Int) -> Result<Array<String>, String> {
     let field_nodes: Array<Node> = stmt.fields["fields"]
     let methods: Array<Node> = stmt.fields["methods"]
 
-    var lines: Array<String> = []
-    push(lines, indent_str(level) + "@dataclass")
+    // `is_ref` is absent on a plain `class`, which is a **value type**:
+    // it gets the `_OmniValue` marker so `_omni_copy` copies it. A `ref
+    // class` sets the field and is emitted without the marker.
+    var bases: Array<String> = []
     if has(stmt.fields, "trait_name") {
         let trait_name: String = stmt.fields["trait_name"]
-        push(lines, indent_str(level) + "class ${name}(${trait_name}):")
-    } else {
-        push(lines, indent_str(level) + "class ${name}:")
+        push(bases, trait_name)
     }
+    if !has(stmt.fields, "is_ref") {
+        push(bases, "_OmniValue")
+    }
+
+    var lines: Array<String> = []
+    push(lines, indent_str(level) + "@dataclass")
+    push(lines, indent_str(level) + "class ${name}(${join(bases, ", ")}):")
 
     var body_lines: Array<String> = []
     for f in field_nodes {
@@ -750,7 +777,7 @@ def emit_stmt(stmt: Node, level: Int) -> Result<Array<String>, String> {
         let value: Node = stmt.fields["value"]
         let value_str = emit_expr(value)?
         var out: Array<String> = []
-        push(out, indent_str(level) + "${name} = ${value_str}")
+        push(out, indent_str(level) + "${name} = _omni_copy(${value_str})")
         return Ok(out)
     }
     if stmt.kind == "ExprStmt" {

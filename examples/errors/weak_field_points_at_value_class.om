@@ -1,0 +1,9 @@
+// The same rule from the other side: there is no header on the
+// target to put a weak count in.
+class Target {
+    name: String
+}
+
+ref class Holder {
+    weak target: Target?
+}

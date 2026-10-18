@@ -223,41 +223,13 @@ hero.move()
 hero.jump()
 ```
 
-Classes are reference types (assigning one binding to another names the
-*same* instance — mutating through either is visible through both).
-There is deliberately no inheritance: `class` carries none of the
-`extends`/subclassing baggage the keyword usually implies elsewhere. A
-class declares which traits it conforms to (`Player: PlayerActions`) and
-either provides its own method body or inherits the trait's default.
-
-`ref class` declares the same thing, explicitly:
+**A class is a value type**: assigning one binding to another *copies*
+it, so a change through one is not visible through the other. It costs no
+heap allocation and no reference counting at all — a 100,000-iteration
+loop that allocated 100,000 objects before now allocates **none**.
 
 ```
-ref class Node {
-    value: Int
-}
-```
-
-Writing `ref` changes nothing today — but `class` is becoming a **value
-type**, where assigning one binding to another *copies* it, and `ref
-class` is the spelling that keeps the sharing described above. If a
-declaration needs identity, sharing or a reference cycle, writing `ref`
-on it now means it will not have to change later. `docs/value-types.md`
-has the design; `spec/05-traits-and-classes.md` has the rules.
-
-`ref` is only a keyword immediately before `class`, so a variable named
-`ref` is still fine.
-
-A method that writes `self` on a value type says so with `mutating`, and
-reaching one needs a `var` rather than a `let`. On a `ref class` the
-keyword is accepted and does nothing, so adding `ref` is a way to silence
-the requirement rather than a second thing to fix. See
-`spec/05-traits-and-classes.md`.
-
-`value class` is the other side of it, and it works today:
-
-```
-value class Point {
+class Point {
     x: Int
     y: Int
 }
@@ -268,21 +240,42 @@ b.x = 99
 println(a.x)       // 1
 ```
 
-A value class needs no heap allocation and no reference counting at all.
-The same 100,000-iteration loop that allocates 100,000 objects as a `ref
-class` allocates **none** as a `value class`.
+`ref class` is the other kind, for types that need **identity**:
 
-`value class` is **temporary**: it exists so that `class`'s change of
-meaning can arrive one declaration at a time. Once `class` means this,
-the keyword goes away and such declarations become plain `class`. Write
-`ref class` for anything that should keep sharing — that spelling is
-permanent.
+```
+ref class Node {
+    value: Int
+    next: Node?
+}
 
-**One change applies today, to every program**: a `for` loop's variable
-is immutable, so `for i in 0..n { i = 9 }` is now an error. Reading it,
+var head = Node { value: 1, next: none }
+let alias = head
+alias.value = 99
+println(head.value)   // 99 — the same object
+```
+
+Reach for `ref class` when a type is a cursor every caller advances, a
+node in a graph, something that contains itself, or something holding a
+`weak`/`unowned` reference. The compiler says so when you need it: the
+error names the rule and suggests `ref class` by name.
+
+There is deliberately no inheritance: `class` carries none of the
+`extends`/subclassing baggage the keyword usually implies elsewhere. A
+class declares which traits it conforms to (`Player: PlayerActions`) and
+either provides its own method body or inherits the trait's default.
+
+A method that writes `self` on a value type says so with `mutating`, and
+reaching one needs a `var` rather than a `let`. On a `ref class` the
+keyword is accepted and does nothing.
+
+**One thing to know about copies**: the copy is shallow, so a `String`,
+`Array` or `Map` field is shared between copies — containers stay
+reference types. If each copy needs its own container, build one.
+
+**And one change that applies to every program**: a `for` loop's variable
+is immutable, so `for i in 0..n { i = 9 }` is an error. Reading it,
 declaring a `var` inside the body, and shadowing the name afterwards all
-work as before. The variable is rebound each iteration, so an assignment
-to it was already either dead or a mistake.
+work as before.
 
 ### 3.5 Enums & pattern matching
 

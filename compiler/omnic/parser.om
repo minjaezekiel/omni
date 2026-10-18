@@ -102,6 +102,32 @@ ref class Parser {
         return self.tokens[self.pos - 1]
     }
 
+    // The token after the current one, for the grammar's only two-token
+    // decision: `ref class` versus `ref` used as a name. Clamped to the
+    // last token, which is EOF, so a file ending mid-declaration asks
+    // about EOF rather than indexing past the end.
+    def peek_after() -> Token {
+        var at = self.pos + 1
+        if at >= len(self.tokens) {
+            at = len(self.tokens) - 1
+        }
+        return self.tokens[at]
+    }
+
+    // `ref` is a **contextual** keyword, not a reserved word: it is
+    // special only immediately before `class`, so `ref` stays usable as
+    // an ordinary name. The reference parser's `_at_ref_class` does the
+    // same thing for the same reason.
+    def at_ref_class() -> Bool {
+        if !self.check(TT_IDENT) {
+            return false
+        }
+        if self.peek().lexeme != "ref" {
+            return false
+        }
+        return self.peek_after().kind == TT_CLASS
+    }
+
     def at_end() -> Bool {
         return self.peek().kind == TT_EOF
     }
@@ -148,6 +174,10 @@ ref class Parser {
         }
         if self.check(TT_DEF) || self.check(TT_COMPUTE) || self.check(TT_ASYNC) {
             return self.function_decl()
+        }
+        if self.at_ref_class() {
+            self.advance_tok()  // the contextual 'ref'
+            return self.class_decl_with(true)
         }
         if self.check(TT_CLASS) {
             return self.class_decl()
@@ -426,6 +456,13 @@ ref class Parser {
     }
 
     def class_decl() -> Result<Node, String> {
+        return self.class_decl_with(false)
+    }
+
+    // `is_ref` is recorded as a field only when true, so that a plain
+    // `class` -- a **value type** -- is the absence of it. The codegen
+    // reads it the same way.
+    def class_decl_with(is_ref: Bool) -> Result<Node, String> {
         let start = self.advance_tok()  // 'class'
         let name = self.expect(TT_IDENT, "expected a class name after 'class'")?.lexeme
         let type_params = self.optional_type_param_list()?
@@ -458,6 +495,9 @@ ref class Parser {
         out_fields["type_params"] = type_params
         if is_some(trait_name) {
             out_fields["trait_name"] = unwrap(trait_name)
+        }
+        if is_ref {
+            out_fields["is_ref"] = true
         }
         return Ok(node("ClassDecl", start.line, start.column, out_fields))
     }

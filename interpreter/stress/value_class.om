@@ -1,9 +1,10 @@
 // Value types, through every path that can tell a copy from an alias.
 //
-// `value class` is the **temporary** opt-in keyword (docs/value-types.md):
-// it makes one declaration a value type while `class` still means a
-// reference type, so the migration is one bisectable change at a time
-// instead of one leap. The keyword is deleted when `class` means this.
+// `class` *is* a value type (docs/value-types.md, ADR #66): assigning
+// one copies it, and it needs no heap allocation and no reference
+// counting. `ref class` is the explicit spelling for the other
+// behaviour, used once below for the one declaration here that needs
+// identity.
 //
 // Every assertion here is that a mutation through one holder is *not*
 // visible through another. The interpreter aliases by nature and the
@@ -11,7 +12,7 @@
 // could disagree -- which is the ADR #53 bug class, and the reason this
 // file exists rather than a unit test.
 
-value class Point {
+class Point {
     x: Int
     y: Int
 
@@ -79,7 +80,7 @@ println(byName["first"].y)
 println(a.y)
 
 // -- a value class with a managed field, so the copy must retain -------
-value class Tagged {
+class Tagged {
     label: String
     p: Point
 

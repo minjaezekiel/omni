@@ -594,7 +594,11 @@ class IRToLLVM(LLVMCodegen):
             ir.Constant(_I64, layout.tag_of(variant)), _gep_field(self.builder, typed, 0)
         )
         for position, value in enumerate(self._operands(inst)):
-            self._init_storage(_gep_field(self.builder, typed, position + 1), value)
+            self._init_payload(
+                _gep_field(self.builder, typed, position + 1),
+                value,
+                omniir.consumes_operand(inst, position),
+            )
         return self.builder.bitcast(raw, self._enum_struct(layout.name).as_pointer())
 
     def _emit_enum_tag(self, inst: omniir.Inst) -> ir.Value:
@@ -687,7 +691,9 @@ class IRToLLVM(LLVMCodegen):
             self.builder.bitcast(impl, _I8_PTR), _gep_field(self.builder, typed, 0)
         )
         for index, value in enumerate(self._operands(inst)):
-            self._init_storage(_gep_field(self.builder, typed, index + 1), value)
+            self._init_storage(
+                _gep_field(self.builder, typed, index + 1), value, inst, index
+            )
         return self.builder.bitcast(raw, self._closure_prefix_type().as_pointer())
 
     def _emit_closure_capture(self, inst: omniir.Inst) -> ir.Value:
@@ -761,7 +767,7 @@ class IRToLLVM(LLVMCodegen):
                     for position, field in enumerate(fields):
                         if position:
                             text = self.fold_strings(text, self._string_constant(", "))
-                        element = self.builder.load(
+                        element = self._read_storage(
                             _gep_field(self.builder, typed, position + 1)
                         )
                         text = self.fold_strings(text, self.repr_value(element))
@@ -1105,6 +1111,11 @@ class IRToLLVM(LLVMCodegen):
         # `_finish_function_body` would otherwise append the entry->body
         # branch this switch has already made.
         self._entry_builder = None
+        # But allocas still belong in the entry block, so keep a builder
+        # pointed just before the switch. See `_alloca_builder`.
+        alloca_builder = ir.IRBuilder(switch.parent)
+        alloca_builder.position_before(switch)
+        self._alloca_builder = alloca_builder
         return _Coroutine(
             coro_id=coro_id,
             handle=handle,
@@ -1685,36 +1696,58 @@ class IRToLLVM(LLVMCodegen):
             # type (`emit_copy_init` retains, and `class_new`'s operands
             # arrive already owned -- see the `consumes` note below).
             self._init_storage(
-                self._class_field_ref(self.builder, instance, index), value
+                self._class_field_ref(self.builder, instance, index),
+                value,
+                inst,
+                index,
             )
         return instance
 
-    def _init_storage(self, slot: ir.Value, value: ir.Value) -> None:
-        """Write an already-owned operand into a fresh storage slot — a
-        class field at construction, an enum payload, a closure capture,
-        an array-literal element.
+    def _init_storage(
+        self, slot: ir.Value, value: ir.Value, inst: omniir.Inst, index: int
+    ) -> None:
+        """Write an operand into a fresh storage slot — a class field at
+        construction, an enum payload, a closure capture, an
+        array-literal element.
 
-        A **plain store** for every reference type, because OmniIR marks
-        these operands `consumes`: the +1 the slot needs was already
-        taken by the `dup` that produced the operand, so retaining again
-        would leak one reference per field. That is why this is not just
-        `emit_copy_init`.
+        **Whether the write takes over the operand's reference or adds
+        one is OmniIR's question, not this backend's**, and
+        `consumes_operand` is where the answer lives. `class_new` and
+        `enum_new` consume every operand; `array_init` consumes its
+        value; `array_push` and `map_set` consume nothing, which is why
+        those go through the runtime's own copy instead of here.
 
-        For a **value class** there is no +1 to inherit, because the
-        operand is an address and the slot is bytes: the struct has to be
-        copied in, and the copy's own managed fields each need a
-        reference of their own. `emit_copy_init` does exactly that.
+        Getting it wrong is a leak rather than a crash, and for a value
+        class it is a leak the reference-type path never had: for a
+        reference type "consumed" means a plain store, which is already
+        what it did, so the bug could only appear once a value class's
+        copy started retaining fields. `Regex` leaked 89 objects and
+        `Node` 34 in `21_regex.om` -- found by the `alloc == free` oracle
+        and by nothing else, since the output was correct throughout.
 
         The counterpart of `_read_storage`, and one function for the same
         reason: four sites write a fresh storage slot, and four copies of
-        the rule is four chances for one to be a store that should have
-        been a copy. A store where a copy was needed is the divergence
-        that only shows up if the program reads the original back.
+        this rule would be four chances to get it wrong.
+        """
+        self._init_payload(slot, value, omniir.consumes_operand(inst, index))
+
+    def _init_payload(self, slot: ir.Value, value: ir.Value, consumed: bool) -> None:
+        """`_init_storage` with the answer already in hand.
+
+        Exists because two callers of `_construct_enum` have no OmniIR
+        instruction to ask: a weak read building `Some(p)`, and the file
+        builtins building `Ok`/`Err`. Both hand over a value whose +1
+        they just took — the weak read retains immediately before, and
+        the builtins build the string themselves — so both consume, but
+        they say so rather than inheriting it from a default nobody
+        checks.
         """
         if self._value_class_of(slot.type.pointee) is None:
+            if not consumed:
+                self._emit_retain(value)
             self.builder.store(value, slot)
-        else:
-            self.runtime.emit_copy_init(self.builder, slot, value)
+            return
+        self.runtime.emit_copy_init(self.builder, slot, value, consumed=consumed)
 
     def _value_class_storage(self, class_name: str) -> ir.Value:
         """One entry-block `alloca` holding a value class's bytes.
@@ -1734,8 +1767,8 @@ class IRToLLVM(LLVMCodegen):
         of its scope, and a value that crosses a loop back edge is
         copied into whatever holds it.
         """
-        assert self._entry_builder is not None, "a value class needs an entry block"
-        return self._entry_builder.alloca(
+        assert self._alloca_builder is not None, "a value class needs an entry block"
+        return self._alloca_builder.alloca(
             self._class_types[class_name], name=f"{class_name.lower()}.storage"
         )
 
@@ -1782,9 +1815,7 @@ class IRToLLVM(LLVMCodegen):
         has to make the same choice, and five copies of the rule is five
         chances for one to be a load that should not be.
         """
-        if self._value_class_of(slot.type.pointee) is not None:
-            return slot
-        return self.builder.load(slot, name=name) if name else self.builder.load(slot)
+        return self.read_slot(self.builder, slot, name)
 
     def _emit_field_store(self, inst: omniir.Inst) -> None:
         obj, value = self._operands(inst)
@@ -1799,7 +1830,14 @@ class IRToLLVM(LLVMCodegen):
 
     # -- weak / unowned fields (M30) --------------------------------------
 
-    def _construct_enum(self, layout: omniir.EnumLayout, variant: str, values) -> ir.Value:
+    def _construct_enum(
+        self,
+        layout: omniir.EnumLayout,
+        variant: str,
+        values,
+        *,
+        consumed: bool = True,
+    ) -> ir.Value:
         """Allocate one enum value of `variant` with `values` as its payload
         — the shared body of `_emit_enum_new`, factored so a weak read can
         build the `Option` it returns."""
@@ -1814,7 +1852,9 @@ class IRToLLVM(LLVMCodegen):
             ir.Constant(_I64, layout.tag_of(variant)), _gep_field(self.builder, typed, 0)
         )
         for position, value in enumerate(values):
-            self._init_storage(_gep_field(self.builder, typed, position + 1), value)
+            self._init_payload(
+                _gep_field(self.builder, typed, position + 1), value, consumed
+            )
         return self.builder.bitcast(raw, self._enum_struct(layout.name).as_pointer())
 
     def _option_payload_or_null(
@@ -1964,7 +2004,7 @@ class IRToLLVM(LLVMCodegen):
         # would also retain -- and `array_init`'s operands arrive already
         # owned, so the retain has to be skipped. Hence the slot-write is
         # explicit here and only the value-class case delegates.
-        self._init_storage(self.builder.gep(data, [index], inbounds=True), value)
+        self._init_storage(self.builder.gep(data, [index], inbounds=True), value, inst, 2)
 
     def _emit_array_push(self, inst: omniir.Inst) -> None:
         array, value = self._operands(inst)
@@ -2488,13 +2528,30 @@ class IRToLLVM(LLVMCodegen):
             self.builder.ret_void()
             return
         if self._sret_slot is not None:
-            # **Copy into the caller's storage, then `ret void`.** This
-            # is the whole reason the hidden parameter exists: the value
-            # being returned is an address into *this* frame, which stops
+            # **Into the caller's storage, then `ret void`.** This is the
+            # whole reason the hidden parameter exists: the value being
+            # returned is an address into *this* frame, which stops
             # existing the moment this function returns.
-            self.runtime.emit_copy_init(
-                self.builder, self._sret_slot, self._value(inst.operands[0])
-            )
+            #
+            # Whether that is a **move or a copy** is decided by the
+            # operand's ownership, and getting it wrong is a leak rather
+            # than a crash. OmniIR emits no `drop` for a value it hands
+            # to `ret`: `class_new`'s result is `[owned]` and the `+1`
+            # its managed fields hold is the one the caller receives. So
+            # an owned operand *moves* -- a raw struct copy, taking no
+            # new reference, exactly as `array_pop` transfers. Retaining
+            # there left `BitSet { words: ... }` one Array over, which
+            # the `alloc == free` oracle caught and nothing else would.
+            #
+            # A **borrowed** operand is the other case and needs a real
+            # copy: `return p` on a parameter, or `return self.inner`,
+            # leaves the source alive, so the caller's storage owes its
+            # own reference to every managed field.
+            source = self._value(inst.operands[0])
+            if inst.operands[0].ownership is omniir.Ownership.OWNED:
+                self.builder.store(self.builder.load(source), self._sret_slot)
+            else:
+                self.runtime.emit_copy_init(self.builder, self._sret_slot, source)
             self.builder.ret_void()
             return
         value = self._value(inst.operands[0])

@@ -6107,3 +6107,152 @@ error.
   integers, FFI**: **resolved — see ADR #11 and #16.** All landed in
   Phase A2 (`docs/roadmap.md`), M13–M18 — Phase A2 is complete, Phase B
   has resumed.
+
+## 66. `class` is a value type, and the migration was done by asking the compiler
+
+**Decision.** `class` declares a **value type**: assigning one copies it,
+and it needs no heap allocation, no ARC header and no reference counting.
+`ref class` declares the reference type — heap, counted, shared — for the
+cases that need identity, sharing or a cycle. Ten declarations in this
+repository say `ref class`; every other class in it is now free.
+
+**Why the default flips rather than adding a `struct` keyword.** The
+language's north star is "as easy as Python, as fast and safe as Rust",
+and the cost of the old default was not subtle: `rc_escape` made 500,001
+heap allocations to hold 500,000 two-word objects, and `rc_churn` 800,000.
+A language where the obvious spelling is the expensive one teaches people
+to write slow code and then asks them to learn an annotation to undo it.
+Swift and Nim both have the two kinds and both make the cheap one the
+short word; this takes the same position.
+
+### The measured result
+
+The same program — 100,000 iterations of construct, copy, read a field —
+differing only in one keyword:
+
+| | allocs | frees | retains | releases |
+|---|---|---|---|---|
+| `ref class` | 100,000 | 100,000 | 100,000 | 200,000 |
+| `class` | **0** | **0** | **0** | **0** |
+
+`benchmarks/programs/rc_churn.om`: **800,000 allocations to zero, and
+67% faster**.
+
+### What it cost, stated plainly
+
+`rc_churn`'s refcount operations went **up** 20%, and the reason is
+exact. `ir/opt.py`'s D3 pass fuses a `dup`/`drop` pair by erasing both
+and rewiring the consumer to the original value — sound for a reference
+type, where the two are a retain and a release of the same pointer. On a
+value class `dup` **is** the copy and `drop` **is** the destroy, so
+fusing them makes the consumer share the original's storage: the pass now
+declines, and the copies it used to remove remain.
+
+Declining was not a judgement call. `std/regex.om` **segfaulted** with
+that fusion applied to value classes, and every one of its five classes
+triggered it independently, which is what ruled out any single class's
+semantics and pointed at the pass. The fix that recovers the lost rc ops
+is a real one — prove the source dead after the copy and turn the `dup`
+into a *move*, erasing the source's `drop` — and it is a new
+optimisation with its own proof obligation, not part of a flip. It would
+take `rc_churn` below its old baseline. It is not done, and
+docs/value-types.md records it.
+
+### The migration was an audit, not a judgement
+
+The plan was to convert declarations one at a time behind a temporary
+`value class` keyword, verifying each. Halfway through it became clear
+there was a cheaper route to the same safety: flip every `class` to a
+value type **in memory**, type-check the whole corpus, and read the
+answer off the errors. `interpreter/tools/value_type_audit.py` does that;
+annotate, re-run, repeat:
+
+    17 programs -> 11 -> 2 -> 0
+    "nothing to do: the flip is already a no-op for this corpus"
+
+Ten declarations needed `ref class`, each for a reason the compiler
+stated: M5 containment (`TypeEnv.parent`), M1 mutation through a shared
+cursor (`Lexer`, `Parser`, `Queue`, `LinkedList`, `Player`), M6
+weak/unowned (`Node`, `Badge`, `Owner`), and M2 — `std::regex::Inst`,
+which is **backpatched in place**: `let s1 = code[split]` takes a handle
+to an instruction already in the array and `s1.x = len(code)` patches it
+there. As a value type that reads the element out by copy and the patch
+is silently lost. No amount of reading would reliably have caught it.
+
+The plan's hand-counted estimate was "~17-20 declarations". The real
+number is **10**; the estimate counted mutation *sites* (59), and sites
+over-count declarations by about six to one.
+
+### Six bugs the oracles found that type-checking could not
+
+The audit proves the flip *compiles*. It says nothing about what the
+programs then do, and six of 39 failed on the first real run — each
+caught by a different oracle, and none by the test suite:
+
+1. **A coroutine has nowhere to put an `alloca`**: its entry block ends
+   in the initial suspend's switch rather than a branch. A limitation
+   that predated value types; `_alloca_bytes` would have hit it too.
+2. **Allocas landing in `omni.int.multiply`.** `_building` saves and
+   restores every piece of per-function builder state, and I added a
+   fourth without registering it there — the exact hazard its own
+   docstring warns about, in mirror image. LLVM's verifier caught it.
+3. **Three more storage reads** loading where they needed an address,
+   found by rendering an `Array<Box<Int>>` and an `Option<Box<Int>>`.
+4. **`sret` took a new reference** where a dying local's should
+   transfer. One object over, found by `alloc == free`.
+5. **The segfault above**, found by `vs omni run`, and localised by
+   passing with Omni's own IR passes off.
+6. **`Regex` leaked 89 objects and `Node` 34**, because `class_new`,
+   `enum_new` and `array_init` **consume** their operands and I was
+   retaining. The IR already knew: `consumes_operand` is the answer, and
+   the fix was to ask it instead of reasoning about it.
+
+The lesson that generalises: **where OmniIR already tracks a property,
+read it.** Four of the six came from the backend deciding something the
+IR had recorded.
+
+### The self-hosted compiler is a third runtime
+
+`compiler/omnic` emits Python, where objects are references, so
+omnic-compiled programs aliased where Omni copies —
+`05_classes_and_traits.om` printed `75/75/false/true` against the
+interpreter's `75/100/true/false`, and the interpreter was right. omnic
+now emits an `_OmniValue` marker on a value class's dataclass, an
+`_omni_copy` prelude helper, and a copy at every binding and assignment:
+the same shape as the interpreter's `_copied`, in a third language. Its
+parser accepts `ref class` too. Bootstrap is back at its fixed point.
+
+`examples/05`'s lesson was inverted by the flip — its comment read
+"Classes are reference values" — so it now demonstrates value semantics
+*and* carries a `ref class` section showing the other behaviour.
+
+### Known and not done
+
+**The ARC simulator still models a value class as a heap object.**
+`arc.py`'s `is_heap` is true for every `ClassInstance`, so
+`omni run --trace-arc` reports retains and releases for values the
+compiled program never allocates. That is why only one of `test_arc.py`'s
+~50 assertions noticed the flip, and the plan had warned that unchanged
+numbers there are a warning sign rather than reassurance. Fixing it means
+`_owned_contents` no longer owning a value class's fields and the holder
+owning them instead — a redesign of the simulator's ownership model. The
+native allocation counter is the authority and is correct, so this is a
+model/reality gap in a debugging tool, not a correctness bug. Named here
+rather than left for someone to discover.
+
+**Also found and not chased**: D4's escape analysis promotes nothing in
+the corpus — zero `stack` and zero `inert` markings, including in
+`escape_locals.om`, which exists to exercise it. LLVM's own pipeline has
+been doing that work since ADR #65. See docs/performance.md.
+
+**Still deliberately out of scope** (docs/value-types.md has the costs):
+`inout` parameters, copy-on-write, nested inline storage, struct `Map`
+keys, and an `-Ounchecked` flag.
+
+### The wart, named rather than hidden
+
+`class Node { fields: Map<String, Any> }` is a value type whose copies
+**share** the Map, because containers stay reference types. Swift has the
+same wart and is rescued by copy-on-write, which Omni does not have. It
+is silent, identical in all three runtimes, and invisible to the type
+system. spec/05 says so in the text, and an `omni lint` rule is owed.

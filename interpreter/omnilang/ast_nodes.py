@@ -379,18 +379,22 @@ class ClassDecl(Stmt):
     type_params: tuple[TypeParam, ...] = ()
     exported: bool = False  # M14 — `export class ...` at top level; see spec/03
     #: Whether instances are reference counted and reached through a
-    #: pointer, or stored inline and copied.
+    #: pointer (`ref class`), or stored inline and copied (`class`).
     #:
-    #: Where this is heading: `class` becomes a *value* type — assigning
-    #: one copies it, and it needs no heap allocation and no ARC header —
-    #: and `ref class` keeps today's behaviour, for the cases that need
-    #: identity, sharing, or a cycle. See docs/value-types.md.
+    #: **`class` is a value type.** Assigning one copies it; it needs no
+    #: heap allocation, no ARC header and no reference counting. `ref
+    #: class` is the explicit spelling for the other behaviour, for the
+    #: cases that need identity, sharing or a reference cycle — ten
+    #: declarations in this repository, each annotated with the rule that
+    #: required it.
     #:
-    #: Until the step that flips it, **nothing sets this**: every class is
-    #: a reference type, and the default is the whole story. It is
-    #: declared now so the propagation through the checker, the IR and
-    #: the backend can land as a provable no-op.
-    is_ref: bool = True
+    #: The default is `False`, so a `ClassDecl` built by hand (in a test,
+    #: or by a tool) gets what the language's own `class` keyword gets.
+    #: That is the opposite choice from `ClassLayout.is_ref`, which
+    #: defaults `True` — see there for why the two differ.
+    #:
+    #: See docs/value-types.md for the design and ADR #66 for the flip.
+    is_ref: bool = False
 
 
 @dataclass(frozen=True)

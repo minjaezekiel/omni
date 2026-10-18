@@ -2,28 +2,36 @@
 
 ## Unreleased
 
-- **Value types work, behind a temporary `value class` keyword.** A
-  `value class` is stored inline and copied on assignment: no heap
-  allocation, no reference count, no ARC header. The same program —
-  100,000 iterations of construct, copy, read a field — goes from
-  100,000 allocations and 300,000 refcount operations as a `ref class`
-  to **zero of each**.
+- **Breaking, and the big one: `class` is now a value type.** Assigning
+  one copies it. It costs no heap allocation, no reference count and no
+  ARC header. `ref class` is the reference type — heap, counted, shared —
+  for the cases that need identity, self-containment or `weak`/`unowned`.
 
-  `value class` is **temporary and will be removed.** It exists so the
-  change of `class`'s meaning arrives one declaration at a time, each
-  independently testable, rather than all at once. `ref class` is the
-  permanent spelling for the reference behaviour. `value` is contextual,
-  like `ref`: a field named `value` is still legal, which matters because
-  it is one of the most common field names there is.
+  The same program, 100,000 iterations of construct/copy/read, differing
+  only in the keyword: **100,000 allocations and 300,000 refcount
+  operations become zero of each.** `benchmarks/programs/rc_churn.om`
+  drops 800,000 allocations and runs 67% faster.
 
-  What this covers: a second binding, a mutating method, a borrowed and
-  immutable parameter, a return (through the caller's storage), an array
-  element, a map value, `push`, a nested value class copied recursively,
-  a managed `String` field retained per copy, a reference type holding a
-  value-class field, an enum payload, and a closure capture.
-  `interpreter/stress/value_class.om` asserts all of it differentially —
-  every assertion is that a mutation through one holder is *not* visible
-  through another — and it goes through all seven oracles.
+  **What to change in existing code.** A declaration needs `ref class`
+  when it has identity (a cursor callers advance, a node in a graph),
+  contains itself (an inline struct containing itself has no finite
+  size), or carries a `weak`/`unowned` field. The compiler says which
+  rule applies and names `ref class` in the error, so the migration is
+  compile-and-fix rather than audit-and-guess. Ten declarations in this
+  repository needed it, out of fifty-six.
+
+  **The copy is shallow.** A `String`, `Array` or `Map` field is a
+  reference, so two copies of a value type share any container either
+  holds. Swift has the same wart and is rescued by copy-on-write, which
+  Omni does not have; spec/05 has a section on it.
+
+  The temporary `value class` keyword that staged this is **removed**.
+  Writing it now gives an error telling you to delete the word.
+
+  Spec: 05 is substantially rewritten. Design, costs and what is
+  deliberately out of scope: `docs/value-types.md`. The decision, the
+  six bugs the oracles caught that type-checking could not, and what is
+  known-and-not-done: ADR #66 in `docs/decisions.md`.
 
 - **Breaking: a `for` loop's variable is now immutable.** `for i in 0..n
   { i = 9 }` was accepted and is now a compile error. Nothing else about

@@ -1,0 +1,4 @@
+error: value class 'Node' contains itself by value (Node.next -> Node), which has no finite size — declare it 'ref class Node', or hold the field in an Array
+  --> line 4, column 1
+class Node {
+^

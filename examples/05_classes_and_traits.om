@@ -18,12 +18,29 @@ let hero = Player { name: "Aria", health: 100 }
 hero.move()
 hero.jump()
 
-// Classes are reference values: `wounded` names the same instance as
-// `hero`, so mutating one field is visible through both bindings.
+// **A class is a value type**: `wounded` is a *copy* of `hero`, so
+// changing one leaves the other alone. No heap allocation and no
+// reference counting — see docs/value-types.md.
 var wounded = hero
 wounded.health = wounded.health - 25
 print(wounded.health)
 print(hero.health)
 
+// Equality is structural, so a freshly built Player with the same
+// fields is equal to `hero`, and the damaged copy is not.
 print(hero == Player { name: "Aria", health: 100 })
 print(hero == wounded)
+
+// `ref class` is the other behaviour, for the types that need identity:
+// `shared` names the *same* object as `squad`, so the change is visible
+// through both.
+ref class Squad {
+    leader: String
+    size: Int
+}
+
+var squad = Squad { leader: "Aria", size: 4 }
+let shared = squad
+shared.size = 5
+print(squad.size)
+print(squad == shared)

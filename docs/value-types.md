@@ -376,8 +376,95 @@ is new behaviour.
 | 5 | M3, M4, M5, M6 — dormant; **M7 live unconditionally**; M1 extended to inherited trait default bodies | M7 is a corpus-wide no-op (0 of 105 programs assign a loop variable; all 109 byte-identical); 23 new rule tests; 7 oracles; regex sweep; bootstrap fixed point |
 | 6a | **`value class` as temporary opt-in**, and value types that actually work: `alloca` storage, the three copy/destroy emitters, sret returns, container element storage, the interpreter's copy-on-store | `stress/value_class.om` (30 differential assertions) through all 7 oracles; corpus IR unchanged; 0 allocations for an all-scalar value class against 100,000 for the same program as a `ref class` |
 | 6b | convert declarations one at a time | all 7 oracles after **each** conversion |
-| 7 | **the flip**: `class` sets `is_ref=False`; delete `value class` | all 7 oracles, full suite, `bootstrap.sh`, `regex_sweep.py` |
+| 7 | **the flip**: `class` sets `is_ref=False`; `value class` deleted; omnic taught value semantics | all 39 programs × 7 oracles; bootstrap fixed point; regex_sweep's 4,836 cases; `rc_churn` 800,000 allocations → 0 and −67% — and **six runtime bugs the audit could not see** |
 | 8 | the nine divergence tests; `examples/23_value_types.om`; error fixtures for M1–M7; the `omni lint` rule below | — |
+
+### Step 7, as built: the flip
+
+**The audit proved the flip compiles. It said nothing about what the
+programs then do**, and six of 39 failed on the first real run. That gap
+is the single most useful thing this step taught, and each bug was caught
+by a different oracle and none by the test suite:
+
+| what | found by |
+|---|---|
+| a coroutine has nowhere to put an `alloca` — its entry block ends in the initial suspend's switch, not a branch | compile failure |
+| allocas landing in `omni.int.multiply`: `_building` saves every piece of per-function builder state and I added a fourth without registering it | LLVM's verifier |
+| three more storage reads loading where they needed an address | compile failure, rendering `Array<Box<Int>>` and `Option<Box<Int>>` |
+| `sret` taking a new reference where a dying local's should transfer | `alloc == free` (1 object over) |
+| **`std/regex.om` segfaulting** | `vs omni run`, localised by passing with Omni's own IR passes off |
+| `Regex` leaking 89 objects and `Node` 34 | `alloc == free` |
+
+**The lesson that generalises: where OmniIR already tracks a property,
+read it.** Four of those six came from the backend deciding something the
+IR had recorded. The leak fix was literally replacing my reasoning about
+ownership with a call to `consumes_operand`, which had known the answer
+all along: `class_new`, `enum_new` and `array_init` consume their
+operands, so those writes are *moves*; `array_push`, `array_set`,
+`map_set`, `global_store` and `field_store` do not, so those are copies.
+
+**The segfault was in `ir/opt.py`, not in the value-class codegen.** Its
+D3 pass fuses a `dup`/`drop` pair by erasing both and rewiring the
+consumer to the original. For a reference type the two are a retain and a
+release of the same pointer and cancel. For a value class `dup` *is* the
+copy and `drop` *is* the destroy, so fusing them makes the consumer share
+the original's storage. Every one of `std/regex.om`'s five classes
+triggered it independently, which is what ruled out any single class's
+semantics.
+
+> **The measured cost of declining, and the fix that is owed.**
+> `rc_churn`'s refcount operations rose 20% — one retain and one release
+> per iteration that the fusion used to remove — against two heap
+> allocations per iteration removed outright, and 67% off the clock. The
+> optimisation that recovers both is to prove the source dead after the
+> copy and turn the `dup` into a **move**, erasing the source's `drop`:
+> `_forward`'s existing conditions nearly establish that already. It
+> would take `rc_churn` *below* its old baseline. Not done — it is a new
+> optimisation with its own proof obligation, and inventing one while
+> fixing a flip is how the segfault got there in the first place.
+
+**The self-hosted compiler is a third runtime, and the flip broke it.**
+`compiler/omnic` emits Python, where objects are references, so
+omnic-compiled programs aliased where Omni copies:
+`05_classes_and_traits.om` printed `75/75/false/true` against the
+interpreter's `75/100/true/false`, and the interpreter was right. omnic
+now emits an `_OmniValue` marker on a value class's dataclass, an
+`_omni_copy` prelude helper, and a copy at every binding and assignment —
+the same shape as the interpreter's `_copied`, in a third language — and
+its parser accepts `ref class`. Worth remembering for any future language
+change: there are **three** runtimes to keep in step, not two.
+
+**`examples/05`'s lesson was inverted by the flip.** Its comment read
+"Classes are reference values: `wounded` names the same instance as
+`hero`". It now demonstrates value semantics *and* carries a `ref class`
+section for the other behaviour, so it teaches the distinction rather
+than one side of it.
+
+**56 tests failed, and the triage is the interesting part.** Every one
+asserted pre-flip behaviour, but for three different reasons:
+`test_ir_opt` and `test_arc` test *reference-count elision*, which has
+nothing to elide on a value type, so their fixtures became `ref class`;
+the weak/unowned fixtures across four files became `ref class` because M6
+now rejects the combination (and M5/M6 got three `examples/errors/`
+fixtures of their own, which they had none of); and `test_value_types`
+was rewritten to assert the final semantics rather than the dormant ones.
+
+### Known and not done
+
+**The ARC simulator models a value class as a heap object.** `arc.py`'s
+`is_heap` is true for every `ClassInstance`, so `omni run --trace-arc`
+reports retains and releases for values the compiled program never
+allocates. That is why only **one** of `test_arc.py`'s ~50 assertions
+noticed the flip — and the staging plan above had warned that a number
+which *doesn't* change for a newly-value class is evidence of a missing
+copy, not reassurance. In this case it is evidence of a missing model.
+
+Fixing it means `_owned_contents` no longer owning a value class's fields
+and whatever holds the struct owning them instead: a redesign of the
+simulator's ownership model rather than a patch. The native allocation
+counter is the authority and is correct, so this is a model/reality gap
+in a debugging tool, not a correctness bug. It is the next piece of
+value-types work.
 
 ### Step 6a, as built
 

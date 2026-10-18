@@ -2698,15 +2698,15 @@ def test_compiled_classes_match_omni_run():
         '    def greet() -> String { return "hi " + self.label() + self.punctuation() }\n'
         '    def label() -> String { return "anon" }\n'
         "}\n"
-        "class Point {\n    x: Int\n    y: Int\n"
+        "ref class Point {\n    x: Int\n    y: Int\n"
         "    def magSq() -> Int { return self.x * self.x + self.y * self.y }\n"
         "    def moved(dx: Int) -> Point { return Point { x: self.x + dx, y: self.y } }\n"
         "    def scale(f: Int) { self.x = self.x * f\n self.y = self.y * f }\n"
         "}\n"
-        "class Person: Greeter {\n    name: String\n    age: Int\n"
+        "ref class Person: Greeter {\n    name: String\n    age: Int\n"
         "    def label() -> String { return self.name }\n"
         "}\n"
-        "class Wrapper {\n    inner: Point\n    tag: String\n}\n"
+        "ref class Wrapper {\n    inner: Point\n    tag: String\n}\n"
         "let p = Point { x: 3, y: 4 }\n"
         "println(p)\n"
         "println(p.magSq())\n"
@@ -2944,7 +2944,7 @@ def test_scalars_are_never_retained_or_released():
 
 
 def test_a_class_of_scalars_shares_the_no_op_destructor():
-    source = "class N {\n    v: Int\n}\nprintln(N { v: 1 }.v)\n"
+    source = "ref class N {\n    v: Int\n}\nprintln(N { v: 1 }.v)\n"
     ir_text = str(_module(source))
 
     assert '@"omni.destroy.noop"' in ir_text
@@ -2953,8 +2953,8 @@ def test_a_class_of_scalars_shares_the_no_op_destructor():
 
 def test_a_class_with_managed_fields_gets_a_real_destructor():
     source = (
-        "class Inner {\n    v: Int\n}\n"
-        "class Outer {\n    i: Inner\n    xs: Array<Int>\n}\n"
+        "ref class Inner {\n    v: Int\n}\n"
+        "ref class Outer {\n    i: Inner\n    xs: Array<Int>\n}\n"
         "println(Outer { i: Inner { v: 1 }, xs: [2] }.i.v)\n"
     )
     ir_text = str(_module(source))
@@ -3005,8 +3005,8 @@ def test_compiled_object_lifetimes_match_omni_run():
     # replaced then removed map value, and early `return`/`break` out of
     # loops holding instances.
     source = (
-        "class N {\n    v: Int\n}\n"
-        "class Box {\n    n: N\n}\n"
+        "ref class N {\n    v: Int\n}\n"
+        "ref class Box {\n    n: N\n}\n"
         "def make(v: Int) -> N { return N { v: v } }\n"
         "def read(n: N) -> Int { return n.v }\n"
         "let escaped = make(7)\n"
@@ -3187,7 +3187,7 @@ def test_instrumented_counters_are_actually_incremented():
     from pathlib import Path
 
     source = (
-        "class N {\n    v: Int\n}\n"
+        "ref class N {\n    v: Int\n}\n"
         "var i = 0\n"
         "while i < 10 {\n    let n = N { v: i }\n    i = i + 1\n}\n"
         "println(i)\n"
@@ -3486,7 +3486,7 @@ def test_strings_stored_in_containers_are_released_with_them():
 
 def test_a_string_field_is_released_when_its_instance_is():
     source = (
-        "class Tag {\n    name: String\n\n"
+        "ref class Tag {\n    name: String\n\n"
         "    def rename(next: String) {\n        self.name = next\n    }\n}\n"
         "var i = 0\n"
         "while i < 2000 {\n"
@@ -4782,7 +4782,7 @@ def test_example_13_compiles_natively_and_matches_its_expected_output():
 
 def test_a_weak_reference_nils_out_when_its_target_dies():
     source = (
-        "class Node { name: String\n    weak buddy: Node? }\n"
+        "ref class Node { name: String\n    weak buddy: Node? }\n"
         "var kept: Node? = none\n"
         "def build() {\n"
         "    let a = Node { name: \"a\", buddy: none }\n"
@@ -4804,8 +4804,8 @@ def test_a_weak_reference_nils_out_when_its_target_dies():
 
 def test_a_weak_broken_cycle_runs_every_destructor():
     source = (
-        "class Parent { name: String }\n"
-        "class Child { name: String\n    weak parent: Parent? }\n"
+        "ref class Parent { name: String }\n"
+        "ref class Child { name: String\n    weak parent: Parent? }\n"
         "var kept: Child? = none\n"
         "def make() {\n"
         "    let p = Parent { name: \"P\" }\n"
@@ -4823,8 +4823,8 @@ def test_a_weak_broken_cycle_runs_every_destructor():
 
 def test_an_unowned_read_after_the_target_dies_panics():
     source = (
-        "class Owner { name: String }\n"
-        "class Badge { label: String\n    unowned owner: Owner }\n"
+        "ref class Owner { name: String }\n"
+        "ref class Badge { label: String\n    unowned owner: Owner }\n"
         "var kept: Badge? = none\n"
         "def setup() {\n"
         "    let owner = Owner { name: \"Aria\" }\n"
@@ -5520,12 +5520,17 @@ def test_len_is_no_longer_quadratic_over_a_long_string():
 # -- D3: reference-count elision ----------------------------------------
 
 
-_RC_CHURN_SOURCE = """class Node {
+# `ref class`, because D3's whole subject is reference-count elision and
+# a value type has no count to elide: `dup` is a copy and `drop` is a
+# destroy, so the pass declines them (see test_value_types.py). The
+# value-type version of this program is `benchmarks/programs/rc_churn.om`
+# itself, which now makes zero allocations.
+_RC_CHURN_SOURCE = """ref class Node {
     value: Int
     tag: String
 }
 
-class Pair {
+ref class Pair {
     left: Node
     right: Node
 }
@@ -5605,7 +5610,7 @@ def test_d3_leaves_a_weak_reference_alive_for_as_long_as_the_program_says():
     through the IR, because "the pass declined to fire" and "the program
     is still right" are different claims.
     """
-    source = """class Node {
+    source = """ref class Node {
     name: String
     weak parent: Node?
 }
@@ -5629,7 +5634,7 @@ build()
 # -- D4: escape analysis -------------------------------------------------
 
 
-_ESCAPE_LOCALS_SOURCE = """class Point {
+_ESCAPE_LOCALS_SOURCE = """ref class Point {
     x: Int
     y: Int
 }
@@ -5706,12 +5711,12 @@ def test_a_promoted_object_still_releases_the_fields_it_owns():
     one. If the destructor were skipped the `Node`s would leak, and
     `alloc != free` is what would say so.
     """
-    source = """class Node {
+    source = """ref class Node {
     value: Int
     tag: String
 }
 
-class Pair {
+ref class Pair {
     left: Node
     right: Node
 }
@@ -5755,7 +5760,7 @@ def test_a_weak_reference_to_a_promoted_objects_target_still_reads_none():
     crash or a corrupted heap rather than a leak, so both oracles are
     worth having on it.
     """
-    source = """class Node {
+    source = """ref class Node {
     name: String
     weak parent: Node?
 }

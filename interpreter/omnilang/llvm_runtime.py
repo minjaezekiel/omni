@@ -191,7 +191,20 @@ class RuntimeHelpers:
         """Builds `fn`'s body with the codegen's own builder (so codegen
         helpers like `_stringify_int`/`_concat_strings` can be reused
         verbatim), restoring whatever it was mid-lowering afterwards."""
-        saved = (self.cg.builder, self.cg._entry_builder, self.cg._body_block)
+        # **Every piece of per-function builder state belongs here.**
+        # `_alloca_builder` was added for value types and left out of
+        # this tuple, and the result was exactly the bug the next
+        # paragraph warns about, in mirror image: a value class's
+        # `alloca` landed in whichever *runtime helper* happened to be
+        # defined last -- `omni.int.multiply`, in the first program that
+        # failed -- and the enclosing function then used an undefined
+        # value. LLVM's verifier caught it; nothing else would have.
+        saved = (
+            self.cg.builder,
+            self.cg._entry_builder,
+            self.cg._alloca_builder,
+            self.cg._body_block,
+        )
         # The same alloca-only-entry-block structure ordinary functions
         # get (see `LLVMCodegen._begin_function_body`): a helper that
         # reuses a codegen formatter such as `_stringify_float` would
@@ -210,7 +223,12 @@ class RuntimeHelpers:
             yield self.cg.builder
         finally:
             self.cg._finish_function_body()
-            (self.cg.builder, self.cg._entry_builder, self.cg._body_block) = saved
+            (
+                self.cg.builder,
+                self.cg._entry_builder,
+                self.cg._alloca_builder,
+                self.cg._body_block,
+            ) = saved
 
     # -- M28: coroutine intrinsics ---------------------------------------
     #
@@ -796,17 +814,43 @@ class RuntimeHelpers:
             return storage_type.as_pointer()
         return storage_type
 
-    def emit_copy_init(self, builder: ir.IRBuilder, slot: ir.Value, value: ir.Value) -> None:
-        """Initialise an *empty* storage slot with a copy of `value`.
+    def emit_copy_init(
+        self,
+        builder: ir.IRBuilder,
+        slot: ir.Value,
+        value: ir.Value,
+        *,
+        consumed: bool = False,
+    ) -> None:
+        """Initialise an *empty* storage slot from `value`.
 
         Empty means nothing lives there yet — a freshly pushed array
         element, a new map entry, a field in `__init__`, a slot at its
         declaration. Nothing is released, because there is nothing there
         to release, and releasing whatever bits happen to be in the slot
-        is how an uninitialised-memory bug reads as a double free."""
+        is how an uninitialised-memory bug reads as a double free.
+
+        **`consumed` says whether this write takes over the value's
+        existing +1** rather than adding one — `consumes_operand` is
+        OmniIR's answer for every instruction, and the caller passes it
+        rather than this guessing. For a value class a consumed write is
+        a **move**: the bytes copy and the managed fields keep the single
+        reference they already had. Retaining there instead leaks one
+        object per managed field, which is what `Regex` and `Node` did
+        in `21_regex.om` before this parameter existed.
+        """
         class_name = self.cg._value_class_of(slot.type.pointee)
         if class_name is not None:
-            self._emit_value_class_copy(builder, slot, value, class_name)
+            if consumed:
+                # A move: the whole struct, and not one retain. The
+                # operand's storage is dead or about to be, and the
+                # reference its fields hold is the one this slot keeps.
+                builder.store(builder.load(value), slot)
+            else:
+                self._emit_value_class_copy(builder, slot, value, class_name)
+            return
+        if consumed:
+            builder.store(value, slot)
             return
         assert slot.type.pointee == value.type, (
             f"a {value.type} into a slot of {slot.type.pointee}: "
@@ -1569,13 +1613,14 @@ class RuntimeHelpers:
             array.name, index.name = "array", "index"
             self._emit_bounds_check(fn, builder, array, index)
             data = self.array_data(builder, array)
-            slot = builder.gep(data, [index], inbounds=True)
             # **The interior address for a value class**, which is what
             # makes `a[i].x = v` write the element in the buffer rather
             # than a copy of it that is then discarded. The caller copies
             # when it needs an independent value, exactly as it does for
             # a field read.
-            builder.ret(slot if self.cg._value_class_of(elem_type) else builder.load(slot))
+            builder.ret(
+                self.cg.read_slot(builder, builder.gep(data, [index], inbounds=True))
+            )
 
         return self._get_or_define(
             f"omni.array.get.{mangle_type(elem_type)}",
@@ -1706,11 +1751,13 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(body_block)
-            slot = builder.gep(data, [index], inbounds=True)
             # `emit_equals` already compares two class *handles*
-            # structurally, and a value class's handle is this address,
-            # so the only difference is not loading first.
-            element = slot if self.cg._value_class_of(elem_type) else builder.load(slot)
+            # structurally, and a value class's handle is its address, so
+            # the only difference is not loading first — which is
+            # `read_slot`'s whole job.
+            element = self.cg.read_slot(
+                builder, builder.gep(data, [index], inbounds=True)
+            )
             builder.cbranch(
                 self.cg.emit_equals(element, needle), found_block, next_block
             )
@@ -1777,7 +1824,9 @@ class RuntimeHelpers:
             builder.branch(elem_block)
 
             builder.position_at_end(elem_block)
-            element = builder.load(builder.gep(data, [builder.load(index_slot)], inbounds=True))
+            element = self.cg.read_slot(
+                builder, builder.gep(data, [builder.load(index_slot)], inbounds=True)
+            )
             builder.store(
                 self.cg.fold_strings(
                     builder.load(result_slot), self.cg.repr_value(element)
@@ -2499,10 +2548,13 @@ class RuntimeHelpers:
 
             builder.position_at_end(found_block)
             entries = builder.load(self._field(builder, mapping, 3))
-            slot = self._entry_field(builder, entries, entry_index, 1)
             # The interior address for a value class, so `m[k].x = v`
             # writes the entry — same reasoning as `array_get`.
-            builder.ret(slot if self.cg._value_class_of(value_type) else builder.load(slot))
+            builder.ret(
+                self.cg.read_slot(
+                    builder, self._entry_field(builder, entries, entry_index, 1)
+                )
+            )
 
         return self._get_or_define(
             f"omni.map.get.{self._map_suffix(key_type, value_type)}",
@@ -2702,10 +2754,10 @@ class RuntimeHelpers:
             builder.position_at_end(pair_block)
             at = builder.load(cursor)
             rendered_key = self.cg.repr_value(
-                builder.load(self._entry_field(builder, entries, at, 0))
+                self.cg.read_slot(builder, self._entry_field(builder, entries, at, 0))
             )
             rendered_value = self.cg.repr_value(
-                builder.load(self._entry_field(builder, entries, at, 1))
+                self.cg.read_slot(builder, self._entry_field(builder, entries, at, 1))
             )
             pair = self.cg.fold_strings(
                 self.cg.fold_strings(rendered_key, self.cg._string_constant(": ")),

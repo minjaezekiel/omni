@@ -660,6 +660,7 @@ class LLVMCodegen:
         # Positioned at the top of the function currently being built, so
         # `_alloca` can put every stack slot in the entry block.
         self._entry_builder: ir.IRBuilder | None = None
+        self._alloca_builder: ir.IRBuilder | None = None
         self._body_block: ir.Block | None = None
 
     def _emit_stat_report(self) -> None:
@@ -739,6 +740,26 @@ class LLVMCodegen:
         if name not in self._classes or self._is_ref_class(name):
             return None
         return name
+
+    def read_slot(self, builder: ir.IRBuilder, slot: ir.Value, name: str = "") -> ir.Value:
+        """The value held in a storage slot, as the rest of the backend
+        expects it: a **load** for every reference type, and for a value
+        class the slot *address* itself, because the storage is the
+        value.
+
+        One implementation, on the base class, because both halves of
+        the backend ask it. `IRToLLVM._read_storage` is the form that
+        uses the current builder, for the instruction emitters; the
+        runtime helpers pass their own builder, because they are
+        building a different function. Having had this rule written out
+        inline at nine sites once already, the lesson is that a load
+        where an address was needed produces a bare struct that fails
+        somewhere unrelated — rendering an `Array<Point>`, in the case
+        that found it.
+        """
+        if self._value_class_of(slot.type.pointee) is not None:
+            return slot
+        return builder.load(slot, name=name) if name else builder.load(slot)
 
     def _class_field_ref(
         self, builder: ir.IRBuilder, instance: ir.Value, index: int
@@ -891,6 +912,20 @@ class LLVMCodegen:
         entry_block = fn.append_basic_block(name="entry")
         body_block = fn.append_basic_block(name="body")
         self._entry_builder = ir.IRBuilder(entry_block)
+        # **Where an `alloca` goes, for the whole function.** The same
+        # builder as `_entry_builder` for an ordinary function, and *not*
+        # the same for a coroutine: a coroutine's entry block ends in the
+        # initial suspend's switch rather than a branch, so
+        # `_begin_coroutine` clears `_entry_builder` and leaves this one
+        # positioned before that switch. Anything that needs frame
+        # storage asks for this instead, so "the entry block holds the
+        # allocas" stays true in a coroutine too.
+        #
+        # Not a new limitation that value types introduced -- it is the
+        # one they made common. `_alloca_bytes` has always asserted on
+        # `_entry_builder`, so a coroutine that interpolated a Float
+        # would have hit the same wall; nothing in the corpus did.
+        self._alloca_builder = self._entry_builder
         self._body_block = body_block
         self.builder = ir.IRBuilder(body_block)
 
@@ -908,8 +943,8 @@ class LLVMCodegen:
         """An entry-block byte buffer — used by the `_stringify_*`
         formatters, which would otherwise grow the stack once per
         iteration when called from inside a loop (see `_alloca`)."""
-        assert self._entry_builder is not None
-        return self._entry_builder.alloca(_I8, size=ir.Constant(_I64, size), name=name)
+        assert self._alloca_builder is not None, "no entry block to allocate in"
+        return self._alloca_builder.alloca(_I8, size=ir.Constant(_I64, size), name=name)
 
     def _emit_retain(self, value: ir.Value) -> None:
         if self.is_managed(value.type):
@@ -1141,7 +1176,9 @@ class LLVMCodegen:
                 parts.append(f"{field_name}: ")
                 parts.append(
                     self.repr_value(
-                        builder.load(self._class_field_ref(builder, instance, index))
+                        self.read_slot(
+                            builder, self._class_field_ref(builder, instance, index)
+                        )
                     )
                 )
             parts.append(" }")
@@ -1175,8 +1212,12 @@ class LLVMCodegen:
             left.name, right.name = "left", "right"
             unequal_block = fn.append_basic_block(name="unequal")
             for index in range(len(field_names)):
-                left_value = builder.load(self._class_field_ref(builder, left, index))
-                right_value = builder.load(self._class_field_ref(builder, right, index))
+                left_value = self.read_slot(
+                    builder, self._class_field_ref(builder, left, index)
+                )
+                right_value = self.read_slot(
+                    builder, self._class_field_ref(builder, right, index)
+                )
                 nested = self._class_of(left_value.type)
                 if nested is not None:
                     same = builder.call(self._class_equals(nested), [left_value, right_value])

@@ -1,0 +1,4 @@
+error: 'weak' field 'target' points at value class 'Target', which has no reference count to hold — declare 'ref class Target'
+  --> line 7, column 1
+ref class Holder {
+^

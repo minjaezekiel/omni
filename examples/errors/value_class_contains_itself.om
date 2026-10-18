@@ -1,0 +1,7 @@
+// An inline struct containing itself inline has no finite size.
+// `Node?` is a tag plus an inline payload, not a pointer, so the
+// Optional does not break the cycle. See M5.
+class Node {
+    value: Int
+    next: Node?
+}

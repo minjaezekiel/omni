@@ -81,6 +81,7 @@ from .core import (
     Value,
     is_managed,
 )
+from ..types import ClassTypeRef
 from .opcodes import (
     consumes_operand,
     reads_only_operand,
@@ -99,17 +100,54 @@ def optimize_module(module: Module) -> dict[str, int]:
     """
     totals = {"forwarded": 0}
     for function in module.functions.values():
-        for key, value in optimize_function(function).items():
+        for key, value in optimize_function(function, module).items():
             totals[key] += value
     totals["stack_promoted"] = promote_non_escaping(module)
     return totals
 
 
-def optimize_function(function: Function) -> dict[str, int]:
+def optimize_function(function: Function, module: "Module | None" = None) -> dict[str, int]:
+    """`module` is needed only to recognise a value class — see
+    `_is_value_class`. Optional so the IR tests can still optimise a
+    hand-built function on its own; without it every class is treated as
+    a reference type, which is the behaviour that predates value types
+    and the conservative answer for this pass."""
     forwarded = 0
-    while _forward_one_owner(function):
+    while _forward_one_owner(function, module):
         forwarded += 1
     return {"forwarded": forwarded}
+
+
+def _is_value_class(value: Value, module: "Module | None") -> bool:
+    """Whether this value is a value-class instance.
+
+    **`dup` and `drop` are not inverse operations on one.** For a
+    reference type they are a retain and a release of the *same pointer*,
+    so a `dup`/`drop` pair around one consumer nets zero and deleting
+    both is free. For a value class, `dup` *is the copy* — it produces a
+    different address — and `drop` *is the destroy*. Fusing them makes
+    the consumer share the original's storage instead of owning a copy,
+    which turns `push(arr, p)` followed by `p.x = 1` into a mutation of
+    the pushed element.
+
+    That is not a refcount optimisation becoming unnecessary; it is a
+    semantic change, and it is why this pass declines rather than being
+    taught. A real value-type version of this would prove the source dead
+    after the copy and turn it into a *move*, which is a different
+    optimisation with a different proof obligation.
+
+    Found by `std/regex.om` segfaulting with Omni's own IR passes on and
+    passing with them off — every one of its five classes triggered it
+    independently, which is what ruled out any single class's semantics
+    being at fault.
+    """
+    if module is None:
+        return False
+    type_ = value.type
+    if not isinstance(type_, ClassTypeRef):
+        return False
+    layout = module.classes.get(type_.name)
+    return layout is not None and not layout.is_ref
 
 
 def _erase(inst: Inst) -> None:
@@ -135,7 +173,7 @@ def _owned_values(function: Function):
                 yield inst
 
 
-def _forward_one_owner(function: Function) -> bool:
+def _forward_one_owner(function: Function, module: "Module | None" = None) -> bool:
     """Fuse one `dup`/`drop` pair, or report that there are none left.
 
     One at a time because fusing invalidates the instruction positions
@@ -143,12 +181,14 @@ def _forward_one_owner(function: Function) -> bool:
     keeping them in step.
     """
     for value in _owned_values(function):
-        if _forward(value):
+        if _forward(value, module):
             return True
     return False
 
 
-def _forward(value: Value) -> bool:
+def _forward(value: Value, module: "Module | None" = None) -> bool:
+    if _is_value_class(value, module):
+        return False
     uses = list(dict.fromkeys(value.uses))
     if not uses or any(use.block is None for use in uses):
         return False

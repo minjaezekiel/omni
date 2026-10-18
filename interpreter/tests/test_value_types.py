@@ -45,9 +45,17 @@ def test_a_bare_class_layout_is_a_reference_type():
     assert ClassLayout("Point").is_ref is True
 
 
-def test_a_bare_class_decl_is_a_reference_type():
-    """Today's behaviour, until the step that changes it deliberately."""
-    assert ClassDecl("Point", None, (), ()).is_ref is True
+def test_a_bare_class_decl_is_a_value_type():
+    """`class` is a value type, so a `ClassDecl` built by hand -- in a
+    test, or by a tool -- gets what the keyword gets.
+
+    The **opposite** default from `ClassLayout.is_ref`, deliberately:
+    a layout reaching the backend without going through
+    `_declare_classes` must claim to be a reference type, because
+    retaining a header that exists is harmless and retaining one that
+    does not is a crash."""
+    assert ClassDecl("Point", None, (), ()).is_ref is False
+    assert ClassLayout("Point").is_ref is True
 
 
 def test_the_codegen_base_class_assumes_a_reference_type():
@@ -66,10 +74,15 @@ def test_the_codegen_base_class_assumes_a_reference_type():
 
 def test_the_bit_reaches_the_checker_and_the_layout():
     typed, module = _lowered(
-        "class Point { x: Int }\nlet p = Point { x: 1 }\nprintln(p.x)\n"
+        "class Point { x: Int }\n"
+        "ref class Shared { x: Int }\n"
+        "let p = Point { x: 1 }\n"
+        "let s = Shared { x: 2 }\n"
+        "println(p.x + s.x)\n"
     )
-    assert typed.class_is_ref == {"Point": True}
-    assert module.classes["Point"].is_ref is True
+    assert typed.class_is_ref == {"Point": False, "Shared": True}
+    assert module.classes["Point"].is_ref is False
+    assert module.classes["Shared"].is_ref is True
 
 
 def test_a_generic_specialization_inherits_ref_ness_from_its_declaration():
@@ -83,17 +96,22 @@ def test_a_generic_specialization_inherits_ref_ness_from_its_declaration():
     specialized = [name for name in module.classes if name.startswith("Box")]
     assert specialized, module.classes.keys()
     for name in specialized:
-        assert module.classes[name].is_ref is True, name
+        assert module.classes[name].is_ref is False, name
 
 
 def test_the_backend_reads_ref_ness_from_the_layout():
     pytest.importorskip("llvmlite")
     from omnilang.llvm_from_ir import IRToLLVM
 
-    _typed, module = _lowered("class Point { x: Int }\nprintln(Point { x: 1 }.x)\n")
+    _typed, module = _lowered(
+        "class Point { x: Int }\n"
+        "ref class Shared { x: Int }\n"
+        "println(Point { x: 1 }.x + Shared { x: 2 }.x)\n"
+    )
     backend = IRToLLVM(module_name="m")
     backend.compile_ir_module(module)
-    assert backend._is_ref_class("Point") is True
+    assert backend._is_ref_class("Point") is False
+    assert backend._is_ref_class("Shared") is True
     # A name the module does not have must answer conservatively rather
     # than raise: the backend asks about LLVM type names, which include
     # types no `ClassLayout` describes.
@@ -140,11 +158,22 @@ def test_m3_stands_down_for_self_so_m1_reports_it():
 # -- step 6: `value class`, and value types that actually work -----------
 
 
-def test_value_class_opts_one_declaration_in():
-    """The **temporary** keyword that makes step 7 seventeen bisectable
-    changes instead of one leap. It is deleted when `class` means this."""
-    assert parse("value class P { x: Int }\n").statements[0].is_ref is False
-    assert parse("class P { x: Int }\n").statements[0].is_ref is True
+def test_the_value_class_keyword_is_gone_and_says_so():
+    """`value class` was the temporary migration spelling and is
+    removed, because `class` means it now.
+
+    Without the explicit error the program still *parses* -- `value` is
+    an ordinary identifier again, so it becomes an expression statement
+    followed by a declaration -- and fails later with "undefined
+    variable 'value'", which points at the right line and names the
+    wrong problem. Anyone who wrote the temporary keyword deserves the
+    sentence telling them to delete it."""
+    from omnilang.errors import OmniError
+
+    with pytest.raises(OmniError, match="has been removed"):
+        parse("value class P { x: Int }\n")
+
+    assert parse("class P { x: Int }\n").statements[0].is_ref is False
     assert parse("ref class P { x: Int }\n").statements[0].is_ref is True
 
 
@@ -157,9 +186,73 @@ def test_value_is_still_usable_as_an_identifier():
     assert parse("let value = 1\nprintln(value)\n").statements[0].name == "value"
 
 
-def test_export_value_class_is_accepted():
-    decl = parse("export value class P { x: Int }\n").statements[0]
-    assert decl.exported and decl.is_ref is False
+def test_export_ref_class_is_still_accepted():
+    """`export` validates what follows it against a tuple of token
+    types, and `ref` is not one, so the contextual case lives there by
+    hand. It outlived the temporary keyword that shared the check."""
+    decl = parse("export ref class P { x: Int }\n").statements[0]
+    assert decl.exported and decl.is_ref is True
+
+
+def test_a_value_class_dup_drop_pair_is_not_fused():
+    """`ir/opt.py`'s D3 pass fuses a `dup`/`drop` pair by erasing both
+    and rewiring the consumer to the original value. Sound for a
+    reference type -- the two are a retain and a release of the *same*
+    pointer, so they cancel. **Not sound for a value class**, where `dup`
+    is the copy and `drop` is the destroy: fusing them makes the consumer
+    share the original's storage instead of owning a copy.
+
+    `std/regex.om` segfaulted on this, and every one of its five classes
+    triggered it independently -- which is what ruled out any single
+    class's semantics being at fault and pointed at the pass. It only
+    appeared with Omni's *own* IR passes on, which is what localised it.
+
+    Measured cost of declining: `rc_churn` keeps one retain and one
+    release per iteration that the fusion used to remove, against two
+    heap allocations per iteration that value types remove outright. The
+    clock prefers the trade by 67%. docs/value-types.md records the
+    optimisation that would recover both.
+    """
+    # `rc_churn`'s shape: the pair must live in one block for the pass's
+    # conditions to hold, which a `while` body gives and a sequence of
+    # top-level `let`s does not.
+    source = (
+        "{0} Node {{ value: Int, tag: String }}\n"
+        "{0} Pair {{ left: Node, right: Node }}\n"
+        "def make(v: Int) -> Node {{ return Node {{ value: v, tag: \"n\" }} }}\n"
+        "var total = 0\n"
+        "var i = 0\n"
+        "while i < 3 {{\n"
+        "    let a = make(i)\n"
+        "    let b = make(i + 1)\n"
+        "    let p = Pair {{ left: a, right: b }}\n"
+        "    total = total + p.left.value\n"
+        "    i = i + 1\n"
+        "}}\n"
+        "println(total)\n"
+    )
+
+    def measure(keyword: str) -> "tuple[int, int]":
+        from omnilang.ir.lower import lower_program
+        from omnilang.ir.opt import optimize_module
+
+        text = source.format(keyword)
+        typed = TypeChecker().check_program(parse(text), {}, text)
+        module = lower_program(typed, "m")
+        forwarded = optimize_module(module)["forwarded"]
+        remaining = sum(
+            1
+            for fn in module.functions.values()
+            for block in fn.blocks
+            for inst in block.instructions
+            if inst.op == "dup"
+        )
+        return forwarded, remaining
+
+    # Identical programs but for one keyword: the reference-type version
+    # has both pairs fused away, the value-type version keeps both copies.
+    assert measure("ref class") == (2, 0)
+    assert measure("class") == (0, 2)
 
 
 def test_a_value_class_is_not_marked_inert():
@@ -253,8 +346,10 @@ def test_m3_allows_a_field_store_through_a_var():
     _as_value_classes("class P { x: Int }\nvar p = P { x: 1 }\np.x = 2\n", "P")
 
 
-def test_m3_is_dormant_on_a_reference_type():
-    _as_value_classes("class P { x: Int }\nlet p = P { x: 1 }\np.x = 2\n")
+def test_m3_does_not_apply_to_a_reference_type():
+    """The binding is immutable, the object it names is not — Java's and
+    Python's rule, and what `let` has always meant here."""
+    _check("ref class P { x: Int }\nlet p = P { x: 1 }\np.x = 2\n")
 
 
 def test_m4_rejects_a_field_store_on_a_temporary():
@@ -269,9 +364,12 @@ def test_m4_rejects_a_field_store_on_a_temporary():
         )
 
 
-def test_m4_is_dormant_on_a_reference_type():
-    _as_value_classes(
-        "class P { x: Int }\ndef f() -> P { return P { x: 1 } }\nf().x = 3\n"
+def test_m4_does_not_apply_to_a_reference_type():
+    """`f().x = 3` on a reference type writes a live object the call
+    returned a handle to, so it is merely useless rather than
+    divergent."""
+    _check(
+        "ref class P { x: Int }\ndef f() -> P { return P { x: 1 } }\nf().x = 3\n"
     )
 
 
@@ -320,10 +418,8 @@ def test_m5_follows_a_cycle_through_another_class():
 def test_m5_is_broken_by_a_reference_field():
     """A reference is one pointer whatever it points at, so a `ref
     class` field closes the cycle at a finite size. This is the program
-    above, unchanged except for the missing rewrite."""
-    _as_value_classes(
-        "class N { v: Int\n  next: N? }\nlet n = N { v: 1, next: none }\n"
-    )
+    M5 rejects, differing only in the keyword."""
+    _check("ref class N { v: Int\n  next: N? }\nlet n = N { v: 1, next: none }\n")
 
 
 def test_m5_allows_a_container_of_itself():
@@ -349,9 +445,7 @@ def test_m6_rejects_weak_pointing_at_a_value_class():
     """The same problem from the other side: there is no header to put a
     weak count in."""
     with pytest.raises(OmniTypeError, match="points at value class"):
-        _as_value_classes(
-            "class T { v: Int }\nclass P { v: Int\n  weak t: T? }\n", "T"
-        )
+        _check("class T { v: Int }\nref class P { v: Int\n  weak t: T? }\n")
 
 
 def test_m6_rejects_unowned_on_a_value_class():
@@ -361,8 +455,8 @@ def test_m6_rejects_unowned_on_a_value_class():
         )
 
 
-def test_m6_is_dormant_when_both_ends_are_reference_types():
-    _as_value_classes("class T { v: Int }\nclass P { v: Int\n  weak t: T? }\n")
+def test_m6_accepts_weak_when_both_ends_are_reference_types():
+    _check("ref class T { v: Int }\nref class P { v: Int\n  weak t: T? }\n")
 
 
 # -- step 4: `mutating`, M1 and M2 ---------------------------------------
@@ -375,19 +469,23 @@ def test_m6_is_dormant_when_both_ends_are_reference_types():
 # change to a rule that already works, rather than the first time it runs.
 
 
+def _check(source: str):
+    """Type-check `source` as written.
+
+    This used to rewrite named declarations to value types, because
+    nothing was one until the flip. Now `class` *is* a value type, so a
+    test that wants the reference behaviour writes `ref class` and a test
+    that wants the value behaviour writes `class` -- the same thing a
+    user writes, which is the point of the flip. The extra arguments the
+    old harness took are accepted and ignored so the call sites that
+    named a class still read as they did.
+    """
+    return TypeChecker().check_program(parse(source), {}, source)
+
+
 def _as_value_classes(source: str, *names: str):
-    """Check `source` with the named classes rewritten to value types."""
-    program = parse(source)
-    program = dataclasses.replace(
-        program,
-        statements=tuple(
-            dataclasses.replace(stmt, is_ref=False)
-            if isinstance(stmt, ClassDecl) and stmt.name in names
-            else stmt
-            for stmt in program.statements
-        ),
-    )
-    return TypeChecker().check_program(program, {}, source)
+    """Deprecated alias for `_check`; `class` is already a value type."""
+    return _check(source)
 
 
 _GROW = "class P {{ x: Int\n  {}def grow() {{ self.x = self.x + 1 }} }}\n"
@@ -467,8 +565,12 @@ def test_m1_names_both_fixes():
     assert "ref class P" in message
 
 
-def test_m1_is_dormant_on_a_reference_type():
-    _as_value_classes(_GROW.format(""))  # no class rewritten
+def test_m1_does_not_apply_to_a_reference_type():
+    """On a `ref class` every handle already reaches a shared mutable
+    object, so there is nothing for `mutating` to protect — which is
+    what makes adding `ref` a way to *silence* M1 rather than a second
+    thing to fix."""
+    _check("ref " + _GROW.format(""))
 
 
 def test_m1_is_satisfied_by_the_keyword():
@@ -528,8 +630,8 @@ def test_m2_accepts_a_var_receiver():
     _as_value_classes(_MUTATING_GROW + "var p = P { x: 1 }\np.grow()\n", "P")
 
 
-def test_m2_is_dormant_on_a_reference_type():
-    _as_value_classes(_MUTATING_GROW + "let p = P { x: 1 }\np.grow()\n")
+def test_m2_does_not_apply_to_a_reference_type():
+    _check("ref " + _MUTATING_GROW + "let p = P { x: 1 }\np.grow()\n")
 
 
 def test_m2_rejects_a_temporary_receiver():
@@ -618,10 +720,10 @@ def test_ref_class_parses_and_is_a_reference_type():
     assert decl.is_ref is True
 
 
-def test_plain_class_is_still_a_reference_type():
-    """The default has not flipped yet, so the two spellings are the same
-    declaration. The step that changes this is the last one."""
-    assert parse("class Point { x: Int }\n").statements[0].is_ref is True
+def test_plain_class_is_a_value_type():
+    """The flip. `class` copies; `ref class` shares."""
+    assert parse("class Point { x: Int }\n").statements[0].is_ref is False
+    assert parse("ref class Point { x: Int }\n").statements[0].is_ref is True
 
 
 def test_ref_is_still_usable_as_a_variable_name():
@@ -685,53 +787,69 @@ def test_ref_class_and_class_lower_to_the_same_ir():
 # rather than by accident.
 
 
-def test_storage_and_handle_types_agree_about_every_type_today():
-    """A value class is an address as a local and a bare struct in
-    storage. Nothing is a value class yet, so the two must coincide for
-    every type the corpus can produce -- including the class types,
-    where the distinction will first appear."""
+def test_storage_and_handle_types_differ_for_exactly_one_kind_of_type():
+    """A value class is an **address** as a local and a **bare struct**
+    in storage, and nothing else distinguishes the two. So
+    `_storage_type` must differ from `_llvm_type` for a value class and
+    agree about everything else -- a reference class included, since its
+    storage really is the handle."""
     pytest.importorskip("llvmlite")
     from omnilang import types as omnitypes
 
     _typed, module = _lowered(
         "class Point { x: Int }\n"
+        "ref class Shared { x: Int }\n"
         "let ref_like = [1, 2]\n"
         "let m: Map<String, Int> = {}\n"
-        "println(len(ref_like) + len(m) + Point { x: 1 }.x)\n"
+        "println(len(ref_like) + len(m) + Point { x: 1 }.x + Shared { x: 1 }.x)\n"
     )
     from omnilang.llvm_from_ir import IRToLLVM
 
     backend = IRToLLVM(module_name="m")
     backend.compile_ir_module(module)
-    types = [
+    unchanged = [
         omnitypes.IntType(),
         omnitypes.FloatType(),
         omnitypes.BoolType(),
         omnitypes.StringType(),
         omnitypes.ArrayType(omnitypes.IntType()),
         omnitypes.MapType(omnitypes.StringType(), omnitypes.IntType()),
-        omnitypes.ClassTypeRef("Point"),
+        omnitypes.ClassTypeRef("Shared"),
     ]
-    for type_ in types:
+    for type_ in unchanged:
         assert backend._storage_type(type_) == backend._llvm_type(type_), type_
 
+    value = omnitypes.ClassTypeRef("Point")
+    assert backend._storage_type(value) != backend._llvm_type(value)
+    assert backend._storage_type(value).as_pointer() == backend._llvm_type(value)
 
-def test_nothing_in_the_corpus_is_a_value_class_in_storage_form():
-    """`_value_class_of` is the inverse of `_storage_type`, and the
-    guard on all three dead branches in the slot emitters. It must
-    answer None about the handle *and* the struct, for the two different
-    reasons: a handle is not storage form at all, and the struct belongs
-    to a class that is still a reference type."""
+
+def test_value_class_of_recognises_the_struct_and_not_the_handle():
+    """`_value_class_of` is the inverse of `_storage_type` and the guard
+    on every value-class branch in the slot emitters. It answers about
+    the bare **struct**; `_class_of` answers about the **handle**. Both
+    forms exist at once -- an address while the value is a local, a
+    struct where it is stored -- which is why there are two questions
+    and not one."""
     pytest.importorskip("llvmlite")
     from omnilang.llvm_from_ir import IRToLLVM
 
-    _typed, module = _lowered("class Point { x: Int }\nprintln(Point { x: 1 }.x)\n")
+    _typed, module = _lowered(
+        "class Point { x: Int }\n"
+        "ref class Shared { x: Int }\n"
+        "println(Point { x: 1 }.x + Shared { x: 1 }.x)\n"
+    )
     backend = IRToLLVM(module_name="m")
     backend.compile_ir_module(module)
-    struct = backend._class_types["Point"]
-    assert backend._class_of(struct.as_pointer()) == "Point"
-    assert backend._value_class_of(struct) is None
-    assert backend._value_class_of(struct.as_pointer()) is None
+    value, shared = backend._class_types["Point"], backend._class_types["Shared"]
+
+    assert backend._value_class_of(value) == "Point"
+    # Not the handle: that is `_class_of`'s question.
+    assert backend._value_class_of(value.as_pointer()) is None
+    assert backend._class_of(value.as_pointer()) == "Point"
+    # And never a reference class, in either form.
+    assert backend._value_class_of(shared) is None
+    assert backend._value_class_of(shared.as_pointer()) is None
 
 
 def test_owes_destroy_is_is_managed_while_nothing_is_a_value_class():
@@ -771,7 +889,7 @@ def test_a_value_class_with_a_managed_field_retains_it_on_copy():
     number is the claim."""
     pytest.importorskip("llvmlite")
     source = (
-        "value class Tagged { label: String, n: Int }\n"
+        "class Tagged { label: String, n: Int }\n"
         "var a = Tagged { label: \"x\", n: 1 }\n"
         "var b = a\n"
         "println(b.n)\n"
@@ -793,7 +911,7 @@ def test_an_all_scalar_value_class_emits_no_refcount_traffic():
     retain of its own."""
     pytest.importorskip("llvmlite")
     source = (
-        "value class Point { x: Int, y: Int }\n"
+        "class Point { x: Int, y: Int }\n"
         "ref class RefPoint { x: Int, y: Int }\n"
         "var a = Point { x: 1, y: 2 }\n"
         "var b = a\n"
