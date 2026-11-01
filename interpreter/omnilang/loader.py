@@ -48,7 +48,7 @@ from .parser import (
     _decl_name,
     _top_level_names,
 )
-from .resolve import active_prefix, module_symbols, resolve_module
+from .resolve import ModulePath, active_prefix, module_symbols, resolve_module
 from .resolver import ROOT_MODULE, DefaultResolver, ModuleId, ModuleResolver, ResolveError
 
 
@@ -112,6 +112,12 @@ class Loader:
         self.records: list[ImportRecord] = []
         #: Statement positions, merged across every module.
         self.positions: dict[int, tuple[int, int]] = {}
+        #: Every `alias.name` that resolution decided was a module path,
+        #: with the file and span it was written at. Collected for
+        #: `omni flatten`, which has to rewrite each one to its bare
+        #: name; empty for a program that aliases nothing, which is
+        #: every program `compiler/bootstrap.sh` flattens.
+        self.module_paths: list[ModulePath] = []
         #: Which file each statement came from, by `id`. Keyed the same
         #: way as `positions` and for the same reason: AST nodes are
         #: structurally-equal frozen dataclasses, so two `return 1`
@@ -184,6 +190,8 @@ class Loader:
                 imported,
                 aliases,
                 module.source,
+                member_starts=module.member_starts,
+                module_paths=self.module_paths,
             )
         cached = self._resolved.get(module.path)
         if cached is None:
@@ -202,6 +210,8 @@ class Loader:
                 module.source,
                 self.owners,
                 module.path,
+                member_starts=module.member_starts,
+                module_paths=self.module_paths,
             )
             self._resolved[module.path] = cached
         return cached
@@ -530,7 +540,19 @@ def splice(
     commands already read — an import leaves no trace in the AST, so a
     side table is the only place the fact that one was written can live.
     """
-    resolver = DefaultResolver(entry=root.path) if resolver is None else resolver
+    if resolver is None:
+        # **The package map, discovered rather than passed.** Every
+        # caller of `splice` -- `omni run`, `check`, `lint`, `build`,
+        # `analyze`, the LSP commands -- becomes package-aware here, in
+        # one place, instead of each growing a manifest flag it would
+        # have to remember to pass. Discovery is from the entry *file*
+        # upward (see `manifest.find_manifest`), never from the current
+        # directory, so it cannot change what an import means depending
+        # on where the shell is. With no manifest the map is empty and
+        # this is exactly `DefaultResolver()` again.
+        from .manifest import project_packages
+
+        resolver = DefaultResolver(entry=root.path, packages=project_packages(root.path))
     loader = Loader(root, resolver)
     start = (root.path,) if root.path is not None else ()
     root_id = resolver.root_id(root.path) if root.path is not None else ROOT_MODULE
@@ -542,6 +564,7 @@ def splice(
     # the ordinary case and already report correctly, with a real source
     # line; recording them here would only invite a needless comparison.
     parser.modules = list(loader.order)
+    parser.module_paths = list(loader.module_paths)
     parser.statement_files.update(
         {
             key: owner

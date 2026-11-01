@@ -173,6 +173,24 @@ def _declared_name(stmt: ast.Stmt) -> "str | None":
     return getattr(stmt, "name", None) if isinstance(stmt, _NAMED_DECLS) else None
 
 
+@dataclasses.dataclass(frozen=True)
+class ModulePath:
+    """One `alias.name` that resolution decided was a module path.
+
+    Carries the source span's start, the two names as written, and which
+    file wrote them, which is everything needed to rewrite it back to
+    `name` in that file's text. Produced only when a caller asks — see
+    `Resolver._record_module_path`.
+    """
+
+    #: The module this was written in, as `resolve_module` was told it.
+    owner: object
+    line: int
+    column: int
+    alias: str
+    name: str
+
+
 def module_symbols(
     statements: "tuple[ast.Stmt, ...]", prefix: str, *, exported_only: bool = False
 ) -> dict[str, str]:
@@ -220,6 +238,8 @@ class Resolver:
         source_lines: "list[str] | None" = None,
         owners: "dict[int, object] | None" = None,
         owner: "object | None" = None,
+        member_starts: "dict[int, tuple[int, int]] | None" = None,
+        module_paths: "list[ModulePath] | None" = None,
     ):
         self.symbols = symbols
         self.positions = positions if positions is not None else {}
@@ -240,6 +260,13 @@ class Resolver:
         #: type checker already reports at — so a resolution error is
         #: attributed to its statement rather than to a sub-expression.
         self._statement: "ast.Stmt | None" = None
+        #: Where each `a.b` over a bare identifier starts in the source
+        #: (`Parser.member_starts`), and where to report the ones that
+        #: turn out to be module paths. Both optional: only
+        #: `omni flatten` asks, and resolution must cost the same when
+        #: nobody does.
+        self.member_starts = member_starts or {}
+        self.module_paths = module_paths
 
     # -- entry -----------------------------------------------------------
 
@@ -293,6 +320,39 @@ class Resolver:
             else ""
         )
         return ResolveNameError(message, line, column, source_line)
+
+    def _record_module_path(self, expr: "ast.MemberExpr", alias: str) -> None:
+        """Note that this `alias.name` was a module path, and where.
+
+        **This is the only place in the compiler that knows.** The
+        decision needs the scope — a local `g` shadows the alias `g`,
+        and then `g.area` is an ordinary field access — and this walk is
+        the one implementation of that question (see this module's
+        docstring on why it is not two). Recording what it decided lets
+        `omni flatten` reuse the answer instead of re-deriving it from
+        the token stream, which would be the second implementation.
+
+        Costs nothing when nobody is listening: `module_paths` is None
+        for every caller but `flatten`.
+        """
+        if self.module_paths is None:
+            return
+        where = self.member_starts.get(id(expr))
+        if where is None:
+            # No recorded start means this node did not come from a
+            # parser that kept the table (a synthesised or hand-built
+            # AST). Nothing to point at, so nothing is claimed.
+            return
+        line, column = where
+        self.module_paths.append(
+            ModulePath(
+                owner=self.owner,
+                line=line,
+                column=column,
+                alias=alias,
+                name=expr.name,
+            )
+        )
 
     # -- statements ------------------------------------------------------
 
@@ -662,6 +722,7 @@ class Resolver:
                         f"'{expr.name}' is not declared in '{described}' "
                         f"(imported as '{base.name}') — it has: {known}"
                     )
+                self._record_module_path(expr, base.name)
                 return ast.Identifier(symbol)
             # `.name` is a field or a method, reached through the object,
             # so it is not a module symbol and is left alone.
@@ -751,6 +812,8 @@ def resolve_module(
     source: str = "",
     owners: "dict[int, object] | None" = None,
     owner: "object | None" = None,
+    member_starts: "dict[int, tuple[int, int]] | None" = None,
+    module_paths: "list[ModulePath] | None" = None,
 ) -> "tuple[ast.Stmt, ...]":
     """One module's statements, with its declarations module-qualified.
 
@@ -770,5 +833,12 @@ def resolve_module(
     # that imports `parse` and also declares one means its own.
     symbols.update(module_symbols(statements, active_prefix(module_id)))
     return Resolver(
-        symbols, positions, aliases, source.splitlines(), owners, owner
+        symbols,
+        positions,
+        aliases,
+        source.splitlines(),
+        owners,
+        owner,
+        member_starts,
+        module_paths,
     ).module(statements)

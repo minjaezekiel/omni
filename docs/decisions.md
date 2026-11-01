@@ -6643,7 +6643,9 @@ Omni is now fastest or tied on `rc_escape` and `rc_churn`, ahead of Go on
 `sieve` and `fib`, and level with it on `matrix`. The honest remaining
 gaps are `matrix` and `sieve` against C++ (1.9x and 1.4x), which are the
 2.0x safety floor measured in docs/performance.md, and `word_frequency`
-against Go, which has not been decomposed.
+against Go, which has not been decomposed. **Decomposed in ADR #73**,
+which found the remaining cost was quadratic string building and took
+this to 1.39x Go.
 
 ### Known and not done
 
@@ -6673,3 +6675,800 @@ mechanism is pinned, not the time:
 - `omni.int.add`/`multiply` stay under 20 lines, and every
   `omni.overflow.*` helper is `cold` and `noreturn`;
 - the checking intrinsics are still in the IR, which is the safety claim.
+
+## 69. `opm`, not `omni add` — a package manager that cannot run code
+
+**Context**: the resolver seam has existed since ADR #64 (M43) and
+nothing filled it in. `resolver.py`'s own docstring said "a caller that
+knows where a package's sources are — which is the whole job of a
+package manager — had nowhere to say so", and `import geo` could only
+ever answer `no package named 'geo' is available — a package import
+needs an omni.toml declaring it as a dependency`. There was no
+`omni.toml`, nothing read one, and the error named a file the toolchain
+could not produce. The language half of packages was finished and the
+other half did not exist.
+
+### `omni add` was the plan of record, and it was wrong
+
+`docs/roadmap.md` said `omni add`, and separately said "a separate
+binary shipped in the same toolchain, which is Cargo's relationship to
+`rustc`". Those are two different designs and the file held both. The
+split won, for a reason that is not aesthetic:
+
+**The compiler must not be able to fetch.** `omni run` reads the
+manifest and the lockfile and that is the whole of its authority —
+`manifest.py` has no network import, no `subprocess`, and no code path
+that executes anything. Everything that fetches lives in `opm.py`, which
+the compiler never imports. If `omni add` existed, the binary that
+compiles a program would be the binary that downloads code, and the
+property "compiling this program cannot cause a download" would stop
+being structural and become a claim about which subcommand you typed.
+
+It also keeps the surfaces honest in the other direction. `omni --help`
+lists what the compiler does; `opm --help` lists what the package
+manager does. Cargo and rustc, pip and python, go and go mod: the split
+is the norm and `omni add` would have been the exception.
+
+**One executable, two names.** The split is in the command, not in the
+download: `packaging/omni_entry.py` dispatches on `argv[0]`, the
+installer makes a second symlink, and the wheel declares a second
+console script. A separate PyInstaller bundle would have duplicated the
+117 MB LLVM payload for a tool that never compiles anything.
+
+### No build scripts, and it is structural rather than promised
+
+Cargo's `build.rs` is its largest attack surface: `cargo build` on a
+fresh checkout runs arbitrary code from every dependency before any of
+it is compiled. `opm` has no equivalent, no post-install hook, no
+plugin, no `prepare` script. There is nothing to opt out of.
+
+That is asserted as a property of the source rather than demonstrated
+with a package — `test_nothing_from_a_package_is_ever_executed` reads
+`opm.py` and requires that `subprocess.run` appears exactly once (git,
+with argv, never a shell) and that `os.system`, `eval`, `exec`,
+`importlib` and `runpy` appear not at all. A behavioural test would only
+show that *this* script was not run; the claim is that no code path
+could run one.
+
+`git` is run with `GIT_CONFIG_NOSYSTEM=1` and `GIT_TERMINAL_PROMPT=0`,
+so a manifest cannot reach a credential helper or an `insteadOf` rewrite
+that would make the locked URL a lie, and cannot hang CI on a password
+prompt.
+
+### Three sources, no registry, and the refusal says so
+
+`path`, `git` and `url`. A bare `geo = "1.2.3"` is a refusal naming the
+three forms that work, not a lookup against a host that does not exist:
+
+```
+[dependencies] geo: a bare version ('1.2.3') needs a registry, and Omni
+has none yet. Name the source instead: geo = { git = "https://...",
+rev = "v1.2.3" }, { url = "https://...tar.gz" } or { path = "../geo" }
+```
+
+Integrity per source, and each is the strongest pin that source offers:
+
+- **git** — pinned by commit id, which is already a hash of the whole
+  tree, so a separate `sha256` is refused as redundant. `rev = "main"`
+  in the manifest is resolved to a 40-hex commit *in the lockfile*, and
+  the checkout is verified to be at that commit after fetching. A
+  branch that moves does not move the project.
+- **url** — pinned by the SHA-256 of the archive bytes, recorded on
+  first lock and verified on every fetch after. Checked **before**
+  anything is unpacked, so a tampered archive never reaches the disk as
+  files; the error says `Nothing was unpacked`.
+- **path** — not pinned, because it is the user's own tree and copying
+  it into the vendor directory would make editing a local package
+  require a re-install.
+
+Transport: https and ssh. `git://` and `http://` are refused as
+unauthenticated *network* transports — a sha256 fetched over plain http
+travels on the same channel as the bytes it certifies. `file://` is
+allowed for git and is not a hole: it is a local repository, the same
+trust level as a `path` dependency, it is what a mirror on an air-gapped
+machine looks like, and it is what makes the fetch path testable with no
+network at all.
+
+### Transport is checked when the manifest is read, not when it is fetched
+
+`_check_source` runs in the parser. A manifest naming `http://` is wrong
+whether or not anybody ever runs `opm install`, and a refusal that
+arrives only on the machine that happens to install is one that gets
+found late — on somebody else's machine, in CI, at release time.
+
+### "Semver solving" is a conflict check, and that is honest
+
+The roadmap said semver solving. With no registry, **every dependency
+names exactly one source, so every package name has exactly one
+candidate version**: there is nothing to search. Resolution is the
+transitive closure of the manifests plus a conflict check, and a
+`version` requirement is *checked* against what was fetched rather than
+solved for. Three forms are supported — `1.2.3`, `^1.2.3`, `>=1.2.3` —
+and a fourth (`~`, `*`, `1.x`, `||`) is a refusal rather than a guess,
+because a requirement silently read as looser than it says defeats the
+only thing a lockfile is for.
+
+A requirement against a package with no `omni.toml` of its own is an
+error too, not a pass: an unverifiable requirement that always succeeds
+is worse than no requirement.
+
+Two packages wanting one name from different sources is a refusal naming
+both askers:
+
+```
+two different sources for package 'core':
+  path+../core  (from omni.toml)
+  path+../core2  (from geo (omni.toml))
+One name is one package. Agree on a source, or vendor one of them under
+a different name.
+```
+
+npm nests two copies instead. Omni cannot, and not for want of trying:
+**a module's symbol prefix is its package name** (spec/14), so two
+`core`s would mangle their declarations to the same symbols. The flat
+layout is forced by the language's own mangling scheme, which also means
+one name is one version in a program without that having to be a policy.
+
+When a registry exists, this is exactly where MVS goes, and the
+conflict error becomes a version search.
+
+### Containment, twice, and the second one was a real hole
+
+A fetched package's `path` dependency is rewritten relative to the root
+manifest (the lockfile is flat) **and** contained to that package: it
+may name paths within itself and nowhere else. Without it a downloaded
+dependency could declare `path = "../../../.."` and have the root
+project's `opm install` hand the compiler a directory outside the
+project entirely.
+
+**The first implementation contained local path packages too, and that
+was wrong** — found by a test, not by review. A `path` dependency is
+part of the user's own tree at the same trust level as the root project,
+and `../sibling` between two packages in one repository is the ordinary
+monorepo layout. Containment is now conditional on the asking manifest
+having been *fetched*. The distinction is where the trust boundary
+actually is, and the first version drew it at the wrong edge.
+
+Archives are extracted member by member rather than through
+`extractall`: any member whose joined, normalised path would land
+outside the destination is refused, as is any symlink or special file.
+Checked on the resolved path and not by looking for `..` in the name, so
+`../x`, `/etc/x` and `a/../../x` are one question. `extractall`'s
+`filter="data"` would cover most of this but only on recent CPython
+patch releases, and the refusal belongs where it can say which member
+was wrong.
+
+### The manifest is edited as text, and that is why TOML was chosen
+
+TOML was picked (roadmap, and the reason Rust and Python both landed on
+it) so that **a manifest can carry comments**. The standard library has
+a TOML *reader* and no writer, so `opm add` rewriting the file from the
+parsed table would have deleted every comment in it the first time
+anyone ran it. `edit_dependency` inserts, replaces or removes one line
+inside `[dependencies]` and leaves the rest of the file alone. A failed
+`add` puts the file back.
+
+### The map arrives by discovery, in one place
+
+`loader.splice` builds the default resolver, so the package map is
+discovered there and **every** caller becomes package-aware at once —
+`run`, `check`, `lint`, `build`, `exec`, `analyze`, `symbols`, `flatten`
+and the editor commands — instead of each growing a `--manifest` flag
+somebody would forget to pass.
+
+Discovery walks up from the **entry file**, never from the current
+directory, which is spec/14's one rule: `omni run app/main.om` and `cd
+app && omni run main.om` must find the same packages. With no manifest
+the map is empty and the resolver is exactly `DefaultResolver()` again,
+which is the compatibility promise — a program outside a project cannot
+tell that any of this exists.
+
+`splice` asks for the map on every parse, so **`tomllib` is imported
+inside the function that reads a file rather than at the top of
+`manifest.py`**. It costs ~10 ms (it pulls in `re` and `datetime`), and
+`omni analyze` runs on every keystroke from the editor — a program
+outside a project must not pay for a TOML parser it never reaches.
+Measured: 130 ms to 120 ms on `omni analyze`, and pinned by a test that
+asserts `tomllib` is absent from `sys.modules` afterwards.
+
+A name is kept in the map even when its directory is missing, so the
+resolver can say the actionable thing:
+
+```
+package 'json' is declared in omni.toml but not installed
+(.../.omni/packages/json does not exist) — run `opm install`
+```
+
+and say it **only for a package that is actually imported**. A project
+with uninstalled dependencies still type-checks the files that do not
+need them.
+
+### Vendored in the project, not in a global cache
+
+`.omni/packages/<name>`, one directory per name, written into
+`.gitignore` by `opm init`. A project's dependency tree is inspectable
+with `ls` and removable with `rm -rf`, and it cannot be shared — and
+therefore cannot be poisoned — across projects. A stale directory for a
+dependency that is no longer declared is pruned, because one that `ls`
+shows and the compiler ignores is its own kind of confusing.
+
+### What this does not do
+
+| Omission | Cost |
+|---|---|
+| No registry, no `opm publish` | a dependency is a URL or a path; discovery is somebody else's README |
+| No version *search* | two packages needing different majors of a third is a refusal, not a resolution. Needs a registry first |
+| Pre-release precedence (`1.0.0-rc1 < 1.0.0`) | `^`/`>=` compare release cores only. With one candidate per name there is nothing to order |
+| No `opm test`/`opm run` | the compiler's commands already take a file, and `omni test` is its own roadmap item |
+| A `path` dependency has no integrity pin | it is the user's own tree, and editing it has to work without a re-install |
+| No parallel fetching | one dependency at a time. Measurable only with a large graph, which needs a registry |
+
+### `omni flatten` was silently wrong, and packages made it reachable
+
+Found by running the new thing against the old commands. `omni flatten`
+on a program with `import geo` printed:
+
+```
+export def area(w: Int, h: Int) -> Int { return w * h }
+println(geo.area(3, 4))
+```
+
+— a program that cannot compile. Flattening removes the import
+statement, so a module bound as *one name* leaves every reference to it
+dangling. It had a guard for a *surviving* import line and none for a
+reference that outlives its prefix.
+
+Pre-existing: `import "./x.om" as g` has the same shape and predates
+packages. And **the existing test documented the bug rather than the
+behaviour** — `test_an_aliased_import_is_removed` asserted only that no
+`import` survived, which was true of output that was already broken.
+
+This ADR first shipped a *refusal*, which was a scope cut and is
+superseded: **ADR #71 rewrites the reference instead**, driven by what
+name resolution already decided.
+
+### Verification
+
+57 tests in `interpreter/tests/test_opm.py`, and the git ones use a real
+local repository over `file://` — `git init`, a commit, a fetch of that
+commit by id — rather than a stub, so `fetch_git` is the same code path
+the https case takes. Seven more in `test_toolchain.py` pin the two
+entry points and the "the compiler cannot fetch" property. Full suite:
+**1821 passing, 1 skipped.**
+
+End to end, by hand as well as in the suite: `opm init`, `opm add` for a
+path dependency and for a git one, `omni run` and `omni exec` against
+both (native and interpreter agreeing), `omni lint`, and the same run
+from a different working directory.
+
+Three bugs in this came out of reading it back rather than out of a
+failing test, and all three are the same shape — a failure path that
+loses something:
+
+- `add`'s rollback deleted the line it had added. Re-adding a name that
+  is already declared *replaces* its line, so a failed re-add left the
+  manifest with no such dependency at all — the one that used to work,
+  gone because a different source did not. The whole original text goes
+  back now.
+- `remove` deleted the vendored directory *after* re-resolving, and the
+  re-resolve is offline, so an unrelated uninstalled dependency took the
+  removal down with it. The deletion happens first.
+- a `[dependencies]` header with a trailing comment was not recognised
+  as that header, so `add` appended a second one and TOML refused the
+  duplicate table — the manifest stopped parsing at all.
+
+What the tests pin, beyond the happy path: a branch locked to the commit
+it pointed at and held there across a later `install` while `opm update`
+moves it; a second `install` that does not refetch an unchanged pin
+(asserted by making `fetch_git` fail the test if called); the sha256
+mismatch leaving nothing unpacked; zip-slip in three spellings plus the
+symlink variant; the path-containment escape; the two-sources conflict;
+comments surviving `opm add`; a failed `add` leaving the manifest
+untouched; and a byte-identical lockfile across runs.
+
+## 70. A standalone installer, the shape python.org ships
+
+**Context**: raised directly — "I also want a standalone installer for
+omni like the one python has". What existed was
+`curl -LsSf .../install.sh | sh`, which is rustup's shape and assumes
+the person installing already has a terminal open and is willing to pipe
+a URL into a shell. python.org's macOS download is a double-clickable
+`.pkg`: Installer.app, a welcome page, the licence, one administrator
+password, done.
+
+`packaging/build-pkg.sh` builds that — `Omni-<version>-<arch>.pkg` —
+from the same PyInstaller bundle the release tarball wraps, so there is
+no second artifact to keep in step.
+
+**`pkgbuild` and `productbuild` only.** Both ship with the Xcode Command
+Line Tools, which `omni build` already requires for the system linker,
+so the standalone installer adds **no dependency to the project at
+all** — no Packages.app, no Homebrew formula to maintain, no
+third-party installer builder.
+
+### `/usr/local/bin`, and that is the one real difference from `install.sh`
+
+`install.sh` installs to `~/.omni/toolchain` with a symlink in
+`~/.omni/bin`, and tells the user to put that on PATH. A GUI installer
+cannot do that: it cannot ask the user to edit a shell profile, and it
+cannot reliably edit one for them — there are four candidate files, the
+answer differs per shell, and getting it wrong produces a toolchain that
+installed successfully and then "is not found". Python's installer has
+the same problem and solves it the same way: write into a directory
+every macOS shell already has on PATH.
+
+So the payload goes to `/usr/local/omni` and `postinstall` symlinks both
+`omni` and `opm` into `/usr/local/bin`. `preinstall` deletes the
+previous toolchain wholesale rather than unpacking over it — an upgrade
+that merges two bundles leaves whichever shared libraries the new one no
+longer ships, and the new binary may still find and load them.
+`install.sh` swaps its directory for the same reason.
+
+`hostArchitectures` in the distribution XML is what makes an arm64 `.pkg`
+refuse to install on an Intel Mac, in Installer's own dialog rather than
+as a crash the first time `omni` is run.
+
+### The build inspects its own output
+
+`pkgbuild` succeeds on an empty payload, and a 4 KB installer that
+installs nothing is indistinguishable from a real one until somebody
+runs it. So the script refuses to hand over a package whose
+`pkgutil --payload-files` does not contain `./usr/local/omni/omni`, and
+it checks the *input* too: a bundle with no `std/` in it would install
+cleanly and then fail on `import "std/regex.om"`, which is exactly the
+bug ADR #62 found the first time this was packaged by hand.
+
+Verified by building one: `installer -pkginfo` reports `Omni 0.1.0`, the
+expanded package carries both scripts executable, the BOM keeps
+`-rwxr-xr-x` on `./usr/local/omni/omni`, and `hostArchitectures` is set.
+
+### Gatekeeper, named rather than discovered
+
+**The `.pkg` is unsigned**, and that is a real limitation, not a detail:
+a double-click gets "cannot be opened because it is from an unidentified
+developer". Right-click → Open works, and `installer -pkg ... -target /`
+works. Signing needs a Developer ID Installer certificate and
+notarizing needs an App Store Connect key, and this project has neither.
+`OMNI_PKG_SIGN_IDENTITY` is the hook for when it does, the script prints
+the two `notarytool`/`stapler` commands that follow, and the build says
+`signed    no` on every run so nobody has to wonder.
+
+### Windows and Linux are not in this
+
+Deliberately, and for different reasons.
+
+**Windows**: the platform is not supported yet. `packaging/README.md`
+records it as "unimplemented rather than untested" — the linker is
+invoked as `cc` and the `errno` thunk has no third branch — so a `.exe`
+installer would install a toolchain that fails on the first
+`omni build`. An installer for a port that does not exist is worse than
+no installer.
+
+**Linux**: python.org ships no Linux installer either; distributions do.
+`install.sh` covers it, and a `.deb`/`.rpm` is a packaging-policy
+commitment (dependencies, a maintainer, a repository) rather than a
+build script.
+
+## 71. `omni flatten` rewrites a module path, by asking the resolver what it decided
+
+**Context**: ADR #69 found that `omni flatten` printed a program that
+cannot compile whenever a module was bound as one name — `import geo`
+then `geo.area(...)`, or `import "./x.om" as g` then `g.area(...)`. The
+import line is removed, so the prefix refers to nothing. It shipped a
+refusal, which stopped the silent breakage and left the feature missing.
+This replaces it.
+
+### Why this looked harder than it is
+
+The obvious implementation is a pass over the token stream: find
+`IDENT DOT IDENT` where the first is a known alias, cut it down to the
+second. It is also wrong, and the program that shows it is three lines:
+
+```
+import "./m.om" as g
+def f() -> Int { let g = Box { area: 7 } return g.area }
+println(g.area())
+```
+
+Both `g.area`s are spelled identically. The first is a field access on
+a local that shadows the alias; the second is a module path. A token
+pass has to answer "is `g` bound here?", which is the scope question,
+and `resolve.py`'s own docstring says why that must not be answered
+twice:
+
+> module scoping implemented twice is a permanent source of
+> disagreement between the two runtimes, in the single subsystem where a
+> disagreement is a silently wrong answer rather than a crash.
+
+A rewrite that re-derived it would be the second implementation —
+reporting to a *tool* rather than to a runtime, but drifting from the
+compiler just as readily.
+
+### So resolution reports what it decided
+
+`resolve.py` already has the answer, at one point in one walk: a
+`MemberExpr` whose base is a bare identifier that is an unbound alias is
+collapsed into a single `Identifier`. That site now also records a
+`ModulePath` — the file, the span's start, and the two names — when a
+caller asks for them. `module_paths=None` for every caller but
+`flatten`, so resolution costs exactly what it did.
+
+Reporting needs a source position for an *expression*, and
+`Parser.positions` is statement-level by design (spec/03) — adding
+expressions to it would move where existing diagnostics point. So the
+parser keeps a **second** table, `member_starts`, holding the start of
+each `a.b` chain over a bare identifier. Two tables rather than one
+richer one, because the existing one has a documented granularity that
+other code depends on.
+
+`flatten` then finds the span in the **token stream** from that start,
+which is what makes the edit immune to the text looking similar
+elsewhere: `// g.area` in a comment and `"g.area"` in a string are not
+tokens of that shape, and `g . area` split across a line break is the
+same edit as `g.area`.
+
+### The one case that is still refused, and why
+
+Two modules declaring the same name:
+
+```
+cannot flatten: 'parse' is declared in both .../json/lib.om and
+.../toml/lib.om. Qualified imports let both exist in one program; one
+flat file cannot hold two declarations of one name. Rename one of them.
+```
+
+Qualification is exactly what lets two packages each declare `parse`
+(spec/14), and a flat file cannot hold both. Resolving it means renaming
+a declaration, which means printing the program from the AST rather than
+from its source — `omni fmt`, a tool that does not exist yet. Refused
+with both modules named rather than left to the type check below to
+report as a duplicate declaration, because this message can say which
+import caused it. Private declarations count too: every module's
+`helper` is emitted, so two of them collide even though they are
+different symbols in a real program.
+
+### The output is type-checked before it is printed
+
+This is the property the old code could not have. A verbatim
+concatenation needs no proof — the files already parsed and resolved as
+one program. A *rewritten* one is a claim, so `flatten` parses and
+type-checks what it produced and refuses to print it otherwise:
+
+```
+error: flattening produced a program that does not compile. This is a
+bug in `omni flatten`, not in your program — the original compiles.
+```
+
+"Silently broken output" is now structurally unavailable. It costs one
+extra type-check, and only when a rewrite happened.
+
+### What did not change, deliberately
+
+A program with no module paths takes the old path exactly — same
+concatenation, no rewrite, no type-check. **Every program
+`compiler/bootstrap.sh` flattens is in that shape**, and the bytes stay
+pinned by `test_flattening_omnic_matches_what_the_shell_script_did`. A
+new test pins the *mechanism* alongside it: no module paths recorded, so
+nothing to rewrite.
+
+### Verification
+
+19 tests in `test_flatten.py`. The ones that matter are not the IR
+shapes:
+
+- **the flattened program's output equals the original's**, run as a
+  separate process from outside the project, which is the only test that
+  would catch a rewrite that compiles and means something else;
+- the shadowed local keeps its field access while the module path next
+  to it is rewritten — the program above, run both ways;
+- `// g.area` and `"g.area"` survive untouched;
+- a path split across lines is one edit;
+- the two collision cases, exported and private;
+- the type-check is load-bearing, forced by monkeypatching the rewrite
+  away and requiring `flatten` to fail.
+
+## 72. The manifest edit is verified by a parse, and both files are written atomically
+
+**Context**: ADR #69 shipped three fixes to `opm`'s manifest editing,
+all three found by re-reading the code rather than by a failing test.
+One of them — a `[dependencies]` header with a trailing comment not
+being recognised, so `add` appended a second one and TOML refused the
+duplicate table — was fixed with a better string match. That is a fix to
+*one* case of a *family*, and the family is "editing TOML as text."
+
+### The family
+
+TOML was chosen so a manifest can carry comments (ADR #69, and the
+reason Rust and Python both landed on it), and the standard library has
+a reader and no writer. Rewriting the file from the parsed table would
+delete every comment the first time anyone ran `opm add`. So the edit is
+over text, and text has edge cases that do not end:
+
+```toml
+[dependencies]                 # a trailing comment
+geo = { path = "../geo" }      # an inline table
+"geo" = { path = "../geo" }    # a quoted key
+
+[dependencies.geo]             # a sub-table — equally legal
+path = "../geo"
+```
+
+Finding these one at a time, each after it has corrupted somebody's
+manifest, is not a strategy.
+
+### The edit now checks its own result
+
+`edit_dependency` parses what it produced and compares the
+`[dependencies]` and `[package]` tables against exactly the original's
+with the one intended change. **Anything the text editor does not
+understand therefore fails loudly and leaves the file alone**:
+
+```
+`opm` cannot safely edit this omni.toml (would have lost geo) — nothing
+was written. It is probably spelled in a way this editor does not
+handle; edit the [dependencies] table by hand.
+```
+
+The caller cannot bypass it, because the caller never gets a returned
+string to write — a mismatch raises. That converts an open-ended class
+of corruption bugs into one refusal with a known message, which is what
+makes it a fix rather than three fixes and a wait for the fourth.
+
+The two spellings a human may actually have written are both handled:
+the sub-table form is removed before the inline form is inserted, so a
+name can never end up declared twice — which would itself be a duplicate
+key and a manifest that no longer parses.
+
+### Where the writers live, which a test decided
+
+`write_lock` and `write_atomic` were first put in `manifest.py` beside
+their readers, which is where format code belongs — and
+`test_the_compiler_cannot_fetch` failed, because writing a file
+atomically needs `os` and that test holds `manifest.py`'s imports to a
+whitelist of `{__future__, dataclasses, tomllib, pathlib}`.
+
+The test was right and the placement was wrong. The compiler imports
+`manifest.py` on **every parse** and never writes a manifest, so a
+module it imports should not be able to write files at all. Both
+writers moved to `opm.py`.
+
+Worth recording because the whitelist is what made the difference: a
+blacklist of scary module names (`urllib`, `subprocess`, `socket`) would
+have let `os` straight through, and `os.system` is in `os`. The cost of
+the split — the lockfile's reader and writer now sit in different files
+and can drift — is covered by a round-trip test over every field of
+every source kind.
+
+### And the write itself cannot truncate
+
+`write_text` truncates before it writes. An interrupt, a full disk or a
+crash between those two steps leaves an empty or half-written file — and
+`omni.toml` and `omni.lock` are the two files in a project that cannot
+be recovered by rebuilding. Both now go through `write_atomic`: a
+sibling temporary in the same directory (`os.replace` across
+filesystems is not atomic, and a temporary directory is often a
+different one), `fsync` before the rename, and the temporary removed on
+any failure.
+
+Pinned by a test that makes the rename fail and requires the original
+contents to still be there, and the temporary file to be gone.
+
+## 73. `acc = acc + piece` appends in place: O(n²) copying becomes amortised O(n)
+
+**Context**: ADR #68 closed with `word_frequency` as the one remaining
+cross-language gap — 1.7x Go, having been 3.2x — and said it "has not
+been decomposed." This is that, and the answer was not where the
+previous two rounds of work had been.
+
+### Decomposed first, by deletion
+
+The method is ADR #68's: build the program with one phase removed at a
+time and measure. Startup (4.37 ms) subtracted from each:
+
+| phase | net ms | share |
+|---|---|---|
+| the loop and `len(source)` | 0.3 | 1% |
+| `source[i]` and `== sep` | 4.1 | 10% |
+| **`current = current + source[i]`** | **18.2** | **46%** |
+| `push(parts, current)` | 3.3 | 8% |
+| map counting, 15 words | 7.6 | 19% |
+| the selection sort's 110 map lookups per round | 5.5 | 14% |
+
+Concatenation is nearly half the program: 288,000 of them, at 63 ns
+each, which is an allocator cost and not an arithmetic one. The map —
+where the obvious suspicion fell, since `Map<String, Int>` hashes a key
+on every lookup — is a third of the program across two phases, and
+FNV-1a over a three-letter key is not the problem.
+
+### What was actually wrong: it was quadratic
+
+`acc = acc + piece` allocated a new buffer and copied the **whole
+accumulator** into it, every time. Building `n` bytes copies `n²/2`.
+M42 made `len(s)` O(1) and ADR #68 stopped each concatenation rescanning
+its own result — both removed *rescanning* from this loop, and left the
+copying, which is the larger half. Three rounds of work on this
+benchmark had made the constant smaller without changing the exponent.
+
+### `str_append`: hand the accumulator's `+1` to the runtime
+
+A new opcode, `consumes=(0,)` — the ownership mechanism OmniIR already
+had for exactly this. `s = s + piece` lowers to it instead of
+`str_concat`, and the `+1` being handed over is precisely the one the
+ordinary path releases with `drop` on the next line. The runtime may
+then write into that buffer, under two checks, **both at runtime rather
+than assumed by an analysis**:
+
+1. **The strong count is exactly 1.** The caller has already taken the
+   accumulator out of its variable, so a count of 1 means nothing else
+   in the program can see the buffer and nothing can observe it
+   changing. This is `Arc::get_mut`'s check, read with `acquire` for
+   `Arc::get_mut`'s reason: the count is atomic (ADR #62), and reading 1
+   has to mean another thread's writes to that buffer are visible here
+   before this thread writes into it.
+
+   It also excludes a literal and an interned one-byte String **for
+   free, with no second test**: both are born at `IMMORTAL_REFCOUNT`,
+   which is not 1. Appending into a literal's static storage would be a
+   disaster, and the uniqueness check makes it unreachable rather than
+   something a separate check has to remember.
+
+2. **The allocation is already large enough**, as the allocator itself
+   reports — `malloc_size` on Darwin, `malloc_usable_size` on
+   glibc/musl, picked by `sys.platform` the way `_libc_errno` already
+   picks (the host is the target).
+
+**No String grew a field.** The alternative was a capacity word in front
+of every String, which is a memory tax on every program to speed up one
+pattern. `malloc` rounds every request up to a size class and the slack
+is already paid for; reading it back is free. A String of one character
+asks for 26 bytes, gets 32, and has six bytes of headroom — which is
+most short words in one allocation instead of one per character.
+
+When either check fails the behaviour is exactly the old `+`: a fresh
+buffer, both halves copied, the old one released.
+
+**The fresh buffer is over-allocated to twice the accumulator**, and
+that is what changes the exponent rather than the constant. Measured, as
+allocations for a loop appending one character at a time:
+
+| appends | allocations before | after |
+|---|---|---|
+| 200 | 200 | **5** |
+| 400 | 400 | **6** |
+| 800 | 800 | **7** |
+
+Logarithmic in the length, so the bytes copied across the whole loop are
+O(n). This is a complexity fix; the benchmark is where it showed up.
+
+### The pattern is narrow, on purpose
+
+`s = s + piece` only, and only when the variable is an **SSA local**:
+
+- `b = a + x` does not qualify — `a` is live afterwards, so its buffer
+  is not the caller's to give away. The pattern match establishes that;
+  the refcount check is the second line of defence, not the first.
+- `s = "y" + s` does not qualify: the accumulator is on the right.
+- **A top-level `var` is a global and is deliberately left alone.**
+  Nothing else can name a local; a global can be read by any function in
+  the program, including one on another thread, and an in-place append
+  would turn a torn-pointer race into a corrupted-buffer one. The
+  refcount check catches anything that *holds* a reference, not a
+  borrowed read in flight. The loops that matter are locals.
+- `s = s + (t = "c")` is declined. An assignment inside the right
+  operand can make "the value the variable holds" differ before and
+  after that operand runs, and then the `+1` handed over is not the one
+  the ordinary path would have released. Detected by a generic walk over
+  dataclass fields, so a node kind the check has never been taught about
+  is still searched — the caller uses it to *decline* an optimisation,
+  so the only safe default is "yes, there might be one".
+
+### Results
+
+Cross-language, fastest of 9 runs, same machine, nothing else running.
+Go is 26.16 ms, rust-O3 41.05 ms, cpp-O2 35.68 ms on this machine in the
+same pass:
+
+| | before | after |
+|---|---|---|
+| `word_frequency` wall | 53.94 ms | **36.24 ms** (−32.8%) |
+| vs Go | 1.70x | **1.39x** |
+| vs rust-O3 | 1.10x | **0.88x** |
+| vs cpp-O2 | 1.29x | **1.02x** |
+| allocations | 24,400 | **7,200** (−70.5%) |
+| RC operations | 203,203 | **186,003** (−8.5%) |
+| peak RSS | 564 KB | 584 KB (+3.5%) |
+
+The pure accumulation loop — the phase this targets — goes from 25.6 ms
+to 10.6 ms net, **−59%**.
+
+`word_frequency` is now level with C++ at `-O2` and ahead of Rust at
+`-O3` on the same program, and the remaining gap is to Go alone, which
+is 1.39x on a program dominated by its map and its allocator.
+
+**The +3.5% RSS is the over-allocation, and it is the trade.** 20 KB on
+this program, in exchange for the exponent. Named rather than omitted.
+
+`fib`, `sieve`, `matrix`, `rc_churn` and `rc_escape` are unmoved, and
+the evidence is their counters rather than their times: allocations, RC
+operations and bounds checks are **byte-identical** for all five.
+`baseline.json`'s second-level figures were re-taken in the same pass
+and three of them moved by 5–7% in the noisy direction on a machine
+that was also running a full build; the counters are exact and did not
+move, which is what `--compare` gates on and why it gates on those.
+
+### `s = s + s` was undefined, and it passed
+
+Found by re-reading the runtime, not by a failing test — which is the
+point of recording it. Appending a String to itself reads the buffer it
+writes into: the destination starts `len(s)` bytes in, the source at
+zero, and `len(s) + 1` bytes are copied, so the regions overlap by
+exactly one byte — the original's NUL sitting where the copy's first
+byte goes. `memcpy` is undefined on overlapping regions.
+
+It printed the right answer. On this libc, at these sizes, a forward
+byte copy happens to read that byte before overwriting it. Every test
+passed, both runtimes agreed, and all five oracles were green, because
+the program was *undefined* rather than wrong — the worst way for a bug
+to behave, and invisible to every oracle this project has.
+
+The in-place path now uses `memmove`. `_memcpy`'s own comment in
+`llvm_codegen.py` had asserted "every use here copies within a freshly
+allocated buffer, so the regions never overlap" — true when it was
+written, and this change was the exception. Corrected there too: an
+invariant that has quietly acquired an exception is worse than no
+invariant.
+
+Pinned by a test sweeping `s = s + s` across lengths 1 to 11, because
+whether the in-place path is taken at all depends on the allocator's
+slack — a single length exercises only one of the two paths — and by an
+IR assertion that the in-place path calls `memmove` while the
+reallocating one calls `memcpy`.
+
+### Verification
+
+Every oracle, over all 40 corpus programs: output against `omni run`,
+output with the optimiser off, `alloc == free`, instrumented stdout
+against plain, `leaks --atExit`, and AddressSanitizer. All pass.
+
+The three tests that matter are the ones where appending in place would
+be *wrong*, because a faster implementation that skipped the uniqueness
+check would pass every timing test and fail these:
+
+```
+var a = "ab"
+let b = a        // two references to one buffer
+a = a + "c"
+println(a)       // abc
+println(b)       // ab  — not "abc"
+```
+
+- that program, and the same hazard in the shape it occurs in: each
+  snapshot `push`ed into an array keeps its own value, because the array
+  holds a reference and the next append must therefore copy;
+- appending to a literal leaves the literal intact;
+- the uniqueness check is a `load atomic ... acquire`, asserted against
+  the emitted IR, because a plain load would be a data race that no test
+  could reliably catch.
+
+### The regression guard
+
+Every failure mode here is silent in the same way ADR #68's were:
+revert any part and the output stays byte-identical while either the
+counter moves or the program becomes undefined. So the mechanism is
+pinned, not the time:
+
+- the allocation count for a loop of appends grows **logarithmically**
+  (200 → 5, 400 → 6, 800 → 7), which fails loudly if the doubling or the
+  in-place path is lost;
+- the uniqueness test is a `load atomic ... acquire` on the strong
+  count, asserted against the emitted IR;
+- the in-place path calls `memmove` and the reallocating one `memcpy`;
+- `s = s + s` is correct across lengths 1–11, so both paths are
+  exercised whatever the allocator's slack;
+- a second reference (`let b = a`, and the `push`-a-snapshot shape)
+  leaves the other holder unchanged;
+- a literal is unchanged after being appended to;
+- `b = a + x`, `s = "y" + s`, a top-level `var` and
+  `s = s + (t = "c")` all still emit `str_concat`, so the pattern cannot
+  silently widen;
+- `alloc == free` for an append loop.

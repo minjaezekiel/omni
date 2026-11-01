@@ -21,3 +21,8 @@ __pycache__/
 # PyInstaller output from `pyinstaller packaging/omni.spec`.
 build/
 dist/
+
+# Packages fetched by `opm install`. Reproducible from omni.lock, so
+# they are build output rather than source — `opm init` writes this
+# line into a new project's own .gitignore for the same reason.
+.omni/

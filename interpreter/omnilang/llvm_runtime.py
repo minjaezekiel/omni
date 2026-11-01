@@ -1058,6 +1058,178 @@ class RuntimeHelpers:
             base, [builder.add(prefix, header_size)], inbounds=True
         )
 
+    def _malloc_usable_size(self) -> ir.Function:
+        """The allocator's own answer to "how big is this block really?"
+
+        `malloc` rounds every request up to a size class, and the slack
+        is already paid for. Reading it back is what lets `+=` on a
+        String append in place **without any String growing a capacity
+        field** — the alternative was an extra word in front of every
+        String, which is a memory tax on every program to speed up one
+        pattern.
+
+        Spelled `malloc_size` on Darwin and `malloc_usable_size` on
+        glibc and musl. The host is the target (`cmd_build` shells out
+        to the host's own `cc`), so picking by `sys.platform` here is
+        picking for the target — the same reasoning, and the same shape,
+        as `_libc_errno`.
+        """
+        import sys
+
+        name = "malloc_size" if sys.platform == "darwin" else "malloc_usable_size"
+        return self._declare(name, ir.FunctionType(_I64, [_I8_PTR]))
+
+    def string_capacity(self, builder: ir.IRBuilder, payload: ir.Value) -> ir.Value:
+        """How many payload bytes this String's allocation can hold.
+
+        Includes the NUL terminator's byte, so a String of `n`
+        characters needs a capacity of `n + 1`.
+        """
+        # `_sizeof` rather than a written-down 16, so this and
+        # `string_alloc` cannot disagree about where a String's bytes
+        # begin. It folds to a constant, so the GEP is still free.
+        offset = builder.add(
+            ir.Constant(_I64, self.STRING_PREFIX_SIZE),
+            self._sizeof(builder, self.header_type()),
+        )
+        base = builder.gep(payload, [builder.neg(offset)], inbounds=True)
+        total = builder.call(self._malloc_usable_size(), [base])
+        return builder.sub(total, offset)
+
+    def string_append(self) -> ir.Function:
+        """`omni.string.append(left, right) -> i8*`, **consuming `left`**.
+
+        `acc = acc + piece` is how every program builds a string, and it
+        was O(n²): each `+` allocated a new buffer and copied the whole
+        accumulator into it, so building `n` bytes copied `n²/2`. M42
+        and ADR #68 removed the *rescanning* from that loop and left the
+        copying, which is the larger half.
+
+        This removes the copying, when it can. Two conditions, both
+        checked at runtime rather than assumed by an analysis:
+
+        1. **`left` is uniquely referenced.** The caller has already
+           taken the accumulator's `+1` out of its variable (the `+1`
+           this function consumes), so a strong count of exactly 1 means
+           nothing else in the program can see the buffer and nothing
+           can observe it changing. This is `Arc::get_mut`'s check and
+           it is read with `acquire` for the same reason: a count of 1
+           has to mean every write another thread made to the object is
+           visible here before this one mutates it.
+
+           It also excludes a literal and an interned one-byte String
+           for free, without a second test: both are born at
+           `IMMORTAL_REFCOUNT`, which is not 1. Appending into a
+           literal's static storage would be a disaster, and the
+           uniqueness check is what makes it impossible rather than
+           something a separate check has to remember.
+
+        2. **The allocation is already big enough**, as the allocator
+           reports it (`string_capacity`). No String grows a field for
+           this.
+
+        When both hold, the right operand is copied onto the end and the
+        cached length is updated — no allocation, no copy of the
+        accumulator. When either fails, the behaviour is exactly the old
+        `+`: a fresh buffer, both halves copied in, and the old one
+        released.
+
+        **The fresh buffer is over-allocated to twice the accumulator**,
+        which is what makes the whole loop amortised O(n) rather than
+        merely cheaper: each reallocation doubles the headroom, so the
+        number of reallocations building `n` bytes is O(log n) and the
+        bytes copied across all of them is O(n). The extra capacity is
+        invisible — the cached length still says how long the String is,
+        and the NUL still terminates it.
+        """
+
+        def build(fn, builder):
+            left, right = fn.args
+            left.name, right.name = "left", "right"
+            left_len = self.string_length(builder, left)
+            right_len = self.string_length(builder, right)
+            joined = builder.add(left_len, right_len)
+            needed = builder.add(joined, ir.Constant(_I64, 1))
+
+            in_place = fn.append_basic_block("append.in_place")
+            fresh = fn.append_basic_block("append.fresh")
+            check_capacity = fn.append_basic_block("append.capacity")
+
+            strong = builder.load_atomic(
+                self._field(builder, self._header_of(builder, left), 0),
+                "acquire",
+                4,
+            )
+            builder.cbranch(
+                builder.icmp_unsigned("==", strong, ir.Constant(_I32, 1)),
+                check_capacity,
+                fresh,
+            )
+
+            builder.position_at_end(check_capacity)
+            capacity = self.string_capacity(builder, left)
+            builder.cbranch(
+                builder.icmp_signed(">=", capacity, needed), in_place, fresh
+            )
+
+            builder.position_at_end(in_place)
+            # **`memmove`, not `memcpy`, and this is not caution.**
+            # `s = s + s` reads the buffer it is writing into: the
+            # destination starts `left_len` bytes in, the source at
+            # zero, and `right_len + 1` bytes are copied — so the
+            # regions overlap by one byte, the original's NUL sitting
+            # exactly where the copy's first byte goes. `memcpy` is
+            # undefined there, and it *happened* to give the right
+            # answer on this libc at this size, which is the worst way
+            # for a bug to behave. Found by reading the code, not by a
+            # failing test.
+            builder.call(
+                self.cg._memmove(),
+                [
+                    builder.gep(left, [left_len], inbounds=True),
+                    right,
+                    # +1 carries the right operand's NUL, which becomes
+                    # the result's terminator.
+                    builder.add(right_len, ir.Constant(_I64, 1)),
+                ],
+            )
+            builder.store(
+                joined,
+                builder.gep(
+                    builder.bitcast(left, _I64.as_pointer()), [ir.Constant(_I64, -3)]
+                ),
+            )
+            builder.ret(left)
+
+            builder.position_at_end(fresh)
+            doubled = builder.add(
+                builder.mul(left_len, ir.Constant(_I64, 2)), ir.Constant(_I64, 1)
+            )
+            bigger = builder.icmp_signed(">", doubled, needed)
+            request = builder.select(bigger, doubled, needed)
+            buf = self.string_alloc(builder, request, known_length=joined)
+            builder.call(self.cg._memcpy(), [buf, left, left_len])
+            builder.call(
+                self.cg._memcpy(),
+                [
+                    builder.gep(buf, [left_len], inbounds=True),
+                    right,
+                    builder.add(right_len, ir.Constant(_I64, 1)),
+                ],
+            )
+            # The `+1` this function was given. Released here rather than
+            # by the caller, which is what `consumes=(0,)` on the opcode
+            # promises: after `str_append` the operand must not be
+            # dropped again.
+            builder.call(self.release(), [left])
+            builder.ret(buf)
+
+        return self._get_or_define(
+            "omni.string.append",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR]),
+            build,
+        )
+
     def string_length(self, builder: ir.IRBuilder, payload: ir.Value) -> ir.Value:
         """`len(s)` — O(1) after the first ask.
 

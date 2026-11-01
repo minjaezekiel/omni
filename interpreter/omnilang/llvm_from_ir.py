@@ -2132,6 +2132,13 @@ class IRToLLVM(LLVMCodegen):
         left, right = self._operands(inst)
         return self._concat_strings(left, right)
 
+    def _emit_str_append(self, inst: omniir.Inst) -> ir.Value:
+        # One call, because the body is a branch, two memcpys and an
+        # atomic load — real code, and it belongs next to the other
+        # String internals rather than inlined at every `acc = acc + x`
+        # in the program.
+        return self.builder.call(self.runtime.string_append(), self._operands(inst))
+
     def _emit_str_cmp(self, inst: omniir.Inst) -> ir.Value:
         left, right = self._operands(inst)
         # `strcmp` returns negative / zero / positive, so every one of

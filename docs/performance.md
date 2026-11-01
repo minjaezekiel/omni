@@ -758,7 +758,8 @@ Omni is fastest or tied on `rc_escape` and `rc_churn`, ahead of Go on
 `sieve` and `fib`, and level on `matrix`. The honest remaining gaps are
 `matrix` and `sieve` against C++ — 1.9x and 1.4x, which is the 2.0x
 safety floor measured earlier in this document — and `word_frequency`
-against Go, which has not been decomposed.
+against Go, which has not been decomposed. **Decomposed in the next
+section**, which took it to 1.39x Go.
 
 Nine runs, medians, the `omni` column at the default pipeline level.
 
@@ -774,3 +775,83 @@ Recorded rather than quietly fixed, because it is the same failure mode
 as the escape-analysis zero further up this document: a number produced
 by a harness configured differently from the thing being reported on.
 **The scale a measurement was taken at is part of the measurement.**
+
+## `acc = acc + piece` was quadratic — the exponent, not the constant
+
+The section above closed with *"`word_frequency` against Go, which has
+not been decomposed."* This is that. Full write-up in ADR #73.
+
+### Decomposed by deletion, before anything was changed
+
+Each phase removed in turn and the program rebuilt. Startup (4.37 ms)
+subtracted from every row:
+
+| phase | net ms | share |
+|---|---|---|
+| the loop and `len(source)` | 0.3 | 1% |
+| `source[i]` and `== sep` | 4.1 | 10% |
+| **`current = current + source[i]`** | **18.2** | **46%** |
+| `push(parts, current)` | 3.3 | 8% |
+| map counting, 15 words | 7.6 | 19% |
+| the selection sort's 110 map lookups per round | 5.5 | 14% |
+
+Concatenation is nearly half the program: 288,000 of them at 63 ns
+each, which is an allocator cost. The suspicion had been on the map —
+`Map<String, Int>` hashes a key on every lookup — and the map is a third
+of the program across two phases, but FNV-1a over a three-letter key is
+not what was wrong.
+
+### What was wrong
+
+`acc = acc + piece` allocated a new buffer and copied the **whole
+accumulator** into it, every time round the loop. Building `n` bytes
+copies `n²/2`. M42 made `len(s)` O(1); ADR #68 stopped each
+concatenation rescanning its own result. Both removed *rescanning* and
+left the copying, which is the larger half — three rounds of work on
+this benchmark had reduced the constant without touching the exponent.
+
+### The fix, and the two checks that make it safe
+
+`s = s + piece` on a local now hands the accumulator's `+1` to the
+runtime, which appends into that buffer when the strong count is exactly
+1 (`Arc::get_mut`'s check, with `acquire` ordering because the count is
+atomic) and the allocation is already big enough — as the allocator
+itself reports, via `malloc_size`/`malloc_usable_size`, so **no String
+grew a capacity field**. A literal is excluded by the same check with no
+second test: it is born immortal, which is not 1.
+
+A reallocation doubles the headroom, which is what changes the exponent:
+
+| appends | allocations before | after |
+|---|---|---|
+| 200 | 200 | **5** |
+| 400 | 400 | **6** |
+| 800 | 800 | **7** |
+
+### Results
+
+| | before | after |
+|---|---|---|
+| `word_frequency` wall | 53.94 ms | **36.24 ms** (−32.8%) |
+| vs Go (26.16 ms) | 1.70x | **1.39x** |
+| vs rust-O3 (41.05 ms) | 1.10x | **0.88x** |
+| vs cpp-O2 (35.68 ms) | 1.29x | **1.02x** |
+| allocations | 24,400 | **7,200** (−70.5%) |
+| RC operations | 203,203 | **186,003** (−8.5%) |
+| peak RSS | 564 KB | 584 KB (+3.5%) |
+
+The accumulation phase alone goes 25.6 ms → 10.6 ms net, **−59%**.
+`word_frequency` is now level with C++ at `-O2`, ahead of Rust at `-O3`,
+and 1.39x Go on a program dominated by its map and its allocator.
+
+**The +3.5% RSS is the over-allocation and it is the trade** — 20 KB for
+the exponent. `fib`, `sieve`, `matrix`, `rc_churn` and `rc_escape` are
+unmoved, and the evidence is their *counters*, which are byte-identical;
+three of their second-level figures moved 5–7% in the noisy direction in
+the same pass, on a machine that was also running a full build. The
+counters are exact and `--compare` gates on those for that reason.
+
+A top-level `var` accumulator is deliberately **not** optimised: a
+global can be read by any function, including one on another thread, and
+the refcount check catches a held reference but not a borrowed read in
+flight. The loops that matter are locals.

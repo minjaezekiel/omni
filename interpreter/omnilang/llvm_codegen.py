@@ -1550,12 +1550,35 @@ class LLVMCodegen:
         # libc `memcpy`, not the `llvm.memcpy` intrinsic: the intrinsic's
         # signature is spelled differently across LLVM's opaque-pointer
         # transition, and this backend already links libc for `strlen`
-        # and friends. Every use here copies within a freshly allocated
-        # buffer, so the regions never overlap.
+        # and friends.
+        #
+        # **Every caller of *this* copies into a freshly allocated
+        # buffer, so the regions never overlap.** That used to be a
+        # property of the whole backend; `string_append`'s in-place path
+        # writes into a buffer it is also reading from (`s = s + s`), so
+        # it calls `_memmove` instead. Said here because this comment
+        # previously asserted the invariant for all uses, and an
+        # invariant that has quietly acquired an exception is worse than
+        # none.
         if self._memcpy_fn is None:
             memcpy_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I64])
             self._memcpy_fn = declare_c(self.module, "memcpy", memcpy_ty)
         return self._memcpy_fn
+
+    def _memmove(self) -> ir.Function:
+        """libc `memmove` — defined when source and destination overlap.
+
+        Needed by exactly one caller, `string_append`'s in-place path,
+        and for exactly one program shape: `s = s + s`. Appending a
+        String to itself reads from the buffer it is writing into, and
+        the regions overlap by one byte — the original's NUL sits where
+        the copy's first byte goes. `memcpy` is undefined there and
+        *happened* to produce the right answer on this libc at this
+        size, which is the worst way for a bug to behave.
+        """
+        return declare_c(
+            self.module, "memmove", ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I64])
+        )
 
     def _memcmp(self) -> ir.Function:
         # Backs `starts_with`/`ends_with`. Not `strncmp`: an Omni String

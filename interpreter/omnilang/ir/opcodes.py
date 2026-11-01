@@ -353,6 +353,26 @@ OPCODES: dict[str, OpcodeInfo] = {
         # concatenation is dead and may simply be deleted, which is the
         # only reason building a string in a loop is ever cheap.
         _op("str_concat", arity=2, ownership="natural"),
+        # **`acc = acc + piece`, which is how a string is actually
+        # built.** Same result as `str_concat`, but it *consumes* the
+        # accumulator: the caller has already decided that the `+1` in
+        # the variable is going away, so handing it over lets the
+        # runtime append into that buffer when nothing else references
+        # it. That turns building `n` bytes from O(n²) copying into
+        # amortised O(n) — see `llvm_runtime.string_append`.
+        #
+        # `releases=(0,)` because one of its two paths lets the operand
+        # die right there (the reallocating one). The in-place path keeps
+        # what it takes, but an opcode has one declaration and the
+        # conservative half is the correct one to declare: it only stops
+        # D3 from forwarding a consumption across it.
+        _op(
+            "str_append",
+            arity=2,
+            ownership="natural",
+            consumes=(0,),
+            releases=(0,),
+        ),
         # Content comparison, never a pointer compare, which would
         # silently answer a different question. `pred` is any of the six
         # relational operators: `strcmp` already returns a three-way

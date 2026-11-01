@@ -226,6 +226,17 @@ class DefaultResolver:
                 f"no package named '{name}' — this project has: "
                 f"{', '.join(sorted(self.packages))}"
             )
+        if not directory.is_dir():
+            # Declared in the manifest, absent from the disk. The
+            # package map carries a name whose directory is missing on
+            # purpose -- so this error can say the actionable thing, and
+            # only for a package the program actually imports. A project
+            # whose dependencies are not installed still type-checks the
+            # files that do not need them.
+            raise ResolveError(
+                f"package '{name}' is declared in omni.toml but not installed "
+                f"({directory} does not exist) — run `opm install`"
+            )
         spelled = ".".join(segments)
         # `import geo` means the package's root module; `import geo.vec`
         # means one module inside it. Every import binds exactly one

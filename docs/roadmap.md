@@ -66,7 +66,8 @@ would get written once and rewritten again once these features existed.
 Non-gating items from the same audit (package manager, testing framework,
 formatter, doc generator, governance, LICENSE, security model, IDE
 auto-import) are tracked separately below, under "Ecosystem & Process" —
-none of those blocked this phase, and most are still open.
+none of those blocked this phase. The package manager and LICENSE have
+since shipped (`opm`, ADR #69); the rest are still open.
 
 - [x] M13 — Enums + pattern matching. `enum Shape { Circle(Float),
   Square(Float) }` (payload-carrying variants). `match value { case
@@ -209,20 +210,33 @@ From the same completeness audit as Phase A2, but none of these change
 Sequencing notes are per-item below; pick these up whenever convenient,
 including in parallel with Phase A2/B.
 
-- [ ] Package manager — **`opm`**, the Omni Package Manager. A separate
-  binary shipped in the same toolchain, which is Cargo's relationship to
-  `rustc`; the plan of record here was `omni add`, and ADR #65 will have
-  to say why that was wrong. Manifest `omni.toml` and lockfile
-  `omni.lock` (TOML for the same reason Rust/Python both converged on
-  it, and so a manifest can carry comments). Path, git and HTTPS
-  dependencies, semver solving, SHA-256 pinning, and **no build
-  scripts** — Cargo's `build.rs` is its largest attack surface and
-  `opm` has no equivalent.
+- [x] Package manager — **`opm`**, the Omni Package Manager (complete).
+  A separate command, which is Cargo's relationship to `rustc`; the plan
+  of record here was `omni add`, and **ADR #69 says why that was
+  wrong**: the compiler must not be the binary that can fetch.
+  `omnilang/manifest.py` reads `omni.toml`/`omni.lock` and has no
+  network import and no `subprocess`; everything that fetches lives in
+  `omnilang/opm.py`, which the compiler never imports. One executable
+  under two names (`argv[0]` dispatch), so the toolchain is still one
+  download.
+
+  Shipped: manifest `omni.toml`, lockfile `omni.lock`, `path`/`git`/
+  `url` dependencies, transitive resolution, SHA-256 pinning on
+  archives and commit-id pinning on git (verified after checkout, and a
+  `rev = "main"` is locked to the commit it pointed at), `^`/`>=`/exact
+  version checking, and **no build scripts** — asserted against
+  `opm.py`'s own source, not demonstrated with a package, because the
+  claim is that no code path could run one. Commands: `init`, `add`,
+  `remove`, `install`, `update`, `list`.
+
+  Deliberately not shipped: a registry, and therefore version *search*
+  rather than a conflict check. ADR #69 has the full table and says
+  where MVS goes when one exists.
 
   The stated prerequisite — "needs `export`/real modules" — was right,
-  and is **done**: see M43 below. Two dependencies that each declared
-  `parse` could not coexist in one program, which made a package manager
-  meaningless until that was fixed.
+  and was **done** first: see M43 below. Two dependencies that each
+  declared `parse` could not coexist in one program, which made a
+  package manager meaningless until that was fixed.
 - [ ] Testing framework. `test "adds two numbers" { assert(add(1,2) == 3,
   "should be 3") }` (new `TEST` token, reuses existing `assert`/`panic`).
   `omni test` CLI discovers and runs all `test` blocks in a file/directory.
@@ -2808,6 +2822,23 @@ refinement of machinery OmniIR already has, not a new subsystem:
 Reuse analysis (Perceus's other half) after all of it, as its own
 milestone.
 
+**One instance of it has landed early, deliberately dynamic.**
+`acc = acc + piece` on a String now appends into the accumulator's own
+buffer when its strong count is 1 — a uniqueness test at *runtime*,
+where Perceus proves uniqueness at compile time. It took string building
+from O(n²) copying to amortised O(n) and `word_frequency` from 1.70x Go
+to 1.39x (ADR #73).
+
+It is early because it needed no analysis: `s = s + piece` names the
+value being overwritten, so the `+1` to hand over is already identified
+by the syntax, and the one fact an analysis would have to prove —
+"nothing else refers to this" — is a refcount load. That makes it a
+*lower bound* on what reuse analysis is worth here, not a substitute:
+the static version removes the check, and applies to objects and arrays
+rather than to one pattern on one type. The dynamic version is what can
+be had without the dataflow framework, and shipping it first measures
+the prize.
+
 #### D3a — ownership forwarding, block-local ✅
 
 `interpreter/omnilang/ir/opt.py`. Step 2's core, where it needs no
@@ -3218,7 +3249,35 @@ before any of E1–E3:
   today's scale; a 100k-line program would take roughly 40 seconds, and
   `omnic` itself is 3,844 lines and growing.
 
-## Toolchain distribution (future, not started)
+## Toolchain distribution (macOS/Linux shipped; Windows and mobile future)
+
+**Status, ahead of the plan below.** The desktop half of this is done
+for macOS and Linux:
+
+- [x] A self-contained toolchain — frozen CPython *and* LLVM 22, no
+  Python, no pip, no virtualenv, no LLVM on the target machine. Built by
+  `packaging/omni.spec`, four targets in CI on a `v*` tag, tested before
+  it is published. ADR #62.
+- [x] `curl | sh` — `packaging/install.sh`, rustup's shape and layout.
+  Installs `omni` and `opm`.
+- [x] **A standalone installer** — `Omni-<version>-<arch>.pkg`, the
+  shape python.org ships: double-click, Installer.app, one
+  administrator password, `omni` and `opm` in `/usr/local/bin`. Built
+  by `packaging/build-pkg.sh` with `pkgbuild`/`productbuild` only, so
+  it adds no dependency to this project. Unsigned — the signing and
+  notarization hooks are in place and named. ADR #70.
+- [x] A pinned LLVM per release, enforced by
+  `interpreter/tests/test_toolchain.py` rather than by policy. ADR #62.
+- [ ] Windows. A **port**, not a packaging gap: the linker is invoked as
+  `cc` and the `errno` thunk has no third branch, so a `.exe` installer
+  would install a toolchain that fails on the first `omni build`.
+- [ ] A `.deb`/`.rpm`. `install.sh` covers Linux; a distribution package
+  is a policy commitment (dependencies, a maintainer, a repository)
+  rather than a build script.
+- [ ] Mobile as compile *targets* — unstarted, and the largest piece
+  left here.
+
+The original plan, kept as written:
 
 Not a near-term milestone — written down now, while fresh, so it's
 tracked rather than lost. The actual end goal (stated directly by the

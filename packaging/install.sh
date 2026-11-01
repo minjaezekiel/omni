@@ -123,6 +123,11 @@ chmod +x "$TOOLCHAIN_DIR/omni/omni"
 # A symlink rather than a copy, so `~/.omni/bin` stays the one thing on
 # PATH while the toolchain beside it can be replaced wholesale.
 ln -sf "$TOOLCHAIN_DIR/omni/omni" "$INSTALL_DIR/omni"
+# `opm`, the package manager, is the same executable under a second
+# name: it dispatches on the name it was invoked under (see
+# packaging/omni_entry.py). A second bundle would duplicate the 130 MB
+# LLVM payload for a tool that never compiles anything.
+ln -sf "$TOOLCHAIN_DIR/omni/omni" "$INSTALL_DIR/opm"
 
 say ""
 # Installed means runnable. Checked here rather than left for the user
@@ -130,7 +135,10 @@ say ""
 # one failure an installer should never hand over silently.
 "$INSTALL_DIR/omni" --help >/dev/null 2>&1 \
     || err "unpacked, but '$INSTALL_DIR/omni --help' did not run"
+"$INSTALL_DIR/opm" --help >/dev/null 2>&1 \
+    || err "unpacked, but '$INSTALL_DIR/opm --help' did not run"
 say "installed: $INSTALL_DIR/omni -> $TOOLCHAIN_DIR/omni/omni"
+say "installed: $INSTALL_DIR/opm  -> $TOOLCHAIN_DIR/omni/omni (the package manager)"
 
 # `omni build` shells out to the platform linker, exactly as rustc does
 # on most targets. Said as a note rather than a failure, because

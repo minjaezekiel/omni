@@ -2,6 +2,52 @@
 
 ## Unreleased
 
+- **Building a string is no longer quadratic.** `acc = acc + piece`
+  allocated a new buffer and copied the whole accumulator into it every
+  time, so building `n` bytes copied `n²/2`. When the accumulator is a
+  local and nothing else references its buffer, the piece is now
+  appended in place, and a reallocation doubles the headroom — so 200
+  appends cost 5 allocations instead of 200, and 800 cost 7.
+
+  Observable behaviour is unchanged, including for a String that is
+  shared: `let b = a` before `a = a + "c"` leaves `b` as it was. The
+  two runtime checks that guarantee it, and why a literal is excluded
+  without a second test, are in ADR #73. `word_frequency` runs 32.8%
+  faster with 70.5% fewer allocations.
+
+- **`omni flatten` rewrites a module-qualified reference** to the bare
+  name, rather than printing a program that cannot compile.
+  `import geo` + `geo.area(3)` flattens to `area(3)`; a local that
+  shadows the alias keeps its field access. Two modules declaring one
+  name is refused, naming both. See
+  [spec/14](./14-modules-and-packages.md) and ADR #71.
+
+- **Packages have a manifest, and a tool that writes it — `opm`.**
+  [spec/14](./14-modules-and-packages.md) said "the package map — a name
+  to a directory — is the only thing the compiler needs to be told about
+  packages, and is what a manifest and a lockfile produce", and nothing
+  produced one: `import geo` could only answer "no package named 'geo'
+  is available". `omni.toml` and `omni.lock` are now normative **as the
+  source of that map and as nothing else** — the compiler reads them and
+  resolves against what they name, and has no code path that can fetch.
+
+  The map is discovered by walking up from the file being compiled,
+  never from the current directory, which is the resolution rule spec/14
+  already states. With no manifest the map is empty and resolution is
+  byte-for-byte what it was, so a program outside a project cannot
+  observe that any of this exists.
+
+  Three dependency sources — `path`, `git`, `url` — and no bare version,
+  because there is no registry: `geo = "1.2.3"` is a refusal naming the
+  three forms that work. git is pinned by commit id (a `rev = "main"` is
+  locked to the commit it pointed at, and the checkout is verified after
+  fetching); an archive by the SHA-256 of its bytes, checked before
+  anything is unpacked. **No build scripts**, no post-install hooks: no
+  code from a package is ever executed by installing it.
+
+  `opm init`, `opm add`, `opm remove`, `opm install`, `opm update`,
+  `opm list`. Reasoning, and why this is not `omni add`: ADR #69.
+
 - **`s[i]` no longer allocates.** Indexing a String returned a freshly
   heap-allocated one-character String, so a character-at-a-time scan
   allocated about two objects per character. The 256 one-byte Strings are

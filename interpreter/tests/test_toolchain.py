@@ -392,3 +392,162 @@ def test_the_cli_defers_imports_that_most_commands_do_not_need():
     assert "from .interpreter import" not in header
     assert "from .ffi import" not in header
     assert "from .llvm_codegen import" not in header
+
+
+# -- two commands, one executable (ADR #69) -------------------------------
+
+
+def test_opm_is_a_second_entry_point_into_the_same_wheel():
+    """A separate command, not a separate download.
+
+    `opm` is separate from `omni` because the compiler must not be the
+    binary that can fetch (ADR #69) — but a second PyInstaller bundle
+    would duplicate the 117 MB LLVM payload for a tool that never
+    compiles anything.
+    """
+    text = PYPROJECT.read_text()
+    assert 'omni = "omnilang.cli:main"' in text
+    assert 'opm = "omnilang.opm:main"' in text
+
+
+def test_the_frozen_bundle_dispatches_on_the_name_it_was_invoked_under():
+    entry = (PACKAGING / "omni_entry.py").read_text()
+    assert "sys.argv[0]" in entry
+    assert "opm_main" in entry
+
+
+def test_both_installers_put_opm_on_path():
+    """Either way in has to produce both commands, or `opm` is a
+    documented tool that nobody has."""
+    shell = (PACKAGING / "install.sh").read_text()
+    assert '"$INSTALL_DIR/opm"' in shell
+    pkg = (PACKAGING / "build-pkg.sh").read_text()
+    assert "/usr/local/bin/opm" in pkg
+
+
+def test_the_compiler_cannot_fetch():
+    """The property ADR #69 is built on, asserted where it can be.
+
+    `manifest.py` is the half of packages that `omni run` reaches. It
+    reads TOML and answers path questions; if it ever grows a network
+    import or a subprocess, "compiling a program cannot cause a
+    download" stops being structural.
+
+    The whitelist is why this is worth having rather than a blacklist of
+    scary module names: it caught `os`, added in good faith so that a
+    manifest could be written atomically, and that is what moved
+    `write_lock`/`write_atomic` into `opm.py` where they belong — the
+    compiler never writes a manifest, so the module it imports on every
+    parse should not be able to.
+    """
+    import ast
+
+    tree = ast.parse((REPO / "interpreter" / "omnilang" / "manifest.py").read_text())
+    imported = {
+        (node.module or "").split(".")[0]
+        if isinstance(node, ast.ImportFrom)
+        else alias.name.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in (node.names if isinstance(node, ast.Import) else [None])
+    }
+    for forbidden in ("urllib", "subprocess", "socket", "http", "requests", "ssl", "os"):
+        assert forbidden not in imported, f"{forbidden} in the half the compiler reads"
+    # Asserted on the parsed imports, not on the text: `https://` occurs
+    # all over this file's refusal messages, and a substring search for
+    # "http" would pass only by accident.
+    assert imported <= {"__future__", "dataclasses", "tomllib", "pathlib"}, imported
+
+    cli = ast.parse((REPO / "interpreter" / "omnilang" / "cli.py").read_text())
+    assert not any(
+        "opm" in (getattr(node, "module", None) or "")
+        or any("opm" in alias.name for alias in getattr(node, "names", []))
+        for node in ast.walk(cli)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+    ), "the compiler must not import the fetching half"
+
+
+# -- the standalone macOS installer (ADR #70) -----------------------------
+
+
+def test_the_pkg_builder_is_posix_sh_and_needs_only_the_command_line_tools():
+    """`pkgbuild`/`productbuild` ship with the Xcode Command Line Tools,
+    which `omni build` already requires for the system linker — so the
+    standalone installer adds no dependency to this project."""
+    import subprocess
+
+    script = PACKAGING / "build-pkg.sh"
+    assert script.exists()
+    syntax = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+    assert syntax.returncode == 0, syntax.stderr
+    text = script.read_text()
+    assert text.startswith("#!/bin/sh")
+    for bashism in ("[[", "function ", "local ", "$'"):
+        assert bashism not in text, bashism
+    assert "pkgbuild" in text and "productbuild" in text
+    # Commands only: "Homebrew" is named in a comment, as something this
+    # deliberately does not need.
+    commands = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
+    for extra in ("brew ", "pip install", "wix", "packagesbuild"):
+        assert extra not in commands, f"{extra} would be a new dependency"
+
+
+def test_the_pkg_builder_checks_its_input_and_its_output():
+    """`pkgbuild` succeeds on an empty payload, and a 4 KB installer that
+    installs nothing looks exactly like a real one until somebody runs
+    it. A bundle with no `std/` installs cleanly and then fails on
+    `import "std/regex.om"` — the bug ADR #62 hit when this was first
+    packaged by hand."""
+    text = (PACKAGING / "build-pkg.sh").read_text()
+    assert "pkgutil --payload-files" in text, "inspects what it produced"
+    assert "/usr/local/omni/omni" in text
+    assert "std" in text, "refuses a bundle with no standard library"
+    # An upgrade that merges two bundles leaves shared libraries the new
+    # one no longer ships, and the new binary may still load them.
+    assert "preinstall" in text and "rm -rf /usr/local/omni" in text
+    # An arm64 .pkg must refuse an Intel Mac in Installer's own dialog.
+    assert "hostArchitectures" in text
+
+
+def test_the_unsigned_pkg_says_so_rather_than_surprising_anyone():
+    """Gatekeeper blocks a double-click on an unsigned .pkg. The project
+    has no Developer ID certificate, so the build says `signed no` on
+    every run and names the two commands that follow when it does."""
+    text = (PACKAGING / "build-pkg.sh").read_text()
+    assert "OMNI_PKG_SIGN_IDENTITY" in text
+    assert "signed    no" in text
+    assert "notarytool" in text and "stapler" in text
+
+
+def test_the_release_workflow_builds_and_publishes_the_standalone_installer():
+    workflow = (REPO / ".github" / "workflows" / "release.yml").read_text()
+    assert "packaging/build-pkg.sh" in workflow
+    assert "Omni-*.pkg" in workflow
+    assert "shasum -a 256 omni-*.tar.gz Omni-*.pkg" in workflow, "checksummed too"
+
+
+def test_a_program_with_no_manifest_does_not_import_a_toml_parser(tmp_path):
+    """`loader.splice` asks for a package map on every parse, and
+    `tomllib` costs ~10 ms to import — it pulls in `re` and `datetime`.
+    `omni analyze` runs on every keystroke from the editor, so a program
+    outside a project must not pay for a parser it never reaches."""
+    import subprocess
+
+    program = tmp_path / "main.om"
+    program.write_text('println("hi")\n')
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import sys\n"
+        "from omnilang.cli import main\n"
+        f"main(['analyze', {str(program)!r}])\n"
+        "assert 'tomllib' not in sys.modules, 'imported without a manifest'\n"
+    )
+    done = subprocess.run(
+        [sys.executable, str(probe)],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO / "interpreter"),
+    )
+    assert done.returncode == 0, done.stderr

@@ -549,6 +549,69 @@ initialization order — are in
 [spec/14-modules-and-packages.md](../spec/14-modules-and-packages.md),
 and the reasoning is ADR #64.
 
+### 3.11b Packages — `opm`
+
+`import json` needs somewhere to look, and that somewhere is a manifest.
+`opm` is the Omni package manager — a separate command from `omni`, the
+way `cargo` is separate from `rustc`, and it ships in the same
+toolchain.
+
+```
+opm init                                    # writes omni.toml
+opm add geo --path ../geo                   # a directory
+opm add json --git https://github.com/you/json.om --rev v1.2.0
+opm add toml --url https://example.com/toml-1.0.0.tar.gz
+opm install                                 # fetch and verify
+opm list                                    # the locked graph
+```
+
+`omni.toml` is the manifest you edit; `omni.lock` is generated, and you
+commit it:
+
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+geo  = { path = "../geo" }
+json = { git = "https://github.com/you/json.om", rev = "v1.2.0" }
+toml = { url = "https://example.com/toml-1.0.0.tar.gz", version = "^1.0.0" }
+```
+
+Three sources — `path`, `git`, `url` — and **no bare version**, because
+there is no registry yet; a bare `geo = "1.2.3"` is an error naming the
+three forms that do work. A package's root module is its `lib.om`
+(`import geo`), and `import geo.vec` is `geo/vec.om`.
+
+**The pin is the point.** `rev = "main"` in the manifest is resolved to
+a 40-hex commit in `omni.lock` and verified after checkout, so a branch
+that moves does not move your project; an archive is pinned by the
+SHA-256 of its bytes, checked before anything is unpacked. `opm update`
+is the only thing that moves a pin.
+
+**There are no build scripts.** Nothing in a package is ever executed by
+installing it — no `build.rs`, no post-install hook, no plugin. And the
+compiler cannot fetch at all: `omni run` *reads* `omni.toml` and
+`omni.lock` and has no code path that reaches the network, which is why
+this is `opm add` and not `omni add`.
+
+Fetched sources land in `.omni/packages/`, which `opm init` adds to your
+`.gitignore` — they are reproducible from the lockfile, so they are
+build output rather than source.
+
+Dependencies are not installed? Only the files that import them fail,
+and the error says what to do:
+
+```
+package 'json' is declared in omni.toml but not installed — run `opm install`
+```
+
+The manifest is found by walking up from the file being compiled, never
+from the current directory, so `omni run app/main.om` and `cd app &&
+omni run main.om` see the same packages. Reasoning and the full list of
+what `opm` deliberately does not do: ADR #69.
+
 ### 3.12 FFI
 
 ```
@@ -865,14 +928,14 @@ Everything below is a **free function** — `push(arr, x)`, never
 | `omni check` | shipped | Type-check only |
 | `omni run --trace-arc` | shipped | Execute, printing every retain/release |
 | `omni tokens` / `omni ast` | shipped | Debug dumps |
-| `omni flatten` | shipped | The whole program as one source file, imports resolved away. What `compiler/bootstrap.sh` hands to the self-hosted compiler |
+| `omni flatten` | shipped | The whole program as one source file, imports resolved away — a module-qualified reference (`geo.area(3)`) is rewritten to the bare name, and the result is type-checked before it is printed. What `compiler/bootstrap.sh` hands to the self-hosted compiler |
 | `omni lint` | shipped | Warnings for legal-but-probably-wrong code: unused bindings and parameters, unused and duplicate imports, unreachable code, shadowing. Exits 1 on any finding so CI can gate; never affects `omni run`/`omni build`. A leading underscore (`_unused`) silences a binding — a *linter* convention only, with no meaning to the type checker or codegen |
 | `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
 | `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |
 | `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |
 | `omni build` | shipped | Compile and link; `-o` is optional and defaults to the source's name |
 | `omni exec` | shipped | Compile natively and run, forwarding arguments and exit status (`go run`'s shape) |
-| `omni add` | **PLANNED** | Package manager, reads `omni.toml` |
+| `opm` | shipped | The package manager, a separate command (ADR #69): `opm init`, `opm add`, `opm remove`, `opm install`, `opm update`, `opm list`. Manifest `omni.toml`, lockfile `omni.lock`, `path`/`git`/`url` dependencies, SHA-256 and commit-id pinning, **no build scripts**. The compiler only ever *reads* the manifest — it has no code path that can fetch, which is why this is not `omni add` |
 | `omni analyze` / `omni symbols` | shipped | LSP-shaped JSON for editors; `--json` is also on `check` and `lint` |
 | VS Code extension | shipped | `editors/vscode/` — highlighting, diagnostics, outline, snippets. Zero dependencies, no build step |
 | Language server (`omni lsp`) | **PLANNED** | Hover, completion, rename, find-references. `Diagnostic` is already the shape it would publish |

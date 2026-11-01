@@ -151,7 +151,11 @@ an `.om` file is refused.
 
 The package map — a name to a directory — is the only thing the compiler
 needs to be told about packages, and is what a manifest and a lockfile
-produce.
+produce. `omni.toml` and `omni.lock` are **normative as the source of
+that map and as nothing else**: the compiler reads them and resolves
+against what they name, and has no code path that can fetch. What
+produces them is `opm` (ADR #69), which is a separate command for
+exactly that reason.
 
 ## Initialization order
 
@@ -190,6 +194,27 @@ It exists because `compiler/bootstrap.sh` needs it: the self-hosted
 parser does not splice imports (see
 [10-self-hosting.md](./10-self-hosting.md)), so omnic's source must be
 one file before omnic can compile it.
+
+**A module-qualified reference is rewritten to the bare name.**
+`import geo`, `import geo.vec` and `import "./x.om" as g` each bind a
+single name, and the code that follows says `geo.area(...)`. Flattening
+removes the import, so the prefix would refer to nothing; `geo.area(3)`
+is therefore emitted as `area(3)`.
+
+Which `g.x` is a module path is decided by name resolution and not by
+the text — a local binding shadows an alias, and then `g.x` is an
+ordinary field access and is left alone.
+
+**One case is refused**: two modules that declare the same name. That is
+what qualification exists for, and one flat file cannot hold both
+declarations; the error names both modules. Renaming one of them would
+require printing the program from its AST rather than from its source.
+
+A rewritten program is type-checked before it is printed, so `flatten`
+either emits a program that compiles or fails saying so. A program with
+no module-qualified references is emitted as a plain concatenation, with
+no rewrite and no check — which is every program `bootstrap.sh`
+flattens.
 
 ## Deliberately not in v1
 

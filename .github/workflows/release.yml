@@ -101,10 +101,32 @@ jobs:
       - name: tar it for its target
         run: tar czf "omni-${{ matrix.target }}.tar.gz" -C dist omni
 
+      # The standalone installer: a double-clickable .pkg, the shape
+      # python.org ships. Built from the same bundle the tarball wraps,
+      # so there is no second artifact to keep in step, and built here
+      # rather than in a job of its own because `pkgbuild` needs the
+      # payload and the payload is 149 MB.
+      #
+      # **Unsigned**, deliberately and visibly: signing needs a
+      # Developer ID certificate in the runner's keychain and notarizing
+      # needs an App Store Connect key, neither of which exists yet.
+      # `packaging/README.md` records what that costs the person
+      # installing it and what to set when they do exist.
+      - name: the standalone macOS installer
+        if: runner.os == 'macOS'
+        # Moved beside the tarball: `upload-artifact` keeps the path it
+        # was given, and a `dist/` prefix would survive the download and
+        # put the .pkg where the checksum step's glob does not look.
+        run: |
+          sh packaging/build-pkg.sh
+          mv dist/Omni-*.pkg .
+
       - uses: actions/upload-artifact@v4
         with:
           name: omni-${{ matrix.target }}
-          path: omni-${{ matrix.target }}.tar.gz
+          path: |
+            omni-${{ matrix.target }}.tar.gz
+            Omni-*.pkg
           if-no-files-found: error
 
   publish:
@@ -121,11 +143,12 @@ jobs:
         run: |
           cd artifacts
           ls -la
-          shasum -a 256 omni-*.tar.gz > SHA256SUMS
+          shasum -a 256 omni-*.tar.gz Omni-*.pkg > SHA256SUMS
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/omni-*.tar.gz
+            artifacts/Omni-*.pkg
             artifacts/SHA256SUMS
           generate_release_notes: true

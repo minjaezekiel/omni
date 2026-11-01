@@ -90,6 +90,29 @@ PRINT_BUILTINS = ("print", "println")
 FILE_BUILTINS = {"read_file": 1, "write_file": 2}
 
 
+def _contains_assignment(node: object) -> bool:
+    """Is there an `AssignExpr` anywhere under `node`?
+
+    Walked over dataclass fields rather than over a list of node types,
+    so a node kind this function has never been taught about is still
+    searched. The only caller uses it to *decline* an optimisation, so
+    the safe answer when in doubt is True — and a generic walk cannot
+    accidentally answer False by not knowing about something.
+    """
+    import dataclasses
+
+    if isinstance(node, ast.AssignExpr):
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_contains_assignment(item) for item in node)
+    if not dataclasses.is_dataclass(node):
+        return False
+    return any(
+        _contains_assignment(getattr(node, field.name))
+        for field in dataclasses.fields(node)
+    )
+
+
 def _contains_any(type_: Type) -> bool:
     """Whether `Any` appears anywhere in a type.
 
@@ -2284,6 +2307,9 @@ class ASTToIR:
             raise LoweringError(
                 f"the native backend doesn't support this use of '{target.name}' yet"
             )
+        appended = self._try_string_append(target, value_expr, declared, local)
+        if appended is not None:
+            return appended
         value = self._coerce(self._lower_expr(value_expr, declared), declared)
 
         if local is not None and not local.key.startswith("@"):
@@ -2302,6 +2328,71 @@ class ASTToIR:
         else:
             self.builder.emit("global_store", (GlobalRef(declared, target.name), value))
         return value
+
+    def _try_string_append(
+        self, target: ast.Identifier, value_expr: ast.Expr, declared: Type, local
+    ) -> "Value | None":
+        """`s = s + piece` as one consuming `str_append`, or None.
+
+        The pattern is worth recognising because it is how every program
+        builds a string, and because the ordinary lowering makes it
+        O(n²): `str_concat` allocates a new buffer and copies the whole
+        accumulator into it, every time round the loop. Handing the
+        accumulator's `+1` to the runtime instead lets it append in
+        place when nothing else refers to the buffer — see
+        `llvm_runtime.string_append` for the two runtime checks that
+        make that safe.
+
+        Returns None, and changes nothing, unless all of this holds:
+
+        - the variable is a `String`;
+        - it is an **SSA local**, not a slot. A `@`-keyed local or a
+          global can be reached from somewhere this function cannot see,
+          and `read_variable` would not be the only reference;
+        - the right-hand side is `<this same variable> + <something>`;
+        - that something contains no assignment. `s = s + (s = x)` would
+          make "the value the variable holds" differ before and after
+          the right operand is evaluated, and then the `+1` being
+          consumed is not the one the old code released. Rare to the
+          point of being hypothetical, and cheaper to exclude than to
+          reason about.
+        """
+        assert self.builder is not None
+        if not isinstance(declared, StringType):
+            return None
+        if local is None or local.key.startswith("@"):
+            return None
+        if not isinstance(value_expr, ast.BinaryExpr) or value_expr.op != "+":
+            return None
+        left = value_expr.left
+        if not isinstance(left, ast.Identifier) or left.name != target.name:
+            return None
+        if _contains_assignment(value_expr.right):
+            return None
+        right = self._lower_expr(value_expr.right, declared)
+        if not isinstance(right.type, StringType):
+            # `s + 3` is an interpolation-shaped error elsewhere; leave
+            # the ordinary path to report it the way it always has.
+            return None
+        # **The `+1` in the variable is what gets consumed**, which is
+        # exactly the one the general path releases with `drop` two
+        # lines below. So no `drop` is emitted here: `consumes=(0,)` on
+        # the opcode means dropping it again would be a double free, and
+        # the verifier says so.
+        result = self.builder.emit(
+            "str_append",
+            (self.builder.read_variable(local.key), right),
+            STRING,
+        )
+        # Registered as a temporary and immediately claimed, which is
+        # the move into the variable — the same two steps the general
+        # path takes (`_own_temporary` inside `_lower_expr`, then
+        # `_as_owned` here). Without the claim the cleanup stack would
+        # drop it at the end of the statement *as well as* the variable
+        # owning it, and the verifier calls that what it is.
+        owned = self._as_owned(self._own_temporary(result))
+        self.builder.write_variable(local.key, owned, display=target.name)
+        return owned
 
     def _lower_field_assign(self, target: ast.MemberExpr, value_expr: ast.Expr) -> Value:
         assert self.builder is not None

@@ -6638,3 +6638,267 @@ println(n)
 """
     assert _compiled_source_output(source) == _interpreted_streams(source)[0]
     assert _compiled_source_output(source).strip() == "4000"
+
+
+# -- `acc = acc + piece`: appending in place ------------------------------
+#
+# Building a string was O(n²): every `+` allocated a new buffer and
+# copied the whole accumulator into it, so `n` bytes cost `n²/2` bytes
+# copied. M42 and ADR #67/#68 took the *rescanning* out of that loop and
+# left the copying, which is the larger half.
+#
+# `str_append` takes the accumulator's `+1` and lets the runtime write
+# into that buffer when nothing else refers to it. The two ways that
+# could be wrong — a second reference to the same String, and a String
+# that is not on the heap at all — are the first two tests here, because
+# they are what the uniqueness check exists for and a cheaper
+# implementation would get them wrong silently.
+
+
+def test_appending_to_a_shared_string_does_not_change_the_other_holder():
+    """**The correctness crux.** `b = a` makes two references to one
+    buffer; appending to `a` must not be visible through `b`.
+
+    An implementation that appended whenever the *pattern* matched —
+    without checking the reference count — would print `abc` twice here
+    and pass every performance test."""
+    source = 'var a = "ab"\nlet b = a\na = a + "c"\nprintln(a)\nprintln(b)\n'
+    assert _compiled_source_output(source) == "abc\nab\n"
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_each_snapshot_pushed_into_an_array_keeps_its_own_value():
+    """The same hazard in the shape it actually occurs in.
+
+    `push(parts, current)` is what `split` does, and it leaves the array
+    holding a reference — so the *next* append must copy rather than
+    extend the buffer the array can see. Every earlier snapshot has to
+    survive intact."""
+    source = """var arr: Array<String> = []
+var acc = ""
+var i = 0
+while i < 5 {
+    acc = acc + "x"
+    push(arr, acc)
+    i = i + 1
+}
+var j = 0
+while j < len(arr) { println(arr[j]) j = j + 1 }
+"""
+    assert _compiled_source_output(source) == "x\nxx\nxxx\nxxxx\nxxxxx\n"
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_appending_to_a_literal_does_not_write_into_static_storage():
+    """A literal lives in a read-only global, not on the heap.
+
+    It is excluded by the *same* check, with no second test: a literal
+    is born at `IMMORTAL_REFCOUNT`, which is not 1. That is why the
+    uniqueness test comes first and the capacity test — which reads the
+    allocator's metadata, and would be meaningless for a global —
+    second."""
+    source = 'let lit = "start"\nvar g = lit\ng = g + "!"\nprintln(g)\nprintln(lit)\n'
+    assert _compiled_source_output(source) == "start!\nstart\n"
+
+
+def test_the_allocation_count_stops_scaling_with_the_number_of_appends():
+    """The mechanism, as a number rather than as a time.
+
+    Reverting the change leaves output byte-identical and only the
+    counter moves, which is exactly the failure mode ADR #68's guard
+    was written for. 200 appends built one character at a time: one
+    allocation each before, and a handful now — the allocator's own
+    slack plus doubling on each reallocation.
+    """
+    source = """def build(n: Int) -> Int {
+    var acc = ""
+    var i = 0
+    while i < n { acc = acc + "x" i = i + 1 }
+    return len(acc)
+}
+println(build(200))
+"""
+    allocations = _allocations(source)
+    assert allocations < 40, f"{allocations} allocations for 200 appends"
+    # Amortised O(1): doubling means the count grows with log of the
+    # length, so twice the appends must cost far less than twice the
+    # allocations.
+    doubled = _allocations(source.replace("build(200)", "build(400)"))
+    assert doubled <= allocations + 4, (allocations, doubled)
+
+
+def test_appending_in_a_loop_still_frees_everything():
+    source = """def build() -> Int {
+    var acc = ""
+    var i = 0
+    while i < 50 { acc = acc + "ab" i = i + 1 }
+    return len(acc)
+}
+println(build())
+"""
+    assert _live_objects(source) == 0
+
+
+_APPEND_IN_A_FUNCTION = """def build() -> String {
+    var s = "a"
+    s = s + "b"
+    return s
+}
+println(build())
+"""
+
+
+def test_the_accumulator_pattern_lowers_to_str_append():
+    program = parse(_APPEND_IN_A_FUNCTION)
+    text = str(_module(program))
+    llvm_binding.parse_assembly(text).verify()
+    assert '@"omni.string.append"' in text
+
+
+def test_a_top_level_accumulator_is_deliberately_left_alone():
+    """**A top-level `var` is a global, and a global is not this
+    function's to give away.**
+
+    Handing over the `+1` in a local is safe because nothing else can
+    name that local. A global can be read by any function in the
+    program, including one running on another thread, and an in-place
+    append would turn what is today a torn-pointer race into a
+    corrupted-buffer one. The refcount check would catch anything that
+    *holds* a reference, but not a borrowed read in flight.
+
+    So globals keep the old `str_concat`. The loops that matter —
+    `current = current + source[i]` inside a `split` — are locals, which
+    is where the measured win came from (ADR #71)."""
+    program = parse('var s = "a"\ns = s + "b"\nprintln(s)\n')
+    text = str(_module(program))
+    llvm_binding.parse_assembly(text).verify()
+    assert '@"omni.string.append"' not in text
+
+
+@pytest.mark.parametrize(
+    "source, why",
+    [
+        (
+            "def f() -> String { let a = \"x\"\nlet b = \"y\"\nreturn a + b }\n"
+            "println(f())\n",
+            "not an assignment",
+        ),
+        (
+            "def f() -> String { var a = \"x\"\nvar b = \"y\"\nb = a + \"z\"\nreturn b }\n"
+            "println(f())\n",
+            "a different variable: `a` keeps its reference",
+        ),
+        (
+            "def f() -> String { var s = \"x\"\ns = \"y\" + s\nreturn s }\n"
+            "println(f())\n",
+            "the accumulator is on the right",
+        ),
+    ],
+)
+def test_the_pattern_is_narrow(source, why):
+    """Only `s = s + piece` hands over an owned reference.
+
+    `b = a + x` must not: `a` is still live afterwards, so its buffer is
+    not the caller's to give away. The pattern match is what establishes
+    that, and the refcount check is only the second line of defence.
+    """
+    program = parse(source)
+    text = str(_module(program))
+    llvm_binding.parse_assembly(text).verify()
+    assert '@"omni.string.append"' not in text, why
+
+
+def test_an_assignment_inside_the_right_operand_declines_the_fast_path():
+    """`s = s + f()` where `f` is itself an assignment would make "the
+    value the variable holds" differ before and after the right operand
+    runs, and then the `+1` handed over is not the one the ordinary path
+    would have released. Declined rather than reasoned about."""
+    source = (
+        "def f() -> String {\n"
+        '    var s = "a"\n'
+        '    var t = "b"\n'
+        '    s = s + (t = "c")\n'
+        "    return s + t\n"
+        "}\n"
+        "println(f())\n"
+    )
+    program = parse(source)
+    text = str(_module(program))
+    llvm_binding.parse_assembly(text).verify()
+    assert '@"omni.string.append"' not in text
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_the_uniqueness_check_is_an_acquire_load_not_a_plain_one():
+    """The count is atomic (ADR #62), so reading 1 has to mean every
+    write another thread made to that buffer is visible here before this
+    thread writes into it. This is `Arc::get_mut`'s ordering, and a
+    plain load would be a data race that no test could reliably catch."""
+    program = parse(_APPEND_IN_A_FUNCTION)
+    text = str(_module(program))
+    body = re.search(r'define[^\n]*@"omni.string.append"\(.*?\n\}', text, re.S)
+    assert body is not None
+    assert "load atomic" in body.group(0) and "acquire" in body.group(0)
+
+
+def test_appending_matches_the_interpreter_over_a_real_split():
+    """The program the change was made for, against the oracle."""
+    source = """def split(source: String, sep: String) -> Array<String> {
+    var parts: Array<String> = []
+    var current = ""
+    var i = 0
+    while i < len(source) {
+        if source[i] == sep {
+            if len(current) > 0 { push(parts, current) current = "" }
+        } else {
+            current = current + source[i]
+        }
+        i = i + 1
+    }
+    if len(current) > 0 { push(parts, current) }
+    return parts
+}
+let words = split("the quick brown fox", " ")
+var k = 0
+while k < len(words) { println(words[k]) k = k + 1 }
+println(len(words))
+"""
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_appending_a_string_to_itself_is_correct_at_every_length():
+    """`s = s + s` reads the buffer it writes into.
+
+    The destination starts `len(s)` bytes in and the source at zero, so
+    the regions overlap by one byte — the original's NUL sits exactly
+    where the copy's first byte goes. That is why the in-place path uses
+    `memmove`; with `memcpy` it was undefined and *happened* to be right
+    on this libc at this size.
+
+    Swept across lengths because whether the in-place path is taken at
+    all depends on the allocator's slack, so a single length tests only
+    one of the two paths.
+    """
+    for length in range(1, 12):
+        source = (
+            "def double() -> String {\n"
+            f'    var s = "{"ab" * length}"\n'
+            "    s = s + s\n"
+            "    return s\n"
+            "}\n"
+            "println(double())\n"
+        )
+        expected = "ab" * length * 2 + "\n"
+        assert _compiled_source_output(source) == expected, length
+        assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+def test_the_in_place_append_uses_memmove_and_the_fresh_path_memcpy():
+    """Pinned, because reverting to `memcpy` leaves every test passing
+    on this machine and the program undefined."""
+    program = parse(_APPEND_IN_A_FUNCTION)
+    text = str(_module(program))
+    body = re.search(r'define[^\n]*@"omni.string.append"\(.*?\n\}', text, re.S)
+    assert body is not None
+    assert '@"memmove"' in body.group(0), "the in-place path overlaps"
+    assert '@"memcpy"' in body.group(0), "the reallocating path does not"

@@ -246,6 +246,12 @@ class ParsedModule:
     statements: "tuple[Stmt, ...]"
     imports: "tuple[ImportRequest, ...]"
     positions: "dict[int, tuple[int, int]]"
+    #: Where each `a.b` over a bare identifier starts — see
+    #: `Parser.member_starts`. Defaulted so that constructing a
+    #: `ParsedModule` by hand stays a four-field call.
+    member_starts: "dict[int, tuple[int, int]]" = dataclasses.field(
+        default_factory=dict
+    )
 
 
 class Parser:
@@ -269,6 +275,28 @@ class Parser:
         # *statement* containing the error, not sub-expression-precise —
         # a deliberate scope cut, see spec/03-types-and-inference.md.
         self.positions: dict[int, tuple[int, int]] = {}
+        # **Where a `a.b` chain starts in the source, for `MemberExpr`
+        # nodes whose object is a bare identifier.** Those are the only
+        # expressions that can turn out to be a module path
+        # (`geo.area`): `resolve.py` collapses one into a single
+        # `Identifier` and nothing downstream ever sees it, so by the
+        # time anything could ask "which source text was that?" the node
+        # is gone.
+        #
+        # `omni flatten` is what asks. It prints each module's source
+        # with the imports removed, so a reference qualified by a module
+        # name has to become the bare name — and deciding *which* `g.x`
+        # is a module path and which is a field access on a local `g`
+        # is the scope question `resolve.py` already answers. This table
+        # is what lets that one answer be reused instead of reimplemented
+        # against the token stream (see `cli.cmd_flatten`).
+        #
+        # Keyed by `id(node)` for the same reason `positions` is, and a
+        # separate table rather than an entry in `positions` so that no
+        # diagnostic's position can change: `positions` is
+        # statement-level by design (spec/03) and adding expressions to
+        # it would alter where errors are reported.
+        self.member_starts: dict[int, tuple[int, int]] = {}
         # **Imports, recorded because they do not survive into the AST.**
         # `import "./x.om"` is a *textual include* (ADR #12): the target's
         # statements are spliced in and the import statement itself never
@@ -306,6 +334,11 @@ class Parser:
         # Every module in the program, dependencies first. Written back
         # by the loader; what `omni flatten` concatenates.
         self.modules: list = []
+        # Every `alias.name` resolution decided was a module path, with
+        # the file and span it was written at. Written back by the
+        # loader; what `omni flatten` rewrites to the bare name. Empty
+        # for a program that aliases nothing.
+        self.module_paths: list = []
 
     @contextmanager
     def _no_class_literal(self):
@@ -378,6 +411,7 @@ class Parser:
             statements=tuple(statements),
             imports=tuple(self.import_requests),
             positions=self.positions,
+            member_starts=self.member_starts,
         )
 
     def _export_decl(self) -> Stmt:
@@ -1222,6 +1256,7 @@ class Parser:
         return self._call()
 
     def _call(self) -> Expr:
+        start = self._peek()
         expr = self._primary()
         while True:
             if self._match(TokenType.LPAREN):
@@ -1236,7 +1271,14 @@ class Parser:
                 expr = IndexExpr(expr, index)
             elif self._match(TokenType.DOT):
                 name = self._consume(TokenType.IDENT, "expected a field or method name after '.'").lexeme
+                base_is_identifier = isinstance(expr, Identifier)
                 expr = MemberExpr(expr, name)
+                if base_is_identifier:
+                    # Only the first `.` of a chain, and only over a bare
+                    # identifier: `g.a.b` records `g.a` and not `.b`,
+                    # which matches the language — a module path is
+                    # exactly two segments (spec/14).
+                    self.member_starts[id(expr)] = (start.line, start.column)
             elif self._match(TokenType.DOT_QUESTION):
                 name = self._consume(TokenType.IDENT, "expected a field or method name after '.?'").lexeme
                 expr = OptionalChainExpr(expr, name)
