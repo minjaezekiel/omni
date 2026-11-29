@@ -640,9 +640,21 @@ def _rewrite_source(module, paths: list) -> str:
         # describe the token stream, which can only happen if the parser
         # and this function disagree about what a member chain is.
         assert index is not None, f"no token at {path.line}:{path.column}"
-        alias, dot, name = tokens[index : index + 3]
+        # Three tokens for `g.area`, five for `os.path.join` — M49's
+        # re-exported submodule. The recorded position is the first
+        # token either way, and the replacement is the final name, so
+        # the only difference is how far the span reaches.
+        if path.extra is None:
+            alias, dot, name = tokens[index : index + 3]
+            middle_ok = True
+        else:
+            alias, dot, middle, dot2, name = tokens[index : index + 5]
+            middle_ok = (
+                middle.lexeme == path.extra and dot2.type is TokenType.DOT
+            )
         assert alias.lexeme == path.alias, (alias.lexeme, path.alias)
         assert dot.type is TokenType.DOT, dot.type
+        assert middle_ok, path.extra
         assert name.lexeme == path.name, (name.lexeme, path.name)
         spans.append(
             (

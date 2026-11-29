@@ -189,6 +189,10 @@ class ModulePath:
     column: int
     alias: str
     name: str
+    #: M49 — the middle segment of `os.path.join`, or None for the
+    #: ordinary two-segment `geo.area`. `flatten` needs it because the
+    #: span to replace is five tokens rather than three.
+    extra: "str | None" = None
 
 
 def module_symbols(
@@ -234,7 +238,7 @@ class Resolver:
         self,
         symbols: dict[str, str],
         positions: "dict[int, tuple[int, int]] | None" = None,
-        aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
+        aliases: "dict[str, tuple[str, dict[str, str], dict[str, tuple[str, dict[str, str]]]]] | None" = None,
         source_lines: "list[str] | None" = None,
         owners: "dict[int, object] | None" = None,
         owner: "object | None" = None,
@@ -299,7 +303,7 @@ class Resolver:
         pass can name precisely — and because the import line is right
         there in the message.
         """
-        for alias, (described, _symbols) in self.aliases.items():
+        for alias, (described, _symbols, _nested) in self.aliases.items():
             if alias not in self.symbols:
                 continue
             self._statement = next(
@@ -321,8 +325,14 @@ class Resolver:
         )
         return ResolveNameError(message, line, column, source_line)
 
-    def _record_module_path(self, expr: "ast.MemberExpr", alias: str) -> None:
+    def _record_module_path(
+        self, expr: "ast.MemberExpr", alias: str, *, extra: "str | None" = None
+    ) -> None:
         """Note that this `alias.name` was a module path, and where.
+
+        `extra` is the middle segment of a three-segment reference
+        (`os.path.join`), which `flatten` needs because the text to
+        replace is five tokens wide rather than three.
 
         **This is the only place in the compiler that knows.** The
         decision needs the scope — a local `g` shadows the alias `g`,
@@ -351,6 +361,7 @@ class Resolver:
                 column=column,
                 alias=alias,
                 name=expr.name,
+                extra=extra,
             )
         )
 
@@ -714,16 +725,59 @@ class Resolver:
                 # invariant that a `MemberExpr` is always a class field
                 # or a method, and the call stays on the direct-call
                 # path rather than becoming dynamic dispatch.
-                described, symbols = self.aliases[base.name]
+                described, symbols, nested = self.aliases[base.name]
                 symbol = symbols.get(expr.name)
                 if symbol is None:
-                    known = ", ".join(sorted(symbols)) or "nothing"
+                    if expr.name in nested:
+                        # `os.path` on its own — a module, reached but
+                        # not called. Same rule as a bare alias: a
+                        # module is not a value.
+                        raise self._error(
+                            f"'{base.name}.{expr.name}' is a module, not a value "
+                            f"— use '{base.name}.{expr.name}.name' to reach "
+                            f"something in it"
+                        )
+                    known = ", ".join(sorted(symbols) + sorted(nested)) or "nothing"
                     raise self._error(
                         f"'{expr.name}' is not declared in '{described}' "
                         f"(imported as '{base.name}') — it has: {known}"
                     )
                 self._record_module_path(expr, base.name)
                 return ast.Identifier(symbol)
+            if (
+                isinstance(base, ast.MemberExpr)
+                and isinstance(base.object, ast.Identifier)
+                and base.object.name not in bound
+                and base.object.name in self.aliases
+            ):
+                # M49 — `os.path.join`: three segments, where the middle
+                # one is a module `os` itself re-exported with
+                # `export import "..." as path`.
+                #
+                # This is not a namespace tree. `os.path` resolves
+                # because `std/os.om` declares it, so it cannot work or
+                # not depending on what else the importing file
+                # imported — which is the hazard spec/14 ruled out when
+                # it fixed a qualified reference at two segments. One
+                # level only; the loader refuses a second.
+                outer = base.object.name
+                described, _symbols, nested = self.aliases[outer]
+                entry = nested.get(base.name)
+                if entry is not None:
+                    nested_described, nested_symbols = entry
+                    symbol = nested_symbols.get(expr.name)
+                    if symbol is None:
+                        known = ", ".join(sorted(nested_symbols)) or "nothing"
+                        raise self._error(
+                            f"'{expr.name}' is not declared in "
+                            f"'{nested_described}' (reached as "
+                            f"'{outer}.{base.name}') — it has: {known}"
+                        )
+                    # Recorded against the *outer* alias, because that is
+                    # the name `omni flatten` removes: the whole
+                    # `os.path.join` becomes the bare `join`.
+                    self._record_module_path(expr, outer, extra=base.name)
+                    return ast.Identifier(symbol)
             # `.name` is a field or a method, reached through the object,
             # so it is not a module symbol and is left alone.
             return self._rebuild(expr, object=self._expr(expr.object, bound))
@@ -808,7 +862,7 @@ def resolve_module(
     module_id: "ModuleId",
     positions: "dict[int, tuple[int, int]] | None" = None,
     imported: "dict[str, str] | None" = None,
-    aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
+    aliases: "dict[str, tuple[str, dict[str, str], dict[str, tuple[str, dict[str, str]]]]] | None" = None,
     source: str = "",
     owners: "dict[int, object] | None" = None,
     owner: "object | None" = None,

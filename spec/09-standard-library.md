@@ -560,11 +560,12 @@ it. Nothing in it touches the disk, so `normalize` cannot fail and
 cannot be raced; it also does not follow symlinks, and so may name a
 different file than resolving the path would.
 
-**It is `path`, not `os.path`.** A qualified reference in Omni is always
-exactly two segments ([spec/14](./14-modules-and-packages.md)), so there
-is no namespace tree to hang a third on. Import it `as path`, which is
-also what Python's `os.path` actually is — a separate module exposed
-under a name.
+**Reachable either way.** `std/os.om` re-exports it with
+`export import` ([spec/14](./14-modules-and-packages.md)), so
+`os.path.join(...)` works after importing `std/os.om` alone; importing
+`std/os/path.om` directly `as path` gives `path.join(...)`. The second
+form is what Python's `os.path` actually is — a separate module exposed
+under a name — and it is also how to get at `path` without `os`.
 
 ### Randomness and cryptography (M48)
 
@@ -623,9 +624,14 @@ the same directory. Sorting makes the result a function of the
 directory's contents. Names only, not paths: joining is the caller's
 business and it already knows the directory it asked about.
 
-`mkdir` and `append_file` carry `Result<Bool, String>` rather than a
-unit result because `None` is the type a function with no `return` gets
-and is not spellable in an annotation. The `true` carries nothing.
+`mkdir` and `append_file` carry `Result<Bool, String>` rather than the
+`Result<None, String>` that `write_file` answers, and the `true` carries
+nothing. The original reason — that `None` could not be written down —
+is gone as of M49, which made it spellable as both a type and a value.
+These two keep the `Bool` so that no program that already matches on
+them changes meaning; the inconsistency between the three is real, is
+cosmetic, and is a deliberate hold rather than an oversight. New
+functions should answer `Result<None, String>`.
 
 **The error message is `strerror(errno)`** — "No such file or
 directory", "Permission denied" — and nothing else. M38 gave the native

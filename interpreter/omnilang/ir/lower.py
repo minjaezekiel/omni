@@ -83,6 +83,9 @@ INT = IntType()
 FLOAT = FloatType()
 BOOL = BoolType()
 STRING = StringType()
+#: The unit type. One always-zero bit as an enum payload; `void` in a
+#: return position (`_return_type_of`). M49.
+NONE = NoneType()
 ANY = AnyType()
 
 PRINT_BUILTINS = ("print", "println")
@@ -856,7 +859,23 @@ class ASTToIR:
         """
         if decl.return_type is None:
             return VOID
-        return declared.inner if isinstance(declared, TaskType) else declared
+        unwrapped = declared.inner if isinstance(declared, TaskType) else declared
+        if isinstance(unwrapped, NoneType):
+            # M49 — `-> None` written out means exactly what writing no
+            # annotation means, so it has to lower to the same thing.
+            # Without this the two spellings diverged: an unannotated
+            # function returned `void` while `-> None` returned the
+            # `i1` that `NoneType` uses as an enum payload, and a bare
+            # `return` was then refused by the backend while `omni run`
+            # accepted it.
+            #
+            # Only in the *return* position. Inside a type --
+            # `Result<None, String>`, which is what `write_file`
+            # answers -- `None` stays the one-bit unit payload, because
+            # an enum variant's arity cannot differ between the checker
+            # and the layout.
+            return VOID
+        return unwrapped
 
     def _declare_methods(self) -> None:
         for class_name, layout in self.module.classes.items():
@@ -1374,7 +1393,15 @@ class ASTToIR:
         than left to `_llvm_type` — which only ever sees the bare `Any`
         and can say nothing about where it came from.
         """
+        if stmt.type_annotation is not None or not _contains_any(declared):
+            return  # the annotation, or inference, already answered
         if isinstance(stmt.value, ast.CallExpr):
+            # **Checked after the annotation, not before.** `None` is a
+            # spellable type as of M49, so `let x: None = f()` says
+            # exactly what it means and is allowed; it was refused here
+            # only because this ran first and never looked at the
+            # annotation. Without an annotation there is still nothing
+            # to infer, and saying so beats building a box of nothing.
             callee = stmt.value.callee
             name = callee.name if isinstance(callee, ast.Identifier) else "this call"
             if self.function_types.get(name, (None, None))[1] is VOID or (
@@ -1385,8 +1412,6 @@ class ASTToIR:
                     f"'{name}' is a void function — it returns no value, so it can't "
                     f"initialize '{stmt.name}'"
                 )
-        if stmt.type_annotation is not None or not _contains_any(declared):
-            return  # the annotation, or inference, already answered
         if isinstance(stmt.value, ast.ArrayLiteral) and not stmt.value.elements:
             raise LoweringError(
                 f"an empty array literal needs a type annotation to say what it holds — "
@@ -2107,6 +2132,16 @@ class ASTToIR:
                     return self._own_temporary(
                         self.builder.emit("args", (), ArrayType(STRING), origin=expr)
                     )
+                if expr.name == "None":
+                    # M49 -- the unit value, as a constant. One
+                    # always-zero bit, which is the representation
+                    # `Result<None, String>`'s `Ok` payload has always
+                    # had (`llvm_from_ir._llvm_type`), so constructing
+                    # one here and forwarding `write_file`'s produce the
+                    # identical enum. Resolved after the program's own
+                    # names, like `args` above, so a user binding
+                    # shadows it in both runtimes.
+                    return Const(NONE, 0)
                 # A payload-less variant used as a value: `Empty`, or the
                 # built-in `none`. The checker hoists these as ordinary
                 # bindings of the enum's own type, so the type it
@@ -2202,6 +2237,27 @@ class ASTToIR:
                 )
             same = self.builder.emit("value_eq", (left, right), BOOL)
             return same if op == "==" else self.builder.emit("not", (same,), BOOL)
+
+        if isinstance(left.type, NoneType) and isinstance(right.type, NoneType):
+            # M49 — the unit type has exactly one value, so `None ==
+            # None` is `true`. It is still emitted as the `icmp` a Bool
+            # gets rather than folded to a constant: the operands are
+            # `i1 0` by construction, so the comparison is provably the
+            # same answer, and an `icmp` would expose a payload that
+            # somehow was not zeroed instead of hiding it.
+            #
+            # This is the Bool divergence below, found the same way: the
+            # interpreter compared two Nones happily and the native
+            # backend refused to compile, because `_is_int` says no to
+            # an `i1`. Needed for more than `None == None` directly —
+            # comparing two `Result<None, String>`s structurally has to
+            # compare their payloads.
+            if op not in EQ_OPS:
+                raise LoweringError(
+                    f"the native backend doesn't support '{op}' on None operands "
+                    "— only '==' and '!='"
+                )
+            return self.builder.emit("icmp", (left, right), BOOL, {"pred": op})
 
         if isinstance(left.type, BoolType) and isinstance(right.type, BoolType):
             # A Bool is an `i1`, so `==` is the same single `icmp` an Int

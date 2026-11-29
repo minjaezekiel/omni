@@ -21,7 +21,14 @@
 // `path` is a separate module, not `os.path`: Omni has no namespace
 // tree (spec/14), and `std/os/path.om` documents why.
 
-import "std/os/path.om" as path
+// **Re-exported**, so a file importing this module reaches
+// `os.path.join(...)` without importing the submodule itself.
+//
+// `os.path` is a member of `os` because *this line* says so, not
+// because the importing file happened to import `std/os/path.om` —
+// which is exactly what makes a three-segment reference safe where a
+// general namespace tree would not be. See ADR #80.
+export import "std/os/path.om" as path
 
 //: The current user's home directory, if the environment names one.
 //:
@@ -159,20 +166,14 @@ export def remove_tree(root: String) -> Result<Bool, String> {
 //: `write_file` give us; it is not for files larger than will fit. It
 //: copies **contents only** — not the mode, owner or timestamps — and
 //: says so rather than implying a `cp -p` it does not do.
-export def copy_file(source: String, destination: String) -> Result<Bool, String> {
+export def copy_file(source: String, destination: String) -> Result<None, String> {
     match read_file(source) {
         case Err(e) => return Err(e)
-        case Ok(contents) => {
-            // `write_file` answers `Result<None, String>`, and `None` is
-            // not spellable as a type annotation — so a function
-            // forwarding its result cannot *declare* that type and has
-            // to convert. The `true` carries nothing, exactly as
-            // `mkdir`'s does. See the open item in docs/roadmap.md.
-            match write_file(destination, contents) {
-                case Err(e) => return Err(e)
-                case Ok(_written) => return Ok(true)
-            }
-        }
+        // `write_file` answers `Result<None, String>`, which since M49
+        // is a type this function can *declare* — so its result is
+        // forwarded rather than unwrapped and rebuilt as an `Ok(true)`
+        // carrying nothing. ADR #80.
+        case Ok(contents) => return write_file(destination, contents)
     }
 }
 
@@ -181,14 +182,9 @@ export def copy_file(source: String, destination: String) -> Result<Bool, String
 //: The pairing that every "write my output somewhere" path needs, and
 //: the one people get wrong by writing the file before the directory
 //: exists.
-export def write_under(dir: String, name: String, contents: String) -> Result<Bool, String> {
+export def write_under(dir: String, name: String, contents: String) -> Result<None, String> {
     match mkdir(dir) {
         case Err(e) => return Err(e)
-        case Ok(_made) => {
-            match write_file(path.join(dir, name), contents) {
-                case Err(e) => return Err(e)
-                case Ok(_written) => return Ok(true)
-            }
-        }
+        case Ok(_made) => return write_file(path.join(dir, name), contents)
     }
 }

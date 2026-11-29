@@ -54,10 +54,33 @@ def output(
 
         if native:
             binary = pathlib.Path(tmp) / "driver"
-            code = omni_main(["build", str(path), "-o", str(binary)])
             if expect_failure:
-                assert code != 0, f"expected a compile failure:\n{program}"
-                return ""
+                # Out of process, so the diagnostic can be *read*. The
+                # in-process build writes to the test runner's own
+                # stderr, which made `expect_failure` return an empty
+                # string and every assertion about the message vacuous
+                # -- a test that could not fail.
+                built = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import sys; from omnilang.cli import main; "
+                        "sys.exit(main(sys.argv[1:]))",
+                        "build",
+                        str(path),
+                        "-o",
+                        str(binary),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    input="",
+                    cwd=str(INTERPRETER),
+                )
+                assert built.returncode != 0, (
+                    f"expected a compile failure:\n{program}"
+                )
+                return built.stderr
+            code = omni_main(["build", str(path), "-o", str(binary)])
             assert code == 0, program
             done = subprocess.run(
                 [str(binary)], capture_output=True, text=True, input=stdin

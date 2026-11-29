@@ -217,6 +217,13 @@ class Interpreter:
         self.globals.define("Ok", NativeFunction("Ok", 1, lambda v: OkValue(v)), mutable=False)
         self.globals.define("Err", NativeFunction("Err", 1, lambda e: ErrValue(e)), mutable=False)
         self.globals.define("none", NoneValue(), mutable=False)
+        # M49 -- the unit value. Python's `None`, which is exactly what
+        # `write_file` already puts inside its `OkValue(None)`, so a
+        # hand-built `Ok(None)` and a forwarded one are the same value
+        # rather than two things that merely print alike. `Environment`
+        # looks names up by membership, so a binding whose value *is*
+        # `None` is still found.
+        self.globals.define("None", None, mutable=False)
         # Command-line arguments passed after the program's own file path
         # (`omni run prog.om -- a b c` -> args == ["a", "b", "c"]) — a
         # plain Array<String> value, not a callable, since it's fixed for
@@ -1650,7 +1657,7 @@ def _type_name(value: Any) -> str:
     if isinstance(value, TaskValue):
         return "Task"
     if value is None:
-        return "nil"
+        return "None"
     return type(value).__name__
 
 

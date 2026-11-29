@@ -5,11 +5,14 @@
 //     import "std/os/path.om" as path
 //     path.join("etc", "hosts")
 //
-// Omni has no namespace tree — a qualified reference is always exactly
-// two segments (spec/14), deliberately, so that a partially-imported
-// package cannot exist. So this is not reachable as `os.path.join`; it
-// is a module alongside `std/os.om`, which is what Python's `os.path`
-// actually is too (a separate module exposed under a name).
+// Also reachable as `os.path.join`, because `std/os.om` declares this
+// module as a member of itself with `export import` (ADR #80). That is
+// the only way a third segment exists: the name `path` belongs to
+// `std/os.om`, so no other import in the program can change whether it
+// resolves, and the partially-imported package that spec/14's
+// two-segment rule ruled out still cannot exist. This remains a module
+// alongside `std/os.om` rather than part of it — which is what
+// Python's `os.path` actually is too.
 //
 // The alias also matters because this module exports `join`, which is
 // also the name of a builtin. An unqualified `import "std/os/path.om"`

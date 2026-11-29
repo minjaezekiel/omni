@@ -380,6 +380,26 @@ def process(n: Int) {
 — it unwinds past every enclosing call, including out of a `spawn`ed
 async task. See `examples/14_exit_and_panic_model.om`.
 
+**When success carries nothing, say so**: `Result<None, String>`. `None`
+is the unit type — one value, written `None` — so the result reports
+only whether the work happened:
+
+```
+def save(path: String, body: String) -> Result<None, String> {
+    return write_file(path, body)      // already Result<None, String>
+}
+
+def check(n: Int) -> Result<None, String> {
+    if n < 0 { return Err("negative") }
+    return Ok(None)                    // nothing to carry
+}
+```
+
+Use it rather than a `Result<Bool, ...>` whose `true` means nothing.
+`None` is an ordinary name, not a keyword, so `let None = 5` shadows it
+like any other binding — and it cannot be *stored*, since `let x = None`
+asks for a variable holding nothing.
+
 ### 3.7 Null safety — `Option<T>`, `.?`, `??`
 
 ```
@@ -394,7 +414,14 @@ println(opt_box.?value)            // Some(7) — optional chaining
 ```
 
 No implicit null anywhere — a value is either its declared type or
-explicitly `Option<T>`. Note the chaining operator is `.?`, **not** the
+explicitly `Option<T>`.
+
+**`none` is not `None`.** Lowercase `none` is `Option`'s empty case —
+"a value of this type is missing". Capitalised `None` is the unit type
+and its single value (§3.6) — "there was never a value to have". An
+`Option<Int>` that is `none` might have held an `Int`; a
+`Result<None, String>` that is `Ok(None)` succeeded and had nothing to
+return. Note the chaining operator is `.?`, **not** the
 more familiar `?.` — `?.` would collide with the existing `?` try-operator
 followed by ordinary `.member` access (`result?.field` already meant
 "unwrap then access a field" before optional chaining existed), so
@@ -523,11 +550,17 @@ println(toml.parse(text))
 ```
 
 **Every import binds exactly one name, or an explicit list of names.**
-`import geo.vec` binds `vec`, not a navigable `geo` — so a qualified
-reference is always two segments, and `geo.vec.f()` is an error. That is
-Go's rule, and it is why a partially-imported package (where `import a`
-makes `a.b.c()` work or not depending on what else got imported first)
-cannot happen here.
+`import geo.vec` binds `vec`, not a navigable `geo` — so `geo.vec.f()`
+is an error. That is Go's rule, and it is why a partially-imported
+package (where `import a` makes `a.b.c()` work or not depending on what
+else got imported first) cannot happen here.
+
+A third segment exists in exactly one case: a module that the one you
+imported **declared as its own member**, with `export import` (§3.19,
+and spec/14). `os.path.join` works because `std/os.om` says `path` is
+part of it — not because anything else imported `std/os/path.om`. The
+name belongs to the module you asked for, so there is still no
+import-order dependence and still nothing to navigate.
 
 A **module is not a value**: `let m = geo` is an error that tells you to
 write `geo.name` instead. A module path is static, as in Rust, Go and
@@ -970,16 +1003,31 @@ year, and a stale embedded copy is worse than none.
 ### 3.19 The process, the environment, and paths
 
 ```omni
-import "std/os.om" as os
-import "std/os/path.om" as path
+import "std/os.om" as os                    // os.path.join(...) works
+import "std/os/path.om" as path             // or import it directly
 ```
 
-`path` is imported separately and not reached as `os.path` — a qualified
-name in Omni is always two segments, so there is no namespace tree.
-(Python's `os.path` is a separate module too.)
+Reachable either way. `std/os.om` declares the submodule as a member of
+itself —
 
 ```omni
-println(path.join("etc", "hosts"))          // etc/hosts
+export import "std/os/path.om" as path
+```
+
+— so `os.path` resolves because `os` **says it does**, not because
+something else in the program happened to import it first. Importing
+`std/os/path.om` on its own still works, and gives you the shorter
+`path.join`; `os.path.join` is the same function reached through its
+parent. (Python's `os.path` is a separate module too, which is why it is
+spelled this way rather than being merged into `os`.)
+
+One level only: a re-exported module may not re-export a third, because
+`a.b.c.d` has no spelling. And `os.path` is not a value — `let p =
+os.path` is an error, the same way a bare module alias always was.
+
+```omni
+println(os.path.join("etc", "hosts"))       // etc/hosts
+println(path.join("etc", "hosts"))          // the same function
 println(path.basename("/var/log/x.log"))    // x.log
 println(path.extension("a.tar.gz"))         // .gz
 println(path.normalize("a//b/./c/../d"))    // a/b/d

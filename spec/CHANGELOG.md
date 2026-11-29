@@ -18,12 +18,12 @@
   states. `rmdir` removes one empty directory and is **not** recursive.
   See ADR #78.
 
-  `std/os/path.om` is imported `as path`, not reached as `os.path`: a
-  qualified reference is always exactly two segments
-  ([spec/14](./14-modules-and-packages.md)), so there is no namespace
-  tree. It exports `join`, which shadows the builtin of that name under
-  an unqualified import — loudly, as a type error — which is the second
-  reason for the alias.
+  `std/os/path.om` is reachable both as `os.path` and as its own
+  import. `std/os.om` declares it with `export import` (see below), so
+  `os.path.join` resolves because `os` says it does. It exports `join`,
+  which shadows the builtin of that name under an *unqualified* import —
+  loudly, as a type error — which is why it is always reached through an
+  alias.
 
 - **SHA-256, HMAC-SHA256 and encodings**, in `std/crypto.om`, with
   `random_bytes` as the only builtin because a CSPRNG has to come from
@@ -32,6 +32,46 @@
   answers `Array<Int>` rather than `String`, since random bytes include
   `0x00` and an Omni String cannot hold one. No password hashing
   function is offered, deliberately. See ADR #79.
+
+- **`export import` — a submodule as a member of its parent.** A module
+  may declare a submodule as part of itself:
+
+  ```omni
+  export import "std/os/path.om" as path   // in std/os.om
+  ```
+
+  which makes `os.path.join("etc", "hosts")` resolve for anyone who
+  imports `std/os.om`. A qualified reference is no longer capped at two
+  segments, but the hazard the cap existed to prevent is still ruled
+  out: `os.path` resolves because `std/os.om` **declares** it, so no
+  other import anywhere in the program can change whether it works.
+  There is no partial-import state to be in. One level only — a
+  re-exported module may not re-export a third, since `a.b.c.d` has no
+  spelling — an alias is required, and a module is still not a value at
+  any depth. See [spec/14](./14-modules-and-packages.md) and ADR #80.
+
+- **`None` is spellable, as a type and as a value.** The type already
+  printed in signatures the compiler handed back — `write_file` answers
+  `Result<None, String>` — but could not be written down, so a function
+  forwarding that result could not declare its own return type.
+  `-> None` lowers as `void`, exactly like no annotation at all; inside
+  `Result<None, String>` it remains the one-bit unit, because an enum
+  variant's arity cannot differ between the checker and the layout.
+  `let x: None = f()` is refused, and `let x = None` with it: both ask
+  to store a value that does not exist. No existing program changes
+  meaning, because no existing program could contain the name.
+
+  `None` is also a **value** — the unit of the unit type, so that
+  `Ok(None)` can be built and `Result<None, String>` is constructible
+  rather than only forwardable. It is a builtin binding, like `none`
+  and `args`, so `let None = 5` shadows it by the ordinary scoping
+  rule. It is *not* `Option`'s empty variant, which is lowercase
+  `none`. `println(None)` prints `None`, and `None == None` is `true`.
+
+  `os.copy_file`, `os.write_under` and `std/json.om`'s `expect` answer
+  `Result<None, String>` as a result; every caller already discarded
+  the payload. `mkdir` and `append_file` keep their `Result<Bool,
+  String>` — see [spec/09](./09-standard-library.md). ADR #80.
 
 - **Fixed: a `var` holding a String and conditionally reassigned inside
   a function failed to compile.** `var sign = "a"` followed by

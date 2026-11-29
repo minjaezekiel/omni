@@ -723,17 +723,23 @@ println(to_string(seen > 0))
     assert _live_objects(source) == 0
 
 
-def test_path_is_a_sibling_module_not_a_namespace():
-    """Omni has no namespace tree — a qualified reference is always
-    exactly two segments (spec/14) — so `os.path.join` cannot exist and
-    `path` is its own module. Pinned because "make it os.path" is the
-    obvious change for someone to attempt, and it would require
-    changing the language."""
+def test_path_is_a_module_os_re_exports():
+    """`os.path.join` works because `std/os.om` **re-exports** the
+    submodule, not because Omni grew a namespace tree.
+
+    That distinction is the safety property: `os.path` resolves because
+    `os` declares it, so it cannot work or not depending on what else
+    the importing file imported — which is the hazard spec/14 named
+    when it fixed an ordinary qualified reference at two segments.
+    Pinned because dropping the `export` would silently take
+    `os.path.join` away from every caller. See ADR #80.
+    """
     assert (ROOT / "std" / "os" / "path.om").is_file()
     source = (ROOT / "std" / "os.om").read_text()
-    assert 'import "std/os/path.om" as path' in source
+    assert 'export import "std/os/path.om" as path' in source
     spec = (ROOT / "spec" / "14-modules-and-packages.md").read_text()
-    assert "always exactly two segments" in spec
+    assert "export import" in spec
+    assert "One level." in spec, "the depth limit should be documented"
 
 
 def test_os_does_not_re_export_the_primitives():

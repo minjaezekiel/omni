@@ -70,6 +70,18 @@ class Brought:
     #: `(alias, how-to-name-it, that module's symbols)` for an
     #: `import "..." as geo`, or None.
     alias: "tuple[str, str, dict[str, str]] | None" = None
+    #: M49 — the modules the target itself re-exports with
+    #: `export import "..." as name`, as `name -> (described, symbols)`.
+    #: These become *nested* members of this alias, so a file importing
+    #: `std/os.om` as `os` reaches `os.path.join`.
+    #:
+    #: Carried from the target rather than discovered by the importer,
+    #: which is the whole safety property: `os.path` resolves because
+    #: `os` says it does, not because something else in the program
+    #: happened to import `std/os/path.om` first.
+    nested: "dict[str, tuple[str, dict[str, str]]]" = dataclasses.field(
+        default_factory=dict
+    )
 
 
 class Loader:
@@ -147,14 +159,28 @@ class Loader:
         # program happened to.
         taken: list[tuple[int, list[Stmt]]] = []
         imported: dict[str, str] = {}
-        aliases: dict[str, tuple[str, dict[str, str]]] = {}
+        aliases: dict[str, tuple[str, dict[str, str], dict[str, tuple[str, dict[str, str]]]]] = {}
         for request in module.imports:
+            if request.exported and self._exported_aliases(
+                self._parse(self._resolve(request, module, module_id)[0]),
+                self._resolve(request, module, module_id)[1],
+            ):
+                # One level only. `a.b.c.d` has no spelling, so letting
+                # a re-exported module re-export a third would declare
+                # something unreachable.
+                raise self._error(
+                    request,
+                    module,
+                    f"'{request.path}' itself re-exports a module, and a "
+                    f"qualified reference reaches at most two names past the "
+                    f"alias — so it cannot be re-exported again from here",
+                )
             brought = self._take(request, module, module_id, loading)
             taken.append((request.index, brought.statements))
             imported.update(brought.bindings)
             if brought.alias is not None:
                 name, described, symbols = brought.alias
-                aliases[name] = (described, symbols)
+                aliases[name] = (described, symbols, brought.nested)
         own = self._resolve_names(module, module_id, imported, aliases)
         if all(seen.path != module.path for seen in self.order):
             # After its imports, so dependencies come first.
@@ -317,8 +343,40 @@ class Loader:
             # of the target's names directly. `geo.circle_area` is a
             # static path, resolved in `resolve.py`; `geo` on its own is
             # not a value.
-            return Brought(spliced, {}, (request.alias, request.path, bindings))
+            return Brought(
+                spliced,
+                {},
+                (request.alias, request.path, bindings),
+                self._exported_aliases(self._parse(target), target_id),
+            )
         return Brought(spliced, bindings)
+
+    def _exported_aliases(
+        self, module: ParsedModule, module_id: ModuleId
+    ) -> "dict[str, tuple[str, dict[str, str]]]":
+        """The modules `module` re-exports, as `name -> (described, symbols)`.
+
+        One level, deliberately. `export import` makes a submodule a
+        member of its parent, so `os.path.join` works — but `path` may
+        not re-export a third, because `a.b.c.d` has no spelling and
+        allowing the declaration without the reference would be a
+        promise the language cannot keep. Refused in `splice` rather
+        than silently ignored.
+        """
+        found: dict[str, tuple[str, dict[str, str]]] = {}
+        for request in module.imports:
+            if not request.exported or request.alias is None:
+                continue
+            nested_target, nested_id = self._resolve(request, module, module_id)
+            found[request.alias] = (
+                request.path,
+                self.exports_of(
+                    self._parse(nested_target),
+                    nested_id,
+                    exported_only=request.package is not None,
+                ),
+            )
+        return found
 
     def _take_named(
         self,

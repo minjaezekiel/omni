@@ -2186,6 +2186,15 @@ class IRToLLVM(LLVMCodegen):
     def _emit_to_str(self, inst: omniir.Inst) -> ir.Value:
         op_type = inst.operands[0].type
         value = self._operands(inst)[0]
+        if isinstance(op_type, NoneType):
+            # M49 -- the unit value renders as `None`, the same text the
+            # `Any` box's own `to_string` emits for its `None` tag above.
+            # Dispatched on the OmniIR type, not the LLVM one, because
+            # the representation is an `i1` and is therefore
+            # indistinguishable from a `Bool` by the time
+            # `_stringify_value` sees it -- which is exactly how this
+            # printed `false` against the interpreter's `None`.
+            return self._string_constant("None")
         if isinstance(op_type, SizedIntType):
             # M40 — width and signedness come from the OmniIR type, which
             # the raw i8/i16/… value cannot carry. Widen to i64 and render
@@ -3205,6 +3214,14 @@ class IRToLLVM(LLVMCodegen):
             )
         value = operands[0]
         op_type = inst.operands[0].type
+        if isinstance(op_type, NoneType):
+            # M49 — `println(None)` prints `None`. Checked against the
+            # OmniIR type before the LLVM dispatch below, because the
+            # unit value *is* an `i1` and so would otherwise fall into
+            # `_print_bool` and print `false` against the interpreter's
+            # `None`. Same reason, same fix, as `_emit_to_str`.
+            self.builder.call(self._puts(), [self._string_constant("None")])
+            return
         if isinstance(op_type, SizedIntType):
             # M40 — widen to i64 for the print helper, sign- or
             # zero-extending by the type's own signedness, then print

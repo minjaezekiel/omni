@@ -483,6 +483,20 @@ class TypeChecker:
         self._builtin_env.define("println", VariadicAnyFunctionType(), False)
         self._builtin_env.define("none", OptionType(AnyType()), False)
         self._builtin_env.define("args", ArrayType(StringType()), False)
+        # M49 -- `None` as a *value*, so that `Result<None, String>` is
+        # constructible and not only forwardable. The type was already
+        # spellable and already had a representation (one always-zero
+        # bit, `llvm_from_ir._llvm_type`); without the value, a function
+        # could declare `Result<None, String>` only by returning
+        # something else's, which makes the annotation half a feature.
+        #
+        # A builtin *binding* rather than a literal, like `none` and
+        # `args` above: so `let None = ...` shadows it in both runtimes
+        # by the ordinary scoping rule, and so `None` stays one concept
+        # -- the unit value of the unit type -- rather than becoming a
+        # keyword the lexer has to know about. Distinct from Option's
+        # empty variant, which is lowercase `none`.
+        self._builtin_env.define("None", NoneType(), False)
 
         for stmt in program.statements:
             if isinstance(stmt, ast.TraitDecl):
@@ -670,6 +684,18 @@ class TypeChecker:
             # to declare "this field can hold any type"). Surfaced by
             # Phase B's lexer.om needing a mixed-type token literal field.
             return AnyType()
+        if name == "None":
+            # M49 — `None` is spellable. It is the type of an expression
+            # that yields no value, and it was already the type the
+            # checker *gave* such expressions (`NoneType` prints as
+            # `None`) and already appeared in signatures the compiler
+            # printed back: `write_file` answers
+            # `Result<None, String>`. It simply could not be written
+            # down, so a function forwarding that result could not
+            # declare its own return type and had to unwrap and rebuild
+            # it. Accepting the name the checker already prints closes
+            # that without changing a single existing program.
+            return NoneType()
         if name == "Int":
             return IntType()
         if name in _SIZED_INT_NAMES:
@@ -1538,9 +1564,33 @@ class TypeChecker:
         method = getattr(self, f"_check_{type(stmt).__name__}")
         method(stmt, env, expected_return)
 
+    def _refuse_binding_nothing(self, name: str, type_: Type, keyword: str) -> None:
+        """A binding needs a value, and `None` is the type of *no value*.
+
+        M49 made `None` spellable, which is what lets a function declare
+        `-> Result<None, String>` and forward `write_file`'s own result
+        instead of unwrapping and rebuilding it. Naming it in a *binding*
+        is a different thing: `let x: None = f()` asks to store something
+        that does not exist, and `let x = f()` on a void `f` asks the
+        same question without saying so.
+
+        Refused here, in the checker, so **both runtimes agree**. The
+        native backend already refused the second form while `omni run`
+        bound a nil and carried on — a divergence that predates `None`
+        being spellable, and one no compilable program could rely on,
+        since the compiler never accepted it.
+        """
+        if isinstance(type_, NoneType):
+            raise self._error(
+                f"'{name}' cannot be bound with '{keyword}': the value has type "
+                f"None, which means there is no value. Call it as a statement "
+                f"instead of binding its result."
+            )
+
     def _check_LetStmt(self, stmt: ast.LetStmt, env: TypeEnv, expected_return: Type) -> None:
         if stmt.type_annotation is not None:
             declared = self._resolve_type(stmt.type_annotation)
+            self._refuse_binding_nothing(stmt.name, declared, "let")
             value_type = self._synth_with_expected(stmt.value, env, declared)
             if not assignable(declared, value_type):
                 raise self._error(
@@ -1551,6 +1601,7 @@ class TypeChecker:
             self.stmt_types[id(stmt)] = declared
         else:
             value_type = self._synth(stmt.value, env)
+            self._refuse_binding_nothing(stmt.name, value_type, "let")
             env.define(stmt.name, value_type, False)
             # D2 — the *slot's* type, which is the declared annotation
             # when there is one and the value's type otherwise. The IR

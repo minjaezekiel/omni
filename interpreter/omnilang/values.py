@@ -208,7 +208,11 @@ def stringify(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     if value is None:
-        return "nil"
+        # The unit value. `None`, not `nil`: it is what the type prints
+        # (`NoneType.__str__`), what the `Any` box's `to_string` emits in
+        # the native backend, and since M49 what the program can write.
+        # `nil` was a word that appeared nowhere else in the language.
+        return "None"
     if isinstance(value, str):
         return value
     if isinstance(value, list):

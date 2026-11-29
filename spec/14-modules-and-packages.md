@@ -86,13 +86,45 @@ reason.
 | `from "./x.om" import a, b` | `a` and `b`, and nothing else |
 | `import pkg` / `import pkg.sub` | one name — the module — reached as `pkg.thing` |
 | `import "./x.om" as g` | one name — the module — reached as `g.thing` |
+| `export import "./x.om" as g` | the same, **and** makes `g` a member of *this* module |
 
 **Every import binds exactly one name, or an explicit list of names.**
-`import geo.vec` binds `vec`, not a navigable `geo`. A qualified
-reference is therefore always exactly two segments, which is why there
-is no namespace tree and why a partially-imported package — where
-`import a` makes `a.b.c()` work or not depending on what else was
-imported first — cannot exist.
+`import geo.vec` binds `vec`, not a navigable `geo`. There is no
+namespace tree: a partially-imported package — where `import a` makes
+`a.b.c()` work or not depending on what else was imported first — cannot
+exist.
+
+### `export import` — a submodule as a member (M49)
+
+A qualified reference is two segments, *or three when the middle one is a
+module the target itself re-exported*:
+
+```omni
+// in std/os.om
+export import "std/os/path.om" as path
+```
+
+```omni
+import "std/os.om" as os
+os.path.join("etc", "hosts")      // three segments
+```
+
+**This is not a namespace tree, and the difference is the whole point.**
+`os.path` resolves because `std/os.om` *declares* that it does. It
+cannot work or not depending on what else the importing file imported,
+which is the hazard the rule above rules out. The name is a member of
+the module, exactly like a `def` it exports.
+
+`export import` requires an alias — without one the target's
+declarations are spliced in unqualified and there is no single name to
+export.
+
+**One level.** A re-exported module may not itself re-export a third:
+`a.b.c.d` has no spelling, so declaring it would promise a reference the
+language cannot express. Refused, naming the file that tried.
+
+A module is still not a value, at any depth: `let m = os.path` is an
+error that tells you to write `os.path.name`.
 
 ### A quoted path offers everything; a package offers its exports
 

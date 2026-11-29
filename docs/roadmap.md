@@ -3270,10 +3270,10 @@ around in `std/json.om`:
   interpreter accepted this and the native backend refused it, so it was
   a divergence on an entirely ordinary line of code.
 
-**Still open**: `None` is not spellable as a type annotation, so a
+**Was still open**: `None` is not spellable as a type annotation, so a
 function that returns nothing cannot say so in a generic position —
 `Result<None, String>` has to be written `Result<Bool, String>` with a
-`true` that carries nothing.
+`true` that carries nothing. **Closed by M49** below.
 
 ### M46 — Time ✅
 
@@ -3300,9 +3300,11 @@ so it died with its block. It is a constant expression now.
 `pid`), `std/os.om` for what they do not give you, and
 `std/os/path.om` matching `posixpath` exactly.
 
-`os.path.join` **cannot exist**: spec/14 fixes a qualified reference at
-exactly two segments, so `path` is a sibling module imported `as path`
-— which is what Python's `os.path` actually is.
+`os.path.join` **could not exist** when this landed: spec/14 fixed a
+qualified reference at exactly two segments, so `path` was a sibling
+module imported `as path` — which is what Python's `os.path` actually
+is. **M49 made it work** without reintroducing the hazard the
+two-segment rule existed to prevent; it is reachable both ways now.
 
 `rmdir` removes one empty directory and is not recursive; `rm -rf`
 behind a short builtin name is an unbounded delete. The recursive form
@@ -3322,13 +3324,87 @@ serves both targets.
 No password hashing function, deliberately: a password needs a slow,
 memory-hard function, and SHA-256 is the opposite by design.
 
-**Still open**: `None` is not spellable as a type annotation, and M47
-made it concrete rather than cosmetic. `write_file` returns
-`Result<None, String>`, which an Omni function **cannot declare** — so
-`os.copy_file` and `os.write_under` have to unwrap and rebuild the
-result rather than forward it. Fixing the annotation alone is not
-enough; a way to spell the *value* is needed too, and that is a language
-design decision rather than a repair.
+**Was still open**: `None` is not spellable as a type annotation, and
+M47 made it concrete rather than cosmetic. `write_file` returns
+`Result<None, String>`, which an Omni function **could not declare** —
+so `os.copy_file` and `os.write_under` had to unwrap and rebuild the
+result rather than forward it. **Closed by M49** below, which also had
+to settle how `-> None` lowers.
+
+### M49 — A submodule as a member, and `None` as a type and a value ✅
+
+**Complete — see ADR #80.** The two limitations M47 and M48 reported,
+both closed without changing the meaning of any program that already
+compiled.
+
+**`export import` makes a submodule a member.** `std/os.om` contains
+`export import "std/os/path.om" as path`, so `os.path.join("etc",
+"hosts")` resolves — and resolves because `os` *declares* it, never
+because some other file imported `std/os/path.om` first. That was the
+whole reason for the two-segment rule: a namespace tree admits a
+partially imported package, where the same source compiles or does not
+for a reason that is nowhere in the file. The rule was wider than its
+reason; the hazard is the third segment being *discovered*, not the
+third segment. One level only (`a.b.c.d` has no spelling, so declaring
+it would promise a reference the language cannot express), an alias is
+required, and a module is still not a value at any depth.
+
+Resolution collapses the whole chain to a single mangled `Identifier`,
+exactly as two segments already did, so nothing downstream ever sees a
+module and the call stays on the direct-call path.
+
+**`None` is spellable, as a type and as a value.** The checker already
+*printed* the type — `write_file` answers `Result<None, String>` — it
+just could not be written down, so `os.copy_file` forwards that result
+now instead of rebuilding it. `-> None` lowers as `void`, like no
+annotation at all; they disagreed, so a bare `return` compiled in one
+spelling and was refused in the other. Inside `Result<None, String>` it
+stays the one-bit unit, because an enum variant's arity cannot differ
+between the checker and the layout. `let x: None = f()` is refused in
+the checker — and `let x = None` with it — so both runtimes agree
+rather than only the compiler objecting.
+
+The type alone was half a feature: it made `Result<None, String>`
+forwardable and not constructible, because `Ok(None)` was an undefined
+variable. `None` is a value too — a builtin binding like `none` and
+`args`, so `let None = 5` shadows it by the ordinary scoping rule and
+the lexer never learns the word. Nothing new was needed to represent
+it: `NoneType` has been one always-zero `i1` since M38, and `Any`'s box
+has carried a `None` tag just as long. `std/json.om`'s `expect` builds
+one now instead of an `Ok(true)` carrying nothing.
+
+**Writing it exposed two divergences, both the same mistake.** The unit
+value *is* an `i1`, so anything in the backend dispatching on the LLVM
+type saw a `Bool`: `println(None)` gave `nil` interpreted and `false`
+native, and `None == None` gave `true` interpreted and *a compile
+error* native. The second is exactly the hole M45 closed for `Bool`, in
+the same function — missed then because the type had no spelling to be
+compared with. Both dispatch on the OmniIR type now, and the
+interpreter's `nil` became `None`, a word that at least appears
+elsewhere in the language.
+
+**`omni flatten` broke, and said so**, with ADR #71's guard: *"flattening
+produced a program that does not compile."* The parser recorded a span
+for the first `.` of a chain only, under a comment citing the rule this
+milestone changed. It records the second too, capped at three.
+
+**And a test that could not fail**: `two_runtimes.output`'s
+`expect_failure` returned `""` for the native runtime, because an
+in-process build writes its diagnostic to the test runner's own stderr.
+Every assertion about a compile error's *message* was vacuous. It runs
+out of process now. Same shape as M44's dirent test — a check that
+cannot fail is worse than no check, because it also reports success.
+
+**Still open, and larger than it looks**: the native backend treats
+**every** unannotated function's return as void, while the interpreter
+infers it from the `return` statements. `def f() { return 5 }` with
+`let x = f()` prints `5` under `omni run` and does not compile. Closing
+it means either inferring the return type or requiring an annotation
+when a function returns a value — a language decision, and either way a
+strictness change for programs that have only ever been run
+interpreted. Held as a **strict xfail**
+(`test_an_unannotated_return_means_the_same_in_both_runtimes`) so that
+fixing it reports as an unexpected pass rather than being forgotten.
 
 ## Phase E — Omni compiles itself to native code (after Phase D)
 

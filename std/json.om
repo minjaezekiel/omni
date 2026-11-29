@@ -77,15 +77,18 @@ def skip_space(c: Cursor) {
     }
 }
 
-//: `Result<Bool, ...>` rather than a unit result: `None` is the type a
-//: function with no `return` gets, and it is not spellable in an
-//: annotation. The `true` carries nothing and every caller discards it.
-def expect(c: Cursor, ch: String) -> Result<Bool, String> {
+//: A unit result: this answers *whether* the character was there, and
+//: there is nothing else to report. `Result<None, String>` since M49,
+//: when `None` became spellable as both a type and a value; before
+//: that it had to be `Result<Bool, String>` with a `true` that carried
+//: nothing. Every caller uses `expect(c, ch)?` and discards the
+//: payload either way. ADR #80.
+def expect(c: Cursor, ch: String) -> Result<None, String> {
     if peek(c) != ch {
         return Err(fail(c, "expected '" + ch + "'"))
     }
     advance(c)
-    return Ok(true)
+    return Ok(None)
 }
 
 // --- parsing ----------------------------------------------------------

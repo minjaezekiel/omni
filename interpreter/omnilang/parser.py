@@ -221,6 +221,18 @@ class ImportRequest:
     #: path. A package import binds only what the target `export`s; a
     #: quoted path binds everything it declares. One rule per kind.
     package: "tuple[str, ...] | None" = None
+    #: `export import "./x.om" as path` — M49. The alias becomes a
+    #: member of *this* module, so a file importing this one reaches it
+    #: as `thismodule.path.thing`.
+    #:
+    #: This is what makes a three-segment reference safe where a general
+    #: namespace tree would not be. spec/14 ruled one out because
+    #: `import a` making `a.b.c()` work would depend on whether
+    #: something *else* had imported `a.b` — so the same source could
+    #: compile or not for reasons nowhere in the file. An exported alias
+    #: has no such dependence: `a.b` resolves because `a` itself says it
+    #: does, always, and the importer's other imports cannot change it.
+    exported: bool = False
     #: The last source line this statement occupies — `line` for the
     #: usual one-liner, more for a `from ... import a, b` broken across
     #: lines. Recorded so that removing an import means removing exactly
@@ -401,6 +413,11 @@ class Parser:
                 self._record_import(len(statements))
             elif self._check(TokenType.FROM):
                 self._record_from_import(len(statements))
+            elif self._check(TokenType.EXPORT) and self._peek_after().type is TokenType.IMPORT:
+                # `export import "./x.om" as path` — an import, not a
+                # declaration, so it is recorded rather than appended.
+                self._advance()  # 'export'
+                self._record_import(len(statements), exported=True)
             elif self._check(TokenType.EXPORT):
                 statements.append(self._export_decl())
             else:
@@ -548,7 +565,7 @@ class Parser:
             "'private mutating def ...' when both apply"
         )
 
-    def _record_import(self, index: int) -> None:
+    def _record_import(self, index: int, *, exported: bool = False) -> None:
         """`import "./other.om"` — recorded, not followed.
 
         The import statement still never becomes an AST node: it is a
@@ -566,11 +583,26 @@ class Parser:
             # **Every import binds exactly one name.** `import geo`
             # binds `geo`; `import geo.vec` binds `vec`. Go's rule, and
             # the largest simplification available here: a qualified
-            # reference is always exactly two segments, so there is no
-            # namespace tree to walk and no "partially imported
-            # package" state — the single most confusing corner of
-            # Python's import system — to reason about.
+            # reference is two segments, so there is no namespace tree
+            # to walk and no "partially imported package" state — the
+            # single most confusing corner of Python's import system —
+            # to reason about.
+            #
+            # M49 adds a third segment in exactly one case: a module the
+            # target itself re-exported with `export import`. That has
+            # no partial-import state either, because the middle name
+            # belongs to the module being imported rather than to
+            # whatever the importing file happened to import.
             alias = package[-1]
+        if exported and alias is None:
+            # **An exported import must name what it exports.** Without
+            # an alias the target's declarations are spliced in
+            # unqualified, and there is no single name to make a member
+            # of this module — so `export` would have nothing to mean.
+            raise self._error(
+                "'export import' needs a name to export it under — write "
+                "'export import \"./x.om\" as name'"
+            )
         self._skip_optional_semicolon()
         self._require_file_path(path_tok, "import")
         self.import_requests.append(
@@ -582,6 +614,7 @@ class Parser:
                 index=index,
                 alias=alias,
                 package=package,
+                exported=exported,
                 end_line=self._previous().line,
             )
         )
@@ -1272,12 +1305,25 @@ class Parser:
             elif self._match(TokenType.DOT):
                 name = self._consume(TokenType.IDENT, "expected a field or method name after '.'").lexeme
                 base_is_identifier = isinstance(expr, Identifier)
+                # M49 — and the *second* `.`, when the first was over a
+                # bare identifier. `os.path.join` is a module path when
+                # `path` is a module `os` re-exported with
+                # `export import`, so `flatten` needs a span for it too.
+                #
+                # Capped at three segments by requiring the base to be
+                # `Identifier.name`: `a.b.c.d` records `a.b` and `a.b.c`
+                # and stops, because `export import` is one level deep
+                # and a fourth segment has no meaning to record.
+                #
+                # `start` is the first token of the whole postfix chain,
+                # so it is already the right position for either width.
+                base_is_module_pair = (
+                    isinstance(expr, MemberExpr)
+                    and isinstance(expr.object, Identifier)
+                    and id(expr) in self.member_starts
+                )
                 expr = MemberExpr(expr, name)
-                if base_is_identifier:
-                    # Only the first `.` of a chain, and only over a bare
-                    # identifier: `g.a.b` records `g.a` and not `.b`,
-                    # which matches the language — a module path is
-                    # exactly two segments (spec/14).
+                if base_is_identifier or base_is_module_pair:
                     self.member_starts[id(expr)] = (start.line, start.column)
             elif self._match(TokenType.DOT_QUESTION):
                 name = self._consume(TokenType.IDENT, "expected a field or method name after '.?'").lexeme

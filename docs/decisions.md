@@ -8298,3 +8298,240 @@ decision. A password needs a deliberately slow, memory-hard function
 `sha256` on a password is a vulnerability rather than a shortcut. The
 function that would invite the mistake is absent rather than present
 with a warning, and a test keeps it absent.
+
+## 80. M49 — `export import` makes a submodule a member, and `None` becomes spellable
+
+**Context**: two limitations reported at the end of M47/M48, both fixed
+without changing the meaning of any existing program.
+
+### `os.path.join` could not be written, and the reason was sound
+
+spec/14 fixed a qualified reference at exactly two segments, and said
+why: a namespace tree admits a *partially imported* package, where
+`import a` makes `a.b.c()` work or not depending on whether something
+**else** in the program imported `a.b` first. The same source then
+compiles or does not for a reason that is nowhere in the file. That is
+the single most confusing corner of Python's import system, and ruling
+it out was right.
+
+But the rule was wider than the reason. The hazard is not the third
+segment; it is the third segment being *discovered* by the importer.
+
+### Decision: the parent declares the member
+
+```omni
+// in std/os.om
+export import "std/os/path.om" as path
+```
+
+```omni
+import "std/os.om" as os
+os.path.join("etc", "hosts")
+```
+
+`os.path` resolves because `std/os.om` **says it does**. The name is a
+member of the module, exactly like a `def` it exports, and no other
+import anywhere in the program can change whether it resolves. There is
+no partial-import state to be in, so the reason the two-segment rule
+existed does not apply to this form.
+
+**One level.** A re-exported module may not re-export a third: `a.b.c.d`
+has no spelling, so declaring it would promise a reference the language
+cannot express. The loader refuses it, naming the file that tried,
+rather than accepting a declaration that can never be used.
+
+**An alias is required.** Without one the target's declarations are
+spliced in unqualified and there is no single name to export, so
+`export` would have nothing to mean.
+
+**A module is still not a value**, at any depth. `let m = os.path` is an
+error that says to write `os.path.name` — the same rule a bare alias
+already had, for the same reasons (ADR #12): a module value would need a
+runtime representation in both runtimes, dynamic member dispatch, and
+ARC semantics, for no expressive gain.
+
+### What the resolver does, and what it deliberately does not
+
+Resolution collapses the whole chain to a **single mangled
+`Identifier`**, exactly as the two-segment form already did. Nothing
+downstream ever sees a module: the type checker, both runtimes and the
+IR keep their invariant that a `MemberExpr` is a class field or a
+method, and the call stays on the direct-call path rather than becoming
+dynamic dispatch. The change is therefore confined to name resolution —
+which is where the existing machinery already lived.
+
+### Two bugs found by running it
+
+**`omni flatten` broke, and broke loudly.** It emitted a program that
+did not compile, and said so: *"flattening produced a program that does
+not compile. This is a bug in `omni flatten`, not in your program — the
+original compiles."* That is ADR #71's guard doing exactly its job, and
+it is the only reason this was caught before shipping rather than after.
+
+The cause was a comment that had become false. The parser recorded a
+source span for the **first** `.` of a chain only:
+
+```python
+# Only the first `.` of a chain, and only over a bare identifier:
+# `g.a.b` records `g.a` and not `.b`, which matches the language —
+# a module path is exactly two segments (spec/14).
+```
+
+True when written, and the sentence states its own dependency on the
+rule this ADR changes. It records the second `.` too now, capped at
+three by requiring the base to be `Identifier.name`. `flatten` then
+erases five tokens instead of three — and because the rewrite walks the
+**token stream** rather than matching text, `outer.inner . doubled`
+across a line break is the same edit.
+
+**A test that could not fail.** `two_runtimes.output`'s
+`expect_failure` path returned `""` for the native runtime, because the
+in-process build writes its diagnostic to the test runner's own stderr
+rather than to a pipe. Every assertion about a *compile error's message*
+was therefore vacuous. It runs out of process now. Same shape as M44's
+dirent test: a check that cannot fail is worse than no check, because it
+also reports success.
+
+### `None` is spellable — as a type *and* as a value
+
+`NoneType` already printed as `None` and already appeared in signatures
+the compiler handed back — `write_file` answers `Result<None, String>`.
+It simply could not be *written down*, so a function forwarding that
+result could not declare its own return type:
+
+```omni
+export def copy_file(a: String, b: String) -> Result<None, String> {
+    match read_file(a) {
+        case Err(e) => return Err(e)
+        case Ok(text) => return write_file(b, text)   // forwards now
+    }
+}
+```
+
+Before M49 that body had to `match` the write's result and rebuild it as
+`Ok(true)`, with a `Bool` that carried nothing. Accepting the name the
+checker already prints changes no existing program, because no existing
+program could contain it.
+
+**`-> None` lowers as `void`, like no annotation at all.** They did not
+agree: an unannotated function returned `void` while `-> None` returned
+the `i1` that `NoneType` uses as an enum payload, so a bare `return`
+compiled in one spelling and was refused in the other. Only the *return*
+position collapses — inside `Result<None, String>` it stays the one-bit
+unit, because an enum variant's arity cannot differ between the checker
+and the layout.
+
+**Binding nothing is refused.** `let x: None = f()` asks to store a
+value that does not exist. Refused in the checker, so both runtimes
+agree rather than only the compiler objecting — and refused with the
+type inferred too (`let x = None`), since otherwise the annotation
+would be the only thing standing between a program and a binding that
+holds nothing.
+
+### The type alone was half a feature
+
+Spelling the type made `Result<None, String>` **forwardable**, and not
+constructible: `Ok(None)` was *"undefined variable 'None'"*. A function
+could declare that return type only if it returned something else's.
+`std/json.om`'s `expect` is the case that shows it — it answers whether
+a character was there and has nothing else to report, but it builds its
+own result, so the annotation did not help it.
+
+So `None` is a value as well: the unit value of the unit type, as a
+**builtin binding** rather than a keyword, exactly like `none` and
+`args`. Resolved after the program's own names, so `let None = 5`
+shadows it by the ordinary scoping rule in both runtimes rather than by
+a special case, and the lexer never has to know the word. It is
+distinct from `Option`'s empty variant, which is lowercase `none` — a
+test asserts the pair together, so that any future merge of the two
+names has to come here and say so.
+
+Nothing new was needed to represent it. `NoneType` has mapped to one
+always-zero `i1` since M38, for `Result<None, String>`'s payload, and
+`Any`'s box has carried a `None` tag just as long. The interpreter's
+unit value is Python's `None`, which is already exactly what
+`write_file` puts inside its `OkValue(None)` — so a hand-built
+`Ok(None)` and a forwarded one are the same value rather than two
+things that merely print alike.
+
+### Writing it exposed two divergences, both the same mistake
+
+The unit value **is** an `i1`. Anything in the native backend that
+dispatched on the *LLVM* type rather than the OmniIR type therefore saw
+a `Bool`. Two places did:
+
+| | `omni run` | `omni build` |
+|---|---|---|
+| `println(None)` | `nil` | `false` |
+| `None == None` | `true` | *compile error* |
+
+`false` for the print, because `_emit_print` checks `value.type == _I1`
+and calls the bool helper. The compile error for `==`, because
+`_is_int` says no to an `i1` — which is **exactly** the hole M45 closed
+for `Bool`, in the same function, whose own comment calls it "a
+two-runtime divergence over the most ordinary expression there is". It
+was missed then because the type had no spelling to be compared with.
+
+Both now dispatch on the OmniIR type, before the LLVM one. `==` is
+still emitted as an `icmp` rather than folded to a constant `true`: the
+operands are `i1 0` by construction so the answer is provably the same,
+and an `icmp` would expose a payload that somehow was not zeroed
+instead of hiding it. It is needed for more than the literal, too —
+comparing two `Result<None, String>`s structurally has to compare their
+payloads.
+
+The interpreter's `nil` was the other half of that row, and was wrong
+on its own terms: `nil` is a word that appears nowhere else in the
+language's surface. Both print `None` now — what the type prints, and
+what the `Any` box's `to_string` already emitted for its `None` tag.
+
+Neither of these was reachable before this ADR, so neither is a
+regression being fixed. They are the cost of making the type writable,
+and they are the reason it had to be made writable *with* the five
+oracles rather than after them.
+
+### What it changed in the standard library
+
+`os.copy_file` and `os.write_under` answer `Result<None, String>` and
+forward `write_file`'s result instead of unwrapping and rebuilding it.
+`std/json.om`'s `expect` answers one too, and builds it. Every caller
+of all three already matched `case Ok(_x)` and discarded the payload,
+so no call site changed.
+
+`mkdir` and `append_file` keep `Result<Bool, String>`, inconsistently
+with `write_file`'s `Result<None, String>`. The reason they differed is
+gone, but changing a builtin's return type would change the meaning of
+a program that matches on it, and the gain is cosmetic. Recorded in
+spec/09 as a deliberate hold rather than left to read as an oversight.
+
+### A wider divergence, found and deliberately not fixed here
+
+Probing the above turned up something older and larger: **the native
+backend treats every unannotated function's return as void**, while the
+checker types it as `Any` and the interpreter infers it from the
+`return` statements. So
+
+```omni
+def f() { return 5 }
+let x = f()
+```
+
+prints `5` under `omni run` and fails to compile with *"cannot use a Int
+value where void is expected"*.
+
+Both positions are defensible in isolation — `_return_type_of`'s note
+that "`Any` has no machine representation, so at the IR boundary the
+absence of an annotation has to mean void" is sound, and so is the
+checker's permissiveness for assignability — but they disagree, and the
+backend's is the one that ships.
+
+Closing it means either inferring the return type from the `return`
+statements or requiring an annotation when a function returns a value.
+That is a language decision rather than a repair, and either way it is a
+strictness change for programs that have only ever been run
+interpreted. Recorded as a **strict xfail** —
+`test_an_unannotated_return_means_the_same_in_both_runtimes` — so that
+fixing it reports as an unexpected pass rather than being forgotten.
+The test asserts the two runtimes *agree*, as one comparison rather than
+a parametrised pair, because the interpreted half passes on its own and
+that is precisely the divergence.

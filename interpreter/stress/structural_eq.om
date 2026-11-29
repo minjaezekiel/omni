@@ -184,3 +184,33 @@ println("in any " + to_string(1 in mixed) + " " + to_string(true in mixed))
 
 let boxes: Array<Option<String>> = [Some("a"), none]
 println("in opt " + to_string(Some("a") in boxes) + " " + to_string(Some("z") in boxes))
+
+// M49 — the unit value. `None == None` was `true` interpreted and a
+// compile error native, because the value is an `i1` and the backend
+// dispatched on the LLVM type. Looped so that a retain the comparison
+// forgot to balance shows up as a leak rather than as a wrong answer,
+// and so that printing it goes through the same path many times.
+
+def unit_check(which: Int) -> Result<None, String> {
+    if which % 7 == 0 { return Err("multiple of seven") }
+    return Ok(None)
+}
+
+var same: Int = 0
+var errs: Int = 0
+var u: Int = 0
+while u < 200 {
+    if None == None {
+        same = same + 1
+    }
+    match unit_check(u) {
+        case Ok(_x) => {}
+        case Err(_e) => errs = errs + 1
+    }
+    u = u + 1
+}
+println("unit eq " + to_string(same) + " errs " + to_string(errs))
+println("unit prints " + to_string(None) + " " + "${None}")
+
+let anyunit: Array<Any> = [None, 1, None]
+println("unit in any " + to_string(len(anyunit)) + " " + to_string(anyunit[0]))

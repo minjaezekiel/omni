@@ -132,6 +132,53 @@ time:
   and there was previously no way to get one at all (`_read_index` only
   handled `Array`/`Map`).
 
+## `None` as a spellable type and value (M49)
+
+The same addition as `Any` above, for the same reason and found the same
+way — by writing code that needed it rather than by planning.
+
+`None` is the **unit type**: exactly one value, written `None`. It is
+the type the checker already gave an expression with no value, and it
+already appeared in signatures the compiler printed back —
+`write_file(path, contents)` answers `Result<None, String>`. It simply
+could not be *written down*, so a function forwarding that result could
+not declare its own return type, and `Ok(None)` was an undefined
+variable.
+
+```
+def save(path: String, body: String) -> Result<None, String> {
+    return write_file(path, body)       // forwards
+}
+
+def check(n: Int) -> Result<None, String> {
+    if n < 0 { return Err("negative") }
+    return Ok(None)                     // constructs
+}
+```
+
+**Typing and representation.**
+
+- In a **return position**, `-> None` means what no annotation means:
+  `void`. The two disagreed before M49, so a bare `return` compiled in
+  one spelling and was refused in the other.
+- **Inside a type**, as in `Result<None, String>`, it is the one-bit
+  unit — one always-zero `i1`. It does not collapse there, because an
+  enum variant's arity cannot differ between the checker and the layout.
+  `Any`'s box carries it under a `None` tag.
+- **It cannot be bound.** `let x: None = f()` and `let x = None` both
+  ask to store a value that does not exist, and both are refused in the
+  checker, so the two runtimes agree rather than only the compiler
+  objecting.
+- `None == None` is `true`; `println(None)` prints `None`.
+
+**`None` is not `none`.** Lowercase `none` is `Option`'s empty variant —
+a value of some type is missing. Capitalised `None` is the unit type and
+its value — there was no value to have. `None` is also an ordinary
+builtin *binding*, not a keyword, so a program may shadow the name with
+`let None = ...` by the ordinary scoping rule.
+
+See [../docs/decisions.md](../docs/decisions.md) ADR #80.
+
 ## Bitwise operations (M41)
 
 `&`, `|`, `^`, `~`, `<<`, `>>` and their compound assignments, on the

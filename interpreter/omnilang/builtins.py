@@ -42,7 +42,7 @@ def _type_name(value: Any) -> str:
     if isinstance(value, (SomeValue, NoneValue)):
         return "Option"
     if value is None:
-        return "nil"
+        return "None"
     return type(value).__name__
 
 

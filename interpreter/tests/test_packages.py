@@ -156,10 +156,14 @@ def test_a_package_import_binds_the_package_name(workspace):
 def test_a_submodule_import_binds_the_last_segment(workspace):
     """`import toml.table` binds `table`, not `toml`.
 
-    So a qualified reference is always two segments. `toml.table.rows()`
-    would need a namespace tree, and then `import toml` alone making
-    `toml.table.rows()` work or not would depend on import order — the
-    Python behaviour worth refusing to reproduce.
+    `toml.table.rows()` is therefore an error: `toml` is not bound at
+    all. Reaching it would need a namespace tree, and then `import toml`
+    alone making `toml.table.rows()` work or not would depend on import
+    order — the Python behaviour worth refusing to reproduce.
+
+    M49's `export import` does not weaken this. A third segment exists
+    only where the imported module *declared* the middle name itself, so
+    it is never discovered from elsewhere in the program.
     """
     _build(workspace, "import toml.table\nprintln(table.rows())\n")
     error = _error(workspace, "import toml.table\nprintln(toml.table.rows())\n")
