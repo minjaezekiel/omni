@@ -926,6 +926,131 @@ if found == none {
 
 `is_none()` and `is_some()` do the same job and read better in a chain.
 
+### 3.18 Time
+
+```omni
+import "std/time.om" as time
+
+let started = time.monotonic()      // for measuring; never goes backwards
+work()
+println("took " + to_string(time.as_millis(time.elapsed(started))) + "ms")
+
+println(time.format(time.now()))    // 2024-01-15T12:30:45.123456789Z
+```
+
+Durations are `Int` nanoseconds everywhere — one machine word, no
+allocation, and exact. `time.seconds(3)`, `time.millis(250)` and
+`time.micros(7)` build them; `time.as_seconds` and `time.as_millis`
+convert out, which is the one place precision is given away.
+
+Use `time.now()` for a *timestamp* and `time.monotonic()` for a
+*duration*. They are not interchangeable: the wall clock is adjustable,
+so NTP can step it backwards and a duration measured with it can come
+out negative.
+
+The calendar is UTC:
+
+```omni
+let dt = time.utc(1700000000000000000)
+println(to_string(dt.year) + "-" + to_string(dt.month))  // 2023-11
+println(to_string(time.weekday(dt)))                      // 2 (Tuesday, ISO)
+println(time.iso8601(dt))
+match time.parse_iso8601("2024-02-29T00:00:00Z") {
+    case Ok(when) => println(to_string(time.timestamp(when)))
+    case Err(e) => println("bad timestamp: " + e)
+}
+```
+
+`parse_iso8601` requires the trailing `Z`. A numeric offset is refused
+rather than quietly read as UTC, because `+05:00` treated as `Z` is
+wrong by five hours and looks like it worked. There is no local time:
+that needs the IANA time-zone database, which changes several times a
+year, and a stale embedded copy is worse than none.
+
+### 3.19 The process, the environment, and paths
+
+```omni
+import "std/os.om" as os
+import "std/os/path.om" as path
+```
+
+`path` is imported separately and not reached as `os.path` — a qualified
+name in Omni is always two segments, so there is no namespace tree.
+(Python's `os.path` is a separate module too.)
+
+```omni
+println(path.join("etc", "hosts"))          // etc/hosts
+println(path.basename("/var/log/x.log"))    // x.log
+println(path.extension("a.tar.gz"))         // .gz
+println(path.normalize("a//b/./c/../d"))    // a/b/d
+```
+
+Path functions are pure text and never touch the disk, so they cannot
+fail — and they do not follow symlinks, so `normalize` may name a
+different file than resolving the path would.
+
+The environment, where "unset" and "empty" are different answers:
+
+```omni
+match getenv("EDITOR") {
+    case Some(editor) => println("editor: " + editor)
+    case none => println("no EDITOR set")
+}
+println(os.env_or("PAGER", "less"))   // falls back only when unset
+```
+
+Files and directories:
+
+```omni
+match os.walk("/tmp/project") {
+    case Ok(files) => for f in files { println(f) }
+    case Err(e) => println(e)
+}
+match os.write_under("/tmp/out/reports", "today.txt", body) {
+    case Ok(_done) => println("written")
+    case Err(e) => println(e)
+}
+```
+
+`rmdir` removes **one empty** directory. For a whole tree use
+`os.remove_tree`, which recurses and refuses `""` and `/` — the builtin
+is not recursive on purpose, because an unbounded delete behind a short
+name is how a wrong path destroys everything reachable.
+
+### 3.20 Hashing and randomness
+
+```omni
+import "std/crypto.om" as crypto
+
+println(crypto.sha256("abc"))
+println(crypto.hmac_sha256(secret_key, message))
+
+match crypto.random_token(24) {
+    case Ok(session_id) => println(session_id)
+    case Err(e) => println("no entropy: " + e)
+}
+```
+
+Compare secrets with `crypto.constant_time_equal`, not `==`: `==`
+returns at the first difference, so how long it takes reveals how many
+leading bytes an attacker guessed right — enough to forge a signature
+one byte at a time.
+
+```omni
+if crypto.constant_time_equal(expected_mac, crypto.hmac_sha256(key, body)) {
+    accept()
+}
+```
+
+`random_bytes(n)` gives `Array<Int>` rather than a String, because
+random bytes include `0x00` and an Omni String cannot hold one.
+`crypto.hex_encode` and `crypto.base64_encode` turn bytes into text.
+
+**Do not hash passwords with this.** A password needs a deliberately
+slow, memory-hard function (scrypt, Argon2); SHA-256 is built to be
+fast, which is exactly wrong for the job. Omni does not ship one yet, so
+use a vetted external tool rather than `sha256`.
+
 ## 4. Standard library
 
 Full signatures: [spec/09-standard-library.md](../spec/09-standard-library.md).
@@ -967,6 +1092,12 @@ Everything below is a **free function** — `push(arr, x)`, never
 - **Filesystem**: `exists`, `is_dir`, `file_size`, `mkdir` (parents
   included, idempotent), `append_file`, `list_dir` (sorted, without `.`
   and `..`) — alongside the existing whole-file `read_file`/`write_file`.
+- **Time**: `std/time.om` — clocks, durations, the UTC civil calendar,
+  RFC 3339.
+- **Process/filesystem**: `std/os.om` and `std/os/path.om` — the
+  environment, directory walking, lexical path manipulation.
+- **Cryptography**: `std/crypto.om` — SHA-256, HMAC-SHA256, hex,
+  base64, constant-time comparison, CSPRNG tokens.
 - **JSON**: `std/json.om` — `parse`/`render` plus `Option`-returning
   accessors. The document is a recursive `enum`, so reading a field is a
   checked `match` rather than a cast. Written in Omni.

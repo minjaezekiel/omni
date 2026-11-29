@@ -1,0 +1,171 @@
+// `std/os.om`, `std/os/path.om` and the M47 builtins under the five
+// oracles.
+//
+// **Everything printed here is deterministic.** Output is compared
+// against `omni run`, so nothing may print a pid, a real working
+// directory, or an environment this test did not set itself — those
+// differ between the two runs for reasons that are not bugs. What is
+// printed is counts, booleans and basenames.
+//
+// The loops are for the memory oracles. `getenv` copies out of the
+// environment block, `environ()` builds a Map of fresh Strings, and
+// every path function returns a new String, so an imbalance of one
+// reference per iteration is visible to `alloc == free` and `leaks`
+// while the printed output stays identical. See ADR #78.
+
+import "std/os.om" as os
+import "std/os/path.om" as path
+
+// -- paths, which touch no disk at all -------------------------------
+
+let samples: Array<String> = [
+    "/x/y/z.txt", "a/b", "a", "/a", "/", "a/", "", "a.tar.gz",
+    ".bashrc", "a/.hidden", "a.b/c", "...", "a..b", "//", "//a", "///a"
+]
+
+for s in samples {
+    println(path.basename(s) + "|" + path.dirname(s) + "|" + path.extension(s)
+        + "|" + path.stem(s) + "|" + path.normalize(s)
+        + "|" + to_string(path.is_absolute(s)))
+}
+
+println(path.join_all(["usr", "local", "lib"]))
+println(path.join_all(["/etc", "conf.d", "a.conf"]))
+println(to_string(path.components("/a/b//c/")))
+
+// A loop, so a leaked String per call becomes visible.
+var built = 0
+var i = 0
+while i < 500 {
+    let p = path.join_all(["base", "d" + to_string(i % 10), "f.txt"])
+    let round = path.normalize(path.join(path.dirname(p), path.basename(p)))
+    if len(round) > 0 && len(path.extension(round)) == 4 {
+        built = built + 1
+    }
+    i = i + 1
+}
+println("paths " + to_string(built))
+
+// -- the environment, only variables this program sets ---------------
+
+var env_ok = 0
+var j = 0
+while j < 200 {
+    let name = "OMNI_STRESS_" + to_string(j % 8)
+    match setenv(name, "value=" + to_string(j)) {
+        case Ok(_x) => {}
+        case Err(_e) => {}
+    }
+    match getenv(name) {
+        case Some(v) => {
+            // The value contains '=', so a splitting bug in `environ`
+            // shows up as a disagreement between these two readings.
+            let table = environ()
+            if has(table, name) && table[name] == v {
+                env_ok = env_ok + 1
+            }
+        }
+        case none => {}
+    }
+    j = j + 1
+}
+println("env " + to_string(env_ok))
+
+var cleared = 0
+var k = 0
+while k < 8 {
+    match unsetenv("OMNI_STRESS_" + to_string(k)) {
+        case Ok(_x) => cleared = cleared + 1
+        case Err(_e) => {}
+    }
+    k = k + 1
+}
+println("cleared " + to_string(cleared))
+println("absent " + to_string(is_none(getenv("OMNI_STRESS_0"))))
+println("env_or " + os.env_or("OMNI_STRESS_NEVER_SET", "fallback"))
+
+// -- the filesystem, inside a directory this program owns ------------
+
+let root = path.join(os.temp_dir(), "omni_stress_os")
+match os.remove_tree(root) {
+    case Ok(_x) => {}
+    case Err(_e) => {}
+}
+
+var wrote = 0
+var n = 0
+while n < 60 {
+    let dir = path.join_all([root, "d" + to_string(n % 6), "e" + to_string(n % 3)])
+    match os.write_under(dir, "f" + to_string(n) + ".txt", "payload " + to_string(n)) {
+        case Ok(_x) => wrote = wrote + 1
+        case Err(_e) => {}
+    }
+    n = n + 1
+}
+println("wrote " + to_string(wrote))
+
+match os.walk(root) {
+    case Ok(files) => {
+        println("walked " + to_string(len(files)))
+        var leaves = 0
+        for f in files {
+            if path.extension(f) == ".txt" && os.is_file(f) {
+                leaves = leaves + 1
+            }
+        }
+        println("leaves " + to_string(leaves))
+    }
+    case Err(e) => println("walk failed " + e)
+}
+
+match os.copy_file(path.join_all([root, "d0", "e0", "f0.txt"]),
+                   path.join(root, "copy.txt")) {
+    case Ok(_x) => println("copied")
+    case Err(e) => println("copy failed " + e)
+}
+match read_file(path.join(root, "copy.txt")) {
+    case Ok(text) => println("copy says " + text)
+    case Err(e) => println("read failed " + e)
+}
+
+match rename(path.join(root, "copy.txt"), path.join(root, "moved.txt")) {
+    case Ok(_x) => println("renamed " + to_string(exists(path.join(root, "moved.txt"))))
+    case Err(e) => println("rename failed " + e)
+}
+match remove_file(path.join(root, "moved.txt")) {
+    case Ok(_x) => println("removed")
+    case Err(e) => println("remove failed " + e)
+}
+
+// Refusals, which build error Strings -- looped, because each one
+// allocates a `strerror` message that has to come back.
+var refusals = 0
+var r = 0
+while r < 60 {
+    match remove_file(path.join(root, "not-there")) {
+        case Ok(_x) => {}
+        case Err(_e) => refusals = refusals + 1
+    }
+    match rmdir(root) {
+        case Ok(_x) => {}
+        case Err(_e) => refusals = refusals + 1
+    }
+    match chdir(path.join(root, "not-a-dir")) {
+        case Ok(_x) => {}
+        case Err(_e) => refusals = refusals + 1
+    }
+    match os.remove_tree("/") {
+        case Ok(_x) => {}
+        case Err(_e) => refusals = refusals + 1
+    }
+    r = r + 1
+}
+println("refusals " + to_string(refusals))
+
+match os.remove_tree(root) {
+    case Ok(_x) => println("cleaned " + to_string(!exists(root)))
+    case Err(e) => println("clean failed " + e)
+}
+
+println("home is known " + to_string(is_some(os.home())))
+println("pid positive " + to_string(pid() > 0))

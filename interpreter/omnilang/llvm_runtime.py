@@ -6475,6 +6475,700 @@ class RuntimeHelpers:
             self._inode64("readdir"), ir.FunctionType(_I8_PTR, [_I8_PTR])
         )
 
+    # -- M48: randomness -----------------------------------------------------
+
+    def _getentropy(self) -> ir.Function:
+        return self._declare("getentropy", ir.FunctionType(_I32, [_I8_PTR, _I64]))
+
+    def random_bytes(self) -> ir.Function:
+        """`random_bytes(n)` -> an `Array<i64>` of byte values, or null
+        with a `strerror` message written through `err`.
+
+        **`getentropy` refuses more than 256 bytes at a time.** It
+        answers `EINVAL` for 257, measured — so a single call for a
+        larger request does not return short, it fails outright, and a
+        loop is not an optimisation but the only correct shape. 256 is
+        the POSIX-documented maximum any implementation must support,
+        and both Darwin and glibc enforce exactly it.
+
+        `getentropy` rather than `getrandom`: `getrandom` is Linux-only
+        (absent on Darwin, measured with `dlsym`), while `getentropy` is
+        on both, so one symbol serves and there is no per-platform
+        fallback whose untaken branch nothing would ever test.
+        """
+        elem = _I64
+        chunk = 256
+
+        def build(fn, builder):
+            count, err_slot = fn.args
+            count.name, err_slot.name = "n", "err"
+
+            negative = fn.append_basic_block("rand.negative")
+            ok = fn.append_basic_block("rand.ok")
+            builder.cbranch(
+                builder.icmp_signed("<", count, ir.Constant(_I64, 0)), negative, ok
+            )
+
+            builder.position_at_end(negative)
+            builder.store(
+                self.cg.build_message("cannot draw a negative number of bytes"),
+                err_slot,
+            )
+            builder.ret(ir.Constant(self.array_ptr_type(elem), None))
+
+            builder.position_at_end(ok)
+            # A byte buffer for the draw, then widened into the array's
+            # i64 elements. libc's `malloc`, so libc's `free` -- not
+            # `omni.alloc`, whose memory carries a header and is
+            # reclaimed by `release`.
+            scratch = builder.call(
+                self.cg._malloc(),
+                [builder.add(count, ir.Constant(_I64, 1))],
+                name="rand.buf",
+            )
+            cursor = self._alloca(builder, _I64, "drawn")
+            builder.store(ir.Constant(_I64, 0), cursor)
+
+            loop = fn.append_basic_block("rand.loop")
+            draw = fn.append_basic_block("rand.draw")
+            failed = fn.append_basic_block("rand.failed")
+            fill = fn.append_basic_block("rand.fill")
+            builder.branch(loop)
+
+            builder.position_at_end(loop)
+            drawn = builder.load(cursor)
+            builder.cbranch(
+                builder.icmp_signed("<", drawn, count), draw, fill
+            )
+
+            builder.position_at_end(draw)
+            drawn = builder.load(cursor)
+            remaining = builder.sub(count, drawn)
+            take = builder.select(
+                builder.icmp_signed("<", remaining, ir.Constant(_I64, chunk)),
+                remaining,
+                ir.Constant(_I64, chunk),
+            )
+            status = builder.call(
+                self._getentropy(),
+                [builder.gep(scratch, [drawn], inbounds=True), take],
+            )
+            builder.cbranch(
+                builder.icmp_signed("!=", status, ir.Constant(_I32, 0)),
+                failed,
+                fn.append_basic_block("rand.step"),
+            )
+            step = fn.basic_blocks[-1]
+
+            builder.position_at_end(failed)
+            builder.store(self.strerror_now(builder), err_slot)
+            builder.call(self.cg._free(), [scratch])
+            builder.ret(ir.Constant(self.array_ptr_type(elem), None))
+
+            builder.position_at_end(step)
+            builder.store(
+                builder.add(builder.load(cursor), take), cursor
+            )
+            builder.branch(loop)
+
+            builder.position_at_end(fill)
+            array = builder.call(self.array_new(elem), [count], name="bytes")
+            data = self.array_data(builder, array)
+            index = self._alloca(builder, _I64, "i")
+            builder.store(ir.Constant(_I64, 0), index)
+            copy = fn.append_basic_block("rand.copy")
+            body = fn.append_basic_block("rand.body")
+            done = fn.append_basic_block("rand.done")
+            builder.branch(copy)
+
+            builder.position_at_end(copy)
+            at = builder.load(index)
+            builder.cbranch(builder.icmp_signed("<", at, count), body, done)
+
+            builder.position_at_end(body)
+            at = builder.load(index)
+            byte = builder.load(builder.gep(scratch, [at], inbounds=True))
+            builder.store(
+                builder.zext(byte, elem),
+                builder.gep(data, [at], inbounds=True),
+            )
+            builder.store(builder.add(at, ir.Constant(_I64, 1)), index)
+            builder.branch(copy)
+
+            builder.position_at_end(done)
+            builder.call(self.cg._free(), [scratch])
+            builder.ret(array)
+
+        return self._get_or_define(
+            "omni.random.bytes",
+            ir.FunctionType(
+                self.array_ptr_type(elem), [_I64, _I8_PTR.as_pointer()]
+            ),
+            build,
+        )
+
+    # -- M47: the process and its environment -------------------------------
+    #
+    # Each mutation returns **null on success or a +1 `strerror` message**,
+    # which is the convention `write_file` and `mkdir` already use, so
+    # `llvm_from_ir._message_result` builds the `Result` for all of them
+    # without a per-call case.
+
+    def _getenv_raw(self) -> ir.Function:
+        return self._declare("getenv", ir.FunctionType(_I8_PTR, [_I8_PTR]))
+
+    def _setenv_raw(self) -> ir.Function:
+        return self._declare(
+            "setenv", ir.FunctionType(_I32, [_I8_PTR, _I8_PTR, _I32])
+        )
+
+    def _unsetenv_raw(self) -> ir.Function:
+        return self._declare("unsetenv", ir.FunctionType(_I32, [_I8_PTR]))
+
+    def _getcwd_raw(self) -> ir.Function:
+        # `getcwd(NULL, 0)` mallocs a buffer of the right size. A BSD/GNU
+        # extension rather than POSIX, present on both targets (measured
+        # with a probe), and the alternative is guessing a PATH_MAX that
+        # is wrong for a deep tree.
+        return self._declare("getcwd", ir.FunctionType(_I8_PTR, [_I8_PTR, _I64]))
+
+    def _chdir_raw(self) -> ir.Function:
+        return self._declare("chdir", ir.FunctionType(_I32, [_I8_PTR]))
+
+    def _unlink_raw(self) -> ir.Function:
+        return self._declare("unlink", ir.FunctionType(_I32, [_I8_PTR]))
+
+    def _rmdir_raw(self) -> ir.Function:
+        return self._declare("rmdir", ir.FunctionType(_I32, [_I8_PTR]))
+
+    def _rename_raw(self) -> ir.Function:
+        return self._declare("rename", ir.FunctionType(_I32, [_I8_PTR, _I8_PTR]))
+
+    def _getpid_raw(self) -> ir.Function:
+        return self._declare("getpid", ir.FunctionType(_I32, []))
+
+    def _environ_global(self) -> ir.GlobalVariable:
+        """libc's `char **environ`.
+
+        Reachable as a plain symbol in a main executable on both
+        targets — checked with `dlsym`, which found it directly, so the
+        Darwin-only `_NSGetEnviron()` indirection (needed only inside a
+        shared library) is not required here.
+        """
+        existing = self.module.globals.get("environ")
+        if existing is not None:
+            return existing
+        g = ir.GlobalVariable(self.module, _I8_PTR.as_pointer(), "environ")
+        g.linkage = "external"
+        return g
+
+    def _errno_message_if(
+        self, builder: ir.IRBuilder, fn: ir.Function, failed: ir.Value, tag: str
+    ) -> None:
+        """`ret null` when `failed` is false, else `ret strerror(errno)`."""
+        bad = fn.append_basic_block(f"{tag}.err")
+        good = fn.append_basic_block(f"{tag}.ok")
+        builder.cbranch(failed, bad, good)
+        builder.position_at_end(good)
+        builder.ret(ir.Constant(_I8_PTR, None))
+        builder.position_at_end(bad)
+        builder.ret(self.strerror_now(builder))
+
+    def env_get(self) -> ir.Function:
+        """`getenv(name)` -> a fresh +1 String, or null when absent.
+
+        **Copied, not pointed at.** `getenv(3)` hands back a pointer
+        into the environment block, which `setenv` may reallocate and
+        `unsetenv` may free — so an Omni String pointing at it would
+        change, or dangle, under the value that holds it. The same
+        reasoning as `strerror_now`.
+        """
+
+        def build(fn, builder):
+            name = fn.args[0]
+            name.name = "name"
+            raw = builder.call(self._getenv_raw(), [name])
+            absent = fn.append_basic_block("env.absent")
+            present = fn.append_basic_block("env.present")
+            builder.cbranch(
+                builder.icmp_unsigned("==", raw, ir.Constant(_I8_PTR, None)),
+                absent,
+                present,
+            )
+            builder.position_at_end(absent)
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+            builder.position_at_end(present)
+            length = builder.call(self.cg._strlen(), [raw])
+            buf = self.string_alloc(
+                builder, builder.add(length, ir.Constant(_I64, 1)),
+                known_length=length,
+            )
+            builder.call(self.cg._strcpy(), [buf, raw])
+            builder.ret(buf)
+
+        return self._get_or_define(
+            "omni.env.get", ir.FunctionType(_I8_PTR, [_I8_PTR]), build
+        )
+
+    def env_set(self) -> ir.Function:
+        """`setenv(name, value)` -> null, or a message.
+
+        The name is validated here rather than left to libc, because
+        both runtimes must refuse the same inputs: an empty name and a
+        name containing `=` are `EINVAL` from `setenv(3)`, while
+        CPython's `os.environ` raises for its own reasons at its own
+        times. Refusing explicitly is what makes the two agree.
+        """
+
+        def build(fn, builder):
+            name, value = fn.args
+            name.name, value.name = "name", "value"
+            length = self.string_length(builder, name)
+            bad = fn.append_basic_block("setenv.bad")
+            check = fn.append_basic_block("setenv.check")
+            builder.cbranch(
+                builder.icmp_signed("==", length, ir.Constant(_I64, 0)), bad, check
+            )
+
+            builder.position_at_end(bad)
+            builder.ret(
+                self.cg.build_message(
+                    "is not a usable environment variable name"
+                )
+            )
+
+            builder.position_at_end(check)
+            # An `=` anywhere in the name is the other EINVAL.
+            found = builder.call(
+                self._declare(
+                    "strchr", ir.FunctionType(_I8_PTR, [_I8_PTR, _I32])
+                ),
+                [name, ir.Constant(_I32, ord("="))],
+            )
+            has_equals = fn.append_basic_block("setenv.equals")
+            go = fn.append_basic_block("setenv.go")
+            builder.cbranch(
+                builder.icmp_unsigned("!=", found, ir.Constant(_I8_PTR, None)),
+                has_equals,
+                go,
+            )
+            builder.position_at_end(has_equals)
+            builder.ret(
+                self.cg.build_message(
+                    "is not a usable environment variable name"
+                )
+            )
+
+            builder.position_at_end(go)
+            status = builder.call(
+                self._setenv_raw(), [name, value, ir.Constant(_I32, 1)]
+            )
+            self._errno_message_if(
+                builder,
+                fn,
+                builder.icmp_signed("!=", status, ir.Constant(_I32, 0)),
+                "setenv",
+            )
+
+        return self._get_or_define(
+            "omni.env.set", ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR]), build
+        )
+
+    def env_unset(self) -> ir.Function:
+        """`unsetenv(name)` -> null, or a message.
+
+        Removing a name that is not there is **success**: the caller
+        wanted it gone and it is gone, which is `unsetenv(3)`'s own
+        behaviour and the reasoning behind `mkdir -p`.
+        """
+
+        def build(fn, builder):
+            name = fn.args[0]
+            name.name = "name"
+            length = self.string_length(builder, name)
+            bad = fn.append_basic_block("unsetenv.bad")
+            go = fn.append_basic_block("unsetenv.go")
+            builder.cbranch(
+                builder.icmp_signed("==", length, ir.Constant(_I64, 0)), bad, go
+            )
+            builder.position_at_end(bad)
+            builder.ret(
+                self.cg.build_message(
+                    "is not a usable environment variable name"
+                )
+            )
+            builder.position_at_end(go)
+            status = builder.call(self._unsetenv_raw(), [name])
+            self._errno_message_if(
+                builder,
+                fn,
+                builder.icmp_signed("!=", status, ir.Constant(_I32, 0)),
+                "unsetenv",
+            )
+
+        return self._get_or_define(
+            "omni.env.unset", ir.FunctionType(_I8_PTR, [_I8_PTR]), build
+        )
+
+    def env_all(self) -> ir.Function:
+        """`environ()` -> a `Map<String, String>` snapshot.
+
+        Walks libc's `environ` to the NULL terminator, splitting each
+        entry at its **first** `=`. First, not last: a value may contain
+        `=` (`FLAGS=-DA=1`) while a name may not, so splitting anywhere
+        else would move characters from the value into the name.
+
+        An entry with no `=` at all is skipped rather than stored with
+        an empty value — it is not a variable, and inventing one would
+        put a key in the Map that `getenv` cannot find.
+        """
+        key_type = _I8_PTR
+        value_type = _I8_PTR
+
+        def build(fn, builder):
+            table = builder.call(self.map_new(key_type, value_type), [])
+            block = builder.load(self._environ_global())
+            cursor = self._alloca(builder, _I64, "i")
+            builder.store(ir.Constant(_I64, 0), cursor)
+
+            top = fn.append_basic_block("env.top")
+            body = fn.append_basic_block("env.body")
+            store = fn.append_basic_block("env.store")
+            step = fn.append_basic_block("env.step")
+            done = fn.append_basic_block("env.done")
+            builder.branch(top)
+
+            builder.position_at_end(top)
+            entry = builder.load(
+                builder.gep(block, [builder.load(cursor)], inbounds=True)
+            )
+            builder.cbranch(
+                builder.icmp_unsigned("!=", entry, ir.Constant(_I8_PTR, None)),
+                body,
+                done,
+            )
+
+            builder.position_at_end(body)
+            split = builder.call(
+                self._declare("strchr", ir.FunctionType(_I8_PTR, [_I8_PTR, _I32])),
+                [entry, ir.Constant(_I32, ord("="))],
+            )
+            builder.cbranch(
+                builder.icmp_unsigned("!=", split, ir.Constant(_I8_PTR, None)),
+                store,
+                step,
+            )
+
+            builder.position_at_end(store)
+            name_len = builder.sub(
+                builder.ptrtoint(split, _I64), builder.ptrtoint(entry, _I64)
+            )
+            key = self.string_alloc(
+                builder, builder.add(name_len, ir.Constant(_I64, 1)),
+                known_length=name_len,
+            )
+            builder.call(self.cg._memcpy(), [key, entry, name_len])
+            builder.store(
+                ir.Constant(_I8, 0),
+                builder.gep(key, [name_len], inbounds=True),
+            )
+            after = builder.gep(split, [ir.Constant(_I64, 1)], inbounds=True)
+            value_len = builder.call(self.cg._strlen(), [after])
+            value = self.string_alloc(
+                builder, builder.add(value_len, ir.Constant(_I64, 1)),
+                known_length=value_len,
+            )
+            builder.call(self.cg._strcpy(), [value, after])
+            builder.call(
+                self.map_set(key_type, value_type), [table, key, value]
+            )
+            # `map_set` takes its own references, so the +1 each of these
+            # was built with is handed over and released.
+            self.emit_release(builder, key)
+            self.emit_release(builder, value)
+            builder.branch(step)
+
+            builder.position_at_end(step)
+            builder.store(
+                builder.add(builder.load(cursor), ir.Constant(_I64, 1)), cursor
+            )
+            builder.branch(top)
+
+            builder.position_at_end(done)
+            builder.ret(table)
+
+        return self._get_or_define(
+            "omni.env.all",
+            ir.FunctionType(self.map_ptr_type(key_type, value_type), []),
+            build,
+        )
+
+    def working_directory(self) -> ir.Function:
+        """`cwd()` -> a fresh +1 String, or null with a message via `err`.
+
+        `getcwd(NULL, 0)` returns a `malloc`ed buffer, which has to be
+        copied into an Omni String and then `free`d — it is libc's
+        allocation, not `omni.alloc`'s, so releasing it would hand the
+        wrong pointer to the wrong deallocator.
+        """
+
+        def build(fn, builder):
+            err_slot = fn.args[0]
+            err_slot.name = "err"
+            raw = builder.call(
+                self._getcwd_raw(), [ir.Constant(_I8_PTR, None), ir.Constant(_I64, 0)]
+            )
+            bad = fn.append_basic_block("cwd.err")
+            good = fn.append_basic_block("cwd.ok")
+            builder.cbranch(
+                builder.icmp_unsigned("==", raw, ir.Constant(_I8_PTR, None)),
+                bad,
+                good,
+            )
+
+            builder.position_at_end(bad)
+            builder.store(self.strerror_now(builder), err_slot)
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+            builder.position_at_end(good)
+            length = builder.call(self.cg._strlen(), [raw])
+            buf = self.string_alloc(
+                builder, builder.add(length, ir.Constant(_I64, 1)),
+                known_length=length,
+            )
+            builder.call(self.cg._strcpy(), [buf, raw])
+            builder.call(self.cg._free(), [raw])
+            builder.ret(buf)
+
+        return self._get_or_define(
+            "omni.process.cwd",
+            ir.FunctionType(_I8_PTR, [_I8_PTR.as_pointer()]),
+            build,
+        )
+
+    def _one_arg_mutation(self, name: str, raw) -> ir.Function:
+        """`chdir` / `unlink` / `rmdir` — one path, null or a message."""
+
+        def build(fn, builder):
+            path = fn.args[0]
+            path.name = "path"
+            status = builder.call(raw(), [path])
+            self._errno_message_if(
+                builder,
+                fn,
+                builder.icmp_signed("!=", status, ir.Constant(_I32, 0)),
+                name,
+            )
+
+        return self._get_or_define(
+            f"omni.process.{name}", ir.FunctionType(_I8_PTR, [_I8_PTR]), build
+        )
+
+    def change_directory(self) -> ir.Function:
+        return self._one_arg_mutation("chdir", self._chdir_raw)
+
+    def remove_file(self) -> ir.Function:
+        """`unlink(2)`, which refuses a directory for us — `rmdir` is
+        the one for those."""
+        return self._one_arg_mutation("unlink", self._unlink_raw)
+
+    def remove_directory(self) -> ir.Function:
+        """`rmdir(2)` — one *empty* directory, never a tree.
+
+        Not recursive, deliberately: `rm -rf` behind a short name is an
+        unbounded delete, and the usual mistake destroys everything
+        reachable. A caller that wants a tree walks it with `list_dir`
+        and can see the recursion in its own code.
+        """
+        return self._one_arg_mutation("rmdir", self._rmdir_raw)
+
+    def rename_path(self) -> ir.Function:
+        """`rename(2)` — atomic within one filesystem, `EXDEV` across."""
+
+        def build(fn, builder):
+            source, destination = fn.args
+            source.name, destination.name = "from", "to"
+            status = builder.call(self._rename_raw(), [source, destination])
+            self._errno_message_if(
+                builder,
+                fn,
+                builder.icmp_signed("!=", status, ir.Constant(_I32, 0)),
+                "rename",
+            )
+
+        return self._get_or_define(
+            "omni.process.rename",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR]),
+            build,
+        )
+
+    def process_id(self) -> ir.Function:
+        """`getpid(2)` widened to `i64`. Cannot fail."""
+
+        def build(fn, builder):
+            builder.ret(
+                builder.sext(builder.call(self._getpid_raw(), []), _I64)
+            )
+
+        return self._get_or_define(
+            "omni.process.pid", ir.FunctionType(_I64, []), build
+        )
+
+    # -- M46: the clocks ---------------------------------------------------
+    #
+    # Two readings, both `i64` nanoseconds, and a sleep.
+    #
+    # **Darwin needs no struct.** `clock_gettime_nsec_np(id)` returns a
+    # `uint64_t` of nanoseconds directly, which is the whole answer; the
+    # portable `clock_gettime` fills a `struct timespec` instead. Where a
+    # call exists that hands back the number, use it — the `struct stat`
+    # lesson from M44 is that a hardcoded field offset is silently wrong
+    # when it is wrong, so the right move is to avoid needing one.
+    #
+    # **Linux has no such call**, so there `struct timespec` is
+    # unavoidable. It is a far safer bet than `struct stat` was: POSIX
+    # fixes it at two `time_t`/`long` fields and it is `{i64, i64}` on
+    # every 64-bit target. Measured on this machine rather than assumed
+    # — `sizeof` 16, `tv_sec` at 0, `tv_nsec` at 8 — and
+    # `test_the_timespec_layout_matches_this_platform` re-measures it
+    # through `ctypes` wherever the suite runs, which is the form of
+    # test the dirent bug taught: measure against the platform, never
+    # grep the source.
+
+    _TIMESPEC_SEC = 0
+    _TIMESPEC_NSEC = 8
+
+    @staticmethod
+    def _clock_id(which: str) -> int:
+        """The platform's number for a clock, in the one place it is written.
+
+        **`CLOCK_MONOTONIC` is not the monotonic clock to use on Darwin.**
+        It is `6` there and `1` on Linux, so a single constant would
+        already be wrong — but worse, Darwin's `CLOCK_MONOTONIC` keeps
+        counting while the machine is asleep, which `CLOCK_MONOTONIC` on
+        Linux does not. The clock that matches is `CLOCK_UPTIME_RAW`
+        (`8`), and that is also what CPython's `time.monotonic_ns()`
+        reads on Darwin (`mach_absolute_time()`), so picking it is what
+        makes the two runtimes mean the same thing by "monotonic".
+
+        Measured, not read off a header: `clock_gettime_nsec_np(6)`
+        returned 5321386393031000 while `(8)` returned 1796190440268315
+        and CPython reported 1796190488958227. Three orders of magnitude
+        apart, so the choice is not a judgement call.
+
+        `CLOCK_REALTIME` is `0` on both.
+        """
+        import sys
+
+        if which == "realtime":
+            return 0
+        assert which == "monotonic", which
+        return 8 if sys.platform == "darwin" else 1
+
+    @staticmethod
+    def _has_nsec_np() -> bool:
+        """Whether `clock_gettime_nsec_np` is there to be called."""
+        import sys
+
+        return sys.platform == "darwin"
+
+    def _clock_gettime_nsec_np(self) -> ir.Function:
+        return self._declare(
+            "clock_gettime_nsec_np", ir.FunctionType(_I64, [_I32])
+        )
+
+    def _clock_gettime(self) -> ir.Function:
+        return self._declare(
+            "clock_gettime", ir.FunctionType(_I32, [_I32, _I8_PTR])
+        )
+
+    def _nanosleep(self) -> ir.Function:
+        return self._declare("nanosleep", ir.FunctionType(_I32, [_I8_PTR, _I8_PTR]))
+
+    def clock_read(self, which: str) -> ir.Function:
+        """`now_ns()` / `monotonic_ns()` -> i64 nanoseconds."""
+
+        def build(fn, builder):
+            clock = ir.Constant(_I32, self._clock_id(which))
+            if self._has_nsec_np():
+                builder.ret(builder.call(self._clock_gettime_nsec_np(), [clock]))
+                return
+            # `struct timespec ts; clock_gettime(id, &ts);`
+            # then `ts.tv_sec * 1_000_000_000 + ts.tv_nsec`.
+            slot = builder.alloca(ir.ArrayType(_I64, 2), name="ts")
+            raw = builder.bitcast(slot, _I8_PTR)
+            builder.call(self._clock_gettime(), [clock, raw])
+            words = builder.bitcast(raw, _I64.as_pointer())
+            seconds = builder.load(
+                builder.gep(
+                    words, [ir.Constant(_I64, self._TIMESPEC_SEC // 8)], inbounds=True
+                )
+            )
+            nanos = builder.load(
+                builder.gep(
+                    words, [ir.Constant(_I64, self._TIMESPEC_NSEC // 8)], inbounds=True
+                )
+            )
+            builder.ret(
+                builder.add(
+                    builder.mul(seconds, ir.Constant(_I64, 1_000_000_000)), nanos
+                )
+            )
+
+        return self._get_or_define(
+            f"omni.clock.{which}", ir.FunctionType(_I64, []), build
+        )
+
+    def sleep_nanoseconds(self) -> ir.Function:
+        """`sleep_ns(n)` — `nanosleep`, with a non-positive `n` a no-op.
+
+        Matching `builtins._sleep_ns`: a duration is normally computed,
+        so it goes negative exactly when the deadline has passed, and
+        `nanosleep` would answer `EINVAL` where the caller meant "do not
+        wait". The early return is the whole difference.
+
+        An interrupted sleep is **not** retried. `nanosleep` returns
+        `EINTR` with the remaining time, and resuming would make
+        `sleep_ns` ignore the signal that interrupted it; a caller that
+        needs a deadline met re-reads the clock, which is the only thing
+        that is correct under a signal anyway.
+        """
+
+        def build(fn, builder):
+            amount = fn.args[0]
+            amount.name = "ns"
+            done = fn.append_basic_block("sleep.skip")
+            go = fn.append_basic_block("sleep.go")
+            builder.cbranch(
+                builder.icmp_signed(">", amount, ir.Constant(_I64, 0)), go, done
+            )
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+            builder.position_at_end(go)
+            slot = builder.alloca(ir.ArrayType(_I64, 2), name="ts")
+            raw = builder.bitcast(slot, _I8_PTR)
+            words = builder.bitcast(raw, _I64.as_pointer())
+            billion = ir.Constant(_I64, 1_000_000_000)
+            builder.store(
+                builder.sdiv(amount, billion),
+                builder.gep(words, [ir.Constant(_I64, 0)], inbounds=True),
+            )
+            builder.store(
+                builder.srem(amount, billion),
+                builder.gep(words, [ir.Constant(_I64, 1)], inbounds=True),
+            )
+            builder.call(
+                self._nanosleep(), [raw, ir.Constant(_I8_PTR, None)]
+            )
+            builder.ret_void()
+
+        return self._get_or_define(
+            "omni.clock.sleep", ir.FunctionType(ir.VoidType(), [_I64]), build
+        )
+
     def _closedir(self) -> ir.Function:
         return self._declare("closedir", ir.FunctionType(_I32, [_I8_PTR]))
 

@@ -179,6 +179,28 @@ OPCODES: dict[str, OpcodeInfo] = {
         # Reads both operands and owns neither: equality is a question,
         # not a transfer.
         _op("value_eq", arity=2, ownership="natural"),
+        # M46 — the clocks. `now_ns` and `monotonic_ns` take nothing and
+        # answer an `Int`; `sleep_ns` takes one and answers nothing.
+        # None of the three owns anything: a clock reading is a number.
+        _op("now_ns", arity=0, ownership="natural"),
+        _op("monotonic_ns", arity=0, ownership="natural"),
+        _op("sleep_ns", arity=1, ownership="void"),
+        # M47 — the process and its environment. Each hands back a fresh
+        # +1 value (a String, an Option, a Result, a Map) except `pid`,
+        # which is a number, so the ownership is the ordinary "natural"
+        # one and the lowering registers the temporary.
+        _op("getenv", arity=1, ownership="natural"),
+        _op("setenv", arity=2, ownership="natural"),
+        _op("unsetenv", arity=1, ownership="natural"),
+        _op("environ", arity=0, ownership="natural"),
+        _op("cwd", arity=0, ownership="natural"),
+        _op("chdir", arity=1, ownership="natural"),
+        _op("remove_file", arity=1, ownership="natural"),
+        _op("rmdir", arity=1, ownership="natural"),
+        _op("rename", arity=2, ownership="natural"),
+        _op("pid", arity=0, ownership="natural"),
+        # M48 — a fresh +1 `Result<Array<Int>, String>`.
+        _op("random_bytes", arity=1, ownership="natural"),
         _op("fcmp", arity=2, ownership="natural", attrs=("pred",)),
         # -- numeric conversions -----------------------------------------
         # `cond ? a : b` on scalars. Branchless, and the reason `min` and

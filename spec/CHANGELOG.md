@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- **Time.** `now_ns()`, `monotonic_ns()` and `sleep_ns()` as builtins,
+  and `std/time.om` on top: durations, the civil calendar, and RFC 3339
+  parsing and formatting. Nanoseconds as an `Int` rather than seconds as
+  a `Float`, because a Float cannot hold an epoch nanosecond count
+  without losing precision. UTC only. See
+  [spec/09](./09-standard-library.md) and ADR #77.
+
+- **The process and its environment.** `getenv`, `setenv`, `unsetenv`,
+  `environ`, `cwd`, `chdir`, `remove_file`, `rmdir`, `rename` and `pid`,
+  with `std/os.om` for the composite operations (`walk`, `remove_tree`,
+  `copy_file`, `write_under`, `home`, `temp_dir`, `env_or`, `is_file`)
+  and `std/os/path.om` for lexical path manipulation. `getenv` answers
+  an `Option`, because an unset variable and an empty one are different
+  states. `rmdir` removes one empty directory and is **not** recursive.
+  See ADR #78.
+
+  `std/os/path.om` is imported `as path`, not reached as `os.path`: a
+  qualified reference is always exactly two segments
+  ([spec/14](./14-modules-and-packages.md)), so there is no namespace
+  tree. It exports `join`, which shadows the builtin of that name under
+  an unqualified import — loudly, as a type error — which is the second
+  reason for the alias.
+
+- **SHA-256, HMAC-SHA256 and encodings**, in `std/crypto.om`, with
+  `random_bytes` as the only builtin because a CSPRNG has to come from
+  the operating system. Checked against CPython's `hashlib`, `hmac` and
+  `base64` rather than against copied test vectors. `random_bytes`
+  answers `Array<Int>` rather than `String`, since random bytes include
+  `0x00` and an Omni String cannot hold one. No password hashing
+  function is offered, deliberately. See ADR #79.
+
+- **Fixed: a `var` holding a String and conditionally reassigned inside
+  a function failed to compile.** `var sign = "a"` followed by
+  `if n < 0 { sign = "b" }` produced `Instruction does not dominate all
+  uses!` from LLVM, while `omni run` executed it. A string literal's
+  pointer was emitted as an instruction in whichever block was current,
+  so a literal that outlived its block made the module malformed. It is
+  now a constant expression, which has no position and therefore
+  dominates every use. ADR #77.
+
 - **`==` compares structurally on every type that has it, in both
   runtimes.** It previously worked on `Int`, `String` and `Float` in
   compiled code and on everything in the reference interpreter, so

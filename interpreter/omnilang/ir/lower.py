@@ -103,6 +103,28 @@ PATH_PREDICATES = ("exists", "is_dir")
 #: Standard input. Zero operands, like `args`: the stream is a property
 #: of the process, not a value anything was passed.
 STDIN_BUILTINS = ("read_line", "read_all")
+#: M46 — the clocks, by operand count. `sleep_ns` is here rather than
+#: with the file builtins because it returns nothing: there is no
+#: `Result` to unwrap, since a sleep that is interrupted has still
+#: slept, and the caller that cares re-reads the clock.
+CLOCK_BUILTINS = {"now_ns": 0, "monotonic_ns": 0, "sleep_ns": 1}
+#: M47 — the process and its environment, by operand count. Every one
+#: of these returns a value, so they all go through the same path as
+#: `FILE_BUILTINS`: whatever enum the checker gave the result (`Option`
+#: for `getenv`, `Result` for the rest) is registered before the emitter
+#: asks for it. `pid` returns a plain `Int` and `environ` a `Map`.
+PROCESS_BUILTINS = {
+    "getenv": 1,
+    "setenv": 2,
+    "unsetenv": 1,
+    "environ": 0,
+    "cwd": 0,
+    "chdir": 1,
+    "remove_file": 1,
+    "rmdir": 1,
+    "rename": 2,
+    "pid": 0,
+}
 
 
 def _contains_assignment(node: object) -> bool:
@@ -2711,6 +2733,21 @@ class ASTToIR:
             return self._lower_sort_with(expr)
         if name in STDIN_BUILTINS:
             return self._lower_stdin_builtin(name, expr)
+        if name in CLOCK_BUILTINS:
+            return self._lower_clock_builtin(name, expr)
+        if name in PROCESS_BUILTINS:
+            return self._lower_process_builtin(name, expr)
+        if name == "random_bytes":
+            if len(expr.args) != 1:
+                raise LoweringError(
+                    f"'random_bytes' expects 1 argument, got {len(expr.args)}"
+                )
+            count = self._coerce(self._lower_expr(expr.args[0], INT), INT)
+            result_type = self._type_of(expr)
+            self._enum_of(result_type)
+            return self._own_temporary(
+                self.builder.emit("random_bytes", (count,), result_type, origin=expr)
+            )
         if name in FILE_BUILTINS:
             return self._lower_file_builtin(name, expr)
         if name in PRINT_BUILTINS:
@@ -2780,6 +2817,51 @@ class ASTToIR:
         return self._own_temporary(
             self.builder.emit(name, operands, result_type, origin=expr)
         )
+
+    def _lower_process_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`getenv` / `setenv` / `cwd` / `rename` / ... — M47.
+
+        All String arguments, and the result is whatever the checker
+        said: an `Option` for `getenv`, a `Result` for every mutation, a
+        `Map` for `environ`, a plain `Int` for `pid`. The enum layout is
+        registered here so the emitter can find it, the same thing
+        `_lower_file_builtin` does.
+        """
+        assert self.builder is not None
+        arity = PROCESS_BUILTINS[name]
+        if len(expr.args) != arity:
+            raise LoweringError(
+                f"'{name}' expects {arity} argument(s), got {len(expr.args)}"
+            )
+        operands = tuple(
+            self._coerce(self._lower_expr(arg, STRING), STRING) for arg in expr.args
+        )
+        result_type = self._type_of(expr)
+        if isinstance(result_type, (OptionType, ResultType)):
+            self._enum_of(result_type)
+        value = self.builder.emit(name, operands, result_type, origin=expr)
+        if isinstance(result_type, IntType):
+            # A number owns nothing, so there is no temporary to track.
+            return value
+        return self._own_temporary(value)
+
+    def _lower_clock_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`now_ns()` / `monotonic_ns()` / `sleep_ns(n)`.
+
+        Nothing is owned either way: a clock reading is an `Int` and
+        `sleep_ns` hands back nothing, so none of the three needs a
+        temporary registered.
+        """
+        assert self.builder is not None
+        arity = CLOCK_BUILTINS[name]
+        if len(expr.args) != arity:
+            raise LoweringError(
+                f"'{name}' expects {arity} argument(s), got {len(expr.args)}"
+            )
+        if arity == 0:
+            return self.builder.emit(name, (), INT, origin=expr)
+        amount = self._coerce(self._lower_expr(expr.args[0], INT), INT)
+        return self.builder.emit(name, (amount,), VOID, origin=expr)
 
     def _lower_stdin_builtin(self, name: str, expr: ast.CallExpr) -> Value:
         """`read_line()` / `read_all()` — no operands.

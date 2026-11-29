@@ -55,15 +55,20 @@ _SIZED_INT_NAMES: dict[str, tuple[int, bool]] = {
     "UInt64": (64, False),
 }
 
-#: M33 — the String library, as (parameter types, return type).
+#: Every builtin whose signature is just (parameter types, return type),
+#: checked off one table.
 #:
-#: A table rather than seventeen `_synth_builtin_*` methods, because the
+#: A table rather than one `_synth_builtin_*` method each, because these
 #: signatures differ only in shape and reading them off one list is how
 #: they stay in step with spec/09's table and `builtins.BUILTINS`. The
 #: parameter entries are spelled as constructors so each call gets fresh
 #: type objects; `None` means "any type" and appears only for
 #: `to_string`.
-_STRING_BUILTIN_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
+#:
+#: Introduced for M33's String library and named for it until M46 added
+#: the clocks, which need exactly the same checking and no more. The
+#: mechanism was never string-specific — only the name was.
+_SIMPLE_BUILTIN_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
     "split": ((StringType, StringType), lambda: ArrayType(StringType())),
     "join": ((lambda: ArrayType(StringType()), StringType), StringType),
     "trim": ((StringType,), StringType),
@@ -82,6 +87,40 @@ _STRING_BUILTIN_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
     "to_int": ((StringType,), lambda: OptionType(IntType())),
     "to_float": ((StringType,), lambda: OptionType(FloatType())),
     "to_string": ((None,), StringType),
+    # M46 — the clocks. Both return `Int` nanoseconds; see
+    # `builtins._now_ns` for why not `Float` seconds.
+    "now_ns": ((), IntType),
+    "monotonic_ns": ((), IntType),
+    "sleep_ns": ((IntType,), NoneType),
+    # M47 — the process and its environment. `getenv` is an `Option`
+    # because an absent variable and an empty one are different states;
+    # the mutations are `Result` because `setenv(3)` really can fail.
+    "getenv": ((StringType,), lambda: OptionType(StringType())),
+    "setenv": (
+        (StringType, StringType),
+        lambda: ResultType(BoolType(), StringType()),
+    ),
+    "unsetenv": ((StringType,), lambda: ResultType(BoolType(), StringType())),
+    "environ": ((), lambda: MapType(StringType(), StringType())),
+    "cwd": ((), lambda: ResultType(StringType(), StringType())),
+    "chdir": ((StringType,), lambda: ResultType(BoolType(), StringType())),
+    "remove_file": (
+        (StringType,),
+        lambda: ResultType(BoolType(), StringType()),
+    ),
+    "rmdir": ((StringType,), lambda: ResultType(BoolType(), StringType())),
+    "rename": (
+        (StringType, StringType),
+        lambda: ResultType(BoolType(), StringType()),
+    ),
+    "pid": ((), IntType),
+    # M48 — randomness. `Array<Int>` of byte values rather than a
+    # String, because random bytes include `0x00` and an Omni String
+    # cannot hold one.
+    "random_bytes": (
+        (IntType,),
+        lambda: ResultType(ArrayType(IntType()), StringType()),
+    ),
 }
 
 
@@ -355,12 +394,12 @@ class TypeChecker:
             "read_line": self._synth_builtin_read_line,
             "read_all": self._synth_builtin_read_all,
             "write_file": self._synth_builtin_write_file,
-            # M33 — the String library. Each is checked by the shared
-            # `_synth_string_builtin` below rather than by seventeen
-            # near-identical methods: their signatures differ only in
-            # how many Strings they take and what they hand back, and a
-            # table is one place to read them off.
-            **{name: self._synth_string_builtin for name in _STRING_BUILTIN_SIGNATURES},
+            # Every builtin with a fixed signature, checked by the
+            # shared `_synth_simple_builtin` below rather than by one
+            # near-identical method each: they differ only in what they
+            # take and what they hand back, and a table is one place to
+            # read that off. M33's String library and M46's clocks.
+            **{name: self._synth_simple_builtin for name in _SIMPLE_BUILTIN_SIGNATURES},
             # M34 — numbers and Array ordering.
             "abs": self._synth_builtin_abs,
             "min": self._synth_builtin_min_max,
@@ -2930,8 +2969,8 @@ class TypeChecker:
             raise self._error(f"'reverse' expects an Array, got {actual}")
         return NoneType()
 
-    def _synth_string_builtin(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
-        """M33 — every String-library builtin, off one table.
+    def _synth_simple_builtin(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """Every builtin with a fixed signature, off one table.
 
         `AnyType` is accepted wherever a concrete type is expected, the
         same latitude every other builtin here gives it: it is the
@@ -2939,7 +2978,7 @@ class TypeChecker:
         would turn an inference gap into a spurious type error.
         """
         name = expr.callee.name  # type: ignore[union-attr]
-        params, result = _STRING_BUILTIN_SIGNATURES[name]
+        params, result = _SIMPLE_BUILTIN_SIGNATURES[name]
         self._require_arity(expr, name, len(params))
         for position, (arg, expected) in enumerate(zip(expr.args, params)):
             actual = self._synth(arg, env)

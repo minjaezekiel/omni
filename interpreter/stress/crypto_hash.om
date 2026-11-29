@@ -1,0 +1,197 @@
+// `std/crypto.om` under the five oracles.
+//
+// **Nothing random is printed.** `random_bytes` draws from the kernel,
+// so the two runtimes cannot agree on its values and output is compared
+// against `omni run` — only properties are printed: lengths, ranges,
+// and that two draws differ.
+//
+// The loops are for the memory oracles. SHA-256 allocates an Array for
+// the padded message, one for the schedule and one for the digest on
+// every call, and `hex_encode` builds a String per byte pair, so an
+// imbalance of one reference per call is visible to `alloc == free`
+// and `leaks` while the digests printed stay identical. See ADR #79.
+
+import "std/crypto.om" as crypto
+
+// -- the FIPS vectors and the padding boundaries ---------------------
+
+println(crypto.sha256(""))
+println(crypto.sha256("abc"))
+println(crypto.sha256("The quick brown fox jumps over the lazy dog"))
+
+// 55/56 and 119/120 are where the padding spills into another block.
+let boundaries: Array<Int> = [0, 1, 54, 55, 56, 57, 63, 64, 65, 119, 120, 121]
+for n in boundaries {
+    var text = ""
+    var i = 0
+    while i < n {
+        text = text + "a"
+        i = i + 1
+    }
+    println(to_string(n) + " " + crypto.sha256(text))
+}
+
+// -- binary input, including zero bytes ------------------------------
+
+var zeros: Array<Int> = []
+var z = 0
+while z < 64 {
+    push(zeros, 0)
+    z = z + 1
+}
+println("zeros " + crypto.hex_encode(crypto.sha256_bytes(zeros)))
+
+var every: Array<Int> = []
+var b = 0
+while b < 256 {
+    push(every, b)
+    b = b + 1
+}
+println("0..255 " + crypto.hex_encode(crypto.sha256_bytes(every)))
+
+// -- HMAC, across the key-length rules -------------------------------
+
+println(crypto.hmac_sha256("key", "The quick brown fox jumps over the lazy dog"))
+println(crypto.hmac_sha256("", ""))
+
+let key_lengths: Array<Int> = [1, 63, 64, 65, 200]
+for n in key_lengths {
+    var key = ""
+    var i = 0
+    while i < n {
+        key = key + "k"
+        i = i + 1
+    }
+    println(to_string(n) + " " + crypto.hmac_sha256(key, "payload"))
+}
+
+// -- encodings, round tripped in a loop ------------------------------
+
+var round_trips = 0
+var n = 0
+while n < 120 {
+    var data: Array<Int> = []
+    var i = 0
+    while i < n % 20 {
+        push(data, (i * 37 + n) % 256)
+        i = i + 1
+    }
+    let hex = crypto.hex_encode(data)
+    let b64 = crypto.base64_encode(data)
+    match crypto.hex_decode(hex) {
+        case Ok(from_hex) => {
+            match crypto.base64_decode(b64) {
+                case Ok(from_b64) => {
+                    if from_hex == data && from_b64 == data {
+                        round_trips = round_trips + 1
+                    }
+                }
+                case Err(_e) => {}
+            }
+        }
+        case Err(_e) => {}
+    }
+    n = n + 1
+}
+println("round trips " + to_string(round_trips))
+
+// Refusals, which build error Strings.
+let bad_hex: Array<String> = ["abc", "zz", "0g", "00 11"]
+let bad_b64: Array<String> = ["TQ", "TQ=", "T Q==", "TQ=x", "TWFu-A=="]
+var refused = 0
+var r = 0
+while r < 30 {
+    for text in bad_hex {
+        match crypto.hex_decode(text) {
+            case Ok(_x) => {}
+            case Err(_e) => refused = refused + 1
+        }
+    }
+    for text in bad_b64 {
+        match crypto.base64_decode(text) {
+            case Ok(_x) => {}
+            case Err(_e) => refused = refused + 1
+        }
+    }
+    r = r + 1
+}
+println("refused " + to_string(refused))
+
+// -- hashing in a loop, which is where a leak would show -------------
+
+var digest_bytes = 0
+var k = 0
+while k < 200 {
+    let digest = crypto.sha256("message number " + to_string(k))
+    digest_bytes = digest_bytes + len(digest)
+    let mac = crypto.hmac_sha256("key-" + to_string(k % 7), digest)
+    digest_bytes = digest_bytes + len(mac)
+    k = k + 1
+}
+println("hashed " + to_string(digest_bytes))
+
+// -- constant-time comparison ----------------------------------------
+
+println("ct equal " + to_string(crypto.constant_time_equal(crypto.sha256("x"), crypto.sha256("x"))))
+println("ct differ " + to_string(crypto.constant_time_equal(crypto.sha256("x"), crypto.sha256("y"))))
+
+// -- randomness: properties only -------------------------------------
+
+match random_bytes(1000) {
+    case Ok(data) => {
+        println("drew " + to_string(len(data)))
+        var in_range = 0
+        for v in data {
+            if v >= 0 && v <= 255 {
+                in_range = in_range + 1
+            }
+        }
+        println("in range " + to_string(in_range))
+        // Past the 256-byte chunk boundary the buffer must still be
+        // filled; all-zero there would mean only the first chunk ran.
+        var tail_zeros = 0
+        var i = 256
+        while i < 1000 {
+            if data[i] == 0 {
+                tail_zeros = tail_zeros + 1
+            }
+            i = i + 1
+        }
+        println("tail filled " + to_string(tail_zeros < 100))
+    }
+    case Err(e) => println("draw failed " + e)
+}
+
+var distinct = 0
+var d = 0
+while d < 40 {
+    match random_bytes(16) {
+        case Ok(a) => {
+            match random_bytes(16) {
+                case Ok(bb) => {
+                    if a != bb {
+                        distinct = distinct + 1
+                    }
+                }
+                case Err(_e) => {}
+            }
+        }
+        case Err(_e) => {}
+    }
+    d = d + 1
+}
+println("distinct " + to_string(distinct))
+
+match random_bytes(-1) {
+    case Ok(_x) => println("negative accepted")
+    case Err(_e) => println("negative refused")
+}
+
+match crypto.random_hex(16) {
+    case Ok(h) => println("hex len " + to_string(len(h)))
+    case Err(e) => println("hex failed " + e)
+}
+match crypto.random_token(24) {
+    case Ok(t) => println("token len " + to_string(len(t)))
+    case Err(e) => println("token failed " + e)
+}

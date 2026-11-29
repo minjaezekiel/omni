@@ -1,0 +1,470 @@
+// Time — clocks, durations, and the civil calendar.
+//
+// **Written in Omni, not as builtins**, for the reason `std/regex.om`
+// and `std/json.om` are: the tree-walking interpreter and the compiled
+// binary run the *same* calendar arithmetic, so there is no second
+// implementation free to disagree with the first. Only the three things
+// that need the operating system are builtins — `now_ns()`,
+// `monotonic_ns()` and `sleep_ns()` — and everything here is built on
+// those.
+//
+// **Durations are `Int` nanoseconds, everywhere.** Not a `Duration`
+// class and not `Float` seconds. A Float carries 53 bits of mantissa
+// and epoch nanoseconds already need 61, so a Float timestamp loses
+// precision now and loses more every year; CPython split `time.time()`
+// from `time.time_ns()` over exactly this (PEP 564). An `Int` of
+// nanoseconds is exact, is one machine word, needs no allocation, and
+// spans 292 years either side of the epoch.
+//
+// **UTC only.** Local time needs the IANA time-zone database — a
+// multi-megabyte table that changes several times a year by political
+// decision — and a standard library that embeds a stale copy is worse
+// than one that says it does not have it. `utc()` is exact and total;
+// anything claiming to be local time without that database would be a
+// guess.
+
+//: Nanoseconds in a microsecond.
+export let NANOS_PER_MICRO = 1000
+//: Nanoseconds in a millisecond.
+export let NANOS_PER_MILLI = 1000000
+//: Nanoseconds in a second.
+export let NANOS_PER_SECOND = 1000000000
+//: Nanoseconds in a minute.
+export let NANOS_PER_MINUTE = 60000000000
+//: Nanoseconds in an hour.
+export let NANOS_PER_HOUR = 3600000000000
+//: Nanoseconds in a day.
+export let NANOS_PER_DAY = 86400000000000
+
+//: Seconds in a day — the unit the civil calendar works in.
+let SECONDS_PER_DAY = 86400
+
+// -- clocks ----------------------------------------------------------
+
+//: Nanoseconds since the Unix epoch, UTC.
+//:
+//: The wall clock, so it is what a *timestamp* means — and it is
+//: adjustable, so NTP can step it backwards. Never measure a duration
+//: with it; `monotonic()` exists for that.
+export def now() -> Int {
+    return now_ns()
+}
+
+//: Nanoseconds from an arbitrary origin, never decreasing.
+//:
+//: Only the difference between two readings means anything, and only
+//: within one process. Use it for every duration.
+export def monotonic() -> Int {
+    return monotonic_ns()
+}
+
+//: Nanoseconds elapsed since a `monotonic()` reading.
+export def elapsed(since: Int) -> Int {
+    return monotonic_ns() - since
+}
+
+//: Suspend for at least `ns` nanoseconds. A non-positive `ns` returns
+//: immediately, because a computed deadline goes negative exactly when
+//: it has already passed.
+export def sleep(ns: Int) {
+    sleep_ns(ns)
+}
+
+//: Suspend for at least `ms` milliseconds.
+export def sleep_millis(ms: Int) {
+    sleep_ns(ms * NANOS_PER_MILLI)
+}
+
+// -- durations -------------------------------------------------------
+
+//: `n` seconds as nanoseconds.
+export def seconds(n: Int) -> Int {
+    return n * NANOS_PER_SECOND
+}
+
+//: `n` milliseconds as nanoseconds.
+export def millis(n: Int) -> Int {
+    return n * NANOS_PER_MILLI
+}
+
+//: `n` microseconds as nanoseconds.
+export def micros(n: Int) -> Int {
+    return n * NANOS_PER_MICRO
+}
+
+//: A nanosecond duration as seconds. Lossy, and deliberately explicit
+//: about it: this is the one place precision is given away, and the
+//: caller asked for it. An `Int` widens to `Float` in the division, so
+//: there is no conversion to get wrong.
+export def as_seconds(ns: Int) -> Float {
+    return ns / 1000000000.0
+}
+
+//: A nanosecond duration as milliseconds. Lossy, as above.
+export def as_millis(ns: Int) -> Float {
+    return ns / 1000000.0
+}
+
+// -- floor division, which the calendar needs -------------------------
+
+//: `a / b` rounded toward negative infinity.
+//:
+//: Omni's `/` **truncates**, like C: `-7 / 2` is `-3`, not `-4`. The
+//: calendar needs the other one for dates before 1970, and writing it
+//: out once here is why the conversions below are total rather than
+//: correct-for-positive-inputs. Verified in both directions against
+//: Python's `//` in the tests.
+def floor_div(a: Int, b: Int) -> Int {
+    let q = a / b
+    if a % b != 0 && ((a < 0) != (b < 0)) {
+        return q - 1
+    }
+    return q
+}
+
+//: `a % b` with the sign of `b`, so the result is never negative for a
+//: positive `b`.
+def floor_mod(a: Int, b: Int) -> Int {
+    return a - floor_div(a, b) * b
+}
+
+// -- the civil calendar ----------------------------------------------
+
+//: A point in time, broken into UTC calendar fields.
+//:
+//: A value class, so it is seven machine words copied rather than a
+//: heap allocation (ADR #66). Nothing here is reference counted.
+export class DateTime {
+    year: Int,
+    month: Int,
+    day: Int,
+    hour: Int,
+    minute: Int,
+    second: Int,
+    nanosecond: Int
+}
+
+//: Whether `year` is a leap year in the proleptic Gregorian calendar.
+export def is_leap_year(year: Int) -> Bool {
+    if year % 4 != 0 {
+        return false
+    }
+    if year % 100 != 0 {
+        return true
+    }
+    return year % 400 == 0
+}
+
+//: Days in `month` of `year`. Returns 0 for a month outside 1..12.
+export def days_in_month(year: Int, month: Int) -> Int {
+    if month < 1 || month > 12 {
+        return 0
+    }
+    if month == 2 {
+        if is_leap_year(year) {
+            return 29
+        }
+        return 28
+    }
+    if month == 4 || month == 6 || month == 9 || month == 11 {
+        return 30
+    }
+    return 31
+}
+
+//: Days since 1970-01-01 for a civil date.
+//:
+//: Howard Hinnant's `days_from_civil` (`chrono`-Compatible Low-Level
+//: Date Algorithms), which is what libc++ and Go's `time` both use in
+//: substance. It is exact for every year in the proleptic Gregorian
+//: calendar and uses **no** division by a negative number — the era is
+//: shifted explicitly instead, which is precisely why truncating
+//: division is enough. See docs/references.md.
+def days_from_civil(year: Int, month: Int, day: Int) -> Int {
+    var y = year
+    if month <= 2 {
+        y = y - 1
+    }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    var mp = month + 9
+    if month > 2 {
+        mp = month - 3
+    }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+//: The civil date `days` after 1970-01-01, as `[year, month, day]`.
+//:
+//: Hinnant's `civil_from_days`, the inverse of the above.
+def civil_from_days(days: Int) -> Array<Int> {
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    var month = mp + 3
+    if mp >= 10 {
+        month = mp - 9
+    }
+    var year = yoe + era * 400
+    if month <= 2 {
+        year = year + 1
+    }
+    return [year, month, day]
+}
+
+//: A nanosecond timestamp as UTC calendar fields.
+//:
+//: Total: every `Int` maps to a date, including negative ones, which
+//: are the years before 1970.
+export def utc(ns: Int) -> DateTime {
+    let total_seconds = floor_div(ns, NANOS_PER_SECOND)
+    let nanosecond = floor_mod(ns, NANOS_PER_SECOND)
+    let days = floor_div(total_seconds, SECONDS_PER_DAY)
+    let rest = floor_mod(total_seconds, SECONDS_PER_DAY)
+    let date = civil_from_days(days)
+    return DateTime {
+        year: date[0],
+        month: date[1],
+        day: date[2],
+        hour: rest / 3600,
+        minute: (rest / 60) % 60,
+        second: rest % 60,
+        nanosecond: nanosecond
+    }
+}
+
+//: UTC calendar fields back to a nanosecond timestamp.
+//:
+//: The exact inverse of `utc` for any `DateTime` that `utc` produced.
+//: Out-of-range fields are *normalised* rather than refused — month 13
+//: is January of the next year — because the arithmetic is total and
+//: refusing would mean a `Result` on every call to serve a mistake the
+//: caller can make only deliberately.
+export def timestamp(dt: DateTime) -> Int {
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    let secs = days * SECONDS_PER_DAY + dt.hour * 3600 + dt.minute * 60 + dt.second
+    return secs * NANOS_PER_SECOND + dt.nanosecond
+}
+
+//: Day of the week, 1 = Monday through 7 = Sunday (ISO 8601).
+export def weekday(dt: DateTime) -> Int {
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    // 1970-01-01 was a Thursday, so day 0 is ISO weekday 4.
+    return floor_mod(days + 3, 7) + 1
+}
+
+//: Day of the year, 1 = 1 January.
+export def day_of_year(dt: DateTime) -> Int {
+    let first = days_from_civil(dt.year, 1, 1)
+    return days_from_civil(dt.year, dt.month, dt.day) - first + 1
+}
+
+// -- formatting ------------------------------------------------------
+
+//: `n` as a decimal string, left-padded with zeros to `width`.
+def pad(n: Int, width: Int) -> String {
+    var text = to_string(n)
+    var sign = ""
+    if n < 0 {
+        sign = "-"
+        text = substring(text, 1, len(text))
+    }
+    while len(text) < width {
+        text = "0" + text
+    }
+    return sign + text
+}
+
+//: RFC 3339 / ISO 8601, always UTC, always `Z`.
+//:
+//: Fractional seconds appear only when they are nonzero, and then as
+//: exactly nine digits. A format that is sometimes `.000000000` and
+//: sometimes absent is harder to read and no easier to parse than one
+//: that is absent when there is nothing to say.
+export def iso8601(dt: DateTime) -> String {
+    var text = pad(dt.year, 4) + "-" + pad(dt.month, 2) + "-" + pad(dt.day, 2)
+    text = text + "T" + pad(dt.hour, 2) + ":" + pad(dt.minute, 2) + ":" + pad(dt.second, 2)
+    if dt.nanosecond != 0 {
+        text = text + "." + pad(dt.nanosecond, 9)
+    }
+    return text + "Z"
+}
+
+//: A nanosecond timestamp straight to RFC 3339.
+export def format(ns: Int) -> String {
+    return iso8601(utc(ns))
+}
+
+// -- parsing ---------------------------------------------------------
+
+//: Whether every byte of `text` is an ASCII digit, and there is at
+//: least one.
+def all_digits(text: String) -> Bool {
+    if len(text) == 0 {
+        return false
+    }
+    var i = 0
+    while i < len(text) {
+        let c = byte_at(text, i)
+        if c < 48 || c > 57 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+//: A fixed-width unsigned decimal field.
+def field(text: String, start: Int, width: Int) -> Result<Int, String> {
+    if start + width > len(text) {
+        return Err("too short")
+    }
+    let piece = substring(text, start, start + width)
+    if !all_digits(piece) {
+        return Err("expected " + to_string(width) + " digits, got '" + piece + "'")
+    }
+    match to_int(piece) {
+        case Some(value) => return Ok(value)
+        case none => return Err("not a number: '" + piece + "'")
+    }
+}
+
+//: One expected byte.
+def expect_byte(text: String, at: Int, want: Int, what: String) -> Result<Bool, String> {
+    if at >= len(text) {
+        return Err("expected " + what + " at " + to_string(at) + ", found end of input")
+    }
+    if byte_at(text, at) != want {
+        return Err("expected " + what + " at " + to_string(at))
+    }
+    return Ok(true)
+}
+
+//: Parse `YYYY-MM-DDTHH:MM:SS[.fraction]Z`.
+//:
+//: **UTC only**: the trailing `Z` is required and a numeric offset is
+//: refused rather than silently ignored, because reading `+05:00` as if
+//: it were `Z` would be wrong by five hours and look like it worked.
+//: A lowercase `t`/`z` is accepted, which RFC 3339 permits.
+//:
+//: The fraction may be 1 to 9 digits and is scaled to nanoseconds, so
+//: `.5` is 500000000 and not 5.
+export def parse_iso8601(text: String) -> Result<DateTime, String> {
+    if len(text) < 20 {
+        return Err("'" + text + "' is too short for an RFC 3339 timestamp")
+    }
+    let year = field(text, 0, 4)
+    if is_err(year) { return Err("year: " + unwrap_err(year)) }
+    match expect_byte(text, 4, 45, "'-'") {
+        case Ok(_ok) => {}
+        case Err(e) => return Err(e)
+    }
+    let month = field(text, 5, 2)
+    if is_err(month) { return Err("month: " + unwrap_err(month)) }
+    match expect_byte(text, 7, 45, "'-'") {
+        case Ok(_ok) => {}
+        case Err(e) => return Err(e)
+    }
+    let day = field(text, 8, 2)
+    if is_err(day) { return Err("day: " + unwrap_err(day)) }
+    let sep = byte_at(text, 10)
+    if sep != 84 && sep != 116 {
+        return Err("expected 'T' at 10")
+    }
+    let hour = field(text, 11, 2)
+    if is_err(hour) { return Err("hour: " + unwrap_err(hour)) }
+    match expect_byte(text, 13, 58, "':'") {
+        case Ok(_ok) => {}
+        case Err(e) => return Err(e)
+    }
+    let minute = field(text, 14, 2)
+    if is_err(minute) { return Err("minute: " + unwrap_err(minute)) }
+    match expect_byte(text, 16, 58, "':'") {
+        case Ok(_ok) => {}
+        case Err(e) => return Err(e)
+    }
+    let second = field(text, 17, 2)
+    if is_err(second) { return Err("second: " + unwrap_err(second)) }
+
+    var at = 19
+    var nanosecond = 0
+    if at < len(text) && byte_at(text, at) == 46 {
+        at = at + 1
+        var digits = ""
+        while at < len(text) {
+            let c = byte_at(text, at)
+            if c < 48 || c > 57 {
+                at = at
+                break
+            }
+            digits = digits + from_byte(c)
+            at = at + 1
+        }
+        if len(digits) == 0 {
+            return Err("'.' must be followed by at least one digit")
+        }
+        if len(digits) > 9 {
+            return Err("more than nanosecond precision: '." + digits + "'")
+        }
+        // Scaled, not read as an integer: `.5` is half a second.
+        while len(digits) < 9 {
+            digits = digits + "0"
+        }
+        match to_int(digits) {
+            case Some(value) => nanosecond = value
+            case none => return Err("bad fraction: '" + digits + "'")
+        }
+    }
+    if at >= len(text) {
+        return Err("expected 'Z' — only UTC timestamps are accepted")
+    }
+    let zone = byte_at(text, at)
+    if zone != 90 && zone != 122 {
+        return Err(
+            "expected 'Z' at " + to_string(at) +
+            " — only UTC timestamps are accepted, not an offset"
+        )
+    }
+    if at + 1 != len(text) {
+        return Err("trailing text after 'Z'")
+    }
+
+    let m = unwrap(month)
+    let d = unwrap(day)
+    if m < 1 || m > 12 {
+        return Err("month " + to_string(m) + " is out of range")
+    }
+    let limit = days_in_month(unwrap(year), m)
+    if d < 1 || d > limit {
+        return Err(
+            "day " + to_string(d) + " is out of range for month " + to_string(m)
+        )
+    }
+    if unwrap(hour) > 23 {
+        return Err("hour " + to_string(unwrap(hour)) + " is out of range")
+    }
+    if unwrap(minute) > 59 {
+        return Err("minute " + to_string(unwrap(minute)) + " is out of range")
+    }
+    // 60 is a leap second; refused, because the Unix timestamp it would
+    // map to is the same as 00 of the next minute and a caller
+    // comparing timestamps would see two different strings as equal.
+    if unwrap(second) > 59 {
+        return Err("second " + to_string(unwrap(second)) + " is out of range")
+    }
+    return Ok(DateTime {
+        year: unwrap(year),
+        month: m,
+        day: d,
+        hour: unwrap(hour),
+        minute: unwrap(minute),
+        second: unwrap(second),
+        nanosecond: nanosecond
+    })
+}

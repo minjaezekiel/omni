@@ -1796,17 +1796,42 @@ class LLVMCodegen:
         return global_var
 
     def _string_constant(self, text: str) -> ir.Value:
-        # Instruction form (a real `getelementptr` in the current
-        # block) — for use inside a function/`main` body, where a
-        # builder position exists. Field 2 is the character data; fields
-        # 0 and 1 are the cached length and the ARC header, neither of
-        # which anything outside this file names.
-        assert self.builder is not None
+        """A string literal's payload pointer, as a **constant**.
+
+        Field 2 is the character data; fields 0 and 1 are the cached
+        length and the ARC header, neither of which anything outside
+        this file names.
+
+        **A constant expression, not a `getelementptr` instruction.** It
+        used to be the latter — emitted into whatever block the builder
+        happened to be positioned in — and that is only correct while
+        the pointer is used in that same block. The moment a literal
+        outlives its block the module is malformed, and LLVM says so:
+
+            def f(n: Int) -> String {
+                var sign = "a"
+                if n < 0 { sign = "b" }
+                return sign
+            }
+
+        failed to compile with `Instruction does not dominate all
+        uses!`, because the GEP for `"a"` was emitted in the entry block
+        while the release of the overwritten value sits in the branch.
+        A `var` holding a String and conditionally reassigned -- which
+        is about as ordinary as code gets -- could not be compiled at
+        all, though `omni run` ran it fine. Found by writing
+        `std/time.om`, whose `pad()` is exactly that shape.
+
+        A GEP on a global with constant indices *is* a constant: it has
+        no position, so it dominates every use by construction, and the
+        defect cannot come back in a different shape. It also emits no
+        instruction, so this is strictly less code as well as correct
+        code -- and it needs no builder, which is what let the two
+        former call paths (body and global initialiser) become one.
+        """
         global_var = self._get_or_create_string_global(text)
         zero = ir.Constant(_I32, 0)
-        return self.builder.gep(
-            global_var, [zero, ir.Constant(_I32, 2), zero], inbounds=True
-        )
+        return global_var.gep([zero, ir.Constant(_I32, 2), zero])
 
 def compile_to_object(
     program: Program,

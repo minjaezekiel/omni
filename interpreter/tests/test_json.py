@@ -29,41 +29,16 @@ import tempfile
 
 import pytest
 
+import two_runtimes
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def _run(body: str, *, native: bool) -> str:
-    """Run `body` with `std/json.om` imported as `json`, one runtime."""
-    source = 'import "std/json.om" as json\n\n' + body
-    with tempfile.TemporaryDirectory() as tmp:
-        path = pathlib.Path(tmp) / "driver.om"
-        path.write_text(source)
-        from omnilang.cli import main as omni_main
-
-        if native:
-            binary = pathlib.Path(tmp) / "driver"
-            assert omni_main(["build", str(path), "-o", str(binary)]) == 0
-            done = subprocess.run([str(binary)], capture_output=True, text=True)
-        else:
-            done = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "import sys; from omnilang.cli import main; sys.exit(main(sys.argv[1:]))",
-                    "run",
-                    str(path),
-                ],
-                capture_output=True,
-                text=True,
-                cwd=str(ROOT / "interpreter"),
-            )
-        assert done.returncode == 0, done.stderr
-        return done.stdout
+    return two_runtimes.output(body, native=native, prelude='import "std/json.om" as json\n\n')
 
 
-RUNTIMES = pytest.mark.parametrize(
-    "native", (False, True), ids=("interpreted", "native")
-)
+RUNTIMES = two_runtimes.RUNTIMES
 
 
 def _omni_literal(text: str) -> str:

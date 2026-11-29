@@ -496,6 +496,102 @@ reason — particularly a `\r` from a CRLF file read on a Unix host.
 A final line with no terminator is still a line. Only "end of input with
 nothing read" is `none`.
 
+### Time (M46)
+
+Three builtins, and `std/time.om` on top of them.
+
+| Call | Type | Notes |
+|---|---|---|
+| `now_ns()` | `() -> Int` | nanoseconds since the Unix epoch, UTC |
+| `monotonic_ns()` | `() -> Int` | nanoseconds from an arbitrary origin, never decreasing |
+| `sleep_ns(n)` | `(Int) -> None` | a non-positive `n` returns at once |
+
+**Nanoseconds as an `Int`, not seconds as a `Float`.** A `Float` has 53
+bits of mantissa and epoch nanoseconds need 61, so a `Float` timestamp
+loses precision now and loses more every year. `std/time.om` offers
+`as_seconds()` where a caller wants to give that away.
+
+**Two clocks, and they are not interchangeable.** `now_ns` is the wall
+clock: it is what a timestamp means and it is adjustable, so a duration
+computed from two readings can be negative. `monotonic_ns` only moves
+forward and its origin is arbitrary, so only the *difference* between
+two readings means anything, and only within one process.
+
+`std/time.om` adds durations (`seconds`, `millis`, `micros`,
+`as_seconds`, `elapsed`), the civil calendar (`utc`, `timestamp`,
+`weekday`, `day_of_year`, `is_leap_year`, `days_in_month`) and RFC 3339
+(`iso8601`, `format`, `parse_iso8601`). **UTC only**: local time needs
+the IANA time-zone database, which changes several times a year by
+political decision, and a stale embedded copy is worse than none.
+
+### The process and its environment (M47)
+
+| Call | Type | Notes |
+|---|---|---|
+| `getenv(name)` | `(String) -> Option<String>` | `none` is *unset*; `Some("")` is set-and-empty |
+| `setenv(name, value)` | `(String, String) -> Result<Bool, String>` | an empty name, or one containing `=`, is refused |
+| `unsetenv(name)` | `(String) -> Result<Bool, String>` | removing what is not there is success |
+| `environ()` | `() -> Map<String, String>` | a snapshot, split at each entry's **first** `=` |
+| `cwd()` | `() -> Result<String, String>` | fails if the directory was deleted underneath |
+| `chdir(path)` | `(String) -> Result<Bool, String>` | |
+| `remove_file(path)` | `(String) -> Result<Bool, String>` | `unlink(2)`; refuses a directory |
+| `rmdir(path)` | `(String) -> Result<Bool, String>` | one **empty** directory, never a tree |
+| `rename(from, to)` | `(String, String) -> Result<Bool, String>` | atomic within a filesystem |
+| `pid()` | `() -> Int` | cannot fail |
+
+**`getenv` is an `Option` because unset and empty are different
+states.** `PAGER=""` means "no pager", not "no preference", and
+returning `""` for both makes that unsayable.
+
+**`rmdir` is not recursive.** `rm -rf` behind a short name is an
+unbounded delete, and the usual mistake destroys everything reachable.
+`std/os.om`'s `remove_tree` is the recursive form, with the recursion
+written out and `""` and `/` refused.
+
+`std/os.om` adds `walk`, `remove_tree`, `copy_file`, `write_under`,
+`home`, `temp_dir`, `env_or` and `is_file`. It deliberately does **not**
+re-export the builtins above: a second name for one thing is how two
+names drift apart.
+
+`std/os/path.om` is lexical path manipulation — `join`, `join_all`,
+`basename`, `dirname`, `extension`, `stem`, `is_absolute`, `components`,
+`normalize` — matching POSIX exactly as CPython's `posixpath` defines
+it. Nothing in it touches the disk, so `normalize` cannot fail and
+cannot be raced; it also does not follow symlinks, and so may name a
+different file than resolving the path would.
+
+**It is `path`, not `os.path`.** A qualified reference in Omni is always
+exactly two segments ([spec/14](./14-modules-and-packages.md)), so there
+is no namespace tree to hang a third on. Import it `as path`, which is
+also what Python's `os.path` actually is — a separate module exposed
+under a name.
+
+### Randomness and cryptography (M48)
+
+| Call | Type | Notes |
+|---|---|---|
+| `random_bytes(n)` | `(Int) -> Result<Array<Int>, String>` | CSPRNG bytes, values 0..255 |
+
+**`Array<Int>`, not `String`.** Random bytes include `0x00`, and an Omni
+String is NUL-terminated *and* length-cached, so it cannot hold one —
+the same invariant behind `from_byte(0)`'s refusal.
+
+One builtin, because a CSPRNG needs the operating system: anything else
+is predictable and so is not randomness. `std/crypto.om` builds the rest
+in Omni — `sha256`, `sha256_bytes`, `hmac_sha256`, `hex_encode`,
+`hex_decode`, `base64_encode`, `base64_decode`, `constant_time_equal`,
+`random_hex`, `random_token`.
+
+**`base64_decode` is strict** — length a multiple of 4, padding only as
+a trailing run, no characters outside the alphabet. A lenient decoder
+lets two different inputs decode to the same bytes, which is one of the
+ways a signature check gets bypassed.
+
+**There is no password hashing function.** A password needs a
+deliberately slow, memory-hard function; SHA-256 is the opposite by
+design, so the function that would invite the mistake is absent rather
+than present with a warning.
+
 ### The rest of the filesystem (M44)
 
 | Call | Type | Notes |

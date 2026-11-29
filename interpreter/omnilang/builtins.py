@@ -973,6 +973,282 @@ def _wrapping(op: str) -> Callable[..., Any]:
     return apply
 
 
+# -- M48: randomness ---------------------------------------------------
+#
+# **One builtin, and it has to be one.** A cryptographically secure
+# random number generator cannot be written in Omni: it needs the
+# operating system's entropy pool, and anything else — a seeded PRNG, a
+# hash of the clock — is predictable and therefore not random for any
+# purpose that matters. So this is the primitive, and `std/crypto.om`
+# builds everything else on it.
+#
+# **`Array<Int>`, not `String`.** Random bytes include `0x00`, and an
+# Omni String is NUL-terminated *and* carries a cached length, so a
+# String holding a zero byte would have a length that disagrees with its
+# bytes. That is the same invariant that makes `from_byte(0)` a refusal
+# (ADR #74). An array of byte values has no such constraint, and
+# `crypto.hex_encode` turns it into text when text is what is wanted.
+
+
+def _random_bytes(count: Any) -> Any:
+    """`random_bytes(n) -> Result<Array<Int>, String>` — `n` CSPRNG bytes.
+
+    `os.urandom` here; `getentropy(2)` in the native backend. Both draw
+    from the same kernel pool, so neither is a fallback for the other
+    and there is no seeding to get wrong.
+
+    A `Result` rather than a panic because the draw genuinely can fail:
+    on a system with no entropy source `getentropy` returns `ENOSYS`,
+    and a program that needs a key is better told than killed.
+    """
+    import os
+
+    if isinstance(count, bool) or not isinstance(count, int):
+        return ErrValue(
+            f"'random_bytes' expects an Int, got {_type_name(count)}"
+        )
+    if count < 0:
+        return ErrValue(f"'random_bytes' cannot draw {count} bytes")
+    try:
+        return OkValue([byte for byte in os.urandom(count)])
+    except OSError as e:
+        return ErrValue(_os_error(e))
+
+
+# -- M47: the process and its environment -----------------------------
+#
+# The environment, the working directory, and the three filesystem
+# mutations M44 left out (`remove_file`, `rename`, `rmdir`).
+#
+# **`getenv` is an `Option`, not a `String`.** An absent variable and
+# one set to the empty string are different states, and every caller
+# that cares has to be able to tell them apart — `PAGER=""` means "no
+# pager", not "no preference". Returning `""` for both would make that
+# distinction unavailable with no way to get it back.
+#
+# **Mutating the environment returns a `Result`** because `setenv` can
+# fail: an empty name, or a name containing `=`, is `EINVAL`. The
+# obvious signature of `setenv(k, v)` returning nothing would discard
+# a real error.
+
+
+def _getenv(name: Any) -> Any:
+    """`getenv(name) -> Option<String>` — absent is `none`."""
+    import os
+
+    key = _io_path("getenv", name)
+    value = os.environ.get(key)
+    return NoneValue() if value is None else SomeValue(value)
+
+
+def _setenv(name: Any, value: Any) -> Any:
+    """`setenv(name, value) -> Result<Bool, String>`.
+
+    Refuses an empty name and a name containing `=`, which is what
+    `setenv(3)` does with `EINVAL` — checked here rather than left to
+    the OS so that both runtimes refuse identically, since CPython's
+    `os.environ` raises a `ValueError` for its own reasons at its own
+    times.
+    """
+    import os
+
+    key = _io_path("setenv", name)
+    text = _io_path("setenv", value)
+    if key == "" or "=" in key or "\0" in key:
+        return ErrValue(
+            f"'{key}' is not a usable environment variable name"
+        )
+    try:
+        os.environ[key] = text
+    except (OSError, ValueError) as e:
+        return ErrValue(str(e))
+    return OkValue(True)
+
+
+def _unsetenv(name: Any) -> Any:
+    """`unsetenv(name) -> Result<Bool, String>`.
+
+    Removing a name that is not there is **success**, matching
+    `unsetenv(3)` and the reasoning behind `mkdir -p`: the caller wanted
+    the name gone and it is gone.
+    """
+    import os
+
+    key = _io_path("unsetenv", name)
+    if key == "" or "=" in key:
+        return ErrValue(f"'{key}' is not a usable environment variable name")
+    os.environ.pop(key, None)
+    return OkValue(True)
+
+
+def _environ() -> Any:
+    """`environ() -> Map<String, String>` — a snapshot, not a view.
+
+    A copy, so iterating it while calling `setenv` is well defined. A
+    live view would need the Map to be a different kind of object than
+    every other Map in the language.
+    """
+    import os
+
+    return dict(os.environ)
+
+
+def _cwd() -> Any:
+    """`cwd() -> Result<String, String>`.
+
+    A `Result` because it genuinely fails: the directory can be deleted
+    while the process is in it, and then `getcwd(3)` returns `ENOENT`.
+    """
+    import os
+
+    try:
+        return OkValue(os.getcwd())
+    except OSError as e:
+        return ErrValue(_os_error(e))
+
+
+def _chdir(path: Any) -> Any:
+    """`chdir(path) -> Result<Bool, String>`."""
+    import os
+
+    target = _io_path("chdir", path)
+    try:
+        os.chdir(target)
+    except OSError as e:
+        return ErrValue(_os_error(e))
+    return OkValue(True)
+
+
+def _remove_file(path: Any) -> Any:
+    """`remove_file(path) -> Result<Bool, String>` — `unlink(2)`.
+
+    Named `remove_file` rather than `remove` because `remove` is already
+    the Map builtin, and rather than `unlink` because that name explains
+    the implementation instead of the intent. It refuses a directory,
+    which `unlink` does for us: `rmdir` is the one for those.
+    """
+    import os
+
+    target = _io_path("remove_file", path)
+    try:
+        os.unlink(target)
+    except OSError as e:
+        return ErrValue(_os_error(e))
+    return OkValue(True)
+
+
+def _rmdir(path: Any) -> Any:
+    """`rmdir(path) -> Result<Bool, String>` — one empty directory.
+
+    **Not recursive, deliberately.** `rm -rf` as a one-call builtin is
+    an unbounded delete behind a short name, and the usual mistake —
+    a path that is empty or `/` — destroys everything reachable.
+    A caller that wants a tree can walk it with `list_dir` and see the
+    recursion in its own code.
+    """
+    import os
+
+    target = _io_path("rmdir", path)
+    try:
+        os.rmdir(target)
+    except OSError as e:
+        return ErrValue(_os_error(e))
+    return OkValue(True)
+
+
+def _rename(source: Any, destination: Any) -> Any:
+    """`rename(from, to) -> Result<Bool, String>` — `rename(2)`.
+
+    Atomic within one filesystem, which is what makes it the way to
+    publish a file written under a temporary name. Across filesystems it
+    fails with `EXDEV` rather than silently copying, and the error says
+    so.
+    """
+    import os
+
+    src = _io_path("rename", source)
+    dst = _io_path("rename", destination)
+    try:
+        os.rename(src, dst)
+    except OSError as e:
+        return ErrValue(_os_error(e))
+    return OkValue(True)
+
+
+def _pid() -> Any:
+    """`pid() -> Int` — this process's id. Cannot fail."""
+    import os
+
+    return os.getpid()
+
+
+# -- M46: time --------------------------------------------------------
+#
+# **Nanoseconds as an `Int`, not seconds as a `Float`.** A Float carries
+# 53 bits of mantissa; epoch nanoseconds today need 61, so a Float
+# `now()` silently loses a few hundred nanoseconds and loses more every
+# year. CPython split `time.time()` from `time.time_ns()` for exactly
+# this reason (PEP 564). The primitive is therefore exact and
+# `std/time.om` offers the Float form on top, where the caller can see
+# the precision being given away.
+#
+# **Two clocks, because neither can do the other's job.** `now_ns` is
+# the wall clock: it is what a timestamp means, and it can jump
+# backwards when NTP corrects it. `monotonic_ns` only ever moves
+# forward, so it is what a *duration* must be measured with, and its
+# origin is arbitrary — comparing two monotonic readings from different
+# processes is meaningless.
+
+
+def _now_ns() -> Any:
+    """`now_ns() -> Int` — nanoseconds since the Unix epoch (UTC).
+
+    Not for measuring elapsed time: this clock is adjustable, so a
+    duration computed from two readings can be negative. `monotonic_ns`
+    is the one for that.
+    """
+    import time
+
+    return time.time_ns()
+
+
+def _monotonic_ns() -> Any:
+    """`monotonic_ns() -> Int` — nanoseconds from an arbitrary origin.
+
+    Only the *difference* between two readings means anything. The
+    native backend reads `CLOCK_UPTIME_RAW` on Darwin and
+    `CLOCK_MONOTONIC` on Linux, which is what CPython's
+    `time.monotonic_ns()` reads on each — measured, not assumed, because
+    Darwin's `CLOCK_MONOTONIC` is a *different* clock that also counts
+    time the machine spent asleep. See `RuntimeHelpers._clock_id`.
+    """
+    import time
+
+    return time.monotonic_ns()
+
+
+def _sleep_ns(nanoseconds: Any) -> Any:
+    """`sleep_ns(n)` — suspend for at least `n` nanoseconds.
+
+    **A non-positive `n` does not sleep**, rather than failing. A
+    duration is usually computed — `deadline - monotonic_ns()` — and
+    goes negative exactly when the deadline has already passed, so every
+    caller would otherwise wrap this in `if left > 0`. The same
+    reasoning that makes `mkdir` idempotent. CPython's `time.sleep`
+    raises on a negative argument and `nanosleep(2)` returns `EINVAL`;
+    both are the wrong answer for a caller doing arithmetic.
+    """
+    import time
+
+    if isinstance(nanoseconds, bool) or not isinstance(nanoseconds, int):
+        raise OmniRuntimeError(
+            f"'sleep_ns' expects an Int, got {_type_name(nanoseconds)}"
+        )
+    if nanoseconds > 0:
+        time.sleep(nanoseconds / 1_000_000_000)
+    return None
+
+
 BUILTINS: dict[str, tuple[int, Callable[..., Any]]] = {
     "push": (2, _array_push),
     "pop": (1, _array_pop),
@@ -1001,6 +1277,23 @@ BUILTINS: dict[str, tuple[int, Callable[..., Any]]] = {
     "read_file": (1, _read_file),
     "read_line": (0, _read_line),
     "read_all": (0, _read_all),
+    # M46 — time.
+    "now_ns": (0, _now_ns),
+    "monotonic_ns": (0, _monotonic_ns),
+    "sleep_ns": (1, _sleep_ns),
+    # M47 — the process and its environment.
+    "getenv": (1, _getenv),
+    "setenv": (2, _setenv),
+    "unsetenv": (1, _unsetenv),
+    "environ": (0, _environ),
+    "cwd": (0, _cwd),
+    "chdir": (1, _chdir),
+    "remove_file": (1, _remove_file),
+    "rmdir": (1, _rmdir),
+    "rename": (2, _rename),
+    "pid": (0, _pid),
+    # M48 — randomness.
+    "random_bytes": (1, _random_bytes),
     "write_file": (2, _write_file),
     # M33 — the String library.
     "split": (2, _split),

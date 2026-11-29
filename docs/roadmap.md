@@ -3275,6 +3275,61 @@ function that returns nothing cannot say so in a generic position —
 `Result<None, String>` has to be written `Result<Bool, String>` with a
 `true` that carries nothing.
 
+### M46 — Time ✅
+
+**Complete — see ADR #77.** `now_ns`, `monotonic_ns`, `sleep_ns`, and
+`std/time.om`: durations, Hinnant's civil-calendar conversions, RFC
+3339. Nanoseconds as an `Int` throughout, because a `Float` cannot hold
+an epoch nanosecond count. UTC only — local time needs the IANA
+database, and a stale embedded copy is worse than none.
+
+`CLOCK_MONOTONIC` is **not** the monotonic clock to read on Darwin: it
+is `6` there against `1` on Linux, and it counts time the machine spent
+asleep. `CLOCK_UPTIME_RAW` (`8`) is the one that matches, and is what
+CPython reads. The three readings that settle it are in the ADR.
+
+Writing the module found that **a `var` holding a String and
+conditionally reassigned inside a function could not be compiled at
+all** — a string literal's pointer was a `getelementptr` *instruction*,
+so it died with its block. It is a constant expression now.
+
+### M47 — The process, its environment, and paths ✅
+
+**Complete — see ADR #78.** Ten builtins (`getenv`, `setenv`,
+`unsetenv`, `environ`, `cwd`, `chdir`, `remove_file`, `rmdir`, `rename`,
+`pid`), `std/os.om` for what they do not give you, and
+`std/os/path.om` matching `posixpath` exactly.
+
+`os.path.join` **cannot exist**: spec/14 fixes a qualified reference at
+exactly two segments, so `path` is a sibling module imported `as path`
+— which is what Python's `os.path` actually is.
+
+`rmdir` removes one empty directory and is not recursive; `rm -rf`
+behind a short builtin name is an unbounded delete. The recursive form
+is `os.remove_tree`, in Omni, refusing `""` and `/`.
+
+### M48 — Hashing, MACs, encodings, randomness ✅
+
+**Complete — see ADR #79.** `random_bytes` as the one builtin, because a
+CSPRNG must come from the kernel, and `std/crypto.om` for the rest:
+SHA-256, HMAC-SHA256, hex, base64, constant-time comparison.
+
+`getentropy` refuses more than **256 bytes** at a time — 257 is
+`EINVAL`, measured — so a larger request must loop or it fails outright.
+`getrandom` is Linux-only, so `getentropy` is the single symbol that
+serves both targets.
+
+No password hashing function, deliberately: a password needs a slow,
+memory-hard function, and SHA-256 is the opposite by design.
+
+**Still open**: `None` is not spellable as a type annotation, and M47
+made it concrete rather than cosmetic. `write_file` returns
+`Result<None, String>`, which an Omni function **cannot declare** — so
+`os.copy_file` and `os.write_under` have to unwrap and rebuild the
+result rather than forward it. Fixing the annotation alone is not
+enough; a way to spell the *value* is needed too, and that is a language
+design decision rather than a repair.
+
 ## Phase E — Omni compiles itself to native code (after Phase D)
 
 **Not a rewrite in C.** That was asked, researched and rejected — see ADR

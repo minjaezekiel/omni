@@ -2399,6 +2399,113 @@ class IRToLLVM(LLVMCodegen):
         self.builder = ir.IRBuilder(ready)
         return self._read_promise(handle, inst.type)
 
+    # -- M48: randomness -----------------------------------------------------
+
+    def _emit_random_bytes(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        err_slot = self.builder.alloca(_I8_PTR, name="rand.err")
+        bytes_ = self.builder.call(
+            self.runtime.random_bytes(), [self._operands(inst)[0], err_slot]
+        )
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned(
+                "!=", bytes_, ir.Constant(bytes_.type, None)
+            ),
+            lambda: [bytes_],
+            lambda: [self.builder.load(err_slot)],
+        )
+
+    # -- M47: the process and its environment -------------------------------
+    #
+    # The six mutations all return null-or-message, so each is one line
+    # through `_message_result` — the `Result` is built by the helper
+    # `write_file` and `mkdir` already share rather than per call.
+
+    def _emit_getenv(self, inst: omniir.Inst) -> ir.Value:
+        """`getenv(name) -> Option<String>`.
+
+        Null means absent, which is `none` — not an `Err`. An absent
+        variable is an answer, and the one place a `Result` would be
+        actively harmful is here, where every caller would unwrap an
+        error that only ever means what `none` already says.
+        """
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        value = self.builder.call(
+            self.runtime.env_get(), [self._operands(inst)[0]], name="env"
+        )
+        return self._optional(
+            layout,
+            self.builder.icmp_unsigned("!=", value, ir.Constant(_I8_PTR, None)),
+            lambda: [value],
+        )
+
+    def _emit_setenv(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.env_set(), self._operands(inst)
+        )
+
+    def _emit_unsetenv(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.env_unset(), self._operands(inst)
+        )
+
+    def _emit_chdir(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.change_directory(), self._operands(inst)
+        )
+
+    def _emit_remove_file(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.remove_file(), self._operands(inst)
+        )
+
+    def _emit_rmdir(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.remove_directory(), self._operands(inst)
+        )
+
+    def _emit_rename(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.rename_path(), self._operands(inst)
+        )
+
+    def _emit_environ(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.env_all(), [], name="environ")
+
+    def _emit_cwd(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        err_slot = self.builder.alloca(_I8_PTR, name="io.err")
+        path = self.builder.call(self.runtime.working_directory(), [err_slot])
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned("!=", path, ir.Constant(_I8_PTR, None)),
+            lambda: [path],
+            lambda: [self.builder.load(err_slot)],
+        )
+
+    def _emit_pid(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.process_id(), [], name="pid")
+
+    # -- M46: the clocks ---------------------------------------------------
+
+    def _emit_now_ns(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.clock_read("realtime"), [], name="now")
+
+    def _emit_monotonic_ns(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(
+            self.runtime.clock_read("monotonic"), [], name="mono"
+        )
+
+    def _emit_sleep_ns(self, inst: omniir.Inst) -> None:
+        self.builder.call(
+            self.runtime.sleep_nanoseconds(), [self._operands(inst)[0]]
+        )
+        return None
+
     # -- structural equality ----------------------------------------------
     #
     # `==` on anything that is a pointer at runtime -- a class instance,

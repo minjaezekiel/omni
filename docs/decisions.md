@@ -7954,3 +7954,347 @@ reverts: that the helpers are cached per type (twenty comparisons of one
 type emit **one** function, not twenty correct copies and a larger
 binary); that the lowering emits `value_eq` and no `__eq__`-named symbol
 survives anywhere; and that `==` leaves the live-object count at zero.
+
+## 77. M46 — two clocks, nanoseconds as an `Int`, and a string literal that died with its block
+
+**Context**: the language was complete and `opm` shipped, but a program
+could not ask what time it was. Three builtins, and a calendar written
+in Omni on top of them.
+
+### Nanoseconds as an `Int`, not seconds as a `Float`
+
+A `Float` carries 53 bits of mantissa. Epoch nanoseconds today need 61.
+So a `Float` timestamp loses a few hundred nanoseconds *now* and loses
+more every year — and the loss is invisible, because the number still
+looks like a time. CPython split `time.time()` from `time.time_ns()`
+over exactly this (PEP 564).
+
+The primitives are therefore exact: `now_ns()` and `monotonic_ns()`
+return `Int` nanoseconds, and `std/time.om` offers `as_seconds()` on
+top, where the caller can see the precision being given away. Durations
+are `Int` nanoseconds everywhere rather than a `Duration` class: one
+machine word, no allocation, 292 years either side of the epoch, and
+nothing to construct.
+
+### `CLOCK_MONOTONIC` is the wrong clock on Darwin
+
+Two clocks, because neither does the other's job: the wall clock is what
+a timestamp *means* and is adjustable, so NTP can step it backwards; a
+duration measured with it can come out negative.
+
+Picking the monotonic one is where this gets interesting. The obvious
+constant is wrong twice over:
+
+| | Linux | Darwin |
+|---|---|---|
+| `CLOCK_REALTIME` | 0 | 0 |
+| `CLOCK_MONOTONIC` | 1 | **6** |
+| `CLOCK_UPTIME_RAW` | — | 8 |
+
+The number differs, which a single constant would get wrong — but worse,
+Darwin's `CLOCK_MONOTONIC` **keeps counting while the machine is
+asleep** and Linux's does not. The clock that means the same thing on
+both, and the one CPython's `time.monotonic_ns()` reads on each, is
+`CLOCK_UPTIME_RAW` on Darwin and `CLOCK_MONOTONIC` on Linux.
+
+Measured, not read off a header, because the readings settle it beyond
+argument:
+
+```
+clock_gettime_nsec_np(6)  -> 5321386393031000
+clock_gettime_nsec_np(8)  -> 1796190440268315
+CPython monotonic_ns()    -> 1796190488958227
+```
+
+Three orders of magnitude apart. `test_both_runtimes_read_the_same_clocks_as_cpython`
+brackets each runtime between two CPython readings, so a wrong id cannot
+pass — where a test that only checked "monotonic increases" would pass
+with either.
+
+**Darwin needs no struct.** `clock_gettime_nsec_np(id)` returns a
+`uint64_t` of nanoseconds directly. Where a call exists that hands back
+the number, use it: M44's `struct stat` lesson is that a hardcoded field
+offset is silently wrong when it is wrong. Linux has no such call, so
+`struct timespec` is unavoidable there — a far safer bet than `stat`
+(POSIX fixes it at two 64-bit fields) and re-measured through `ctypes`
+wherever the suite runs rather than asserted.
+
+**A non-positive sleep does not sleep.** `nanosleep(2)` answers `EINVAL`
+and CPython's `time.sleep` raises, and both are the wrong answer for a
+caller doing arithmetic: a duration is normally `deadline - now()`, which
+goes negative exactly when the deadline has passed. The same reasoning
+that makes `mkdir` idempotent.
+
+### The calendar is Hinnant's, and it is total
+
+`std/time.om` is written in Omni, so both runtimes run the same
+arithmetic and a difference between them would be a language bug rather
+than a calendar bug. Its correctness is checked against CPython's
+`datetime` over a sweep weighted toward **negative** timestamps, which
+is where this goes wrong.
+
+Omni's `/` **truncates**, like C: `-1 / 1000000000` is `0`, not `-1`. So
+a timestamp one nanosecond before the epoch would land on 1970-01-01
+with a *negative* nanosecond field instead of on 1969-12-31. An explicit
+`floor_div` is what makes the conversions total, and
+`test_negative_timestamps_are_not_off_by_a_day` is the test that fails
+if it is removed.
+
+`days_from_civil`/`civil_from_days` are Howard Hinnant's, which libc++
+and Go's `time` both use in substance. They divide by no negative number
+— the era is shifted explicitly — which is precisely why truncating
+division is enough once the seconds-to-days step is floored.
+
+**UTC only.** Local time needs the IANA time-zone database, a
+multi-megabyte table that changes several times a year by political
+decision. A standard library that embeds a stale copy is worse than one
+that says it does not have it.
+
+### What `std/time.om` found: a `var` String could not be compiled
+
+Writing `pad()` — six lines, formatting a number — produced
+`Instruction does not dominate all uses!` from LLVM. Minimised:
+
+```omni
+def f(n: Int) -> String {
+    var sign = "a"
+    if n < 0 { sign = "b" }
+    return sign
+}
+```
+
+A `var` holding a String, conditionally reassigned inside a function.
+About as ordinary as code gets, a **compiler crash** rather than a wrong
+answer, and `omni run` executed it fine.
+
+The cause was a comment that told on itself. `_string_constant` built
+*"a real `getelementptr` in the current block"* — so a literal's pointer
+was an **instruction**, correct only while the literal is used in the
+block that created it. The moment one outlives its block, the module is
+malformed; here the GEP for `"a"` sat in the entry block while the
+release of the overwritten value sat in the branch.
+
+A GEP on a global with constant indices **is a constant**: it has no
+position, so it dominates every use by construction and the defect
+cannot return in a different shape. It also emits no instruction, so the
+fix is strictly less code as well as correct code — and needing no
+builder is what let the two former call paths collapse into one.
+
+**The general lesson**: a value that is positionless cannot be in the
+wrong position. Where a thing can be a constant, making it one removes a
+class of bug rather than an instance.
+
+### Five copies of the test harness had drifted
+
+Adding a fifth module test meant a fifth copy of "compile a driver, run
+it both ways, compare" — and the four existing copies had **already**
+diverged: the file-I/O one passed `input=""` to the subprocess and the
+JSON one did not, so the latter's children inherited the test runner's
+stdin. That is the same defect that made `_live_objects` hang on a stdin
+program, sitting latent in one copy because it had been fixed in
+another.
+
+One copy now, `tests/two_runtimes.py`, and 232 migrated tests pass on
+it. Five copies of a rule is five chances for one to be wrong, and the
+one that is wrong is the one nobody looked at.
+
+## 78. M47 — the process, and why `os.path` cannot exist
+
+**Context**: ten builtins for the environment, the working directory and
+the three filesystem mutations M44 left out, plus the two modules on
+top.
+
+### `getenv` is an `Option`; the mutations are `Result`s
+
+An absent variable and one set to the empty string are **different
+states**: `PAGER=""` means "no pager", not "no preference". Returning
+`""` for both makes the distinction unavailable with no way to recover
+it, so `getenv` answers `Option<String>` and `os.env_or` falls back only
+on `none`.
+
+The mutations carry a `Result` because `setenv(3)` genuinely fails: an
+empty name, or a name containing `=`, is `EINVAL`. Both are checked
+*explicitly* in both runtimes rather than left to libc, because
+CPython's `os.environ` raises for its own reasons at its own times and
+the two would otherwise not agree about what is refused.
+
+Removing a name that is not set is **success** — `unsetenv(3)`'s own
+behaviour, and `mkdir -p`'s reasoning: the caller wanted it gone and it
+is gone.
+
+### `getenv` copies, and that is not a detail
+
+`getenv(3)` returns a pointer **into the environment block**, which
+`setenv` may reallocate and `unsetenv` may free. An Omni String pointing
+at it would change under the value holding it, or dangle. So the native
+helper copies, exactly as `strerror_now` does for libc's static buffer,
+and `test_getenv_copies_rather_than_pointing_into_the_environment`
+overwrites the variable twice with longer strings — forcing a
+reallocation — and checks the earlier reading is unchanged.
+
+`environ()` splits each entry at its **first** `=`. First, not last: a
+value may contain `=` (`FLAGS=-DA=1`) while a name may not, so splitting
+anywhere else moves characters out of the value and into the name. Two
+tests cover it, one of which cross-checks every entry against `getenv`,
+so a splitting bug shows up as a disagreement between two independent
+readings of the same state.
+
+### `rmdir` is not recursive, and `remove_tree` is
+
+`rm -rf` behind a short builtin name is an unbounded delete, and the
+usual mistake — an empty path, or `/` — destroys everything reachable.
+So the builtin removes one empty directory and nothing else.
+
+The recursive version is `os.remove_tree`, in Omni, where the recursion
+is visible in the source, and it refuses `""` and `/` outright. It is
+still not safe against a hostile filesystem — a symlink swapped in
+mid-walk is a race no userspace loop can close — so it is documented as
+being for trees the program itself created, which is what the guards
+assume.
+
+### `os.path.join` cannot exist
+
+spec/14 fixes a qualified reference at **exactly two segments**:
+"there is no namespace tree", deliberately, so that a partially-imported
+package — where `import a` makes `a.b.c()` work or not depending on what
+else was imported first — cannot exist. Three segments is not a thing
+the language can express.
+
+So `path` is a sibling module at `std/os/path.om`, imported `as path`.
+That is also what Python's `os.path` *actually* is: a separate module
+(`posixpath`) exposed under a name.
+
+The alias earns its keep for a second reason. The module exports `join`,
+which is also a builtin. An unqualified `import "std/os/path.om"`
+shadows the builtin — **loudly**, as a type error naming
+`std::os::path::join`, which is the good outcome and was verified rather
+than assumed — but with `as path` both stay reachable:
+`join(parts, "-")` is the builtin and `path.join(a, b)` is the module.
+`components` is named that rather than `split` so the collision is
+limited to the one name where the familiar spelling is worth it.
+
+### `std/os.om` does not re-export the primitives
+
+A second name for one thing is how two names drift apart. `getenv`,
+`cwd`, `exists`, `list_dir` and the rest are builtins and stay builtins;
+the module holds only what they do not give you — `walk`, `remove_tree`,
+`copy_file`, `write_under`, `home`, `temp_dir`, `env_or`, `is_file` —
+each of which is several primitives with a decision in the middle.
+`test_os_does_not_re_export_the_primitives` keeps it that way.
+
+### Paths are lexical, and match `posixpath` exactly
+
+Nothing in `std/os/path.om` touches the disk. `normalize` resolves `..`
+by **text**, so it cannot fail, cannot block and cannot be raced — and
+it can therefore name a different file than resolving the path on disk
+would, which is the documented contract rather than a limitation.
+Mixing the two is how `..` through a symlink becomes a security bug.
+
+Matching `posixpath` exactly is what makes CPython usable as the oracle,
+and writing the tests found four places where it did not. Each is a
+corner that looks like a quirk and is load-bearing:
+
+- `join("a", "")` is `"a/"`, not `"a"` — the separator marks the result
+  as naming a directory.
+- `splitext("...")` has **no** extension. Skipping only a *single*
+  leading dot called it `"."`; the rule is that everything before the
+  dot must contain a non-dot, so `.bashrc`, `..` and `...` all have
+  none while `a..b`'s is `.b`.
+- `normpath("//")` keeps **exactly two** leading slashes and `"///a"`
+  collapses to `"/a"`. POSIX leaves `//` implementation-defined, and on
+  the systems where `//host/share` means something, collapsing it
+  changes which machine the path names.
+
+## 79. M48 — SHA-256 in Omni, one builtin for entropy
+
+**Context**: hashing, message authentication and encodings, with the one
+thing that cannot be written in Omni as the only builtin.
+
+### Randomness is the builtin; everything else is arithmetic
+
+A CSPRNG needs the kernel's entropy pool. A seeded PRNG, or a hash of
+the clock, is predictable and therefore is not randomness for any
+purpose that matters — so `random_bytes` is a builtin and
+`std/crypto.om` builds on it. Everything else here is arithmetic, and
+arithmetic belongs in Omni, where both runtimes run the same code and
+neither can disagree with the other.
+
+**`getentropy` refuses more than 256 bytes.** Measured: 257 returns
+`EINVAL`. So a request for 1000 bytes is not a short read to tolerate —
+a single call *fails outright* — and the chunking loop is the only
+correct shape rather than an optimisation. 256 is the POSIX-documented
+maximum any implementation must support, and both targets enforce
+exactly it.
+
+`getentropy` rather than `getrandom`: `getrandom` is Linux-only (absent
+on Darwin, measured with `dlsym`), so one symbol serves both platforms
+and there is no per-platform fallback whose untaken branch nothing would
+ever test.
+
+### `random_bytes` returns `Array<Int>`, not `String`
+
+Random bytes include `0x00`. An Omni String is NUL-terminated **and**
+carries a cached length, so a String holding a zero byte would have a
+length that disagrees with its bytes — the same invariant that makes
+`from_byte(0)` a refusal (ADR #74). An array of byte values has no such
+constraint, and `hex_encode` turns it into text when text is wanted.
+
+### 32-bit arithmetic in `Int` with an explicit mask
+
+Both forms work: `UInt32`'s shifts, rotations and `wrapping_add` are all
+correct, measured against Python before a line of SHA-256 was written.
+The masked `Int` form was chosen because it needs **no conversion**
+between an `Int` byte from `byte_at` and a sized word, and a conversion
+is the kind of thing that is wrong only for some inputs. `& MASK` after
+every operation is one rule applied uniformly, which is the shape that
+stays right.
+
+### The oracle is CPython, not a table of vectors
+
+A copied test vector proves one input. `hashlib`, `hmac`, `base64` and
+`binascii` are independent implementations and prove every input the
+tests can generate, which is several hundred.
+
+The **lengths** matter more than the values. SHA-256 pads with a `0x80`,
+then zeros, then the length in *bits* as a 64-bit big-endian integer —
+and the padding must spill into an extra block when fewer than 9 bytes
+remain. So the sweep covers 55, 56, 57, 63, 64, 65, 119, 120 and 121
+explicitly: an implementation that handles the common case and not the
+spill is correct for almost every input and wrong for `"a" * 56`.
+
+HMAC's key rules get the same treatment — shorter than the 64-byte block
+is zero-padded, longer is **hashed** first, exactly 64 is neither — and
+`test_hmac_is_not_a_bare_hash_of_key_and_message` pins the nested
+construction as a *difference* from `sha256(key + message)`, which is
+vulnerable to length extension and is not a MAC. An "optimisation" that
+collapsed it would fail there rather than silently weaken every
+signature.
+
+### A lenient base64 decoder is a vulnerability
+
+`base64_decode` is strict: the length must be a multiple of 4, a
+character outside the alphabet is an error rather than skipped, and
+padding must be a run of one or two `=` at the very end.
+
+The first version checked only that `=` fell in the final quad, which
+**accepted `TQ=x` and `T=Qx`**. A decoder that takes those makes two
+different inputs decode to the same bytes, and that is one of the
+standard ways a signature check gets bypassed. The padding's shape is
+now validated in a pre-pass, before any byte is decoded.
+
+### Constant-time comparison, and no password hashing
+
+`constant_time_equal` reads every byte of both operands. The ordinary
+`==` returns at the first difference, so how long it takes reveals how
+many leading bytes an attacker guessed right — enough to forge a
+signature one byte at a time. The lengths are compared first and leak,
+unavoidably, and that is not secret for any of the uses this is for.
+`test_constant_time_equal_reads_every_byte` asserts the absence of an
+early exit structurally, because output cannot show it.
+
+**There is no password hashing function**, and its absence is the
+decision. A password needs a deliberately slow, memory-hard function
+(scrypt, Argon2); SHA-256 is the opposite of that by design, so
+`sha256` on a password is a vulnerability rather than a shortcut. The
+function that would invite the mistake is absent rather than present
+with a warning, and a test keeps it absent.
