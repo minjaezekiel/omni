@@ -87,7 +87,22 @@ ANY = AnyType()
 
 PRINT_BUILTINS = ("print", "println")
 #: M38 — `read_file`/`write_file`, each one opcode.
-FILE_BUILTINS = {"read_file": 1, "write_file": 2}
+FILE_BUILTINS = {
+    "read_file": 1,
+    "write_file": 2,
+    # M44 — each returns a `Result`, so each goes through the same
+    # path: the checker gives the result type and the enum layout
+    # is registered before the emitter asks for it.
+    "file_size": 1,
+    "mkdir": 1,
+    "append_file": 2,
+    "list_dir": 1,
+}
+#: `exists`/`is_dir` — a `Bool`, so no enum layout to register.
+PATH_PREDICATES = ("exists", "is_dir")
+#: Standard input. Zero operands, like `args`: the stream is a property
+#: of the process, not a value anything was passed.
+STDIN_BUILTINS = ("read_line", "read_all")
 
 
 def _contains_assignment(node: object) -> bool:
@@ -233,6 +248,31 @@ SHIFT_OPS = {"<<": "shl", ">>": "shr"}
 FLOAT_ARITH_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "%": "frem"}
 ORDER_OPS = frozenset({"<", ">", "<=", ">="})
 EQ_OPS = frozenset({"==", "!="})
+
+
+def _is_composite(type_: Type) -> bool:
+    """Whether `==` on this type means a structural walk.
+
+    Every one of these is a pointer at runtime, which is exactly why the
+    list matters: lowering `==` to a pointer compare for any of them
+    would compile, run, and answer the wrong question silently.
+    """
+    return isinstance(
+        type_,
+        (
+            ClassTypeRef,
+            EnumTypeRef,
+            OptionType,
+            ResultType,
+            ArrayType,
+            MapType,
+            # `Any` is a tagged box, so `==` on it is a tag comparison
+            # and then a payload comparison *as that tag's type* -- not
+            # a comparison of the raw payload words, in which an `Int` 1
+            # and a `Bool` true are the same bits.
+            AnyType,
+        ),
+    )
 
 
 class LoweringError(Exception):
@@ -2122,29 +2162,38 @@ class ASTToIR:
         right = self._lower_expr(expr.right)
         op = expr.op
 
-        if isinstance(left.type, ClassTypeRef) and left.type == right.type:
-            # Structural, field-by-field equality — never a pointer
-            # compare. `examples/05` prints `hero == Player { ... }`
-            # expecting fields to be compared, not identity.
+        if _is_composite(left.type) or _is_composite(right.type):
+            # Structural equality — never a pointer compare. An Array
+            # handle, a class instance and an enum box are all pointers,
+            # so comparing the pointers would answer a different
+            # question than the reference interpreter's `values.equals`.
+            # `examples/05` prints `hero == Player { ... }` expecting
+            # fields to be compared, not identity.
             if op not in EQ_OPS:
                 raise LoweringError(
-                    f"the native backend doesn't support '{op}' on class instances"
+                    f"the native backend doesn't support '{op}' on {left.type} "
+                    "operands — only '==' and '!='"
                 )
-            same = self.builder.emit(
-                "call",
-                (FuncRef(BOOL, self._class_eq_symbol(left.type.name)), left, right),
-                BOOL,
-            )
+            if left.type != right.type:
+                raise LoweringError(
+                    f"cannot compare {left.type} and {right.type} — different types"
+                )
+            same = self.builder.emit("value_eq", (left, right), BOOL)
             return same if op == "==" else self.builder.emit("not", (same,), BOOL)
 
-        if isinstance(left.type, (ArrayType, MapType)) or isinstance(right.type, (ArrayType, MapType)):
-            # An Array handle is a pointer, so comparing two of them
-            # would answer a different question than the interpreter's
-            # structural equality. Rejected outright rather than lowered
-            # wrong — a narrow, named gap.
-            raise LoweringError(
-                f"the native backend doesn't support '{op}' on Array or Map operands yet"
-            )
+        if isinstance(left.type, BoolType) and isinstance(right.type, BoolType):
+            # A Bool is an `i1`, so `==` is the same single `icmp` an Int
+            # gets. It reached the Int-only refusal below purely because
+            # `_is_int` says no to it, which made `a == b` on two Bools a
+            # compile error in the native backend while the interpreter
+            # compared them happily — a two-runtime divergence over the
+            # most ordinary expression there is.
+            if op not in EQ_OPS:
+                raise LoweringError(
+                    f"the native backend doesn't support '{op}' on Bool operands "
+                    "— only '==' and '!='"
+                )
+            return self.builder.emit("icmp", (left, right), BOOL, {"pred": op})
 
         if isinstance(left.type, StringType) or isinstance(right.type, StringType):
             return self._lower_string_binary(op, left, right)
@@ -2634,6 +2683,34 @@ class ASTToIR:
                 pass
             else:
                 return self._lower_enum_construct(constructed, name, expr.args)
+        if name in PATH_PREDICATES:
+            if len(expr.args) != 1:
+                raise LoweringError(
+                    f"'{name}' expects 1 argument, got {len(expr.args)}"
+                )
+            path = self._coerce(self._lower_expr(expr.args[0], STRING), STRING)
+            return self.builder.emit(name, (path,), BOOL, origin=expr)
+        if name == "byte_at":
+            if len(expr.args) != 2:
+                raise LoweringError(
+                    f"'byte_at' expects 2 arguments, got {len(expr.args)}"
+                )
+            text = self._coerce(self._lower_expr(expr.args[0], STRING), STRING)
+            index = self._coerce(self._lower_expr(expr.args[1], INT), INT)
+            return self.builder.emit("byte_at", (text, index), INT, origin=expr)
+        if name == "from_byte":
+            if len(expr.args) != 1:
+                raise LoweringError(
+                    f"'from_byte' expects 1 argument, got {len(expr.args)}"
+                )
+            value = self._coerce(self._lower_expr(expr.args[0], INT), INT)
+            return self._own_temporary(
+                self.builder.emit("from_byte", (value,), STRING, origin=expr)
+            )
+        if name == "sort_with":
+            return self._lower_sort_with(expr)
+        if name in STDIN_BUILTINS:
+            return self._lower_stdin_builtin(name, expr)
         if name in FILE_BUILTINS:
             return self._lower_file_builtin(name, expr)
         if name in PRINT_BUILTINS:
@@ -2702,6 +2779,25 @@ class ASTToIR:
         operands = tuple(self._coerce(self._lower_expr(arg, STRING), STRING) for arg in expr.args)
         return self._own_temporary(
             self.builder.emit(name, operands, result_type, origin=expr)
+        )
+
+    def _lower_stdin_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`read_line()` / `read_all()` — no operands.
+
+        `read_line`'s result is `Option<String>`, so its enum layout is
+        registered here before the emitter asks for it, exactly as
+        `_lower_file_builtin` does for `Result`.
+        """
+        assert self.builder is not None
+        if expr.args:
+            raise LoweringError(f"'{name}' takes no arguments, got {len(expr.args)}")
+        result_type = self._type_of(expr)
+        if isinstance(result_type, OptionType):
+            self._enum_of(result_type)
+        elif not isinstance(result_type, StringType):
+            raise LoweringError(f"the native backend can't type the result of '{name}'")
+        return self._own_temporary(
+            self.builder.emit(name, (), result_type, origin=expr)
         )
 
     def _lower_direct_call(self, symbol: str, args: tuple[ast.Expr, ...], expr: ast.CallExpr) -> Value:
@@ -3373,6 +3469,32 @@ class ASTToIR:
         # range check that keeps `fptosi` from producing poison.
         return self.builder.emit("f_to_int", operands, INT, {"mode": name})
 
+    def _lower_sort_with(self, expr: ast.CallExpr) -> Value:
+        """`sort_with(arr, less)` — one opcode, in place.
+
+        The comparator is lowered as an ordinary function value, so a
+        named function, a literal and a closure over locals all reach
+        the same indirect call. Unlike `sort`, nothing here depends on
+        the element type having a built-in ordering — the element only
+        has to be something the comparator accepts, which the checker
+        has already established.
+        """
+        assert self.builder is not None
+        if len(expr.args) != 2:
+            raise LoweringError(
+                f"'sort_with' expects 2 arguments, got {len(expr.args)}"
+            )
+        array = self._lower_expr(expr.args[0])
+        if not isinstance(array.type, ArrayType):
+            raise LoweringError(f"'sort_with' expects an Array, got {array.type}")
+        comparator = self._lower_expr(expr.args[1])
+        if not isinstance(comparator.type, FunctionType):
+            raise LoweringError(
+                f"'sort_with' expects a comparator function, got {comparator.type}"
+            )
+        self.builder.emit("array_sort_with", (array, comparator), VOID)
+        return Const(VOID, None)
+
     def _lower_array_order_builtin(self, name: str, expr: ast.CallExpr) -> Value:
         """`sort(arr)` and `reverse(arr)` — in place, like `push`."""
         assert self.builder is not None
@@ -3398,8 +3520,8 @@ class ASTToIR:
             order = "string"
         else:
             raise LoweringError(
-                f"'sort' has no built-in ordering for {element} — sorting by a "
-                f"comparator needs function values (see docs/roadmap.md M35)"
+                f"'sort' has no built-in ordering for {element} — use "
+                f"`sort_with(arr, less)` and say how two of them compare"
             )
         self.builder.emit("array_sort", (array,), VOID, {"order": order})
         return Const(VOID, None)
@@ -3559,10 +3681,6 @@ class ASTToIR:
             raise LoweringError(f"'{name}' doesn't support a Map yet")
 
         raise LoweringError(f"'{name}' doesn't support a {container_type} yet")
-
-    @staticmethod
-    def _class_eq_symbol(class_name: str) -> str:
-        return f"{class_name}.__eq__"
 
     # -- types --------------------------------------------------------------------------
 

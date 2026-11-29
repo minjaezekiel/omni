@@ -252,16 +252,58 @@ def equals(left: Any, right: Any) -> bool:
     quirk) and wouldn't know how to compare ClassInstance/EnumInstance/
     Option/Result payloads structurally. Lives here (not interpreter.py)
     so builtins.py can use it too without a circular import — builtins.py
-    is imported BY interpreter.py, so the reverse import isn't possible."""
+    is imported BY interpreter.py, so the reverse import isn't possible.
+
+    **Recursive all the way down, deliberately.** An earlier version
+    compared an Array with `left == right` and a class's fields with
+    `left.fields == right.fields`, handing the contents to Python's `==`
+    -- which meant the two rules this function exists to enforce stopped
+    applying one level in, and the interpreter contradicted *itself*:
+
+    - `nan == nan` was false but `[nan] == [nan]` was true, because
+      Python's list comparison checks identity before equality;
+    - `true == 1` was false but `[true] == [1]` was true -- the very
+      `bool`-is-an-`int` quirk the first line above guards against.
+
+    Both were also divergences from the native backend, which compares
+    element by element because it has no Python to defer to. Rust and
+    Swift answer false to the `[NaN]` case for the same reason:
+    structural equality is element-wise or it is not structural.
+    """
     if isinstance(left, bool) != isinstance(right, bool):
         return False
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            equals(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, dict) and isinstance(right, dict):
+        if len(left) != len(right):
+            return False
+        # Keys are tagged with their bool-ness for the lookup, because a
+        # plain `right[key]` would match a `true` key against a `1` one:
+        # Python hashes them alike and calls them equal. Containment in
+        # one direction is enough once the sizes match, since keys are
+        # unique.
+        other = {(isinstance(k, bool), k): v for k, v in right.items()}
+        for key, value in left.items():
+            probe = (isinstance(key, bool), key)
+            if probe not in other or not equals(value, other[probe]):
+                return False
+        return True
     if isinstance(left, ClassInstance) and isinstance(right, ClassInstance):
-        return left.class_name == right.class_name and left.fields == right.fields
+        if left.class_name != right.class_name:
+            return False
+        if left.fields.keys() != right.fields.keys():
+            return False
+        return all(
+            equals(value, right.fields[name]) for name, value in left.fields.items()
+        )
     if isinstance(left, EnumInstance) and isinstance(right, EnumInstance):
         return (
             left.enum_name == right.enum_name
             and left.variant_name == right.variant_name
-            and left.values == right.values
+            and len(left.values) == len(right.values)
+            and all(equals(a, b) for a, b in zip(left.values, right.values))
         )
     if isinstance(left, OkValue) or isinstance(right, OkValue) or isinstance(left, ErrValue) or isinstance(right, ErrValue):
         if type(left) is not type(right):

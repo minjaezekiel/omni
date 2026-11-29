@@ -77,7 +77,8 @@ and expressions); a plain string with no `${` is completely unaffected
 | `map(arr, fn)` | `(Array<T>, (T) -> U) -> Array<U>` | |
 | `filter(arr, fn)` | `(Array<T>, (T) -> Bool) -> Array<T>` | |
 | `reduce(arr, fn, init)` | `(Array<T>, (U, T) -> U, U) -> U` | |
-| `sort(arr)` | `(Array<Int \| Float \| String>) -> None` | **in place**, ascending. **M34** |
+| `sort(arr)` | `(Array<Int \| Float \| String>) -> None` | **in place**, ascending, unstable. **M34** |
+| `sort_with(arr, less)` | `(Array<T>, (T, T) -> Bool) -> None` | **in place**, **stable**, any element type |
 | `reverse(arr)` | `(Array<T>) -> None` | **in place**, any element type. **M34** |
 
 `sort` and `reverse` mutate, like `push` and `remove`, and return `None`.
@@ -88,6 +89,46 @@ until then `sort` uses the built-in ordering of the element type.
 heapsort fallback once recursion passes `2·log₂ n`, which is what
 libstdc++ and Rust's `sort_unstable` ship. It has no worst case a user
 can trigger by choosing an input, which a plain quicksort does.
+
+### `sort_with` — any ordering, and any element type
+
+`sort(arr)` handles the three types that have a built-in ordering.
+Anything else — descending, by a field, by a computed key — is
+`sort_with(arr, less)`, where `less` answers **"does this element come
+strictly before that one"**:
+
+```
+sort_with(people, def (a: P, b: P) -> Bool { return a.age > b.age })
+sort_with(words, def (a: String, b: String) -> Bool { return len(a) < len(b) })
+```
+
+**One primitive, not three.** A strictly-less predicate is what every
+other shape is written in terms of: descending is the arguments
+swapped, by-field is a field read in the body, and a key function is a
+closure over the key. A three-way `Int` comparison would be a second
+convention for the same thing, and a key function would need an
+ordering on the key *type*, which needs trait bounds Omni does not have.
+
+**`sort_with` is stable; `sort` is not.** This is the split Rust ships
+(`sort` beside `sort_unstable`) and it is not a free choice. With a
+built-in ordering two equal elements are indistinguishable, so
+instability is unobservable. With a comparator, two elements can compare
+equal while *differing* — two people the same age — and then which comes
+first is observable, and the reference interpreter and the native
+backend have to agree about it. Any two stable sorts with the same
+comparator produce the same permutation, so stability makes that
+agreement structural. The cost is `O(n)` scratch memory, which is what
+Rust and Python both pay for the same guarantee.
+
+Equal elements therefore keep the order they were already in.
+
+**A comparator that is not a consistent ordering gives a wrong order and
+nothing worse.** `sort_with`'s bounds are index arithmetic computed
+before any comparison, so a comparator that always answers `true`
+leaves the array scrambled but intact — every element still present,
+exactly once. That is Rust's guarantee rather than C++'s, where a
+comparator that is not a strict weak ordering runs `std::sort` past the
+end of the array.
 
 **On `Float`, `sort` uses IEEE 754 totalOrder**, not `<`, with one
 deliberate departure. The two agree everywhere `<` gives an answer;
@@ -421,6 +462,75 @@ write its transpiled output. See `../docs/roadmap.md`'s Phase B section.
   is `argv[1:]` — the program's own name is never included, in either
   runtime.
 
+## Standard input
+
+- `read_line() -> Option<String>` — the next line, or `none` at end of
+  input. **The line terminator is not part of the line**: a trailing
+  `\n`, and a `\r` immediately before it, are removed.
+- `read_all() -> String` — every remaining byte of standard input. The
+  empty String at end of input.
+
+```
+while true {
+    match read_line() {
+        case Some(line) => println("> " + line)
+        else => break
+    }
+}
+```
+
+**An `Option`, not a `Result`.** End of input is the ordinary way
+reading stops, not a failure, so `none` means "no more input" and
+nothing else. A genuine read error, and a NUL byte in the input (which
+an Omni String cannot hold — see "What a String is"), both **panic**
+with the wording `read_file` uses for the same cause. That keeps `none`
+unambiguous; `read_file` can report those as `Err` because it already
+returns a `Result`.
+
+**The terminator is stripped**, which is Go's `bufio.Scanner` rather
+than Python's or Rust's. The common case is "read a line and use it",
+and a terminator that survives into a comparison fails for an invisible
+reason — particularly a `\r` from a CRLF file read on a Unix host.
+`read_all` keeps every byte, so nothing is unreachable.
+
+A final line with no terminator is still a line. Only "end of input with
+nothing read" is `none`.
+
+### The rest of the filesystem (M44)
+
+| Call | Type | Notes |
+|---|---|---|
+| `exists(path)` | `(String) -> Bool` | the name is there, whatever it is |
+| `is_dir(path)` | `(String) -> Bool` | false for a file, false for nothing |
+| `file_size(path)` | `(String) -> Result<Int, String>` | bytes |
+| `mkdir(path)` | `(String) -> Result<Bool, String>` | parents too; an existing directory is success |
+| `append_file(path, s)` | `(String, String) -> Result<Bool, String>` | creates the file if absent |
+| `list_dir(path)` | `(String) -> Result<Array<String>, String>` | names, **sorted**, without `.` and `..` |
+
+**`exists` and `is_dir` are `Bool`, not `Result`.** "It is not there" is
+the answer to both questions, not a failure to answer them; wrapping it
+would make every caller unwrap an `Err` that only ever means what the
+`false` already means.
+
+**`mkdir` is `mkdir -p`.** It creates parents, and an existing directory
+is success. Both are what the caller wanted anyway: creating one level
+at a time is a loop every caller would write, and treating an existing
+directory as failure makes every caller write
+`if !exists(p) { mkdir(p) }` — which is a race as well as noise. An
+existing *file* at that path is still an error.
+
+**`list_dir` is sorted, and that is not a convenience.** `readdir(3)`
+returns entries in whatever order the filesystem keeps them, which is
+not the order the reference interpreter's `os.listdir` returns — so an
+unsorted answer would make the two runtimes print different things for
+the same directory. Sorting makes the result a function of the
+directory's contents. Names only, not paths: joining is the caller's
+business and it already knows the directory it asked about.
+
+`mkdir` and `append_file` carry `Result<Bool, String>` rather than a
+unit result because `None` is the type a function with no `return` gets
+and is not spellable in an annotation. The `true` carries nothing.
+
 **The error message is `strerror(errno)`** — "No such file or
 directory", "Permission denied" — and nothing else. M38 gave the native
 backend real file I/O on POSIX descriptors, and Python's
@@ -572,6 +682,86 @@ array is the whole change), non-greedy quantifiers, and Unicode-aware
 character property tables and faking it would be worse than not having
 it.
 
+## Bytes and numbers — `byte_at` / `from_byte`
+
+| Call | Type | Notes |
+|---|---|---|
+| `byte_at(s, i)` | `(String, Int) -> Int` | the byte's value, 1..255; bounds-checked like `s[i]` |
+| `from_byte(v)` | `(Int) -> String` | a length-1 String holding byte `v` |
+
+An Omni String **is** a byte array, and until these there was no
+conversion between a byte and a number in either direction: `s[i]` gives
+a length-1 String and `to_int` only parses digits. So UTF-8 encoding,
+hex, base64 and any hash function were not writable in Omni at all —
+which is how `std/json.om` found the gap, needing `\uXXXX` to become
+bytes. Omni's own escape set is `\n \t \r \" \\ \$`, so there is no
+literal for byte `0x80`.
+
+`from_byte` **allocates nothing**: the 256 one-byte Strings were already
+interned for `s[i]` (ADR #68), and this reaches the same table from the
+other side.
+
+**`from_byte(0)` is refused.** An Omni String is NUL-terminated and
+cannot hold a NUL (see "What a String is"), so a String made from byte 0
+would be one whose `len` disagreed between the two runtimes. `byte_at`
+and `from_byte` are otherwise exact inverses over 1..255.
+
+## JSON — `std/json.om`
+
+```
+import "std/json.om" as json
+
+match json.parse(text) {
+    case Ok(doc) => {
+        match json.get(doc, "name") {
+            case Some(field) => println(json.as_string(field) ?? "?")
+            else => println("no name")
+        }
+    }
+    case Err(message) => println("bad JSON: " + message)
+}
+```
+
+- `parse(text) -> Result<Json, String>`, `render(value) -> String`
+- `get(value, key)`, `at(value, index)` — `Option<Json>`
+- `as_string`, `as_int`, `as_float`, `as_bool` — `Option<T>`; `is_null`
+- `quote(s) -> String` — a String as a JSON string literal
+
+**A document is a recursive `enum`, not a `Map<String, Any>`.** An `Any`
+holds a scalar and deliberately cannot hold a container
+([03-types-and-inference.md](./03-types-and-inference.md), ADR #52), so
+the obvious shape cannot represent `{"a":{"b":1}}` at all. An enum can,
+it is exhaustively matchable, and taking a value out is a `match` the
+compiler checks rather than a cast that panics at runtime.
+`serde_json::Value` and Swift's `JSONValue` are the same shape for the
+same reason.
+
+**Written in Omni**, like `std/regex.om`, so both runtimes execute the
+same parser and there is no second implementation free to disagree about
+an escape or a number.
+
+**Object keys render sorted**, which JSON does not require. A `Map`'s
+iteration order is not part of its meaning, so without this the same
+value could render two ways and neither would be wrong — and
+`render(parse(x))` would not be testable.
+
+**Nesting is capped at `MAX_DEPTH` (256).** Recursive descent on
+`[[[[…]]]]` recurses once per bracket, so enough brackets is a stack
+overflow an attacker chooses rather than a bug a user hits. serde_json
+caps at 128. Same argument that makes the regex engine a Thompson NFA.
+
+**Stricter than Python in exactly one place: a lone surrogate.**
+`"\ud800"` is accepted by Python's `json`, whose `str` can hold an
+unpaired surrogate; an Omni String is bytes, and a lone surrogate has no
+UTF-8 encoding to produce. RFC 8259 agrees. Everything else matches
+Python's `json` case for case — `tests/test_json.py` checks that
+against it directly, through both runtimes.
+
 ## Explicitly out of scope for v1
 
-Network I/O, `read_line`.
+Network I/O.
+
+`read_line` was on this list and is no longer: it is the difference
+between a language that compiles programs and one that writes tools, and
+nothing about it needed the network story settled. See "Standard input"
+above.

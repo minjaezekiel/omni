@@ -164,6 +164,21 @@ OPCODES: dict[str, OpcodeInfo] = {
         # `pred` is one of ==, !=, <, <=, >, >=. Signedness comes from the
         # operand type, not from the predicate.
         _op("icmp", arity=2, ownership="natural", attrs=("pred",)),
+        # Structural `==` for every composite: class instances, enums
+        # (so `Option` and `Result` too), Arrays and Maps.
+        #
+        # **One opcode, not one per shape.** The operands carry their
+        # OmniIR type, so the backend derives the comparison from the
+        # type it is handed and recurses on the type's own components.
+        # The alternative -- which this replaced -- encoded the type in
+        # a synthetic symbol name (`Point.__eq__`) that the backend
+        # parsed back out of the string, and could therefore only ever
+        # name the one shape someone had thought to spell. Four of the
+        # five remaining `==` gaps were simply shapes nobody had spelled.
+        #
+        # Reads both operands and owns neither: equality is a question,
+        # not a transfer.
+        _op("value_eq", arity=2, ownership="natural"),
         _op("fcmp", arity=2, ownership="natural", attrs=("pred",)),
         # -- numeric conversions -----------------------------------------
         # `cond ? a : b` on scalars. Branchless, and the reason `min` and
@@ -346,6 +361,13 @@ OPCODES: dict[str, OpcodeInfo] = {
         # than produce. `array_sort` carries the element ordering to use;
         # `array_reverse` is a permutation and needs none.
         _op("array_sort", arity=1, effects=True, reads_only=(0,), attrs=("order",)),
+        # `sort_with(arr, less)` — in place, like `array_sort`, plus the
+        # comparator. A **stable** merge sort rather than the introsort
+        # `array_sort` uses: with a comparator two elements can compare
+        # equal while differing, so the order of those becomes
+        # observable and the two runtimes have to agree about it. See
+        # `llvm_runtime.array_sort_with`.
+        _op("array_sort_with", arity=2, effects=True, reads_only=(0, 1)),
         _op("array_reverse", arity=1, effects=True, reads_only=(0,)),
         # -- strings ---------------------------------------------------------
         # Managed since M26b-2, so the ones that produce a String
@@ -469,6 +491,31 @@ OPCODES: dict[str, OpcodeInfo] = {
         # returning one: the enum layout is a backend fact, and a helper
         # that constructed one would be the second place that knows it.
         _op("read_file", arity=1, ownership="natural", effects=True),
+        # Standard input. `effects=True` and that is not bookkeeping: a
+        # read *consumes* input, so two calls are not interchangeable
+        # and an unused one may not be deleted. `read_line` builds
+        # `Option<String>`; `read_all` yields a String.
+        # Bytes and numbers, in both directions. An Omni String is a
+        # byte array, and until these there was no conversion either
+        # way — so UTF-8 encoding, hex, base64 and hashing were not
+        # writable in Omni at all. `byte_at` can panic (an index
+        # check), so it carries effects; `from_byte` returns an
+        # interned String, which is why its ownership is natural.
+        # M44 — the rest of the filesystem. `exists`/`is_dir` answer a
+        # question and produce a Bool; the other four can fail and carry
+        # a `Result`. All have effects: the filesystem can change
+        # between two calls, so neither is redundant with the other and
+        # an unused one may not be deleted.
+        _op("exists", arity=1, effects=True),
+        _op("is_dir", arity=1, effects=True),
+        _op("file_size", arity=1, ownership="natural", effects=True),
+        _op("mkdir", arity=1, ownership="natural", effects=True),
+        _op("append_file", arity=2, ownership="natural", effects=True),
+        _op("list_dir", arity=1, ownership="natural", effects=True),
+        _op("byte_at", arity=2, effects=True),
+        _op("from_byte", arity=1, ownership="natural", effects=True),
+        _op("read_line", arity=0, ownership="natural", effects=True),
+        _op("read_all", arity=0, ownership="natural", effects=True),
         # The program's own arguments, as a fresh `Array<String>`. Zero
         # operands: `main`'s `argc`/`argv` are a property of the process,
         # not a value any Omni function was passed.

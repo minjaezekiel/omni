@@ -880,6 +880,52 @@ has an xorshift64 that matches a reference implementation exactly, and
 `interpreter/stress/bitwise.om` runs a Sieve of Eratosthenes over a
 `UInt64` bitset.
 
+### 3.17 Comparing values
+
+`==` and `!=` compare **contents**, never addresses, on every type:
+
+```omni
+class Point { x: Int, y: Int }
+Point { x: 1, y: 2 } == Point { x: 1, y: 2 }   // true
+
+[1, 2, 3] == [1, 2, 3]                          // true
+{"a": 1} == {"a": 1}                            // true -- order is irrelevant
+Some(3) == Some(3)                              // true
+Ok(1) == Err(1)                                 // false -- the variant differs
+```
+
+Two values built separately are equal if their contents are, which is
+what you almost always want and what Python gives you. It recurses as
+deep as the value goes, so an `Array<Map<String, Point>>` compares fine.
+
+Only equality, though — there is no structural ordering. `<` on two
+Arrays is an error rather than a lexicographic guess.
+
+Two rules worth knowing, because a shallower implementation would give
+different answers:
+
+```omni
+let nan: Float = 0.0 / 0.0
+nan == nan          // false, as in every IEEE 754 language
+[nan] == [nan]      // false -- the element is compared, not the container
+
+let yes: Any = true
+let one: Any = 1
+yes == one          // false -- `true` is not `1`, however it is stored
+[yes] == [one]      // false, for the same reason, one level in
+```
+
+To ask whether an `Option` is empty, compare it with `none`:
+
+```omni
+let found: Option<Int> = lookup("k")
+if found == none {
+    println("nothing there")
+}
+```
+
+`is_none()` and `is_some()` do the same job and read better in a chain.
+
 ## 4. Standard library
 
 Full signatures: [spec/09-standard-library.md](../spec/09-standard-library.md).
@@ -918,7 +964,22 @@ Everything below is a **free function** — `push(arr, x)`, never
   ([§3.15](#315-regular-expressions)), reached with
   `import "std/regex.om"`. This is the preferred shape for anything new:
   a module both runtimes execute *as Omni* cannot drift between them.
-- **Explicitly out of scope for v1**: network I/O, `read_line`.
+- **Filesystem**: `exists`, `is_dir`, `file_size`, `mkdir` (parents
+  included, idempotent), `append_file`, `list_dir` (sorted, without `.`
+  and `..`) — alongside the existing whole-file `read_file`/`write_file`.
+- **JSON**: `std/json.om` — `parse`/`render` plus `Option`-returning
+  accessors. The document is a recursive `enum`, so reading a field is a
+  checked `match` rather than a cast. Written in Omni.
+- **Bytes**: `byte_at(s, i)` and `from_byte(v)` — the two directions
+  between a byte and a number, which UTF-8, hex, base64 and hashing all
+  need and which nothing provided before.
+- **Sorting**: `sort(arr)` for `Int`/`Float`/`String` (in place,
+  unstable, introsort) and `sort_with(arr, less)` for any element type
+  and any ordering (in place, **stable**) —
+  `sort_with(people, def (a: P, b: P) -> Bool { return a.age > b.age })`.
+- **Standard input**: `read_line() -> Option<String>` (`none` at end of
+  input, terminator stripped) and `read_all() -> String`.
+- **Explicitly out of scope for v1**: network I/O.
 
 ## 5. Tooling reference
 

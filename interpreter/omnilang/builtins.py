@@ -687,6 +687,230 @@ def _read_file(path: Any) -> Any:
     return OkValue(text)
 
 
+def _io_path(who: str, path: Any) -> str:
+    if not isinstance(path, str):
+        raise OmniRuntimeError(f"'{who}' expects a String path, got {_type_name(path)}")
+    return path
+
+
+def _exists(path: Any) -> Any:
+    """`exists(path) -> Bool`.
+
+    A plain `Bool`, not a `Result`: "it is not there" *is* the answer to
+    this question, and wrapping it would make every caller unwrap an
+    `Err` that only ever means the same thing the `false` means.
+    """
+    import os
+
+    return os.path.exists(_io_path("exists", path))
+
+
+def _is_dir(path: Any) -> Any:
+    """`is_dir(path) -> Bool` — false for a file, and false for nothing."""
+    import os
+
+    return os.path.isdir(_io_path("is_dir", path))
+
+
+def _file_size(path: Any) -> Any:
+    """`file_size(path) -> Result<Int, String>` — bytes, or why not."""
+    import os
+
+    target = _io_path("file_size", path)
+    try:
+        return OkValue(os.path.getsize(target))
+    except OSError as e:
+        return ErrValue(_os_error(e))
+
+
+def _mkdir(path: Any) -> Any:
+    """`mkdir(path) -> Result<Bool, String>` — parents too, idempotent.
+
+    `mkdir -p`'s behaviour rather than `mkdir`'s, and an existing
+    directory is success. Both choices are "what the caller wanted
+    anyway": creating one level at a time is a loop every caller would
+    write, and treating an existing directory as failure means every
+    caller writes `if !exists(p) { mkdir(p) }`, which is a race as well
+    as noise.
+    """
+    import os
+
+    target = _io_path("mkdir", path)
+    try:
+        os.makedirs(target, exist_ok=True)
+    except OSError as e:
+        return ErrValue(_os_error(e))
+    return OkValue(True)
+
+
+def _append_file(path: Any, contents: Any) -> Any:
+    """`append_file(path, contents) -> Result<Bool, String>`.
+
+    Creates the file if it is not there. Binary mode for `write_file`'s
+    reason: an Omni String is a byte array, and the text layer refuses
+    bytes that a compiled binary's `write(2)` accepts.
+    """
+    target = _io_path("append_file", path)
+    if not isinstance(contents, str):
+        raise OmniRuntimeError(
+            f"'append_file' expects String contents, got {_type_name(contents)}"
+        )
+    try:
+        with open(target, "ab") as handle:
+            handle.write(as_bytes(contents))
+    except OSError as e:
+        return ErrValue(_os_error(e))
+    return OkValue(True)
+
+
+def _list_dir(path: Any) -> Any:
+    """`list_dir(path) -> Result<Array<String>, String>` — names, sorted.
+
+    **Sorted, and that is not a convenience.** `readdir(3)` returns
+    entries in whatever order the filesystem keeps them and
+    `os.listdir` returns whatever order it got; those are not the same
+    order, so an unsorted answer would make the two runtimes print
+    different things for the same directory. Sorting makes the result a
+    function of the directory's contents.
+
+    Names only, not paths: joining is the caller's business and it
+    already knows the directory it asked about.
+
+    `.` and `..` are not included, matching `os.listdir` and every
+    high-level API; a caller walking a tree does not want them and
+    forgetting to skip them is how a walk becomes infinite.
+    """
+    import os
+
+    target = _io_path("list_dir", path)
+    try:
+        names = sorted(os.listdir(target))
+    except OSError as e:
+        return ErrValue(_os_error(e))
+    return OkValue(names)
+
+
+def _byte_at(s: Any, index: Any) -> Any:
+    r"""`byte_at(s, i)` — the value of the byte at `i`, 1..255.
+
+    **The gap this closes.** An Omni String is a byte array (spec/09),
+    and until now there was no conversion between a byte and a number in
+    *either* direction: `s[i]` gives a length-1 String and `to_int`
+    only parses digits. So UTF-8 encoding, hex, base64 and any hash
+    could not be written in Omni at all — which is how a JSON parser
+    discovered it, needing `\uXXXX` to become bytes.
+
+    Bounds-checked with `s[i]`'s own wording, because it is the same
+    question asked for a number instead of a String.
+    """
+    text = _check_string("byte_at", s)
+    if not isinstance(index, int) or isinstance(index, bool):
+        raise OmniRuntimeError(
+            f"'byte_at' expects an Int index, got {_type_name(index)}"
+        )
+    raw = as_bytes(text)
+    if index < 0 or index >= len(raw):
+        raise OmniRuntimeError(
+            f"index {index} out of range for String of length {len(raw)}"
+        )
+    return raw[index]
+
+
+def _from_byte(value: Any) -> Any:
+    """`from_byte(v)` — a length-1 String holding byte `v`.
+
+    **Rejects 0**, and that is not an arbitrary restriction: an Omni
+    String is NUL-terminated and cannot hold a NUL (spec/09, ADR #43).
+    A `from_byte(0)` that returned a String would be a String whose
+    `len` disagreed between the two runtimes.
+    """
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise OmniRuntimeError(
+            f"'from_byte' expects an Int, got {_type_name(value)}"
+        )
+    if value == 0:
+        raise OmniRuntimeError(
+            "'from_byte' cannot make a String from byte 0 — an Omni String is "
+            "NUL-terminated and cannot hold one"
+        )
+    if value < 0 or value > 255:
+        raise OmniRuntimeError(
+            f"'from_byte' expects a byte value from 1 to 255, got {value}"
+        )
+    return from_bytes(bytes([value]))
+
+
+#: How many bytes a single `read(2)` on stdin asks for. The native
+#: reader keeps a buffer this size; the interpreter leans on Python's
+#: own buffered reader and so needs no equivalent. 64 KiB because a
+#: syscall per line is what makes a naive line reader slow, and this is
+#: the size every stdio implementation settled on.
+STDIN_BUFFER_BYTES = 65536
+
+
+def _stdin_text(raw: bytes, who: str) -> str:
+    """Bytes off stdin as an Omni String, or a panic saying why not.
+
+    **An Omni String contains no NUL byte** (spec/09): a compiled binary
+    holds one as a NUL-terminated `i8*`, so `len(s)` is `strlen` and an
+    embedded NUL would make the two runtimes answer differently about
+    the same input — the bug ADR #43 recorded for `read_file`.
+
+    `read_file` can report that as an `Err` because it already returns a
+    `Result`. `read_line` returns `Option<String>`, where `none` means
+    end of input and must not also mean "unreadable", so this is a
+    panic. The wording matches `read_file`'s so the cause reads the same
+    whichever one hit it.
+    """
+    text = from_bytes(raw)
+    if "\0" in text:
+        raise OmniRuntimeError(
+            f"'{who}' read a NUL byte from stdin, so the input is not text — an "
+            f"Omni String is NUL-terminated and cannot hold one"
+        )
+    return text
+
+
+def _strip_eol(text: str) -> str:
+    """Drop one trailing line terminator, `\r\n` or `\n`.
+
+    **Stripped rather than kept, deliberately.** Python and Rust both
+    hand back the newline and every caller then trims it; Go's
+    `bufio.Scanner` strips it and nobody asks for it back. The common
+    case is "read a line and use it", and a terminator that survives
+    into a comparison is the mistake this prevents. `read_all` keeps
+    every byte, so nothing is unreachable.
+    """
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
+def _read_line() -> Any:
+    """`read_line() -> Option<String>` — `none` at end of input."""
+    import sys
+
+    raw = sys.stdin.buffer.readline()
+    if raw == b"":
+        return NoneValue()
+    return SomeValue(_strip_eol(_stdin_text(raw, "read_line")))
+
+
+def _read_all() -> Any:
+    """`read_all() -> String` — every remaining byte of stdin.
+
+    The empty String at end of input rather than an `Option`: "nothing
+    left" and "an empty input" are the same thing to a caller that is
+    about to parse the whole of it, and a `Result` would be a second
+    error convention for the same failure `read_line` panics on.
+    """
+    import sys
+
+    return _stdin_text(sys.stdin.buffer.read(), "read_all")
+
+
 def _write_file(path: Any, contents: Any) -> Any:
     if not isinstance(path, str):
         raise OmniRuntimeError(f"'write_file' expects a String path, got {_type_name(path)}")
@@ -766,7 +990,17 @@ BUILTINS: dict[str, tuple[int, Callable[..., Any]]] = {
     "is_ok": (1, _is_ok),
     "is_err": (1, _is_err),
     "unwrap_err": (1, _unwrap_err),
+    "exists": (1, _exists),
+    "is_dir": (1, _is_dir),
+    "file_size": (1, _file_size),
+    "mkdir": (1, _mkdir),
+    "append_file": (2, _append_file),
+    "list_dir": (1, _list_dir),
+    "byte_at": (2, _byte_at),
+    "from_byte": (1, _from_byte),
     "read_file": (1, _read_file),
+    "read_line": (0, _read_line),
+    "read_all": (0, _read_all),
     "write_file": (2, _write_file),
     # M33 — the String library.
     "split": (2, _split),

@@ -7472,3 +7472,485 @@ pinned, not the time:
   `s = s + (t = "c")` all still emit `str_concat`, so the pattern cannot
   silently widen;
 - `alloc == free` for an append loop.
+
+## 74. M44 — the five holes a program hits first: stdin, a comparator sort, bytes, and the rest of the filesystem
+
+**Context**: with the language itself complete (M30–M40) and a package
+manager shipped (ADR #69–#72), the question became what a *program*
+cannot do. Five things, each of which blocks a category of program
+rather than an edge case:
+
+| gap | what it blocked |
+|---|---|
+| no stdin | every filter, every REPL, every piped tool |
+| `sort` had no comparator | sorting by a key, or descending |
+| no byte ↔ int conversion | UTF-8, hex, base64, hashing, any parser |
+| no `exists`/`list_dir`/`mkdir`/`append` | anything that walks a tree or appends to a log |
+| no structural `==` beyond scalars | see ADR #76 — this one grew |
+
+### stdin: one buffered reader, not one `read` per line
+
+`read_line()` and `read_all()`, over a 64 KiB buffer scanned with
+`memchr`. The alternative — a `read(2)` per byte until a newline — is
+what a naive implementation does and it is a syscall per character.
+Buffering is not an optimisation here so much as the difference between
+a usable filter and an unusable one, and `memchr` is vectorised in libc
+where a hand-written loop would not be.
+
+A line longer than the buffer refills rather than truncating, which is
+the case a fixed-buffer reader gets wrong; `test_read_line` drives a
+200 KB line through it for that reason.
+
+### `sort_with`: a stable merge sort, and the thunk that cost nothing
+
+`sort(a)` is an introsort — unstable, which is fine when the order is
+the values themselves. `sort_with(a, less)` is a **bottom-up merge
+sort**, because once a comparator exists stability is observable:
+sorting by one key must leave records equal on that key in their
+previous order, which is what makes sorting by two keys in sequence
+work. Python's `sort` and Rust's `sort_by` both guarantee it; Omni's
+now does too, and the two algorithms coexist rather than one replacing
+the other.
+
+Measured, 300,000 `Int`s: **24.2 ms** through the comparator against
+**24.3 ms** for introsort with the comparison inlined. The indirect
+call is free — LLVM inlines the thunk, and the merge's extra memory
+traffic is offset by introsort's branchier partitioning. Recorded here
+rather than asserted in a test, because a wall-clock assertion in a
+unit test is a flaky test; `test_a_comparator_sort_costs_what_the_inlined_one_does`
+pins the thing that *makes* it free, which is that the thunk is
+`internal` and so visible to the inliner.
+
+#### The second copy of a rule is the defect
+
+The first version crashed on a value class. The merge passed a struct
+where the comparator had declared a pointer, and the runtime decided
+which to do by re-deriving the calling convention from the element
+type — a rule that also existed, independently, in the code that built
+the comparator. Two copies of one rule, and they disagreed.
+
+The point fix was a `value_param` flag, and it left the runtime still
+*guessing* a convention. The structural fix is that the runtime no
+longer has one to guess: the comparator parameter is **always**
+`i1 (i8*, i8*, i8*)`, byte-identical for every element shape, and a
+generated thunk built from the comparator's own OmniIR types does the
+unpacking — with an assertion if a crossing shape appears that it was
+not taught.
+
+**The defect was not the wrong rule; it was having a second copy of the
+rule at all.** The runtime cannot be wrong about a convention it does
+not implement. The same reasoning drives ADR #76.
+
+### `byte_at` / `from_byte`: the conversion that did not exist
+
+Writing `std/json.om` needed `\uXXXX` and found that Omni had **no way
+to get an integer from a character, or a character from an integer**, in
+either direction. `chars(s)` gives `Array<String>`; `to_int("a")` is
+`none`. So UTF-8, hex, base64 and every hash function were unwritable —
+not awkward, unwritable.
+
+`byte_at(s, i) -> Int` and `from_byte(n) -> String`, on bytes rather
+than code points, because an Omni String is a byte array and a
+code-point API would be a second, inconsistent view of it. `from_byte`
+allocates **nothing**: it indexes ADR #68's interned single-byte table,
+which already existed for `s[i]`. Pinned by
+`test_from_byte_allocates_nothing`, since the obvious implementation
+allocates and output cannot tell the difference.
+
+`from_byte(0)` is refused: a NUL would make the String's length
+disagree with its NUL-terminated bytes, and the two runtimes would
+diverge on `len`.
+
+### The filesystem, without `struct stat`
+
+`exists`, `is_dir`, `file_size`, `mkdir`, `append_file`, `list_dir`.
+
+**No `stat`.** `struct stat`'s layout differs between Darwin and glibc,
+so reading `st_mode` or `st_size` means a hardcoded field offset per
+platform — silently wrong when wrong, rather than a link error. So
+`exists` uses `access`, `is_dir` uses `opendir` (whose `DIR*` is
+opaque), and `file_size` uses `lseek`. Pinned against the module's
+actual declared-symbol set, so that "just call stat" cannot quietly
+become the implementation later.
+
+`exists` and `is_dir` return `Bool`, not `Result`: "it is not there" *is*
+the answer to both questions, and wrapping it would make every caller
+unwrap an `Err` that only ever means what the `false` already means.
+`mkdir` is `mkdir -p` and an existing directory is success, because
+one-level-at-a-time is a loop every caller would write and
+`if !exists(p) { mkdir(p) }` is a race as well as noise.
+
+`list_dir` is **sorted**, and that is not a convenience: `readdir(3)`
+returns entries in filesystem order, which is not the order the
+reference interpreter's `os.listdir` returns — so an unsorted answer
+would make the two runtimes print different things for the same
+directory. Sorting makes the result a function of the directory's
+contents.
+
+#### `readdir` on Darwin: the symbol decides the struct
+
+`list_dir` returned `bcdef.txt` for `abcdef.txt`. `struct dirent` on
+Darwin has two ABIs, and which one a caller gets depends on the
+**symbol name**, not on anything in the code:
+
+| symbol | layout | `d_name` at |
+|---|---|---|
+| `readdir` | `d_ino`(4) `d_reclen`(2) `d_type`(1) `d_namlen`(1) | **8** |
+| `readdir$INODE64` | `d_ino`(8) `d_seekoff`(8) `d_reclen`(2) `d_namlen`(2) `d_type`(1) | **21** |
+
+A C program gets the second, because the header renames the call. LLVM
+IR that declares plain `readdir` gets the **first**. The IR declared
+`readdir` and read at 21 — which is not "one byte late": the legacy
+records are packed end to end, so offset 21 lands inside the *next*
+entry. Measured on a directory holding one file:
+
+```
+entry `.`          -> offset 21 reads "."
+entry `..`         -> offset 21 reads "bcdef.txt"
+entry `abcdef.txt` -> offset 21 reads ""
+```
+
+The name came from the following record. **Both of the first two probes
+agreed with the wrong answer**: `offsetof(struct dirent, d_name)` said
+21, correctly, because C gets the renamed symbol; and a byte dump looked
+right because `d_type` for a regular file is 8 — a backspace — which ate
+the quote in front of the name in the terminal. Only a probe that
+`dlsym`ed both symbols and printed hex settled it.
+
+Fixed by naming the variant whose layout is relied on, pinned by arch
+(arm64 never had the legacy ABI, so there is no alias there and plain
+`readdir` already means the 64-bit layout — the symbol varies by
+architecture, the offset does not). `opendir` is named through the same
+helper so the pair cannot drift; mixing plain `opendir` with
+`readdir$INODE64` does in fact work, measured over 300 entries long
+enough to refill the library's buffer several times, but that is an
+implementation detail holding it up and a C program never asks the
+question. `closedir` has no `$INODE64` alias — checked with `dlsym`, it
+is absent — because it never touches a `dirent`.
+
+And an empty entry name now **panics**: no directory entry has one, so
+an empty one means the layout this build assumes does not match the
+platform's. A `list_dir` that stops is better than one that quietly
+returns `bcdef.txt`.
+
+#### The test that could not have caught it
+
+The first regression test for this grepped the runtime's own source for
+`readdir$INODE64`. That test cannot fail on the platform that matters —
+it passes on a machine whose libc disagrees, which is exactly the bug it
+was written to guard — and it had the wrong offset written into its
+docstring besides, so it would have confirmed a wrong fix.
+
+It now calls libc through `ctypes`, over 200 names long enough to force
+buffer refills, and asserts the name is where `_dirent_name_offset` says
+it is. Perturbing 21→20 fails. A **second** test was then needed,
+because the first asked the runtime which symbol to call and so still
+passed when the IR was reverted to plain `readdir`: it checks that the
+emitted IR declares the symbol the first test measured. Both
+perturbations fail now.
+
+**Lesson, recorded because it generalises**: a test that greps for the
+shape of a fix cannot fail where the fix matters. Measure against the
+authority — the platform, the oracle, the external library — not against
+the source.
+
+## 75. `std/json.om` is a recursive enum, written in Omni, checked against Python's `json`
+
+**Context**: JSON is the first thing a program needs that the language
+does not have, and the shape chosen for the document decides whether the
+module is usable or merely present.
+
+### `Map<String, Any>` cannot represent JSON
+
+The obvious shape does not work. An `Any` deliberately cannot hold a
+container (spec/03, ADR #52) — it is a tagged box over `Int`, `Float`,
+`Bool`, `String` and `None`, sized at one word — so `Map<String, Any>`
+cannot represent `{"a": {"b": 1}}` at all. Not awkwardly: at all.
+
+So the document is a **recursive enum**. `serde_json::Value` and Swift's
+`JSONValue` are the same shape for the same reason, and it buys two
+things beyond representability: it is exhaustively matchable, so the
+compiler checks that a consumer handled every case; and taking a value
+out of it is a `match` rather than a cast that panics.
+
+Keeping `Any` for scalars and the enum for documents was a deliberate
+split rather than a compromise — `Any` is gradual typing's escape
+hatch, and widening it to hold containers would make every `Any` a
+potentially-recursive heap structure.
+
+### Written in Omni, not as a builtin
+
+The same argument as `std/regex.om`: a module written in Omni is
+executed by **both** runtimes, so the tree-walking interpreter and the
+compiled binary run the *same* parser and there is no second
+implementation free to disagree with the first. A builtin would be two
+parsers, in two languages, that have to agree about every escape and
+every number.
+
+This is also what makes the module an instrument. Writing it found four
+language-level defects (below), which a builtin — written in Python and
+LLVM, like the rest of the backend — would not have.
+
+### Depth is capped, on purpose
+
+A recursive-descent parser recurses once per bracket, and `[[[[...]]]]`
+with 100,000 brackets is a stack overflow — a crash an attacker chooses,
+not a bug a user hits. `MAX_DEPTH` is 256 and the parser says so when it
+refuses. serde_json caps at 128; Python's `json` leans on its
+interpreter's limit. The same argument that makes M37's regex a Thompson
+NFA rather than a backtracker: **a parser in a standard library is a
+denial-of-service surface.**
+
+### The oracle is Python's `json`, not a table
+
+112 cases, through both runtimes, checked against `json.loads` /
+`json.dumps`: where the input is valid, Omni's parse-then-render has to
+agree with Python's loads-then-canonical-dumps; where it is invalid,
+both have to refuse. A table of expected answers would be the module's
+author asserting their own beliefs; `json` is an independent authority
+that has already been wrong in public and fixed.
+
+That is what caught the leading-zero rule — `01` parsed as `1`, which
+JSON forbids — and the raw control bytes, which this module was emitting
+inside strings, producing documents it would itself accept and a strict
+parser would reject.
+
+### What writing it revealed about the language
+
+Four findings, each fixed rather than worked around:
+
+- **No byte ↔ int conversion existed**, in either direction. Needed for
+  `\uXXXX`. ADR #74 has the fix.
+- **`None` is not spellable as a type annotation**, so a function that
+  returns nothing cannot say so. Worked around by returning
+  `Result<Bool, String>`, where the `true` carries nothing. Still open.
+- **`x == none` was a type error**, and **the native backend could not
+  compare most types at all** — which turned out to be six divergences,
+  not one. ADR #76.
+- **A seven-branch `if`/`else` chain was mis-nested**, silently, and
+  stopped escaping tabs. Rewritten as flat early returns, which cannot
+  be mis-nested. The comment in the source blamed the language for
+  lacking `else if`; **that was false** — `else if` works, in both
+  runtimes — and the claim has been corrected in place. The rewrite was
+  still right, for the reason that actually applies: a chain of early
+  returns has no nesting to get wrong.
+
+That last one is the cautionary half of this ADR. The finding was
+reported from memory of what had gone wrong rather than re-run, and it
+was wrong. Re-run a finding before recording it.
+
+## 76. `==` is derived from the type, not written per shape
+
+**Context**: a review of M44 re-ran three claims that had been *stated*
+rather than tested. Two were wrong, and chasing the second one turned up
+something much larger: the native backend's `==` supported `Int`,
+`String` and `Float` and refused everything else, while the reference
+interpreter compared all of it.
+
+| operands | `omni run` | native, before |
+|---|---|---|
+| `Int`, `String`, `Float` | ✅ | ✅ |
+| `Bool` | ✅ | ✗ `'==' only supports Int operands so far` |
+| `Option`, `Result` | ✅ | ✗ same |
+| class with a container field | ✅ | ✗ `container equality isn't supported yet` |
+| `Array`, `Map` | ✅ | ✗ `doesn't support '==' on Array or Map` |
+| `Any` | ✅ | ✗ `'==' only supports Int operands so far` |
+
+Seven kinds of operand that `omni run` compared and `omni build`
+refused, and `a == b` on two `Bool`s — an `i1` compare, the same single
+instruction an `Int` gets — was a compile error. The two runtimes are
+each other's oracle (ADR #1); a program the interpreter runs and the
+compiler rejects breaks that, and these had been there long enough that
+nothing noticed.
+
+The final count, once the tests were written, was higher: four more in
+`in` (below), two answers the *interpreter* got wrong (below), and one
+in generic class literals. Fourteen in total, from three causes, of
+which this ADR's subject is the largest.
+
+### The cause was one abstraction, missing
+
+Class equality *was* implemented, and the way it was implemented is
+why nothing else was. The lowering emitted a `call` to a synthesized
+symbol name:
+
+```python
+FuncRef(BOOL, f"{class_name}.__eq__")
+```
+
+and the backend parsed the name back apart to decide what to build:
+
+```python
+class_name, _, kind = symbol.rpartition(".")
+if kind == "__eq__" and class_name in self._layouts:
+    return self._class_equals(class_name)
+```
+
+A string can only name a shape someone thought to spell. `Bool`,
+`Option`, `Result`, `Array`, `Map` and `Any` were all shapes nobody had,
+so each was a separate `raise` in the lowering — independent refusals,
+each individually defensible, adding up to a backend that could not
+compare most of the language.
+
+The same string also cost accuracy where it *did* work.
+`_class_equals` read field types off the **LLVM struct**, because that
+is all a class name gives you, and an `i8*` field there could be a
+String or an object. So it had to refuse any field whose type was a
+container: `class Bag { items: Array<Int> }` could not be compared at
+all.
+
+**The defect was not the missing cases. It was that the type had been
+thrown away and a string kept in its place.**
+
+### Decision
+
+One opcode, `value_eq`, carrying its operands' OmniIR types, and one
+generator that derives the walk from the type it is handed:
+
+- a **scalar** compares inline — `icmp`, `fcmp oeq`, `strcmp`;
+- a **class** walks its fields in layout order, recursing on each
+  field's *declared* type;
+- an **enum** compares tags and then, per variant, the payload fields —
+  so `Option` and `Result` are covered by the thing that covers
+  `enum Tree`, because they are enums the language spells rather than
+  the programmer;
+- an **Array** compares lengths and then elements;
+- a **Map** compares counts and then looks each of the left's keys up in
+  the right;
+- an **`Any`** compares the tag and then the payload *as that tag's
+  type*.
+
+Composites recurse through the per-type helper rather than being
+expanded inline, so a recursive type produces a function that calls
+itself. `std/json.om`'s `Json` holds `Array<Json>` and
+`Map<String, Json>`; generating its comparison requests its own
+comparison partway through building it. That terminates because
+`define_helper` registers the function **before** building its body —
+the same property `_enum_destroy` already relied on. Without it this is
+an infinite recursion in the compiler, not a wrong answer.
+
+Adding a type to the lowering's `_is_composite` is now the whole change
+for a new shape. The walk is derived, so there is nothing to forget.
+
+### What this also fixed, and what it cost
+
+`class Bag { items: Array<Int> }` compares now, for free: the recursion
+reads the field's declared type, so a container field is no different
+from a scalar one. `_class_equals` and its container refusal were
+deleted — 49 lines — along with the `__eq__` symbol helper and the
+`_class_helper` dispatcher that re-parsed it. The change is net
+negative in the backend and net positive in what the language can say.
+
+### `==` must not be a pointer compare, and must not be a word compare
+
+Two places where the derived walk is the only thing standing between a
+right and a wrong answer, both of which would have compiled and run:
+
+**Every composite is a pointer at runtime.** An Array handle, a class
+instance, an enum box and an `Any` box are all pointers. Comparing the
+pointers is one instruction and answers a different question —
+identity, not equality — and `examples/05` prints
+`hero == Player { ... }` expecting fields to be compared.
+
+**Every scalar in an `Any` box shares one `i64` payload slot.** An `Int`
+1 and a `Bool` true are the same bits there. So the tag is compared
+first and the payload *per tag*; comparing the words alone would answer
+`true == 1` with true, which is Python's `bool`-is-an-`int` quirk and
+the very first thing `values.equals` rules out.
+
+### `in` had the same defect, one layer down
+
+`x in a` is a linear scan whose comparison *is* `==`, and in the native
+backend it was a **separate** comparison: `array_contains` called
+`emit_equals`, which dispatches on the LLVM type. So `in` failed to
+compile for every composite element type — an Array of Arrays, of class
+instances, of `Option`s, of `Any` — four more divergences, all of which
+the reference interpreter handled.
+
+A comment in the runtime asserted the opposite: that `emit_equals`
+"already compares two class *handles* structurally". It does not;
+`emit_equals` knows `i8*`, `f64` and the integer types, and a
+`%Class.P*` reached its final `raise`. Another claim written down and
+not run — the same failure mode this round of work opened with.
+
+The runtime now takes its comparison as a parameter,
+`(builder, a, b) -> i1`, supplied by the caller that has the Omni type.
+Scalars still compare inline, so `1 in nums` costs exactly what it did;
+a composite calls the same per-type helper `==` uses, so `in` and `==`
+**cannot** disagree about what equality means. That is the point: the
+runtime has no business deciding, because it only has the LLVM type,
+where an `i8*` could be a String or an object.
+
+`map_lookup` was left alone deliberately. It compares keys, and a Map
+key cannot be a composite — `Map<Any, Int>` is refused with its own
+named error — so the scalar dispatch there is sufficient and bounded.
+
+### The interpreter was wrong twice, in the same way
+
+Writing the two-runtime tests found divergences where the
+**interpreter** was the one at fault. `values.equals` compared an
+Array with `left == right` and a class's fields with
+`left.fields == right.fields`, handing the contents to Python's `==` —
+so the two rules it exists to enforce stopped applying one level in,
+and it contradicted *itself*:
+
+| | scalar | inside a container |
+|---|---|---|
+| `nan == nan` | `false` | `[nan] == [nan]` was **`true`** |
+| `true == 1` | `false` | `[true] == [1]` was **`true`** |
+
+The first is Python's list comparison checking identity before
+equality; the second is its `bool`/`int` hashing. Both were also
+disagreements with the native backend, which compares element by
+element because it has no Python to defer to.
+
+`values.equals` now recurses all the way down. The native answers were
+the right ones: Rust and Swift both say `vec![f64::NAN] == vec![f64::NAN]`
+is false, for the reason that decides it here — structural equality is
+element-wise or it is not structural.
+
+### `x == none` was a type error
+
+`none` is defined as `Option<Any>`, because on its own that is all it
+is. Comparing it against an `Option<Int>` failed to unify and came back
+as `cannot compare Option<Int> and Option<Any>` — so the obvious way to
+ask whether an option is empty was a type error in **both** runtimes,
+and the answer was to know about `is_none()` instead. For a language
+whose north star is being as easy to write as Python, that is a tax with
+nothing behind it.
+
+The bare `none` now adopts the other side's `Option` type, which is the
+device `_adopt_sized` already uses to let an integer literal take a
+sized width. It is a *stamp* on the expression rather than a rule in the
+comparison, because the lowering reads `expr_types`: without the stamp
+the two operands reach the backend as different types and the structural
+comparison has no single type to walk.
+
+Only the **literal** `none` adopts. A variable that genuinely holds an
+`Option<Any>` is a different type from an `Option<Int>` — it holds a
+different thing — and restamping it would hand the backend a box whose
+payload is not what its type claims. That comparison stays refused, and
+`test_an_option_of_any_variable_is_not_restamped` is there to keep it
+refused.
+
+### Verification
+
+`tests/test_structural_eq.py`, 35 cases, every one through **both**
+runtimes with the two outputs asserted equal — the only check that
+could have caught any of this, since a test exercising one runtime would
+have passed throughout. Where Python is the authority its answer is
+*computed*, via `literal_eval`, rather than written into an expected
+column.
+
+`stress/structural_eq.om` puts it under all five oracles. The program
+compares inside loops on purpose: `==` borrows both operands and owns
+neither, so a walk that retained what it loaded would leak one
+reference per element compared **and produce identical output**. That is
+invisible to every output-comparing oracle and is why the file exists;
+`alloc == free`, `leaks` and `_live_objects(...) == 0` are what see it.
+
+Three mechanism pins, because output stays identical when any of them
+reverts: that the helpers are cached per type (twenty comparisons of one
+type emit **one** function, not twenty correct copies and a larger
+binary); that the lowering emits `value_eq` and no `__eq__`-named symbol
+survives anywhere; and that `==` leaves the live-object count at zero.

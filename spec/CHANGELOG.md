@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+- **`==` compares structurally on every type that has it, in both
+  runtimes.** It previously worked on `Int`, `String` and `Float` in
+  compiled code and on everything in the reference interpreter, so
+  `Bool`, `Option`, `Result`, `Array`, `Map`, `Any` and any class with a
+  container field were programs `omni run` executed and `omni build`
+  refused. `a == b` on two `Bool`s was a compile error. See
+  [spec/03](./03-types-and-inference.md) and ADR #76.
+
+  Recursion goes all the way down, which **changes two answers** the
+  reference interpreter used to give: `[nan] == [nan]` is now `false`
+  (it was `true`, while `nan == nan` was already `false`), and
+  `[true] == [1]` is now `false` (it was `true`, while `true == 1` was
+  already `false`). Both came from handing a container to Python's `==`,
+  whose list comparison checks identity first and whose hashing treats
+  `True` as `1`; compiled code had always given the new answers. Rust
+  and Swift agree on the NaN case.
+
+  `==` and `!=` only: there is no structural ordering, so `<` on two
+  Arrays remains an error.
+
+  **`x in a` compares the same way**, which it did not in compiled code:
+  its comparison was a separate one that handled only scalars, so `in`
+  failed to compile for an Array of Arrays, of class instances, of
+  `Option`s or of `Any`. `true in [0, 1, 2]` is `false`, as
+  [spec/09](./09-standard-library.md) has always said.
+
+- **`x == none` is how you ask whether an option is empty.** It was a
+  type error — `cannot compare Option<Int> and Option<Any>` — because
+  `none` on its own is an `Option<Any>`, so `is_none()` was the only
+  way. The bare literal now adopts the other side's `Option` type. A
+  variable that genuinely holds an `Option<Any>` still does not compare
+  against an `Option<Int>`.
+
+- **A generic class literal takes its type arguments from the expected
+  type.** `let b: Bag<Int> = Bag { items: [] }` inferred `Bag<Any>`,
+  because an empty literal carries nothing to bind `T` from — accepted
+  by `omni run` and refused by `omni build`. The expected type now
+  pre-binds the parameters before the fields are checked. Inference from
+  content is unchanged where the literal has any.
+
 - **Building a string is no longer quadratic.** `acc = acc + piece`
   allocated a new buffer and copied the whole accumulator into it every
   time, so building `n` bytes copied `n²/2`. When the accumulator is a

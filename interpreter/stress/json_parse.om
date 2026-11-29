@@ -1,0 +1,126 @@
+// std/json.om under load, and mixed with the machinery the rest of the
+// language provides. Run under both runtimes and diff:
+//
+//   omni run stress/json_parse.om > /tmp/a
+//   omni build stress/json_parse.om -o /tmp/s && /tmp/s > /tmp/b
+//   diff /tmp/a /tmp/b
+//
+// The native build's leak counters must read alloc == free. Every value
+// here flows through a recursive enum holding `Array`s and `Map`s, so
+// the ARC traffic is the point as much as the parsing is: a document is
+// a tree of managed objects that has to come apart again exactly once.
+//
+// The *semantics* are checked against Python's own `json` module in
+// tests/test_json.py; what this program stresses is the parser running
+// a lot, on documents that nest, with the results flowing onward.
+
+import "std/json.om" as json
+
+def rendered(text: String) -> String {
+    match json.parse(text) {
+        case Ok(doc) => return json.render(doc)
+        case Err(message) => return "ERR " + message
+    }
+}
+
+// --- a document built by hand, then parsed back ----------------------
+
+def build_record(id: Int) -> String {
+    return "{\"id\":" + to_string(id)
+        + ",\"name\":\"item-" + to_string(id) + "\""
+        + ",\"tags\":[\"a\",\"b\"]"
+        + ",\"meta\":{\"ok\":true,\"score\":" + to_string(id) + ".5}}"
+}
+
+var records = ""
+var i = 0
+while i < 200 {
+    if i > 0 { records = records + "," }
+    records = records + build_record(i)
+    i = i + 1
+}
+let document = "{\"records\":[" + records + "],\"count\":200}"
+
+// Parsed, walked, and re-rendered: three passes over the same tree.
+match json.parse(document) {
+    case Ok(doc) => {
+        match json.get(doc, "count") {
+            case Some(c) => {
+                match json.as_int(c) {
+                    case Some(n) => println("count=" + to_string(n))
+                    else => println("count not an Int")
+                }
+            }
+            else => println("no count")
+        }
+        match json.get(doc, "records") {
+            case Some(list) => {
+                var total = 0
+                var seen = 0
+                var k = 0
+                while k < 200 {
+                    match json.at(list, k) {
+                        case Some(record) => {
+                            seen = seen + 1
+                            match json.get(record, "id") {
+                                case Some(idv) => {
+                                    match json.as_int(idv) {
+                                        case Some(n) => total = total + n
+                                        else => println("id not an Int")
+                                    }
+                                }
+                                else => println("no id")
+                            }
+                        }
+                        else => println("missing record")
+                    }
+                    k = k + 1
+                }
+                println("seen=" + to_string(seen) + " total=" + to_string(total))
+            }
+            else => println("no records")
+        }
+        // Re-rendering a 200-record tree, then parsing that, has to
+        // reach the same text: the second render is the fixed point.
+        let once = json.render(doc)
+        println("stable=" + to_string(once == rendered(once)))
+        println("size=" + to_string(len(once)))
+    }
+    case Err(message) => println("parse failed: " + message)
+}
+
+// --- the shapes that are easy to get wrong ---------------------------
+
+println(rendered("{}"))
+println(rendered("[]"))
+println(rendered("[[[[[1]]]]]"))
+println(rendered("{\"a\":{\"b\":{\"c\":[1,2,3]}}}"))
+println(rendered("[0,-0.5,1000,2.5]"))
+println(rendered("\"\\u0041\\u00e9\\u20ac\""))
+println(rendered("\"\\ud83d\\ude00\""))
+println(rendered("\"\\t\\n\\r\\\"\\\\\""))
+println(rendered("{\"z\":1,\"m\":2,\"a\":3}"))
+
+// Refusals, which must read the same in both runtimes.
+println(rendered("01"))
+println(rendered("[1,]"))
+println(rendered("{\"a\"}"))
+println(rendered("\"\\q\""))
+println(rendered("\"\\ud800\""))
+println(rendered("tru"))
+println(rendered(""))
+println(rendered("   "))
+
+// Accessors on the wrong shape answer `none` rather than panicking.
+match json.parse("[1,2]") {
+    case Ok(arr) => {
+        // `is_none`, not `== none`: comparing an `Option<Json>` with
+        // the bare `none` literal asks the checker to unify
+        // `Option<Json>` with `Option<Any>`, which it refuses.
+        println("get on array: " + to_string(is_none(json.get(arr, "k"))))
+        println("at past end: " + to_string(is_none(json.at(arr, 9))))
+        println("as_string on array: " + to_string(is_none(json.as_string(arr))))
+        println("is_null: " + to_string(json.is_null(arr)))
+    }
+    case Err(e) => println("unexpected: " + e)
+}

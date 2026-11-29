@@ -290,6 +290,73 @@ class Interpreter:
                 acc = await self._call(fn, [acc, item], _CALLBACK_CALL_EXPR)
             return acc
 
+        async def _sort_with(arr: Any, less: Any) -> Any:
+            """`sort_with(arr, less)` — a stable bottom-up merge sort.
+
+            **The same algorithm the native backend emits, deliberately.**
+            Python's own `sorted` would be easier and is also stable, but
+            it cannot await an Omni comparator — and more importantly,
+            matching *stability* is what makes the two runtimes agree
+            here. With a comparator, two elements can compare equal while
+            differing, so which of them comes first is observable; any
+            two stable sorts with the same comparator produce the same
+            permutation, which makes that agreement structural rather
+            than something a test has to keep catching.
+
+            Bottom-up, with one scratch list and passes alternating
+            between it and a copy of the input, exactly as
+            `llvm_runtime.array_sort_with` does.
+            """
+            if not isinstance(arr, list):
+                raise OmniRuntimeError(
+                    f"'sort_with' expects an Array, got {_type_name(arr)}"
+                )
+
+            async def takes_right(right: Any, left: Any) -> bool:
+                # Strictly less, so equal elements keep the order they
+                # arrived in. Reversing this is a sort that is still
+                # correct and no longer stable.
+                return bool(
+                    await self._call(less, [right, left], _CALLBACK_CALL_EXPR)
+                )
+
+            count = len(arr)
+            if count < 2:
+                return None
+            source = list(arr)
+            target = [None] * count
+            width = 1
+            while width < count:
+                start = 0
+                while start < count:
+                    middle = min(start + width, count)
+                    end = min(start + 2 * width, count)
+                    a, b, k = start, middle, start
+                    while a < middle and b < end:
+                        if await takes_right(source[b], source[a]):
+                            target[k] = source[b]
+                            b += 1
+                        else:
+                            target[k] = source[a]
+                            a += 1
+                        k += 1
+                    while a < middle:
+                        target[k] = source[a]
+                        a += 1
+                        k += 1
+                    while b < end:
+                        target[k] = source[b]
+                        b += 1
+                        k += 1
+                    start += 2 * width
+                source, target = target, source
+                width *= 2
+            arr[:] = source
+            return None
+
+        self.globals.define(
+            "sort_with", NativeFunction("sort_with", 2, _sort_with), mutable=False
+        )
         self.globals.define("map", NativeFunction("map", 2, _map), mutable=False)
         self.globals.define("filter", NativeFunction("filter", 2, _filter), mutable=False)
         self.globals.define("reduce", NativeFunction("reduce", 3, _reduce), mutable=False)

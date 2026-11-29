@@ -176,6 +176,10 @@ class RuntimeHelpers:
         self._map_structs: dict[str, ir.IdentifiedStructType] = {}
         self._map_struct_names: set[str] = set()
         self._panic_fn: ir.Function | None = None
+        #: `(buffer, filled, cursor)` for standard input, created once.
+        #: There is exactly one stdin, so its state is module globals
+        #: rather than something a caller could hold two of.
+        self._stdin_globals: tuple | None = None
         #: `omni.array.oob` / `omni.string.oob`, by slug — see
         #: `array_out_of_range` for why an out-of-range message is built
         #: in a function of its own.
@@ -2016,9 +2020,43 @@ class RuntimeHelpers:
             build,
         )
 
-    def array_contains(self, elem_type: ir.Type) -> ir.Function:
+    def array_contains(self, elem_type: ir.Type, compare) -> ir.Function:
         """Backs `x in a` — a linear scan, which is what `in` on an
-        unsorted sequence is in every language."""
+        unsorted sequence is in every language.
+
+        **`compare` is supplied by the caller**, as
+        `(builder, a, b) -> i1`, because deciding how two values compare
+        needs the *Omni* type and this module only has the LLVM one. An
+        `i8*` here could be a String or an object; a `%Class.P*` could be
+        a value class or a handle.
+
+        It used to call `cg.emit_equals`, which dispatches on the LLVM
+        type, and a comment here asserted that this "already compares two
+        class handles structurally". It did not: `emit_equals` knows
+        `i8*`, `f64` and the integer types, so `x in a` failed to compile
+        for **every** composite element type — an Array of Arrays, of
+        class instances, of `Option`s, of `Any` — each of which the
+        reference interpreter handled. Four two-runtime divergences
+        behind one wrong comment.
+
+        Scalars still compare inline, so nothing about `1 in nums` got
+        slower; a composite emits a call to the per-type helper that
+        `==` uses, so `in` and `==` cannot disagree about what equality
+        means. See ADR #76.
+
+        **Why the cache key stays sound.** This helper is defined once
+        per `elem_type` and the first caller's `compare` is the one
+        baked in, so the key is only valid while the comparison is a
+        function of the *LLVM* type. It is: the one pair of Omni types
+        that share a storage type here is `Int` and `Int64` (both
+        `i64`, as are the signed and unsigned 64-bit forms), and all of
+        them compare with the same `icmp eq` — equality is
+        sign-agnostic. Every composite gets a distinct identified
+        struct, so nothing else collides. A future scalar type that
+        maps onto an existing width with a *different* comparison would
+        break this, and would need the key widened rather than the
+        comparison passed, so it is written down here.
+        """
 
         def build(fn, builder):
             array, needle = fn.args
@@ -2042,15 +2080,13 @@ class RuntimeHelpers:
             )
 
             builder.position_at_end(body_block)
-            # `emit_equals` already compares two class *handles*
-            # structurally, and a value class's handle is its address, so
-            # the only difference is not loading first — which is
-            # `read_slot`'s whole job.
+            # `read_slot` rather than a load: a value class's handle is
+            # its address, so for one the slot *is* the value.
             element = self.cg.read_slot(
                 builder, builder.gep(data, [index], inbounds=True)
             )
             builder.cbranch(
-                self.cg.emit_equals(element, needle), found_block, next_block
+                compare(builder, element, needle), found_block, next_block
             )
 
             builder.position_at_end(next_block)
@@ -3080,6 +3116,135 @@ class RuntimeHelpers:
     # `len(s)`, `s[i]`, and `sub in s` -- the read-only String operations
     # `interpreter.py` already supports (character access only: no
     # `s[i] = "x"`, no slicing, since Omni has no separate Char type).
+
+    def string_byte_at(self) -> ir.Function:
+        """`byte_at(s, i)` — the byte's *value*, bounds-checked.
+
+        `s[i]`'s twin: same index check, same wording, and it hands back
+        the number instead of the interned one-byte String. Nothing is
+        allocated and nothing is retained, because an `Int` is not
+        managed — which makes this the cheaper of the two when a program
+        wants the value rather than a String.
+        """
+
+        def build(fn, builder):
+            text, index = fn.args
+            text.name, index.name = "text", "index"
+            length = self.string_length(builder, text)
+            out_of_range = builder.or_(
+                builder.icmp_signed("<", index, ir.Constant(_I64, 0)),
+                builder.icmp_signed(">=", index, length),
+            )
+            fail_block = fn.append_basic_block(name="oob")
+            ok_block = fn.append_basic_block(name="in_range")
+            builder.cbranch(out_of_range, fail_block, ok_block)
+
+            builder.position_at_end(fail_block)
+            builder.call(self.string_out_of_range(), [index, length])
+            builder.unreachable()
+
+            builder.position_at_end(ok_block)
+            byte = builder.load(builder.gep(text, [index], inbounds=True))
+            # **`zext`, never `sext`.** A byte is 0..255; sign-extending
+            # 0x80 would give -128 and every byte above 127 would come
+            # out negative — the same bug ADR #68 pinned for `s[i]`'s
+            # table index, one function over.
+            builder.ret(builder.zext(byte, _I64))
+
+        return self._get_or_define(
+            "omni.string.byte_at", ir.FunctionType(_I64, [_I8_PTR, _I64]), build
+        )
+
+    def string_from_byte(self) -> ir.Function:
+        """`from_byte(v)` — the interned one-byte String for `v`.
+
+        **Allocates nothing**: ADR #68 already interned all 256 one-byte
+        Strings for `s[i]`, and this is the same table reached from the
+        other direction. So building a UTF-8 sequence byte by byte costs
+        the appends and not one allocation per byte.
+
+        Retained for the reason `s[i]` retains — the caller releases
+        what it was handed, and a shared entry returned without a retain
+        is a net -1 on an immortal count, which ADR #68 records as
+        reaching zero in a long enough run.
+
+        Byte 0 is refused. An Omni String is NUL-terminated and cannot
+        hold a NUL (ADR #43), so a String made from byte 0 would be a
+        String whose `len` disagreed between the two runtimes — the one
+        thing this backend must never produce.
+        """
+
+        def build(fn, builder):
+            value = fn.args[0]
+            value.name = "value"
+            bad = builder.or_(
+                builder.icmp_signed("<", value, ir.Constant(_I64, 1)),
+                builder.icmp_signed(">", value, ir.Constant(_I64, 255)),
+            )
+            fail_block = fn.append_basic_block(name="bad")
+            ok_block = fn.append_basic_block(name="ok")
+            builder.cbranch(bad, fail_block, ok_block)
+
+            builder.position_at_end(fail_block)
+            builder.call(self.from_byte_out_of_range(), [value])
+            builder.unreachable()
+
+            builder.position_at_end(ok_block)
+            interned = self._interned_byte_string(
+                builder, builder.trunc(value, _I8)
+            )
+            self.emit_retain(builder, interned)
+            builder.ret(interned)
+
+        return self._get_or_define(
+            "omni.string.from_byte", ir.FunctionType(_I8_PTR, [_I64]), build
+        )
+
+    def from_byte_out_of_range(self) -> ir.Function:
+        """`from_byte`'s refusal, out of line.
+
+        A `cold noreturn` function of its own for `string_out_of_range`'s
+        reason (ADR #67): the message is concatenations and an integer
+        formatter, and inlining that into every `from_byte` site would
+        make a one-instruction table read carry a hundred instructions
+        for a path that ends in `exit`.
+        """
+        existing = self._fns.get("omni.string.from_byte.bad")
+        if existing is not None:
+            return existing
+        fn_type = ir.FunctionType(ir.VoidType(), [_I64])
+        fn = ir.Function(self.module, fn_type, name="omni.string.from_byte.bad")
+        fn.linkage = "internal"
+        fn.attributes.add("noreturn")
+        fn.attributes.add("cold")
+        self._fns["omni.string.from_byte.bad"] = fn
+        with self._building(fn) as builder:
+            value = fn.args[0]
+            value.name = "value"
+            zero = fn.append_basic_block("zero")
+            other = fn.append_basic_block("other")
+            builder.cbranch(
+                builder.icmp_signed("==", value, ir.Constant(_I64, 0)), zero, other
+            )
+
+            builder.position_at_end(zero)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    "error: 'from_byte' cannot make a String from byte 0 — an "
+                    "Omni String is NUL-terminated and cannot hold one",
+                ),
+            )
+
+            builder.position_at_end(other)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    "error: 'from_byte' expects a byte value from 1 to 255, got ",
+                    self.cg._stringify_int(value),
+                ),
+            )
+        return fn
 
     def string_char_at(self) -> ir.Function:
         """`s[i]` — the shared one-byte String for that byte,
@@ -4865,6 +5030,396 @@ class RuntimeHelpers:
     # calling through a comparator. M35's comparator version will need
     # the indirect call; this one does not, and should not pay for it.
 
+    # -- sorting with a comparator ----------------------------------------
+    #
+    # **A separate, stable merge sort — the introsort above is untouched.**
+    # Two reasons, and neither is implementation convenience.
+    #
+    # *Stability is what makes the two runtimes agree.* With a natural
+    # ordering, two equal elements are indistinguishable and an unstable
+    # sort is unobservable. With a *comparator*, two elements can compare
+    # equal while being different values — people with the same age —
+    # and then the order of those is observable. Introsort would put
+    # them one way and the interpreter's sort another, and the oracle
+    # that holds this project together would be comparing two correct
+    # answers and calling one wrong. Any two stable sorts with the same
+    # comparator produce the same permutation, so stability makes the
+    # agreement structural rather than a coincidence to be tested for.
+    #
+    # *And it is the split Rust and Python already ship.* Rust has
+    # `sort` (stable, allocates) beside `sort_unstable` (introsort, in
+    # place); Python's `sorted` is stable. `sort` here stays the fast
+    # unstable one and `sort_with` is the stable one, which is the same
+    # bargain: O(n) scratch memory in exchange for a defined answer.
+    #
+    # **A comparator cannot corrupt memory, however wrong it is.** Every
+    # bound in the merge below is index arithmetic over the run being
+    # merged — `lo`, `mid`, `hi` are computed before any comparison and
+    # never from one — so an inconsistent comparator produces a wrong
+    # *order* and nothing else. That is Rust's guarantee ("may panic,
+    # but will not otherwise be unsafe") rather than C++'s, where a
+    # comparator that is not a strict weak ordering runs `std::sort` off
+    # the end of the array.
+
+    @staticmethod
+    def _min(builder: ir.IRBuilder, a: ir.Value, b: ir.Value) -> ir.Value:
+        return builder.select(builder.icmp_signed("<", a, b), a, b)
+
+    @staticmethod
+    def _move_element(
+        builder: ir.IRBuilder,
+        src: ir.Value,
+        from_index: ir.Value,
+        dst: ir.Value,
+        to_index: ir.Value,
+    ) -> None:
+        """Copy one element between two buffers of the same element type.
+
+        A load and a store of the **storage** type, so a value class
+        moves as its bytes. No refcount changes: a sort is a
+        permutation, so every element ends up referenced exactly once
+        either way — the same reason the introsort's `_swap` retains
+        nothing.
+        """
+        builder.store(
+            builder.load(builder.gep(src, [from_index], inbounds=True)),
+            builder.gep(dst, [to_index], inbounds=True),
+        )
+
+    def comparator_thunk_type(self) -> ir.FunctionType:
+        """`i1 (i8* closure, i8* a, i8* b)` — **the one signature the
+        sort ever calls.**
+
+        This module deliberately does **not** know how a comparator's
+        operands cross a call boundary, and that is the fix for a real
+        bug rather than a stylistic preference.
+
+        The first version of this sort built the comparator's signature
+        here, from the element type, and bitcast the closure's code
+        pointer to it. For an `Int` that is right. For a **value class**
+        it is not: a value class is an *address* everywhere it is passed
+        and a bare struct only where it is stored (docs/value-types.md),
+        so the call passed a struct where the comparator had declared a
+        pointer. A bitcast between two function-pointer types is always
+        legal, so LLVM's verifier accepted it, every type-level test
+        passed, and it segfaulted the moment it ran.
+
+        **The defect was not the wrong rule; it was having a second copy
+        of the rule at all.** The authority on how a value of an Omni
+        type crosses a call is the OmniIR type and `_llvm_type`, which
+        live in `llvm_from_ir`. So this signature is fixed and opaque —
+        three pointers — and `llvm_from_ir` generates a small typed
+        *thunk* with exactly this shape that unpacks the two addresses
+        and calls the real comparator. The thunk's call is built from
+        the OmniIR parameter types by the code that owns them, which is
+        the only place that can be right, and it is an ordinary typed
+        call that LLVM checks.
+
+        What that buys: this file can no longer be wrong about a calling
+        convention it does not implement, and a future element kind —
+        an enum payload, a packed struct — needs no change here at all.
+        """
+        return ir.FunctionType(_I1, [_I8_PTR, _I8_PTR, _I8_PTR])
+
+    def _call_comparator(
+        self,
+        builder: ir.IRBuilder,
+        thunk: ir.Value,
+        closure: ir.Value,
+        left: ir.Value,
+        right: ir.Value,
+    ) -> ir.Value:
+        """`thunk(closure, &left, &right)` — addresses, never values.
+
+        Passing the elements *by address* is what keeps the element type
+        out of this call: an `Int` and a 200-byte struct are both one
+        pointer here, and the thunk is where that becomes the right
+        shape. It also means a large element is never copied to be
+        compared.
+        """
+        return builder.call(
+            thunk,
+            [
+                closure,
+                builder.bitcast(left, _I8_PTR),
+                builder.bitcast(right, _I8_PTR),
+            ],
+        )
+
+    def sort_merge_run(self, elem: ir.Type) -> ir.Function:
+        """`merge(src, dst, lo, mid, hi, cmp)` — two sorted runs into one.
+
+        `src[lo..mid)` and `src[mid..hi)` are already sorted; the result
+        lands in `dst[lo..hi)`.
+
+        **The tie rule is the whole of stability**: the right run's head
+        is taken only when it is *strictly* less than the left's, so
+        equal elements keep the order they arrived in. Reversing that
+        comparison would be a sort that is still correct and no longer
+        stable, and nothing but this comment and a test would notice.
+        """
+
+        def build(fn, builder):
+            src, dst, lo, mid, hi, thunk, closure = fn.args
+            for arg, name in zip(
+                fn.args, ("src", "dst", "lo", "mid", "hi", "thunk", "cmp")
+            ):
+                arg.name = name
+            a = self._alloca(builder, _I64, "a")
+            b = self._alloca(builder, _I64, "b")
+            k = self._alloca(builder, _I64, "k")
+            builder.store(lo, a)
+            builder.store(mid, b)
+            builder.store(lo, k)
+
+            both = fn.append_basic_block("merge.both")
+            pick = fn.append_basic_block("merge.pick")
+            take_left = fn.append_basic_block("merge.left")
+            take_right = fn.append_basic_block("merge.right")
+            step = fn.append_basic_block("merge.step")
+            drain_left = fn.append_basic_block("merge.drain.left")
+            drain_left_body = fn.append_basic_block("merge.drain.left.body")
+            drain_right = fn.append_basic_block("merge.drain.right")
+            drain_right_body = fn.append_basic_block("merge.drain.right.body")
+            done = fn.append_basic_block("merge.done")
+            builder.branch(both)
+
+            builder.position_at_end(both)
+            builder.cbranch(
+                builder.and_(
+                    builder.icmp_signed("<", builder.load(a), mid),
+                    builder.icmp_signed("<", builder.load(b), hi),
+                ),
+                pick,
+                drain_left,
+            )
+
+            builder.position_at_end(pick)
+            # Both operands by address, so this comparison is the same
+            # three pointers whatever the element is. The *move* below
+            # copies the whole element in its storage shape.
+            builder.cbranch(
+                self._call_comparator(
+                    builder,
+                    thunk,
+                    closure,
+                    builder.gep(src, [builder.load(b)], inbounds=True),
+                    builder.gep(src, [builder.load(a)], inbounds=True),
+                ),
+                take_right,
+                take_left,
+            )
+
+            builder.position_at_end(take_left)
+            self._move_element(builder, src, builder.load(a), dst, builder.load(k))
+            builder.store(builder.add(builder.load(a), ir.Constant(_I64, 1)), a)
+            builder.branch(step)
+
+            builder.position_at_end(take_right)
+            self._move_element(builder, src, builder.load(b), dst, builder.load(k))
+            builder.store(builder.add(builder.load(b), ir.Constant(_I64, 1)), b)
+            builder.branch(step)
+
+            builder.position_at_end(step)
+            builder.store(builder.add(builder.load(k), ir.Constant(_I64, 1)), k)
+            builder.branch(both)
+
+            builder.position_at_end(drain_left)
+            builder.cbranch(
+                builder.icmp_signed("<", builder.load(a), mid),
+                drain_left_body,
+                drain_right,
+            )
+
+            builder.position_at_end(drain_left_body)
+            self._move_element(
+                builder, src, builder.load(a), dst, builder.load(k)
+            )
+            builder.store(builder.add(builder.load(a), ir.Constant(_I64, 1)), a)
+            builder.store(builder.add(builder.load(k), ir.Constant(_I64, 1)), k)
+            builder.branch(drain_left)
+
+            builder.position_at_end(drain_right)
+            builder.cbranch(
+                builder.icmp_signed("<", builder.load(b), hi),
+                drain_right_body,
+                done,
+            )
+
+            builder.position_at_end(drain_right_body)
+            self._move_element(
+                builder, src, builder.load(b), dst, builder.load(k)
+            )
+            builder.store(builder.add(builder.load(b), ir.Constant(_I64, 1)), b)
+            builder.store(builder.add(builder.load(k), ir.Constant(_I64, 1)), k)
+            builder.branch(drain_right)
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.sort.merge.{mangle_type(elem)}",
+            ir.FunctionType(
+                ir.VoidType(),
+                [
+                    elem.as_pointer(),
+                    elem.as_pointer(),
+                    _I64,
+                    _I64,
+                    _I64,
+                    self.comparator_thunk_type().as_pointer(),
+                    _I8_PTR,
+                ],
+            ),
+            build,
+        )
+
+    def array_sort_with(self, elem: ir.Type) -> ir.Function:
+        """`sort_with(arr, less)` — bottom-up stable merge sort, in place.
+
+        Bottom-up rather than recursive: no call per subrange and no
+        stack depth proportional to the input, which is the same reason
+        the introsort above caps its recursion.
+
+        Scratch is **one** buffer of `n` elements, and the passes
+        alternate between it and the array's own storage, so the whole
+        sort is two buffers however many passes it takes. The result is
+        copied back only when the last pass left it in the scratch.
+
+        Keyed on the **element type** rather than on a named ordering:
+        `sort` needs one of three orderings it knows how to emit inline,
+        and this one needs nothing but the element's size and the
+        closure, so it works for a class or an enum as readily as for an
+        `Int`.
+        """
+        merge = self.sort_merge_run(elem)
+
+        def build(fn, builder):
+            array, thunk, closure = fn.args
+            array.name, thunk.name, closure.name = "array", "thunk", "cmp"
+            length = self.array_len(builder, array)
+            done = fn.append_basic_block("sw.done")
+            work = fn.append_basic_block("sw.work")
+            builder.cbranch(
+                builder.icmp_signed("<", length, ir.Constant(_I64, 2)), done, work
+            )
+
+            builder.position_at_end(work)
+            data = self.array_data(builder, array)
+            span = builder.mul(length, self._sizeof(builder, elem))
+            scratch_bytes = builder.call(self.cg._malloc(), [span])
+            scratch = builder.bitcast(scratch_bytes, elem.as_pointer())
+
+            source = self._alloca(builder, elem.as_pointer(), "source")
+            target = self._alloca(builder, elem.as_pointer(), "target")
+            width = self._alloca(builder, _I64, "width")
+            builder.store(data, source)
+            builder.store(scratch, target)
+            builder.store(ir.Constant(_I64, 1), width)
+
+            passes = fn.append_basic_block("sw.pass")
+            runs = fn.append_basic_block("sw.runs")
+            run_body = fn.append_basic_block("sw.run")
+            pass_done = fn.append_basic_block("sw.pass.done")
+            settle = fn.append_basic_block("sw.settle")
+            copy_back = fn.append_basic_block("sw.copyback")
+            reclaim = fn.append_basic_block("sw.free")
+            builder.branch(passes)
+
+            builder.position_at_end(passes)
+            builder.cbranch(
+                builder.icmp_signed("<", builder.load(width), length), runs, settle
+            )
+
+            builder.position_at_end(runs)
+            cursor = self._alloca(builder, _I64, "cursor")
+            builder.store(ir.Constant(_I64, 0), cursor)
+            builder.branch(run_body)
+
+            builder.position_at_end(run_body)
+            at = builder.load(cursor)
+            keep_going = fn.append_basic_block("sw.run.body")
+            builder.cbranch(
+                builder.icmp_signed("<", at, length), keep_going, pass_done
+            )
+
+            builder.position_at_end(keep_going)
+            step = builder.load(width)
+            double = builder.mul(step, ir.Constant(_I64, 2))
+            # **Every bound here is computed before any comparison.** An
+            # inconsistent comparator can therefore reorder elements
+            # wrongly and can never move an index out of the run.
+            middle = self._min(builder, builder.add(at, step), length)
+            end = self._min(builder, builder.add(at, double), length)
+            builder.call(
+                merge,
+                [
+                    builder.load(source),
+                    builder.load(target),
+                    at,
+                    middle,
+                    end,
+                    thunk,
+                    closure,
+                ],
+            )
+            builder.store(builder.add(at, double), cursor)
+            builder.branch(run_body)
+
+            builder.position_at_end(pass_done)
+            held = builder.load(source)
+            builder.store(builder.load(target), source)
+            builder.store(held, target)
+            builder.store(
+                builder.mul(builder.load(width), ir.Constant(_I64, 2)), width
+            )
+            builder.branch(passes)
+
+            builder.position_at_end(settle)
+            builder.cbranch(
+                builder.icmp_unsigned(
+                    "!=",
+                    builder.bitcast(builder.load(source), _I8_PTR),
+                    builder.bitcast(data, _I8_PTR),
+                ),
+                copy_back,
+                reclaim,
+            )
+
+            builder.position_at_end(copy_back)
+            builder.call(
+                self.cg._memcpy(),
+                [
+                    builder.bitcast(data, _I8_PTR),
+                    builder.bitcast(builder.load(source), _I8_PTR),
+                    span,
+                ],
+            )
+            builder.branch(reclaim)
+
+            builder.position_at_end(reclaim)
+            # The scratch is plain storage, not an ARC object: the sort
+            # is a permutation, so no element's refcount changed and
+            # nothing in here owns anything.
+            builder.call(self.cg._free(), [scratch_bytes])
+            builder.branch(done)
+
+            builder.position_at_end(done)
+            builder.ret_void()
+
+        return self._get_or_define(
+            f"omni.array.sort_with.{mangle_type(elem)}",
+            ir.FunctionType(
+                ir.VoidType(),
+                [
+                    self.array_ptr_type(elem),
+                    self.comparator_thunk_type().as_pointer(),
+                    _I8_PTR,
+                ],
+            ),
+            build,
+        )
+
     def _sort_helper(self, order: str, suffix: str, extra: list, build) -> ir.Function:
         elem = self._element_type(order)
         return self._get_or_define(
@@ -5374,6 +5929,349 @@ class RuntimeHelpers:
     def _lseek(self) -> ir.Function:
         return self._declare("lseek", ir.FunctionType(_I64, [_I32, _I64, _I32]))
 
+    # -- standard input ---------------------------------------------------
+    #
+    # **`read(2)` on descriptor 0 with our own buffer, not `getline`.**
+    # `getline` would be a dozen lines instead of a hundred, and it is
+    # the wrong dozen: it needs a `FILE*`, which means touching a
+    # platform global (`__stdinp` on Darwin, `stdin` on glibc) and
+    # mixing stdio's buffer with the descriptor reads the rest of this
+    # file does. The comment above `_open_flags` already records that
+    # choice for output; this is the same choice for input.
+    #
+    # One syscall per 64 KiB rather than one per line is the whole point
+    # of the buffer: a line reader that calls `read(2)` per byte is
+    # correct and unusably slow, which is why every stdio in existence
+    # buffers here.
+
+    #: Bytes per `read(2)`. Mirrors `builtins.STDIN_BUFFER_BYTES`, which
+    #: the interpreter does not need (Python buffers for it) but which is
+    #: asserted equal by a test so the two cannot drift.
+    STDIN_BUFFER_BYTES = 65536
+
+    def _stdin_state(self) -> tuple[ir.GlobalVariable, ir.GlobalVariable, ir.GlobalVariable]:
+        """The buffer, how many bytes are in it, and how far we have read.
+
+        Module globals rather than a struct passed around: there is
+        exactly one standard input, and a reader that took its state as
+        an argument would let a caller invent a second one.
+        """
+        if self._stdin_globals is None:
+            buffer_ty = ir.ArrayType(_I8, self.STDIN_BUFFER_BYTES)
+            buf = ir.GlobalVariable(self.module, buffer_ty, "omni.stdin.buffer")
+            buf.linkage = "internal"
+            buf.initializer = ir.Constant(buffer_ty, None)
+            filled = ir.GlobalVariable(self.module, _I64, "omni.stdin.filled")
+            filled.linkage = "internal"
+            filled.initializer = ir.Constant(_I64, 0)
+            cursor = ir.GlobalVariable(self.module, _I64, "omni.stdin.cursor")
+            cursor.linkage = "internal"
+            cursor.initializer = ir.Constant(_I64, 0)
+            self._stdin_globals = (buf, filled, cursor)
+        return self._stdin_globals
+
+    def _stdin_buffer_start(self, builder: ir.IRBuilder) -> ir.Value:
+        buf, _, _ = self._stdin_state()
+        return builder.gep(
+            buf, [ir.Constant(_I64, 0), ir.Constant(_I64, 0)], inbounds=True
+        )
+
+    def _stdin_refill(self) -> ir.Function:
+        """Bytes available, refilling from descriptor 0 when empty.
+
+        Returns 0 only at end of input. A short read is not end of
+        input — a pipe hands over what it has — so only a 0 from
+        `read(2)` ends the stream, and a negative return (a real I/O
+        error) is reported the same way, because a reader that cannot
+        read has nothing further to hand back and `read_line` has no
+        `Err` to put it in.
+        """
+
+        def build(fn, builder):
+            _, filled, cursor = self._stdin_state()
+            available = builder.sub(builder.load(filled), builder.load(cursor))
+            have = fn.append_basic_block("stdin.have")
+            refill = fn.append_basic_block("stdin.refill")
+            builder.cbranch(
+                builder.icmp_signed(">", available, ir.Constant(_I64, 0)), have, refill
+            )
+
+            builder.position_at_end(have)
+            builder.ret(available)
+
+            builder.position_at_end(refill)
+            got = builder.call(
+                self._read(),
+                [
+                    ir.Constant(_I32, 0),
+                    self._stdin_buffer_start(builder),
+                    ir.Constant(_I64, self.STDIN_BUFFER_BYTES),
+                ],
+            )
+            empty = builder.append_basic_block("stdin.empty")
+            refilled = builder.append_basic_block("stdin.refilled")
+            builder.cbranch(
+                builder.icmp_signed("<=", got, ir.Constant(_I64, 0)), empty, refilled
+            )
+
+            builder.position_at_end(empty)
+            builder.store(ir.Constant(_I64, 0), filled)
+            builder.store(ir.Constant(_I64, 0), cursor)
+            builder.ret(ir.Constant(_I64, 0))
+
+            builder.position_at_end(refilled)
+            builder.store(got, filled)
+            builder.store(ir.Constant(_I64, 0), cursor)
+            builder.ret(got)
+
+        return self._get_or_define(
+            "omni.stdin.refill", ir.FunctionType(_I64, []), build
+        )
+
+    def _append_bytes(self) -> ir.Function:
+        """`omni.string.append_bytes(acc, ptr, n)` -> a +1 String.
+
+        `acc` may be null, meaning "nothing accumulated yet", and is
+        **consumed** either way. Separate from `string_append` because
+        that one takes two Strings and what arrives here is a range of
+        raw bytes inside a buffer that is about to be overwritten.
+
+        Grows geometrically, for ADR #73's reason: a line longer than
+        one buffer would otherwise copy the whole accumulator per
+        refill.
+        """
+
+        def build(fn, builder):
+            acc, source, count = fn.args
+            acc.name, source.name, count.name = "acc", "source", "count"
+            fresh = fn.append_basic_block("ab.fresh")
+            extend = fn.append_basic_block("ab.extend")
+            builder.cbranch(self._is_null(builder, acc), fresh, extend)
+
+            builder.position_at_end(fresh)
+            first = self.string_alloc(
+                builder, builder.add(count, ir.Constant(_I64, 1)), known_length=count
+            )
+            builder.call(self.cg._memcpy(), [first, source, count])
+            builder.store(
+                ir.Constant(_I8, 0), builder.gep(first, [count], inbounds=True)
+            )
+            builder.ret(first)
+
+            builder.position_at_end(extend)
+            held = self.string_length(builder, acc)
+            total = builder.add(held, count)
+            needed = builder.add(total, ir.Constant(_I64, 1))
+            capacity = self.string_capacity(builder, acc)
+            strong = builder.load_atomic(
+                self._field(builder, self._header_of(builder, acc), 0), "acquire", 4
+            )
+            in_place = fn.append_basic_block("ab.in_place")
+            reallocate = fn.append_basic_block("ab.realloc")
+            builder.cbranch(
+                builder.and_(
+                    builder.icmp_unsigned("==", strong, ir.Constant(_I32, 1)),
+                    builder.icmp_signed(">=", capacity, needed),
+                ),
+                in_place,
+                reallocate,
+            )
+
+            builder.position_at_end(in_place)
+            builder.call(
+                self.cg._memcpy(),
+                [builder.gep(acc, [held], inbounds=True), source, count],
+            )
+            builder.store(
+                ir.Constant(_I8, 0), builder.gep(acc, [total], inbounds=True)
+            )
+            builder.store(
+                total,
+                builder.gep(
+                    builder.bitcast(acc, _I64.as_pointer()), [ir.Constant(_I64, -3)]
+                ),
+            )
+            builder.ret(acc)
+
+            builder.position_at_end(reallocate)
+            doubled = builder.add(
+                builder.mul(held, ir.Constant(_I64, 2)), ir.Constant(_I64, 1)
+            )
+            request = builder.select(
+                builder.icmp_signed(">", doubled, needed), doubled, needed
+            )
+            grown = self.string_alloc(builder, request, known_length=total)
+            builder.call(self.cg._memcpy(), [grown, acc, held])
+            builder.call(
+                self.cg._memcpy(),
+                [builder.gep(grown, [held], inbounds=True), source, count],
+            )
+            builder.store(
+                ir.Constant(_I8, 0), builder.gep(grown, [total], inbounds=True)
+            )
+            builder.call(self.release(), [acc])
+            builder.ret(grown)
+
+        return self._get_or_define(
+            "omni.string.append_bytes",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I64]),
+            build,
+        )
+
+    def stdin_read_line(self) -> ir.Function:
+        """`omni.stdin.read_line()` -> a +1 String, or null at end of input.
+
+        Scans the buffer for `\n`, accumulating across refills so a line
+        longer than the buffer is still one String. The terminator is
+        **not** included — and a `\r` immediately before it is dropped
+        too, so a CRLF file read on a Unix host does not hand back a
+        stray carriage return that then fails every comparison.
+
+        A final line with no terminator is returned; only "end of input
+        with nothing accumulated" is null.
+        """
+
+        def build(fn, builder):
+            _, filled, cursor = self._stdin_state()
+            acc = self._alloca(builder, _I8_PTR, "acc")
+            builder.store(ir.Constant(_I8_PTR, None), acc)
+
+            top = fn.append_basic_block("line.top")
+            scan = fn.append_basic_block("line.scan")
+            tail = fn.append_basic_block("line.tail")
+            exhausted = fn.append_basic_block("line.exhausted")
+            found = fn.append_basic_block("line.found")
+            builder.branch(top)
+
+            builder.position_at_end(top)
+            available = builder.call(self._stdin_refill(), [])
+            builder.cbranch(
+                builder.icmp_signed("==", available, ir.Constant(_I64, 0)),
+                exhausted,
+                scan,
+            )
+
+            # `memchr` rather than a byte loop: it is vectorised in every
+            # libc, and this is the one hot path of reading input.
+            builder.position_at_end(scan)
+            start = builder.gep(
+                self._stdin_buffer_start(builder), [builder.load(cursor)], inbounds=True
+            )
+            hit = builder.call(
+                self._memchr(), [start, ir.Constant(_I32, 10), available]
+            )
+            builder.cbranch(self._is_null(builder, hit), tail, found)
+
+            # No newline in what is buffered: take all of it and refill.
+            # A line longer than the buffer therefore costs one append
+            # per 64 KiB, and `_append_bytes` grows geometrically, so a
+            # very long line is still linear overall.
+            builder.position_at_end(tail)
+            builder.store(
+                builder.call(
+                    self._append_bytes(), [builder.load(acc), start, available]
+                ),
+                acc,
+            )
+            builder.store(builder.load(filled), cursor)
+            builder.branch(top)
+
+            builder.position_at_end(found)
+            # Bytes up to but not including the newline, less a trailing
+            # `\r` if one is there.
+            span = builder.ptrtoint(hit, _I64)
+            span = builder.sub(span, builder.ptrtoint(start, _I64))
+            trimmed = self._drop_trailing_cr(builder, start, span)
+            builder.store(
+                builder.call(
+                    self._append_bytes(), [builder.load(acc), start, trimmed]
+                ),
+                acc,
+            )
+            builder.store(
+                builder.add(
+                    builder.load(cursor), builder.add(span, ir.Constant(_I64, 1))
+                ),
+                cursor,
+            )
+            builder.ret(builder.load(acc))
+
+            builder.position_at_end(exhausted)
+            # Null only when nothing at all was accumulated; a last line
+            # without a terminator is a line.
+            builder.ret(builder.load(acc))
+
+        return self._get_or_define(
+            "omni.stdin.read_line", ir.FunctionType(_I8_PTR, []), build
+        )
+
+    def _drop_trailing_cr(self, builder, start, span) -> ir.Value:
+        """`span` less one if the byte before the newline is `\r`."""
+        has = builder.icmp_signed(">", span, ir.Constant(_I64, 0))
+        last_index = builder.select(has, builder.sub(span, ir.Constant(_I64, 1)), ir.Constant(_I64, 0))
+        last = builder.load(builder.gep(start, [last_index], inbounds=True))
+        is_cr = builder.and_(
+            has, builder.icmp_unsigned("==", last, ir.Constant(_I8, 13))
+        )
+        return builder.select(is_cr, builder.sub(span, ir.Constant(_I64, 1)), span)
+
+    def stdin_read_all(self) -> ir.Function:
+        """`omni.stdin.read_all()` -> every remaining byte, as a +1 String.
+
+        Always a String, never null: "nothing left" and "an empty
+        input" are the same thing to a caller about to parse the whole
+        of it.
+        """
+
+        def build(fn, builder):
+            _, filled, cursor = self._stdin_state()
+            acc = self._alloca(builder, _I8_PTR, "acc")
+            builder.store(
+                self.string_alloc(
+                    builder, ir.Constant(_I64, 1), known_length=ir.Constant(_I64, 0)
+                ),
+                acc,
+            )
+            builder.store(
+                ir.Constant(_I8, 0), builder.gep(builder.load(acc), [ir.Constant(_I64, 0)], inbounds=True)
+            )
+
+            top = fn.append_basic_block("all.top")
+            take = fn.append_basic_block("all.take")
+            done = fn.append_basic_block("all.done")
+            builder.branch(top)
+
+            builder.position_at_end(top)
+            available = builder.call(self._stdin_refill(), [])
+            builder.cbranch(
+                builder.icmp_signed("==", available, ir.Constant(_I64, 0)), done, take
+            )
+
+            builder.position_at_end(take)
+            start = builder.gep(
+                self._stdin_buffer_start(builder), [builder.load(cursor)], inbounds=True
+            )
+            builder.store(
+                builder.call(
+                    self._append_bytes(), [builder.load(acc), start, available]
+                ),
+                acc,
+            )
+            builder.store(builder.load(filled), cursor)
+            builder.branch(top)
+
+            builder.position_at_end(done)
+            builder.ret(builder.load(acc))
+
+        return self._get_or_define(
+            "omni.stdin.read_all", ir.FunctionType(_I8_PTR, []), build
+        )
+
+    def _memchr(self) -> ir.Function:
+        return self._declare(
+            "memchr", ir.FunctionType(_I8_PTR, [_I8_PTR, _I32, _I64])
+        )
+
     def read_file(self) -> ir.Function:
         """`omni.io.read_file(path, err*)` -> the contents as a +1 String,
         or null with a +1 `strerror` message written through `err`.
@@ -5463,6 +6361,577 @@ class RuntimeHelpers:
             ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR.as_pointer()]),
             build,
         )
+
+    # -- M44: the rest of the filesystem ----------------------------------
+    #
+    # **Chosen to avoid `struct stat` entirely.** The obvious way to
+    # answer "does this exist", "is it a directory" and "how big is it"
+    # is one `stat` call, and `struct stat`'s layout differs between
+    # Darwin and glibc — so reading `st_mode` or `st_size` would mean
+    # hardcoding a field offset per platform, which is a silent wrong
+    # answer when it is wrong rather than a link error.
+    #
+    # Each of these uses an interface whose *whole* result is a scalar or
+    # an opaque pointer instead:
+    #
+    #   exists     `access(path, F_OK)`      -> int
+    #   is_dir     `opendir(path)`           -> DIR*, opaque
+    #   file_size  `open` + `lseek(SEEK_END)`-> off_t
+    #
+    # `list_dir` is the one that cannot avoid a struct, and its comment
+    # says what that costs.
+
+    #: `F_OK` — "does the name exist", with no permission check. 0 on
+    #: every POSIX platform, and unlike `O_*` it is not worth resolving
+    #: from the host because POSIX fixes it.
+    _F_OK = 0
+
+    def _access(self) -> ir.Function:
+        return self._declare("access", ir.FunctionType(_I32, [_I8_PTR, _I32]))
+
+    @staticmethod
+    def _inode64(name: str) -> str:
+        """The symbol that means the 64-bit-inode ABI, for `name`.
+
+        **One rule, one copy.** `_readdir`'s docstring explains why the
+        symbol and not the struct decides the layout; this is the only
+        place that decision is written down, so the declarations below
+        and the test that measures them against this machine's libc
+        cannot drift apart. The test imports this.
+        """
+        import platform
+        import sys
+
+        if sys.platform == "darwin" and platform.machine() == "x86_64":
+            return name + "$INODE64"
+        return name
+
+    def _opendir(self) -> ir.Function:
+        """`opendir`, matching `_readdir`'s ABI.
+
+        The pairing is deliberate. Reading the name at offset 21 from an
+        entry a *plain* `opendir`'s handle produced does in fact work on
+        this machine, measured over 300 entries long enough to refill
+        the library's buffer several times — the conversion happens in
+        `readdir`, not in the handle. But that is an implementation
+        detail holding it up, and a C program never asks the question:
+        the header renames both calls together. So this does too.
+
+        `closedir` has no `$INODE64` alias (checked with `dlsym`: it is
+        absent), because it never touches a `dirent`.
+        """
+        return self._declare(
+            self._inode64("opendir"), ir.FunctionType(_I8_PTR, [_I8_PTR])
+        )
+
+    def _readdir(self) -> ir.Function:
+        """`readdir`, naming the variant whose layout we rely on.
+
+        **On Darwin the symbol decides the struct**, and getting this
+        wrong is silent. `struct dirent` there has two ABIs:
+
+        - the **legacy** one, which plain `readdir` fills: a 4-byte
+          `d_ino`, 2-byte `d_reclen`, 1-byte `d_type`, 1-byte
+          `d_namlen`, **name at offset 8**;
+        - the **64-bit-inode** one the headers have used since 10.6,
+          which `readdir$INODE64` fills: an 8-byte `d_ino`, 8-byte
+          `d_seekoff`, 2-byte `d_reclen`, 2-byte `d_namlen`, 1-byte
+          `d_type`, **name at offset 21**.
+
+        A C program gets the second, because the header renames the
+        call; LLVM IR that declares plain `readdir` gets the **first**.
+        So IR that declares `readdir` and reads at 21 is not reading
+        the name one byte late — it is reading **past the record
+        entirely**, because the legacy records are packed end to end
+        (12 bytes for `.`, 12 for `..`, 20 for a 10-character name) and
+        offset 21 lands inside the *next* one.
+
+        Which is exactly what happened, and it is worth writing down
+        because the symptom looks nothing like the cause. Measured on
+        a directory holding one file, `abcdef.txt`:
+
+            entry `.`          -> offset 21 reads "."
+            entry `..`         -> offset 21 reads "bcdef.txt"
+            entry `abcdef.txt` -> offset 21 reads ""
+
+        `list_dir` therefore dropped the first two as dot entries, kept
+        `bcdef.txt` from the `..` record, and would have kept an empty
+        name from the real one. A name off by a character, sourced from
+        a neighbouring entry.
+
+        Both of the first two probes agreed with the wrong answer.
+        `offsetof(struct dirent, d_name)` said 21 — correctly, because
+        C gets the renamed symbol. And a byte dump looked right because
+        `d_type` for a regular file is 8, a backspace, which ate the
+        quote in front of the name in the terminal. Only a probe that
+        `dlsym`ed both symbols and printed hex settled it.
+
+        arm64 Darwin never had the legacy ABI, so there is no
+        `$INODE64` alias there and plain `readdir` already means the
+        64-bit layout. Hence: the symbol varies by architecture, the
+        *offset* does not.
+        """
+        return self._declare(
+            self._inode64("readdir"), ir.FunctionType(_I8_PTR, [_I8_PTR])
+        )
+
+    def _closedir(self) -> ir.Function:
+        return self._declare("closedir", ir.FunctionType(_I32, [_I8_PTR]))
+
+    def _mkdir_raw(self) -> ir.Function:
+        return self._declare("mkdir", ir.FunctionType(_I32, [_I8_PTR, _I32]))
+
+    def path_exists(self) -> ir.Function:
+        """`exists(path)` -> i1. `access(path, F_OK)`, no struct needed."""
+
+        def build(fn, builder):
+            path = fn.args[0]
+            path.name = "path"
+            answer = builder.call(
+                self._access(), [path, ir.Constant(_I32, self._F_OK)]
+            )
+            builder.ret(
+                builder.icmp_signed("==", answer, ir.Constant(_I32, 0))
+            )
+
+        return self._get_or_define(
+            "omni.io.exists", ir.FunctionType(_I1, [_I8_PTR]), build
+        )
+
+    def path_is_dir(self) -> ir.Function:
+        """`is_dir(path)` -> i1.
+
+        `opendir` succeeds for a directory and fails for everything
+        else, and `DIR*` is opaque — so this needs no knowledge of any
+        structure's layout. The handle is closed immediately; the
+        question was only whether it opened.
+        """
+
+        def build(fn, builder):
+            path = fn.args[0]
+            path.name = "path"
+            handle = builder.call(self._opendir(), [path])
+            opened = fn.append_basic_block("isdir.opened")
+            nope = fn.append_basic_block("isdir.no")
+            builder.cbranch(self._is_null(builder, handle), nope, opened)
+
+            builder.position_at_end(opened)
+            builder.call(self._closedir(), [handle])
+            builder.ret(ir.Constant(_I1, 1))
+
+            builder.position_at_end(nope)
+            builder.ret(ir.Constant(_I1, 0))
+
+        return self._get_or_define(
+            "omni.io.is_dir", ir.FunctionType(_I1, [_I8_PTR]), build
+        )
+
+    def file_size(self) -> ir.Function:
+        """`file_size(path, err*)` -> the byte count, or -1 with a message.
+
+        `lseek` to the end, which is what `read_file` already does to
+        size its buffer — so this is that half of `read_file` without
+        the read.
+        """
+
+        def build(fn, builder):
+            path, err_out = fn.args
+            path.name, err_out.name = "path", "err"
+            o_rdonly, _ = self._open_flags()
+            fd = builder.call(
+                self._open(), [path, ir.Constant(_I32, o_rdonly), ir.Constant(_I32, 0)]
+            )
+            failed = fn.append_basic_block("size.failed")
+            opened = fn.append_basic_block("size.opened")
+            builder.cbranch(
+                builder.icmp_signed("<", fd, ir.Constant(_I32, 0)), failed, opened
+            )
+
+            builder.position_at_end(failed)
+            builder.store(self.strerror_now(builder), err_out)
+            builder.ret(ir.Constant(_I64, -1))
+
+            builder.position_at_end(opened)
+            size = builder.call(
+                self._lseek(), [fd, ir.Constant(_I64, 0), ir.Constant(_I32, 2)]
+            )
+            unseekable = fn.append_basic_block("size.unseekable")
+            ok = fn.append_basic_block("size.ok")
+            builder.cbranch(
+                builder.icmp_signed("<", size, ir.Constant(_I64, 0)), unseekable, ok
+            )
+
+            builder.position_at_end(unseekable)
+            builder.store(self.strerror_now(builder), err_out)
+            builder.call(self._close(), [fd])
+            builder.ret(ir.Constant(_I64, -1))
+
+            builder.position_at_end(ok)
+            builder.call(self._close(), [fd])
+            builder.ret(size)
+
+        return self._get_or_define(
+            "omni.io.file_size",
+            ir.FunctionType(_I64, [_I8_PTR, _I8_PTR.as_pointer()]),
+            build,
+        )
+
+    def make_directory(self) -> ir.Function:
+        """`mkdir(path)` -> null on success, or a +1 `strerror` message.
+
+        **Parents too, and an existing directory is success** — `mkdir
+        -p`, not `mkdir(2)`. Both are "what the caller wanted anyway":
+        one level at a time is a loop every caller would write, and
+        treating an existing directory as failure makes every caller
+        write `if !exists(p) { mkdir(p) }`, which is a race as well as
+        noise.
+
+        Walks the path once, calling `mkdir` at each `/`. A failure that
+        is `EEXIST` is ignored — checking first and creating second is
+        the race this avoids — and any other failure is reported with
+        the partial path still created, which is what `mkdir -p` does.
+        """
+
+        def build(fn, builder):
+            path = fn.args[0]
+            path.name = "path"
+            length = self.string_length(builder, path)
+            # A mutable copy, so each prefix can be NUL-terminated in
+            # place and restored. One allocation for the whole walk.
+            scratch = self.string_alloc(
+                builder, builder.add(length, ir.Constant(_I64, 1)),
+                known_length=length,
+            )
+            builder.call(
+                self.cg._memcpy(),
+                [scratch, path, builder.add(length, ir.Constant(_I64, 1))],
+            )
+            cursor = self._alloca(builder, _I64, "i")
+            builder.store(ir.Constant(_I64, 0), cursor)
+
+            top = fn.append_basic_block("mkdir.top")
+            body = fn.append_basic_block("mkdir.body")
+            separator = fn.append_basic_block("mkdir.sep")
+            step = fn.append_basic_block("mkdir.step")
+            final = fn.append_basic_block("mkdir.final")
+            builder.branch(top)
+
+            builder.position_at_end(top)
+            builder.cbranch(
+                builder.icmp_signed("<", builder.load(cursor), length), body, final
+            )
+
+            builder.position_at_end(body)
+            here = builder.load(cursor)
+            byte = builder.load(builder.gep(scratch, [here], inbounds=True))
+            # A separator at position 0 is the leading `/` of an
+            # absolute path, and `mkdir("")` is not a thing to attempt.
+            builder.cbranch(
+                builder.and_(
+                    builder.icmp_unsigned("==", byte, ir.Constant(_I8, 47)),
+                    builder.icmp_signed(">", here, ir.Constant(_I64, 0)),
+                ),
+                separator,
+                step,
+            )
+
+            builder.position_at_end(separator)
+            builder.store(ir.Constant(_I8, 0), builder.gep(scratch, [here], inbounds=True))
+            builder.call(
+                self._mkdir_raw(), [scratch, ir.Constant(_I32, 0o777)]
+            )
+            builder.store(ir.Constant(_I8, 47), builder.gep(scratch, [here], inbounds=True))
+            builder.branch(step)
+
+            builder.position_at_end(step)
+            builder.store(builder.add(here, ir.Constant(_I64, 1)), cursor)
+            builder.branch(top)
+
+            builder.position_at_end(final)
+            made = builder.call(self._mkdir_raw(), [scratch, ir.Constant(_I32, 0o777)])
+            self.emit_release(builder, scratch)
+            good = fn.append_basic_block("mkdir.ok")
+            check = fn.append_basic_block("mkdir.check")
+            builder.cbranch(
+                builder.icmp_signed("==", made, ir.Constant(_I32, 0)), good, check
+            )
+
+            builder.position_at_end(good)
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+            builder.position_at_end(check)
+            # `EEXIST` is success: the directory is there, which is what
+            # was asked for. Checked *after* the attempt rather than
+            # before it, so two processes racing both succeed.
+            message = self.strerror_now(builder)
+            already = fn.append_basic_block("mkdir.already")
+            failed = fn.append_basic_block("mkdir.failed")
+            builder.cbranch(
+                builder.call(self.path_is_dir(), [path]), already, failed
+            )
+
+            builder.position_at_end(already)
+            self.emit_release(builder, message)
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+            builder.position_at_end(failed)
+            builder.ret(message)
+
+        return self._get_or_define(
+            "omni.io.mkdir", ir.FunctionType(_I8_PTR, [_I8_PTR]), build
+        )
+
+    def append_file(self) -> ir.Function:
+        """`append_file(path, contents)` -> null, or a +1 message.
+
+        `write_file` with `O_APPEND` instead of `O_TRUNC`, including its
+        short-write retry: `write(2)` may stop early, and treating one
+        short write as success is the classic way a file ends up
+        silently truncated.
+        """
+
+        def build(fn, builder):
+            path, contents = fn.args
+            path.name, contents.name = "path", "contents"
+            fd = builder.call(
+                self._open(),
+                [
+                    path,
+                    ir.Constant(_I32, self._append_flags()),
+                    ir.Constant(_I32, 0o666),
+                ],
+            )
+            failed = fn.append_basic_block("append.failed")
+            opened = fn.append_basic_block("append.opened")
+            builder.cbranch(
+                builder.icmp_signed("<", fd, ir.Constant(_I32, 0)), failed, opened
+            )
+
+            builder.position_at_end(failed)
+            builder.ret(self.strerror_now(builder))
+
+            builder.position_at_end(opened)
+            remaining = self._alloca(builder, _I64, "left")
+            cursor = self._alloca(builder, _I8_PTR, "at")
+            builder.store(self.string_length(builder, contents), remaining)
+            builder.store(contents, cursor)
+
+            loop = fn.append_basic_block("append.loop")
+            more = fn.append_basic_block("append.more")
+            broke = fn.append_basic_block("append.broke")
+            done = fn.append_basic_block("append.done")
+            builder.branch(loop)
+
+            builder.position_at_end(loop)
+            builder.cbranch(
+                builder.icmp_signed(">", builder.load(remaining), ir.Constant(_I64, 0)),
+                more,
+                done,
+            )
+
+            builder.position_at_end(more)
+            wrote = builder.call(
+                self.cg._write(), [fd, builder.load(cursor), builder.load(remaining)]
+            )
+            keep = fn.append_basic_block("append.keep")
+            builder.cbranch(
+                builder.icmp_signed("<=", wrote, ir.Constant(_I64, 0)), broke, keep
+            )
+
+            builder.position_at_end(keep)
+            builder.store(builder.sub(builder.load(remaining), wrote), remaining)
+            builder.store(
+                builder.gep(builder.load(cursor), [wrote], inbounds=True), cursor
+            )
+            builder.branch(loop)
+
+            builder.position_at_end(broke)
+            message = self.strerror_now(builder)
+            builder.call(self._close(), [fd])
+            builder.ret(message)
+
+            builder.position_at_end(done)
+            builder.call(self._close(), [fd])
+            builder.ret(ir.Constant(_I8_PTR, None))
+
+        return self._get_or_define(
+            "omni.io.append_file",
+            ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR]),
+            build,
+        )
+
+    @staticmethod
+    def _append_flags() -> int:
+        """`O_WRONLY|O_CREAT|O_APPEND`, from the host's own `os`.
+
+        Resolved rather than hardcoded for `_open_flags`' reason: these
+        constants differ between Darwin and Linux, and the host is the
+        target.
+        """
+        import os
+
+        return os.O_WRONLY | os.O_CREAT | os.O_APPEND
+
+    #: Where `d_name` sits inside `struct dirent`, per platform.
+    #:
+    #: **The one place in this file that knows a structure's layout**,
+    #: and it is here because POSIX offers no way to list a directory
+    #: without one: `readdir` returns a `struct dirent*` and the name is
+    #: a field inside it. Every other filesystem call above was chosen
+    #: specifically to avoid this (see the M44 comment).
+    #:
+    #:   Darwin   ino_t(8) d_seekoff(8) d_reclen(2) d_namlen(2)
+    #:            d_type(1) -> 21
+    #:   glibc    ino_t(8) d_off(8) d_reclen(2) d_type(1) -> 19
+    #:
+    #: Both are published, stable ABIs — Darwin's since the 64-bit inode
+    #: default in 10.6, glibc's since LFS. Darwin's is only the layout
+    #: we get because `_readdir` names the variant that produces it; see
+    #: there for the one-byte bug that comes of letting the symbol
+    #: choose.
+    #:
+    #: It is still the kind of constant that is silently wrong when
+    #: wrong, so two things catch it: `_name_of_entry` refuses an empty
+    #: name at runtime, and `tests/test_file_io.py` compares `list_dir`
+    #: against `os.listdir` over names of several lengths.
+    @staticmethod
+    def _dirent_name_offset() -> int:
+        import sys
+
+        return 21 if sys.platform == "darwin" else 19
+
+    def list_directory(self) -> ir.Function:
+        """`list_dir(path, err*)` -> a +1 `Array<String>`, or null.
+
+        `.` and `..` are skipped, matching `os.listdir` and every
+        high-level API: a caller walking a tree does not want them, and
+        forgetting to skip them is how a walk becomes infinite.
+
+        The result is **sorted** before it is returned. `readdir` hands
+        back entries in whatever order the filesystem keeps them, which
+        is not the order `os.listdir` produces — so an unsorted answer
+        would make the two runtimes print different things for the same
+        directory. Sorting makes the result a function of the
+        directory's contents, which is the only form the differential
+        oracle can check.
+        """
+        elem = _I8_PTR
+
+        def build(fn, builder):
+            path, err_out = fn.args
+            path.name, err_out.name = "path", "err"
+            handle = builder.call(self._opendir(), [path])
+            failed = fn.append_basic_block("ls.failed")
+            opened = fn.append_basic_block("ls.opened")
+            builder.cbranch(self._is_null(builder, handle), failed, opened)
+
+            builder.position_at_end(failed)
+            builder.store(self.strerror_now(builder), err_out)
+            builder.ret(ir.Constant(self.array_ptr_type(elem), None))
+
+            builder.position_at_end(opened)
+            names = builder.call(
+                self.array_new(elem), [ir.Constant(_I64, 0)]
+            )
+            loop = fn.append_basic_block("ls.loop")
+            got = fn.append_basic_block("ls.got")
+            keep = fn.append_basic_block("ls.keep")
+            skip = fn.append_basic_block("ls.skip")
+            finish = fn.append_basic_block("ls.finish")
+            builder.branch(loop)
+
+            builder.position_at_end(loop)
+            entry = builder.call(self._readdir(), [handle])
+            builder.cbranch(self._is_null(builder, entry), finish, got)
+
+            builder.position_at_end(got)
+            name = builder.gep(
+                entry,
+                [ir.Constant(_I64, self._dirent_name_offset())],
+                inbounds=True,
+            )
+            # **No directory entry has an empty name.** So if one looks
+            # empty, `_dirent_name_offset` is wrong for this platform
+            # and every name is being read from the wrong place. That
+            # was a silent corruption once (see `_readdir`); it is a
+            # panic now, because a `list_dir` quietly returning
+            # `bcdef.txt` is worse than one that stops.
+            empty = builder.icmp_unsigned(
+                "==",
+                builder.load(builder.gep(name, [ir.Constant(_I64, 0)], inbounds=True)),
+                ir.Constant(_I8, 0),
+            )
+            bad_layout = fn.append_basic_block("ls.bad_layout")
+            named = fn.append_basic_block("ls.named")
+            builder.cbranch(empty, bad_layout, named)
+
+            builder.position_at_end(bad_layout)
+            self.emit_panic(
+                builder,
+                self.cg.build_message(
+                    "error: list_dir read an empty directory entry name — the "
+                    "dirent layout this build assumes does not match this "
+                    "platform's. This is a bug in Omni, not in your program."
+                ),
+            )
+
+            builder.position_at_end(named)
+            builder.cbranch(self._is_dot_entry(builder, name), skip, keep)
+
+            builder.position_at_end(keep)
+            # Copied out: the `dirent` is the library's buffer and the
+            # next `readdir` may overwrite it, so a String pointing at
+            # it would change under the array holding it.
+            length = builder.call(self.cg._strlen(), [name])
+            copy = self.string_alloc(
+                builder, builder.add(length, ir.Constant(_I64, 1)),
+                known_length=length,
+            )
+            builder.call(
+                self.cg._memcpy(),
+                [copy, name, builder.add(length, ir.Constant(_I64, 1))],
+            )
+            builder.call(self.array_push(elem), [names, copy])
+            # `array_push` takes its own reference to the element, so
+            # the +1 this function made is handed over and released.
+            self.emit_release(builder, copy)
+            builder.branch(loop)
+
+            builder.position_at_end(skip)
+            builder.branch(loop)
+
+            builder.position_at_end(finish)
+            builder.call(self._closedir(), [handle])
+            builder.call(self.array_sort("string"), [names])
+            builder.ret(names)
+
+        return self._get_or_define(
+            "omni.io.list_dir",
+            ir.FunctionType(
+                self.array_ptr_type(elem), [_I8_PTR, _I8_PTR.as_pointer()]
+            ),
+            build,
+        )
+
+    def _is_dot_entry(self, builder: ir.IRBuilder, name: ir.Value) -> ir.Value:
+        """Is this `.` or `..`?
+
+        Compared byte by byte rather than with two `strcmp`s: the test is
+        "first byte is a dot, and the rest is empty or one more dot",
+        which is three loads and no call.
+        """
+        first = builder.load(builder.gep(name, [ir.Constant(_I64, 0)], inbounds=True))
+        second = builder.load(builder.gep(name, [ir.Constant(_I64, 1)], inbounds=True))
+        third = builder.load(builder.gep(name, [ir.Constant(_I64, 2)], inbounds=True))
+        dot = ir.Constant(_I8, 46)
+        nul = ir.Constant(_I8, 0)
+        is_dot = builder.icmp_unsigned("==", first, dot)
+        only = builder.icmp_unsigned("==", second, nul)
+        dotdot = builder.and_(
+            builder.icmp_unsigned("==", second, dot),
+            builder.icmp_unsigned("==", third, nul),
+        )
+        return builder.and_(is_dot, builder.or_(only, dotdot))
 
     def write_file(self) -> ir.Function:
         """`omni.io.write_file(path, contents)` -> null on success, or a

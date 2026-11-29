@@ -781,7 +781,7 @@ class LLVMCodegen:
         The one place the per-class helpers below ask what a class's
         fields are called. Factored out so the IR-driven backend can
         answer from an `ir.ClassLayout` instead of from a `ClassDecl`
-        without reimplementing `_class_str`, `_class_equals` and
+        without reimplementing `_class_str` and
         `_field_index` alongside it. Field *types* are not asked for
         here: the identified struct's own `elements` already holds them,
         resolved once."""
@@ -1186,55 +1186,6 @@ class LLVMCodegen:
         return self.runtime.define_helper(
             f"omni.class.str.{class_name}",
             ir.FunctionType(_I8_PTR, [self._class_types[class_name].as_pointer()]),
-            build,
-        )
-
-    def _class_equals(self, class_name: str) -> ir.Function:
-        """Structural, field-by-field equality — matching `values.equals`,
-        which compares `class_name` and then the whole field mapping.
-        Never a pointer comparison: two separately built instances with
-        equal fields are equal, and `examples/05` checks exactly that."""
-        field_names = self._class_field_names(class_name)
-        # Field types come from the identified struct, which already
-        # holds them resolved — re-resolving the annotation here would be
-        # a second answer free to disagree with the first.
-        for field_name, field_type in zip(field_names, self._class_types[class_name].elements):
-            if self._container_of_type(field_type) is not None:
-                raise LLVMCodegenError(
-                    f"the native backend can't compare '{class_name}' instances yet — "
-                    f"field '{field_name}' is a container, and container equality isn't "
-                    f"supported yet"
-                )
-
-        def build(fn, builder):
-            left, right = fn.args
-            left.name, right.name = "left", "right"
-            unequal_block = fn.append_basic_block(name="unequal")
-            for index in range(len(field_names)):
-                left_value = self.read_slot(
-                    builder, self._class_field_ref(builder, left, index)
-                )
-                right_value = self.read_slot(
-                    builder, self._class_field_ref(builder, right, index)
-                )
-                nested = self._class_of(left_value.type)
-                if nested is not None:
-                    same = builder.call(self._class_equals(nested), [left_value, right_value])
-                else:
-                    same = self.emit_equals(left_value, right_value)
-                next_block = fn.append_basic_block(name=f"field{index}.ok")
-                builder.cbranch(same, next_block, unequal_block)
-                builder.position_at_end(next_block)
-            builder.ret(ir.Constant(_I1, 1))
-            builder.position_at_end(unequal_block)
-            builder.ret(ir.Constant(_I1, 0))
-
-        return self.runtime.define_helper(
-            f"omni.class.eq.{class_name}",
-            ir.FunctionType(
-                _I1,
-                [self._class_types[class_name].as_pointer()] * 2,
-            ),
             build,
         )
 

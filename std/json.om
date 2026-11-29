@@ -1,0 +1,593 @@
+// JSON — parse and render, written in Omni.
+//
+// **Written in Omni, not as a builtin**, for the reason `std/regex.om`
+// is: the tree-walking interpreter and the compiled binary run the
+// *same* parser, so there is no second implementation free to disagree
+// with the first. A builtin would be two parsers, in two languages,
+// that have to agree about every escape and every number.
+//
+// **The document is an `enum`, not an `Any`.** An `Any` holds one of
+// `Int`/`Float`/`Bool`/`String`/`None` and deliberately cannot hold a
+// container (spec/03, ADR #52) — so `Map<String, Any>` cannot model
+// `{"a": {"b": 1}}` at all. A recursive enum can, it is exhaustively
+// matchable, and taking a value out of it is a `match` the compiler
+// checks rather than a cast that panics. Rust's `serde_json::Value`
+// and Swift's `JSONValue` are the same shape for the same reason.
+//
+// **Depth is limited, on purpose.** A recursive-descent parser on
+// `[[[[[...]]]]]` recurses once per bracket, and 100,000 brackets is a
+// stack overflow — a crash an attacker chooses, not a bug a user hits.
+// serde_json caps recursion at 128 and Python's `json` leans on its
+// interpreter's limit; this caps at MAX_DEPTH and says so. Same
+// argument that makes M37's regex a Thompson NFA rather than a
+// backtracker: a parser in a standard library is a denial-of-service
+// surface.
+
+//: How deep an array/object nest may go before parsing refuses.
+//: serde_json's own limit is 128; this is generous by comparison and
+//: still far below any stack this runs on.
+export let MAX_DEPTH = 256
+
+export enum Json {
+    JNull,
+    JBool(Bool),
+    JNum(Float),
+    JStr(String),
+    JArr(Array<Json>),
+    JObj(Map<String, Json>)
+}
+
+// --- the cursor -------------------------------------------------------
+//
+// `ref class`, not the default value class: the whole point is that
+// advancing the position is visible to the caller. A value class would
+// be copied into every call and every nested parse would start over
+// from where its parent began. (`class` is a value type — ADR #66.)
+
+ref class Cursor {
+    text: String
+    pos: Int
+    depth: Int
+}
+
+def at_end(c: Cursor) -> Bool {
+    return c.pos >= len(c.text)
+}
+
+def peek(c: Cursor) -> String {
+    if at_end(c) { return "" }
+    return c.text[c.pos]
+}
+
+def advance(c: Cursor) {
+    c.pos = c.pos + 1
+}
+
+def fail(c: Cursor, what: String) -> String {
+    return what + " at byte " + to_string(c.pos)
+}
+
+def is_space(ch: String) -> Bool {
+    return ch == " " || ch == "\t" || ch == "\n" || ch == "\r"
+}
+
+def skip_space(c: Cursor) {
+    while !at_end(c) && is_space(peek(c)) {
+        advance(c)
+    }
+}
+
+//: `Result<Bool, ...>` rather than a unit result: `None` is the type a
+//: function with no `return` gets, and it is not spellable in an
+//: annotation. The `true` carries nothing and every caller discards it.
+def expect(c: Cursor, ch: String) -> Result<Bool, String> {
+    if peek(c) != ch {
+        return Err(fail(c, "expected '" + ch + "'"))
+    }
+    advance(c)
+    return Ok(true)
+}
+
+// --- parsing ----------------------------------------------------------
+
+//: `parse(text)` — the whole document, or the first thing wrong with it.
+//:
+//: Trailing content is an error: `{"a":1} garbage` is not a document,
+//: and silently ignoring the tail is how a parser lets a truncated
+//: stream look valid.
+export def parse(text: String) -> Result<Json, String> {
+    let c = Cursor { text: text, pos: 0, depth: 0 }
+    skip_space(c)
+    let value = parse_value(c)?
+    skip_space(c)
+    if !at_end(c) {
+        return Err(fail(c, "unexpected trailing content"))
+    }
+    return Ok(value)
+}
+
+def parse_value(c: Cursor) -> Result<Json, String> {
+    if c.depth > MAX_DEPTH {
+        return Err("JSON nested deeper than " + to_string(MAX_DEPTH) + " levels")
+    }
+    skip_space(c)
+    if at_end(c) {
+        return Err(fail(c, "unexpected end of input"))
+    }
+    let ch = peek(c)
+    if ch == "{" { return parse_object(c) }
+    if ch == "[" { return parse_array(c) }
+    if ch == "\"" {
+        let s = parse_string(c)?
+        return Ok(JStr(s))
+    }
+    if ch == "t" { return parse_literal(c, "true", JBool(true)) }
+    if ch == "f" { return parse_literal(c, "false", JBool(false)) }
+    if ch == "n" { return parse_literal(c, "null", JNull) }
+    return parse_number(c)
+}
+
+def parse_literal(c: Cursor, word: String, value: Json) -> Result<Json, String> {
+    let stop = c.pos + len(word)
+    if stop > len(c.text) || substring(c.text, c.pos, stop) != word {
+        return Err(fail(c, "invalid literal"))
+    }
+    c.pos = stop
+    return Ok(value)
+}
+
+def parse_array(c: Cursor) -> Result<Json, String> {
+    expect(c, "[")?
+    var items: Array<Json> = []
+    skip_space(c)
+    if peek(c) == "]" {
+        advance(c)
+        return Ok(JArr(items))
+    }
+    while true {
+        c.depth = c.depth + 1
+        let item = parse_value(c)?
+        c.depth = c.depth - 1
+        push(items, item)
+        skip_space(c)
+        let ch = peek(c)
+        if ch == "," {
+            advance(c)
+        } else {
+            if ch == "]" {
+                advance(c)
+                return Ok(JArr(items))
+            }
+            return Err(fail(c, "expected ',' or ']'"))
+        }
+    }
+    return Err(fail(c, "unterminated array"))
+}
+
+def parse_object(c: Cursor) -> Result<Json, String> {
+    expect(c, "{")?
+    var fields: Map<String, Json> = {}
+    skip_space(c)
+    if peek(c) == "}" {
+        advance(c)
+        return Ok(JObj(fields))
+    }
+    while true {
+        skip_space(c)
+        if peek(c) != "\"" {
+            return Err(fail(c, "expected a string key"))
+        }
+        let key = parse_string(c)?
+        skip_space(c)
+        expect(c, ":")?
+        c.depth = c.depth + 1
+        let value = parse_value(c)?
+        c.depth = c.depth - 1
+        fields[key] = value
+        skip_space(c)
+        let ch = peek(c)
+        if ch == "," {
+            advance(c)
+        } else {
+            if ch == "}" {
+                advance(c)
+                return Ok(JObj(fields))
+            }
+            return Err(fail(c, "expected ',' or '}'"))
+        }
+    }
+    return Err(fail(c, "unterminated object"))
+}
+
+//: A quoted string, with the six two-character escapes and `\uXXXX`.
+//:
+//: `\u` is decoded to UTF-8 by hand because an Omni String is a byte
+//: array (spec/09) and there is no code-point-to-bytes builtin. A
+//: surrogate pair is joined before encoding, so `😀` is one
+//: four-byte character rather than two broken three-byte ones.
+def parse_string(c: Cursor) -> Result<String, String> {
+    expect(c, "\"")?
+    var out = ""
+    while true {
+        if at_end(c) {
+            return Err(fail(c, "unterminated string"))
+        }
+        let ch = peek(c)
+        advance(c)
+        if ch == "\"" {
+            return Ok(out)
+        }
+        if ch != "\\" {
+            out = out + ch
+        } else {
+            if at_end(c) {
+                return Err(fail(c, "unterminated escape"))
+            }
+            let esc = peek(c)
+            advance(c)
+            if esc == "u" {
+                let decoded = parse_unicode_escape(c)?
+                out = out + decoded
+            } else {
+                let simple = simple_escape(esc)
+                if simple == "" {
+                    return Err(fail(c, "unknown escape '\\" + esc + "'"))
+                }
+                out = out + simple
+            }
+        }
+    }
+    return Err(fail(c, "unterminated string"))
+}
+
+//: The two-character escapes, or `""` for "not one of them".
+//:
+//: Flat `return`s for `escape_of`'s reason — this is its inverse and
+//: the nesting was just as easy to get wrong.
+def simple_escape(esc: String) -> String {
+    if esc == "\"" { return "\"" }
+    if esc == "\\" { return "\\" }
+    if esc == "/" { return "/" }
+    if esc == "n" { return "\n" }
+    if esc == "t" { return "\t" }
+    if esc == "r" { return "\r" }
+    // Omni's own escape set is \n \t \r \" \\ \$, so these two are
+    // written as the byte values they are.
+    if esc == "b" { return from_byte(8) }
+    if esc == "f" { return from_byte(12) }
+    return ""
+}
+
+//: `\uXXXX`, including a surrogate pair, as UTF-8 bytes.
+def parse_unicode_escape(c: Cursor) -> Result<String, String> {
+    let code = parse_hex4(c)?
+    if code >= 55296 && code <= 56319 {
+        // A high surrogate is only half a character: the low half has
+        // to follow, or the document is lying about what it contains.
+        if peek(c) != "\\" {
+            return Err(fail(c, "lone surrogate"))
+        }
+        advance(c)
+        if peek(c) != "u" {
+            return Err(fail(c, "lone surrogate"))
+        }
+        advance(c)
+        let low = parse_hex4(c)?
+        if low < 56320 || low > 57343 {
+            return Err(fail(c, "invalid surrogate pair"))
+        }
+        return Ok(encode_utf8(65536 + (code - 55296) * 1024 + (low - 56320)))
+    }
+    if code >= 56320 && code <= 57343 {
+        return Err(fail(c, "lone surrogate"))
+    }
+    if code == 0 {
+        return Err(fail(c, "\\u0000 — an Omni String cannot hold a NUL byte"))
+    }
+    return Ok(encode_utf8(code))
+}
+
+def hex_digit(ch: String) -> Int {
+    if ch >= "0" && ch <= "9" { return to_int(ch) ?? 0 }
+    let l = lower(ch)
+    if l == "a" { return 10 }
+    if l == "b" { return 11 }
+    if l == "c" { return 12 }
+    if l == "d" { return 13 }
+    if l == "e" { return 14 }
+    if l == "f" { return 15 }
+    return 0 - 1
+}
+
+def parse_hex4(c: Cursor) -> Result<Int, String> {
+    var value = 0
+    var i = 0
+    while i < 4 {
+        if at_end(c) {
+            return Err(fail(c, "truncated \\u escape"))
+        }
+        let digit = hex_digit(peek(c))
+        if digit < 0 {
+            return Err(fail(c, "invalid hex digit in \\u escape"))
+        }
+        value = value * 16 + digit
+        advance(c)
+        i = i + 1
+    }
+    return Ok(value)
+}
+
+//: One code point as UTF-8 bytes. The standard four-range encoding;
+//: `chr` does not exist in this language and a String is bytes.
+def encode_utf8(code: Int) -> String {
+    // `from_byte` is what makes this writable in Omni at all: an Omni
+    // String is a byte array and the language's own escape set is only
+    // \n \t \r \" \\ \$, so there is no literal for byte 0x80.
+    //
+    // `\u0000` is refused rather than encoded: an Omni String is
+    // NUL-terminated and cannot hold a NUL, and `from_byte` says so.
+    if code < 128 {
+        return from_byte(code)
+    }
+    if code < 2048 {
+        return from_byte(192 + code / 64) + from_byte(128 + code % 64)
+    }
+    if code < 65536 {
+        return from_byte(224 + code / 4096)
+            + from_byte(128 + (code / 64) % 64)
+            + from_byte(128 + code % 64)
+    }
+    return from_byte(240 + code / 262144)
+        + from_byte(128 + (code / 4096) % 64)
+        + from_byte(128 + (code / 64) % 64)
+        + from_byte(128 + code % 64)
+}
+
+def parse_number(c: Cursor) -> Result<Json, String> {
+    let start = c.pos
+    if peek(c) == "-" { advance(c) }
+    // **A leading zero is not a number.** JSON's grammar is
+    // `zero / (digit1-9 *DIGIT)`, so `01` is two tokens and not the
+    // integer one. Accepting it would make this parser read documents
+    // that every other parser rejects, which is worse than strict:
+    // a producer would ship `01` believing it valid.
+    var digits = 0
+    if peek(c) == "0" {
+        advance(c)
+        digits = 1
+        if !at_end(c) && peek(c) >= "0" && peek(c) <= "9" {
+            return Err(fail(c, "a number may not have a leading zero"))
+        }
+    } else {
+        while !at_end(c) && peek(c) >= "0" && peek(c) <= "9" {
+            advance(c)
+            digits = digits + 1
+        }
+    }
+    if digits == 0 {
+        return Err(fail(c, "expected a value"))
+    }
+    if peek(c) == "." {
+        advance(c)
+        var after = 0
+        while !at_end(c) && peek(c) >= "0" && peek(c) <= "9" {
+            advance(c)
+            after = after + 1
+        }
+        if after == 0 {
+            return Err(fail(c, "expected a digit after '.'"))
+        }
+    }
+    if peek(c) == "e" || peek(c) == "E" {
+        advance(c)
+        if peek(c) == "+" || peek(c) == "-" { advance(c) }
+        var exp = 0
+        while !at_end(c) && peek(c) >= "0" && peek(c) <= "9" {
+            advance(c)
+            exp = exp + 1
+        }
+        if exp == 0 {
+            return Err(fail(c, "expected a digit in the exponent"))
+        }
+    }
+    let text = substring(c.text, start, c.pos)
+    match to_float(text) {
+        case Some(f) => return Ok(JNum(f))
+        else => return Err("'" + text + "' is not a number this runtime can hold")
+    }
+}
+
+// --- rendering --------------------------------------------------------
+
+//: `render(value)` — compact JSON, no spaces.
+//:
+//: Object keys come out **sorted**, which JSON does not require and
+//: which makes the output a function of the value alone: a `Map`'s
+//: iteration order is not part of its meaning, so without this the
+//: same document could render two ways and nothing would be wrong.
+//: That is what makes `render(parse(x))` testable.
+export def render(value: Json) -> String {
+    match value {
+        case JNull => return "null"
+        case JBool(b) => { if b { return "true" } return "false" }
+        case JNum(n) => return render_number(n)
+        case JStr(s) => return quote(s)
+        case JArr(items) => {
+            var out = "["
+            var i = 0
+            while i < len(items) {
+                if i > 0 { out = out + "," }
+                out = out + render(items[i])
+                i = i + 1
+            }
+            return out + "]"
+        }
+        case JObj(fields) => {
+            var ks = keys(fields)
+            sort(ks)
+            var out = "{"
+            var i = 0
+            while i < len(ks) {
+                if i > 0 { out = out + "," }
+                out = out + quote(ks[i]) + ":" + render(fields[ks[i]])
+                i = i + 1
+            }
+            return out + "}"
+        }
+        else => return "null"
+    }
+}
+
+//: A whole number renders without a trailing `.0`, so a round trip of
+//: `{"n":1}` is `{"n":1}` and not `{"n":1.0}`. JSON has one number type
+//: and no way to say "this one was an integer", so the only choice is
+//: which shape to print, and integers are overwhelmingly the common
+//: case.
+//:
+//: Done by trimming the text rather than by comparing the value against
+//: its own truncation: comparing two `Option<Float>`s with `==` is not
+//: something the native backend supports, and a round trip through
+//: `to_string` is the same question asked in a way both runtimes
+//: answer identically.
+def render_number(n: Float) -> String {
+    let text = to_string(n)
+    let size = len(text)
+    if size > 2 && substring(text, size - 2, size) == ".0" {
+        return substring(text, 0, size - 2)
+    }
+    return text
+}
+
+//: The four lowercase hex digits of a byte, as `00xy`.
+def hex2(value: Int) -> String {
+    let digits = "0123456789abcdef"
+    return digits[(value / 16) % 16] + digits[value % 16]
+}
+
+//: How one byte appears inside a JSON string, escaped if it must be.
+//:
+//: Written as a flat sequence of `return`s rather than a nested
+//: `if/else` chain. The first version was the nested form and got the
+//: nesting wrong, in a way that silently stopped escaping tabs: a
+//: wrong answer, from code that looked right, with no error anywhere.
+//: A chain of early returns cannot be mis-nested at all. (Omni does
+//: have `else if` — an earlier comment here claimed it does not, which
+//: was simply false; `else if` would have avoided the depth but not
+//: the mistake, since mis-attaching a branch is just as easy in it.)
+def escape_of(ch: String) -> String {
+    if ch == "\"" { return "\\\"" }
+    if ch == "\\" { return "\\\\" }
+    if ch == "\n" { return "\\n" }
+    if ch == "\t" { return "\\t" }
+    if ch == "\r" { return "\\r" }
+    let code = byte_at(ch, 0)
+    if code == 8 { return "\\b" }
+    if code == 12 { return "\\f" }
+    // **Every byte below 0x20 has to be escaped.** JSON forbids a raw
+    // control character inside a string, so leaving one through would
+    // emit a document this parser accepts and a strict one rejects.
+    if code < 32 { return "\\u00" + hex2(code) }
+    return ch
+}
+
+//: `quote(s)` — `s` as a JSON string literal, including the quotes.
+export def quote(s: String) -> String {
+    var out = "\""
+    var i = 0
+    while i < len(s) {
+        out = out + escape_of(s[i])
+        i = i + 1
+    }
+    return out + "\""
+}
+
+// --- reading a document ----------------------------------------------
+//
+// Accessors return `Option`, never a sentinel and never a panic: a
+// missing key in somebody else's JSON is the ordinary case, not a bug
+// in the program reading it.
+
+export def get(value: Json, key: String) -> Option<Json> {
+    match value {
+        case JObj(fields) => {
+            if has(fields, key) {
+                return Some(fields[key])
+            }
+            return none
+        }
+        else => return none
+    }
+}
+
+export def at(value: Json, index: Int) -> Option<Json> {
+    match value {
+        case JArr(items) => {
+            if index < 0 || index >= len(items) {
+                return none
+            }
+            return Some(items[index])
+        }
+        else => return none
+    }
+}
+
+export def as_string(value: Json) -> Option<String> {
+    match value {
+        case JStr(s) => return Some(s)
+        else => return none
+    }
+}
+
+export def as_float(value: Json) -> Option<Float> {
+    match value {
+        case JNum(n) => return Some(n)
+        else => return none
+    }
+}
+
+//: `as_int(value)` — the number as an `Int`, if it is one.
+//:
+//: JSON has a single number type, so "is this an integer" is a question
+//: about the *value* and not about the document. `2.5` and `1e400` are
+//: both numbers and neither is an `Int`, and both answer `none` rather
+//: than rounding or panicking — an accessor reading somebody else's
+//: document should not be able to stop the program.
+//:
+//: Not `to_int(to_string(n))`: `to_string(200.0)` is `"200.0"` and
+//: `to_int` is strict, so that answered `none` for every whole number
+//: there is. Found by the stress program printing "count not an Int"
+//: two hundred times.
+export def as_int(value: Json) -> Option<Int> {
+    match value {
+        case JNum(n) => {
+            if n % 1.0 != 0.0 {
+                return none
+            }
+            // `floor` narrows to `Int` and has to refuse a value
+            // outside its range; `none` is this function's answer for
+            // that, so the check happens here instead. The bound is
+            // the largest multiple of 1024 below 2^63, which is exactly
+            // representable as a Float — `Int`'s true maximum is not.
+            let limit = 9223372036854774784.0
+            if n > limit || n < 0.0 - limit {
+                return none
+            }
+            return Some(floor(n))
+        }
+        else => return none
+    }
+}
+
+export def as_bool(value: Json) -> Option<Bool> {
+    match value {
+        case JBool(b) => return Some(b)
+        else => return none
+    }
+}
+
+export def is_null(value: Json) -> Bool {
+    match value {
+        case JNull => return true
+        else => return false
+    }
+}

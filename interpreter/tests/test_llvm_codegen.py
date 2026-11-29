@@ -348,7 +348,11 @@ def _runtime_libs() -> "list[str]":
     return runtime_link_flags()
 
 
-def _run_object_bytes(object_bytes: bytes, link_libs: "list[str] | None" = None) -> str:
+def _run_object_bytes(
+    object_bytes: bytes,
+    link_libs: "list[str] | None" = None,
+    stdin: str = "",
+) -> str:
     """Links `object_bytes` into a real native binary, runs it, and
     returns its stdout -- the only way to actually prove S6b's
     formatting logic is correct (a static IR-text check can't verify
@@ -381,7 +385,15 @@ def _run_object_bytes(object_bytes: bytes, link_libs: "list[str] | None" = None)
             ["cc", object_path, "-o", binary_path, *link_libs], capture_output=True, text=True
         )
         assert link.returncode == 0, link.stderr
-        run = subprocess.run([binary_path], capture_output=True, text=True)
+        # **`input=` always, even when it is empty.** Without it the
+        # child inherits this process's stdin, so a program that reads
+        # input blocks forever instead of seeing end of input — which is
+        # exactly what happened the first time a `read_line` test ran
+        # here. An empty string is a closed pipe, which is the right
+        # answer for every test that does not read.
+        run = subprocess.run(
+            [binary_path], capture_output=True, text=True, input=stdin
+        )
         return run.stdout
     finally:
         Path(object_path).unlink(missing_ok=True)
@@ -394,11 +406,11 @@ def _compile_to_object_bytes(program) -> bytes:
     return compile_to_object(program)
 
 
-def _compiled_source_output(source: str) -> str:
+def _compiled_source_output(source: str, stdin: str = "") -> str:
     """Compiles `source`, links a real native binary, runs it, and
     returns its stdout. General-purpose — used by S6b's Float-print
     checkpoints and M23's recursion checkpoint alike."""
-    return _run_object_bytes(_compile_to_object_bytes(parse(source)))
+    return _run_object_bytes(_compile_to_object_bytes(parse(source)), stdin=stdin)
 
 
 # A broad, diverse spread -- both fixed/scientific boundary cases, an
@@ -2093,13 +2105,24 @@ def test_int_elements_widen_into_a_declared_float_array():
     assert '%"Array.i64"' not in ir_text
 
 
-def test_equality_on_two_arrays_is_rejected_rather_than_comparing_addresses():
-    # An Array handle is a pointer; `icmp eq` on two of them would
-    # answer a different question than the interpreter's structural
-    # `equals`. Must fail loudly, not silently.
-    program = parse("let a = [1]\nlet b = [1]\nprintln(a == b)\n")
-    with pytest.raises(LLVMCodegenError, match="on Array or Map operands"):
-        _module(program)
+def test_equality_on_two_arrays_compares_contents_not_addresses():
+    """An Array handle is a pointer, so `icmp eq` on two of them answers
+    *identity*. This asserted a refusal while there was nothing to
+    lower the comparison to; the concern is the same and is now checked
+    by the answer itself.
+
+    `a` and `b` are separately built and equal, so a pointer compare
+    says `false` and a structural one says `true` — which makes this a
+    test only the correct implementation passes. See ADR #76.
+    """
+    source = """let a = [1, 2]
+let b = [1, 2]
+let c = [1, 3]
+println(a == b)
+println(a == c)
+println(a != c)
+"""
+    assert _compiled_source_output(source) == "true\nfalse\ntrue\n"
 
 
 def test_for_over_a_range_is_end_exclusive():
@@ -2636,16 +2659,26 @@ def test_class_equality_recurses_into_instance_fields():
     assert _compiled_source_output(source) == "true\nfalse\n"
 
 
-def test_comparing_instances_with_a_container_field_fails_cleanly():
-    # Container equality isn't supported yet, so a class holding one
-    # can't be compared either -- it must say so rather than silently
-    # compare something else.
-    program = parse(
-        "class Bag {\n    items: Array<Int>\n}\n"
-        "println(Bag { items: [1] } == Bag { items: [1] })\n"
-    )
-    with pytest.raises(LLVMCodegenError, match="field 'items' is a container"):
-        _module(program)
+def test_comparing_instances_with_a_container_field():
+    """A class holding a container could not be compared at all, because
+    the walk read field types off the **LLVM struct** — where an `i8*`
+    is a String or an object, indistinguishably — and so had to refuse
+    any field whose type was a container.
+
+    The walk now recurses on the field's *declared* OmniIR type, which
+    makes a container field no different from a scalar one. This
+    asserted the refusal; it asserts the capability. See ADR #76.
+    """
+    source = """class Bag { items: Array<Int>, tags: Map<String, String> }
+let a = Bag { items: [1, 2], tags: {"k": "v"} }
+let b = Bag { items: [1, 2], tags: {"k": "v"} }
+let c = Bag { items: [1, 9], tags: {"k": "v"} }
+let d = Bag { items: [1, 2], tags: {"k": "z"} }
+println(a == b)
+println(a == c)
+println(a == d)
+"""
+    assert _compiled_source_output(source) == "true\nfalse\nfalse\n"
 
 
 def test_a_constructor_returns_the_instance_it_initialized():
@@ -2781,7 +2814,13 @@ def _allocations(source: str) -> int:
     return _stat_counters(source)["alloc"]
 
 
-def _live_objects(source: str, path: "pathlib.Path | None" = None, *, expect_panic: bool = False) -> int:
+def _live_objects(
+    source: str,
+    path: "pathlib.Path | None" = None,
+    *,
+    expect_panic: bool = False,
+    stdin: str = "",
+) -> int:
     """Omni-managed objects still alive when the program exits.
 
     `omni.alloc` is the only place one is created and the dealloc arm of
@@ -2814,7 +2853,7 @@ def _live_objects(source: str, path: "pathlib.Path | None" = None, *, expect_pan
     `path` is needed only by a program using `from "./x.om" import ...`,
     which resolves its imports relative to a real file.
     """
-    counters = _stat_counters(source, path)
+    counters = _stat_counters(source, path, stdin=stdin)
     panicked = bool(counters.get("panicked", 0))
     if panicked and not expect_panic:
         raise AssertionError(
@@ -2828,7 +2867,11 @@ def _live_objects(source: str, path: "pathlib.Path | None" = None, *, expect_pan
 
 
 def _stat_counters(
-    source: str, path: "pathlib.Path | None" = None, *, optimize: bool = True
+    source: str,
+    path: "pathlib.Path | None" = None,
+    *,
+    optimize: bool = True,
+    stdin: str = "",
 ) -> dict[str, int]:
     """The instrumented build's counters, as a dict — the one place that
     compiles, links, runs and parses the `[omni-stats]` line.
@@ -2855,7 +2898,10 @@ def _stat_counters(
             text=True,
         )
         assert link.returncode == 0, link.stderr
-        run = subprocess.run([binary_path], capture_output=True, text=True)
+        # See `_run_object_bytes` on why `input=` is always passed.
+        run = subprocess.run(
+            [binary_path], capture_output=True, text=True, input=stdin
+        )
         reports = [l for l in run.stderr.splitlines() if l.startswith("[omni-stats]")]
         assert reports, f"no instrumentation report; stderr was {run.stderr!r}"
         return {
@@ -3850,7 +3896,7 @@ def test_module_level_globals_are_torn_down_at_exit():
 # -- M31/M32: the failure model, and Option/Result inspection ------------
 
 
-def _interpreted_streams(source: str):
+def _interpreted_streams(source: str, stdin: str = ""):
     """`omni run` on the same source: (stdout, stderr, returncode).
 
     The oracle for every panic path. A panic's whole observable
@@ -3872,6 +3918,10 @@ def _interpreted_streams(source: str):
             capture_output=True,
             text=True,
             cwd=str(_REPO_ROOT / "interpreter"),
+            # Always passed, for `_run_object_bytes`'s reason: without
+            # it a program that reads input blocks on this process's
+            # stdin instead of seeing end of input.
+            input=stdin,
         )
         return run.stdout, run.stderr, run.returncode
     finally:
@@ -4449,8 +4499,12 @@ def test_sorting_a_type_with_no_ordering_is_refused_by_both_runtimes():
     _, stderr, returncode = _interpreted_streams(source)
     assert returncode == 1
     assert "no built-in ordering for Bool" in stderr
-    # And it says what would fix it.
-    assert "M35" in stderr
+    # And it says what would fix it. This used to point at a roadmap
+    # milestone — "needs function values (see docs/roadmap.md M35)" —
+    # because the fix did not exist yet. It does now, so the message
+    # names the call instead of the plan.
+    assert "sort_with" in stderr
+    assert "M35" not in stderr, "an error should not cite a shipped milestone"
 
 
 def test_sorting_and_reversing_managed_elements_does_not_leak():
@@ -6902,3 +6956,430 @@ def test_the_in_place_append_uses_memmove_and_the_fresh_path_memcpy():
     assert body is not None
     assert '@"memmove"' in body.group(0), "the in-place path overlaps"
     assert '@"memcpy"' in body.group(0), "the reallocating path does not"
+
+
+# -- standard input ------------------------------------------------------
+#
+# `read_line`/`read_all`. The native reader buffers 64 KiB and scans it
+# with `memchr`; the interpreter leans on Python's buffered reader. Two
+# entirely different implementations of the same contract, which is why
+# every case here is checked against the oracle rather than against a
+# literal only.
+
+_READ_LINE_LOOP = """var n = 0
+var total = 0
+while true {
+    match read_line() {
+        case Some(line) => { n = n + 1 total = total + len(line) }
+        else => break
+    }
+}
+println("lines=" + to_string(n) + " bytes=" + to_string(total))
+"""
+
+
+@pytest.mark.parametrize(
+    "name, data",
+    [
+        ("empty input", ""),
+        ("one line", "alpha\n"),
+        ("no trailing newline", "alpha\nbeta"),
+        ("crlf", "a\r\nbb\r\nccc\r\n"),
+        ("mixed line endings", "a\nb\r\nc\n"),
+        ("blank lines", "\n\n\nx\n\n"),
+        ("a single newline", "\n"),
+        # The buffer is 64 KiB, so these three are the boundary: one
+        # refill exactly, one byte short, and a line that spans several.
+        ("a line one byte short of the buffer", "y" * 65535 + "\n"),
+        ("a full buffer with no newline", "z" * 65536),
+        ("a line spanning three refills", "x" * 200000 + "\ntail\n"),
+    ],
+)
+def test_read_line_matches_the_interpreter(name, data):
+    assert _compiled_source_output(_READ_LINE_LOOP, stdin=data) == _interpreted_streams(
+        _READ_LINE_LOOP, stdin=data
+    )[0], name
+
+
+def test_the_line_terminator_is_not_part_of_the_line():
+    """Stripped, and `\\r\\n` as well as `\\n`.
+
+    Python and Rust hand the newline back and every caller trims it;
+    Go's `bufio.Scanner` strips it and nobody asks for it back. A
+    terminator that survives into a comparison is the bug this prevents
+    — and a CRLF file read on a Unix host would otherwise leave a
+    carriage return that makes every `==` fail for an invisible reason.
+    """
+    source = """match read_line() {
+    case Some(line) => println("[" + line + "]")
+    else => println("none")
+}
+"""
+    assert _compiled_source_output(source, stdin="abc\n") == "[abc]\n"
+    assert _compiled_source_output(source, stdin="abc\r\n") == "[abc]\n"
+    assert _compiled_source_output(source, stdin="abc") == "[abc]\n"
+    assert _compiled_source_output(source, stdin="") == "none\n"
+
+
+def test_a_last_line_without_a_terminator_is_still_a_line():
+    """`none` means end of input, never "the file was malformed"."""
+    source = _READ_LINE_LOOP
+    assert _compiled_source_output(source, stdin="a\nb") == "lines=2 bytes=2\n"
+
+
+def test_read_all_takes_what_is_left_after_read_line():
+    """The two share one buffer, so a mixed program must not lose or
+    repeat the bytes sitting in it when the first call returns."""
+    source = """match read_line() {
+    case Some(first) => println("first=" + first)
+    else => println("no first")
+}
+println("rest=" + to_string(len(read_all())))
+println("again=" + to_string(len(read_all())))
+"""
+    data = "a\nbbb\ncc\n"
+    assert _compiled_source_output(source, stdin=data) == "first=a\nrest=7\nagain=0\n"
+    assert _compiled_source_output(source, stdin=data) == _interpreted_streams(
+        source, stdin=data
+    )[0]
+
+
+def test_reading_input_leaks_nothing():
+    """Every line is a fresh String and every one is released.
+
+    The long case matters most: it is the only one that takes
+    `_append_bytes`'s reallocating path, which releases the accumulator
+    it grew out of.
+    """
+    assert _live_objects(_READ_LINE_LOOP, stdin="a\nbb\nccc\n") == 0
+    assert _live_objects(_READ_LINE_LOOP, stdin="x" * 200000 + "\n") == 0
+
+
+def test_reading_a_line_is_one_syscall_per_buffer_not_per_byte():
+    """A line reader that calls `read(2)` per byte is correct and
+    unusably slow. Asserted as the absence of a per-byte read in the
+    emitted code, plus the presence of `memchr`, which is what makes the
+    scan vectorised rather than a byte loop."""
+    program = parse(_READ_LINE_LOOP)
+    text = str(_module(program))
+    llvm_binding.parse_assembly(text).verify()
+    assert '@"memchr"' in text
+    body = re.search(r'define[^\n]*@"omni.stdin.refill"\(.*?\n\}', text, re.S)
+    assert body is not None
+    from omnilang.llvm_runtime import RuntimeHelpers
+
+    assert f"i64 {RuntimeHelpers.STDIN_BUFFER_BYTES}" in body.group(0)
+
+
+def test_the_two_runtimes_agree_on_the_buffer_size_constant():
+    """The interpreter does not need a buffer — Python has one — but the
+    documented size must not be two different numbers."""
+    from omnilang.builtins import STDIN_BUFFER_BYTES
+    from omnilang.llvm_runtime import RuntimeHelpers
+
+    assert STDIN_BUFFER_BYTES == RuntimeHelpers.STDIN_BUFFER_BYTES
+
+
+# -- sorting with a comparator -------------------------------------------
+#
+# `sort` is introsort over a built-in ordering, unstable, and untouched
+# by this. `sort_with` is a **stable** merge sort driven by a closure,
+# which is the split Rust ships (`sort` vs `sort_unstable`) and for the
+# reason spelled out in `llvm_runtime.array_sort_with`: with a
+# comparator, two elements can compare equal while differing, so the
+# order of those becomes observable and the two runtimes have to agree
+# about it.
+
+_PEOPLE = """class P { name: String  age: Int }
+var people: Array<P> = [
+    P { name: "ann", age: 30 },
+    P { name: "bob", age: 25 },
+    P { name: "cid", age: 30 },
+    P { name: "dee", age: 25 },
+    P { name: "eve", age: 41 }
+]
+sort_with(people, def (a: P, b: P) -> Bool { return a.age > b.age })
+var out = ""
+var i = 0
+while i < len(people) { out = out + people[i].name i = i + 1 }
+println(out)
+"""
+
+
+#: Both element kinds in one program, so "the comparator signature does
+#: not depend on the element" is a comparison rather than a claim.
+_TWO_ELEMENT_KINDS = """class P { name: String  age: Int }
+var people: Array<P> = [P { name: "ann", age: 30 }, P { name: "bob", age: 25 }]
+sort_with(people, def (a: P, b: P) -> Bool { return a.age > b.age })
+var ns = [3, 1, 2]
+sort_with(ns, def (a: Int, b: Int) -> Bool { return a < b })
+println(people[0].name + to_string(ns[0]))
+"""
+
+
+def test_sorting_with_a_comparator_is_stable():
+    """**The property the whole design turns on.**
+
+    Five people, two pairs tied on age. A stable sort keeps `ann` before
+    `cid` and `bob` before `dee` because that is the order they were
+    written in. An unstable sort is free to swap either pair — and would
+    then disagree with the interpreter, which is why this is a stable
+    merge sort and not the introsort next door.
+    """
+    assert _compiled_source_output(_PEOPLE) == "eveanncidbobdee\n"
+    assert _compiled_source_output(_PEOPLE) == _interpreted_streams(_PEOPLE)[0]
+
+
+def test_an_inconsistent_comparator_cannot_corrupt_memory():
+    """A comparator that always answers "less" is not a strict weak
+    ordering. In C++ that runs `std::sort` off the end of the array; the
+    guarantee here is Rust's — a wrong *order*, and nothing else.
+
+    Every bound in the merge is index arithmetic computed before any
+    comparison, which is what makes that structural. Checked for the
+    array still being intact afterwards; `verify.py` runs the same shape
+    under AddressSanitizer.
+    """
+    source = """var xs = [5, 1, 4, 2, 3, 9, 7, 8, 6, 0]
+sort_with(xs, def (a: Int, b: Int) -> Bool { return true })
+println("survived len=" + to_string(len(xs)))
+var total = 0
+var i = 0
+while i < len(xs) { total = total + xs[i] i = i + 1 }
+println("sum=" + to_string(total))
+"""
+    # Every element is still there exactly once, so the sum is unchanged.
+    assert _compiled_source_output(source) == "survived len=10\nsum=45\n"
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0]
+
+
+@pytest.mark.parametrize(
+    "name, source, expected",
+    [
+        (
+            "Int, descending",
+            "var xs = [5, 3, 9, 1, 3]\n"
+            "sort_with(xs, def (a: Int, b: Int) -> Bool { return a > b })\n"
+            'println(join(map(xs, def (n: Int) -> String { return to_string(n) }), ","))\n',
+            "9,5,3,3,1\n",
+        ),
+        (
+            "String, by length",
+            'var ss = ["bb", "a", "ccc", "a"]\n'
+            "sort_with(ss, def (a: String, b: String) -> Bool { return len(a) < len(b) })\n"
+            'println(join(ss, ","))\n',
+            "a,a,bb,ccc\n",
+        ),
+        (
+            "Float, descending",
+            "var fs = [2.5, 0.5, 1.5, 0.5]\n"
+            "sort_with(fs, def (a: Float, b: Float) -> Bool { return a > b })\n"
+            'println(to_string(fs[0]) + "," + to_string(fs[3]))\n',
+            "2.5,0.5\n",
+        ),
+        (
+            "ref class, by field",
+            "ref class Node { tag: String  w: Int }\n"
+            "var ns: Array<Node> = [\n"
+            '    Node { tag: "a", w: 3 }, Node { tag: "b", w: 1 },\n'
+            '    Node { tag: "c", w: 3 }, Node { tag: "d", w: 2 }\n'
+            "]\n"
+            "sort_with(ns, def (x: Node, y: Node) -> Bool { return x.w < y.w })\n"
+            "var out = \"\"\n"
+            "var i = 0\n"
+            "while i < len(ns) { out = out + ns[i].tag i = i + 1 }\n"
+            "println(out)\n",
+            "bdac\n",
+        ),
+        (
+            "empty and single",
+            "var e: Array<Int> = []\n"
+            "sort_with(e, def (a: Int, b: Int) -> Bool { return a < b })\n"
+            "var one = [42]\n"
+            "sort_with(one, def (a: Int, b: Int) -> Bool { return a < b })\n"
+            'println(to_string(len(e)) + "," + to_string(one[0]))\n',
+            "0,42\n",
+        ),
+        (
+            "a closure over a local",
+            "let flip = true\n"
+            "var ys = [3, 1, 2]\n"
+            "sort_with(ys, def (a: Int, b: Int) -> Bool { if flip { return a > b } return a < b })\n"
+            'println(join(map(ys, def (n: Int) -> String { return to_string(n) }), ","))\n',
+            "3,2,1\n",
+        ),
+    ],
+)
+def test_sort_with_over_every_element_kind(name, source, expected):
+    """Int, String, Float, a value class, a `ref` class, and the empty
+    case. The element only has to be something the comparator accepts —
+    unlike `sort`, which needs one of three orderings it knows how to
+    emit inline."""
+    assert _compiled_source_output(source) == expected, name
+    assert _compiled_source_output(source) == _interpreted_streams(source)[0], name
+
+
+def test_the_sort_runtime_does_not_know_how_an_element_is_passed():
+    """**The structural fix, asserted as a property of the IR.**
+
+    A value class is an *address* everywhere it is passed and a bare
+    struct only where it is stored (docs/value-types.md). The first
+    version of this sort built the comparator's signature inside
+    `llvm_runtime` from the element's storage type, so it passed a
+    struct where the comparator had declared a pointer. A bitcast
+    between function-pointer types is always legal, so LLVM's verifier
+    accepted it, every type-level test passed, and it segfaulted on the
+    first run.
+
+    The fix was not a better rule in that spot — it was removing the
+    second copy of the rule. The sort's comparator parameter is now
+    three opaque pointers, **the same type whatever the element is**, so
+    this file cannot be wrong about a convention it does not implement;
+    a generated thunk built from the comparator's own OmniIR parameter
+    types does the unpacking. That is what this test pins: if someone
+    reintroduces an element-shaped comparator signature here, the two
+    strings below stop matching.
+    """
+    text = str(_module(parse(_TWO_ELEMENT_KINDS)))
+    llvm_binding.parse_assembly(text).verify()
+    # The whole `define` line: a nested function-pointer type contains
+    # parentheses, so anything that stops at the first `)` truncates.
+    signatures = re.findall(
+        r'define[^\n]*@"omni\.array\.sort_with\.([^"]+)"\(([^\n]*)', text
+    )
+    # One sort per element kind: a value class and an `Int`, whose
+    # storage types could not be less alike.
+    assert {name for name, _ in signatures} == {"Class_P", "i64"}, signatures
+    crossings = {
+        re.search(r"i1 \(([^)]*)\)\*", params).group(1) for _, params in signatures
+    }
+    assert crossings == {"i8*, i8*, i8*"}, crossings
+
+    # And the thunk is the one place that does know, with the element's
+    # real passing shape taken from the OmniIR type.
+    thunk = re.search(
+        r'define[^\n]*@"omni\.sort\.thunk\.Class_P".*?\n\}', text, re.S
+    )
+    assert thunk is not None
+    assert '%"Class.P"*' in thunk.group(0), thunk.group(0)
+
+
+def test_the_thunk_refuses_a_crossing_shape_it_was_not_taught():
+    """The guard that replaces the guess.
+
+    `unpack` accepts exactly two shapes — the element, or a pointer to
+    it — and asserts on anything else. If `_llvm_type` grows a third
+    way for a value to cross a call, this fails loudly at build time
+    instead of emitting a call built on an assumption.
+    """
+    import inspect
+
+    from omnilang.llvm_from_ir import IRToLLVM
+
+    source = inspect.getsource(IRToLLVM._comparator_thunk)
+    assert "assert wanted == element.as_pointer()" in source
+    assert "rather than letting the call be built on a guess" in source
+
+
+def test_a_comparator_sort_costs_what_the_inlined_one_does():
+    """The thunk is not a layer you pay for.
+
+    300,000 `Int`s: the stable merge sort driven through an indirect
+    call measured 24.2 ms against introsort's 24.3 ms with the
+    comparison inlined — LLVM inlines the thunk, and the merge's extra
+    memory traffic is offset by introsort's branchier partitioning.
+    Asserted here as the much weaker claim that the thunk is `internal`,
+    which is what lets the inliner see it at all; the timing itself is
+    recorded in ADR #74 rather than pinned, because a wall-clock
+    assertion in a unit test is a flaky test.
+    """
+    text = str(_module(parse(_TWO_ELEMENT_KINDS)))
+    thunk = re.search(r'define[^\n]*@"omni\.sort\.thunk\.i64"', text)
+    assert thunk is not None
+    assert "internal" in thunk.group(0), thunk.group(0)
+
+
+def test_sorting_many_elements_takes_every_merge_pass():
+    """1000 elements is ten passes, so the buffers alternate an odd
+    number of times and the result has to be copied back out of the
+    scratch. A version that forgot the copy-back would pass on any input
+    whose pass count happened to be even."""
+    source = """var big: Array<Int> = []
+var i = 0
+while i < 1000 { push(big, (i * 7919) % 1000) i = i + 1 }
+sort_with(big, def (a: Int, b: Int) -> Bool { return a < b })
+var ordered = true
+var j = 1
+while j < len(big) { if big[j] < big[j-1] { ordered = false } j = j + 1 }
+println(to_string(ordered) + " " + to_string(big[0]) + " " + to_string(big[999]))
+"""
+    assert _compiled_source_output(source) == "true 0 999\n"
+
+
+def test_sorting_with_a_comparator_leaks_nothing():
+    """The scratch buffer is freed, and a permutation changes no
+    element's refcount — including for a `ref class` array, where every
+    element is ARC-managed."""
+    source = (
+        "ref class Node { tag: String  w: Int }\n"
+        "var ns: Array<Node> = [\n"
+        '    Node { tag: "a", w: 3 }, Node { tag: "b", w: 1 }, Node { tag: "c", w: 2 }\n'
+        "]\n"
+        "sort_with(ns, def (x: Node, y: Node) -> Bool { return x.w < y.w })\n"
+        "println(ns[0].tag)\n"
+    )
+    assert _live_objects(source) == 0
+
+
+def test_the_unstable_introsort_is_still_what_sort_uses():
+    """`sort` must not have been quietly turned into the merge sort: it
+    is the fast path, monomorphized per ordering with the comparison
+    inline, and it is what every benchmark in this repository measures."""
+    program = parse("var xs = [3, 1, 2]\nsort(xs)\nprintln(to_string(xs[0]))\n")
+    text = str(_module(program))
+    assert '@"omni.array.sort.int"' in text
+    assert "omni.array.sort_with" not in text
+
+
+def test_sort_without_a_built_in_ordering_names_the_alternative():
+    """`sort(people)` cannot work — there is no ordering on a class — and
+    the error now points at the thing that does.
+
+    Raised by the type checker, which is the copy a user actually sees;
+    the lowering carries the same wording for the path that reaches it
+    with the check skipped.
+    """
+    source = (
+        "class P { age: Int }\n"
+        "var ps: Array<P> = [P { age: 2 }, P { age: 1 }]\n"
+        "sort(ps)\n"
+    )
+    with pytest.raises(OmniTypeError, match="sort_with"):
+        _module(parse(source))
+
+
+def test_a_generic_class_literal_with_empty_fields_agrees_across_runtimes():
+    """`Bag { items: [] }` on a *generic* class compiled to `Bag$Any`
+    where `Bag$Int` was annotated, so the native backend refused a
+    program `omni run` executed — `cannot use a Bag$Any value where
+    Bag$Int is expected`. The two runtimes are each other's oracle
+    (ADR #1), so this is the shape of test that matters for it: the
+    checker tests in test_types.py say it type-checks, this says both
+    runtimes produce the same answer. See ADR #76."""
+    source = """class Bag<T> { items: Array<T> }
+class Table<K, V> { rows: Map<K, V> }
+let b: Bag<Int> = Bag { items: [] }
+push(b.items, 7)
+push(b.items, 8)
+let t: Table<String, Int> = Table { rows: {} }
+t.rows["k"] = 3
+let nested: Bag<Array<Int>> = Bag { items: [] }
+push(nested.items, [1, 2])
+println(to_string(b.items[0]) + "," + to_string(b.items[1]))
+println(to_string(t.rows["k"]))
+println(to_string(len(nested.items[0])))
+"""
+    expected, _, returncode = _interpreted_streams(source)
+    assert returncode == 0
+    assert _compiled_source_output(source) == expected
+    assert expected.splitlines() == ["7,8", "3", "2"]

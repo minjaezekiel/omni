@@ -3191,6 +3191,90 @@ bundled ASan runtime refuses `detect_leaks=1` on x86_64 macOS
 oracle and LSan has to run somewhere else to be part of the ordinary
 sanitizer pass. See `docs/references.md` §6.4.
 
+### M43 — `acc = acc + piece` appends in place ✅
+
+**Complete — see ADR #73.** Decomposition by deletion put 46% of
+`word_frequency` in one line: 288,000 concatenations, each allocating a
+new string and copying the old one. `s = s + piece` now appends into the
+existing buffer when the target is the only owner, which it checks the
+way `Arc::get_mut` does. −32.8% on the program, bringing it level with
+`clang -O2` and to 1.39x Go.
+
+### M44 — the five holes a program hits first ✅
+
+**Complete — see ADR #74.** With the language complete and `opm`
+shipped, the question became what a *program* cannot do:
+
+- **stdin** — `read_line()` / `read_all()`, over a 64 KiB buffer scanned
+  with `memchr`. Without it there are no filters, no REPLs, no piped
+  tools at all.
+- **`sort_with(a, less)`** — a stable bottom-up merge sort beside the
+  existing introsort, because once a comparator exists stability is
+  observable. Measured at 24.2 ms against introsort's 24.3 ms on
+  300,000 `Int`s: the indirect call is free.
+- **`byte_at` / `from_byte`** — Omni had **no** conversion between a
+  character and a number in either direction, which made UTF-8, hex,
+  base64 and hashing unwritable. Found by `std/json.om` needing
+  `\uXXXX`. `from_byte` allocates nothing.
+- **the rest of the filesystem** — `exists`, `is_dir`, `file_size`,
+  `mkdir -p`, `append_file`, `list_dir` (sorted, so the two runtimes
+  agree). No `struct stat` anywhere: its layout differs between Darwin
+  and glibc, so `access`, `opendir` and `lseek` do the work instead.
+
+The `sort_with` crash on a value class is the entry worth remembering:
+the runtime and the comparator-builder each held their own copy of the
+calling convention, and they disagreed. The fix was not to correct one
+copy but to leave the runtime with no convention to guess — the thunk
+type is now fixed and the unpacking is generated from the OmniIR types.
+
+`list_dir` is the other one: it returned `bcdef.txt` for `abcdef.txt`,
+because on Darwin the `readdir` *symbol* decides the `struct dirent`
+layout and the IR had declared the legacy one while reading at the
+modern offset. Two probes agreed with the wrong answer before a third
+settled it.
+
+### M45 — `==` is derived from the type ✅
+
+**Complete — see ADR #76.** Re-checking a claim found that the native
+backend's `==` handled `Int`, `String` and `Float` and refused
+everything else, while the reference interpreter compared all of it —
+`Bool`, `Option`, `Result`, `Array`, `Map`, `Any`, and any class with a
+container field. Seven two-runtime divergences, from one missing
+abstraction: the lowering had encoded the type in a synthesized symbol
+name (`Point.__eq__`) that the backend parsed back out, so it could only
+ever name a shape someone had thought to spell.
+
+`x in a` had the same defect a layer down — its comparison was a
+*separate* one, dispatched on the LLVM type, so `in` failed to compile
+for every composite element type. Four more. The runtime now takes the
+comparison as a parameter from the caller that has the Omni type, so
+`in` and `==` cannot disagree.
+
+One opcode now carries the operands' type and one generator derives the
+walk from it, recursing on the type's own components. Writing the
+two-runtime tests then found divergences in the **interpreter**: `values.equals` handed containers to Python's `==`, so
+`[nan] == [nan]` was `true` while `nan == nan` was `false`, and
+`[true] == [1]` was `true` while `true == 1` was `false`. It
+contradicted itself one level in.
+
+Two ergonomic holes closed alongside, both of which had been worked
+around in `std/json.om`:
+
+- `x == none` was a **type error** — `none` is `Option<Any>` and failed
+  to unify with `Option<Int>`, so `is_none()` was the only way to ask.
+  The bare literal now adopts the other side's `Option` type.
+- `let b: Bag<Int> = Bag { items: [] }` on a *generic* class compiled to
+  `Bag$Any`: an empty literal carries nothing to bind `T` from, and the
+  field's declared type `Array<T>` was not concrete enough to check it
+  against. The expected type now pre-binds the parameters. The
+  interpreter accepted this and the native backend refused it, so it was
+  a divergence on an entirely ordinary line of code.
+
+**Still open**: `None` is not spellable as a type annotation, so a
+function that returns nothing cannot say so in a generic position —
+`Result<None, String>` has to be written `Result<Bool, String>` with a
+`true` that carries nothing.
+
 ## Phase E — Omni compiles itself to native code (after Phase D)
 
 **Not a rewrite in C.** That was asked, researched and rejected — see ADR
