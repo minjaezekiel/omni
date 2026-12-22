@@ -46,6 +46,18 @@ def _run(body: str, *, native: bool) -> str:
 RUNTIMES = two_runtimes.RUNTIMES
 
 
+def om(path) -> str:
+    """A path as Omni source spells it.
+
+    `str(tmp_path)` on Windows is `C:\\Users\\...`, and pasted into a
+    program that is a string literal full of escape sequences — the
+    lexer's answer is `unknown escape sequence '\\U'`, which is right.
+    Windows accepts `/` in every filesystem call, so the separator that
+    is also not an escape character is the one to write.
+    """
+    return pathlib.Path(path).as_posix()
+
+
 @pytest.fixture
 def tree(tmp_path):
     """A directory with names of several lengths, plus a subdirectory.
@@ -71,7 +83,7 @@ def test_exists_and_is_dir_answer_without_a_result(tree, native):
     """A `Bool`, not a `Result`. "It is not there" *is* the answer to
     both questions, and wrapping it would make every caller unwrap an
     `Err` that only ever means what the `false` already means."""
-    body = f"""let base = "{tree}"
+    body = f"""let base = "{om(tree)}"
 println(to_string(exists(base + "/a")))
 println(to_string(exists(base + "/nope")))
 println(to_string(exists(base + "/sub")))
@@ -88,7 +100,7 @@ println(to_string(is_dir(base + "/nope")))
 
 @RUNTIMES
 def test_file_size_matches_the_operating_system(tree, native):
-    body = f"""let base = "{tree}"
+    body = f"""let base = "{om(tree)}"
 def size_of(path: String) -> String {{
     match file_size(path) {{
         case Ok(n) => return to_string(n)
@@ -109,7 +121,7 @@ println(size_of(base + "/.hidden"))
 
 @RUNTIMES
 def test_file_size_of_something_missing_is_an_err(tree, native):
-    body = f"""match file_size("{tree}/nope") {{
+    body = f"""match file_size("{om(tree)}/nope") {{
     case Ok(n) => println("size " + to_string(n))
     case Err(e) => println("ERR " + e)
 }}
@@ -134,9 +146,9 @@ def test_mkdir_creates_parents_and_is_idempotent(tmp_path, native):
         case Err(e) => return "ERR " + e
     }}
 }}
-println(make("{target}"))
-println(to_string(is_dir("{target}")))
-println(make("{target}"))
+println(make("{om(target)}"))
+println(to_string(is_dir("{om(target)}")))
+println(make("{om(target)}"))
 """
     assert _run(body, native=native) == "ok\ntrue\nok\n"
     assert target.is_dir()
@@ -149,7 +161,7 @@ def test_mkdir_over_a_file_is_an_err(tmp_path, native):
     rather than before it."""
     clash = tmp_path / "taken"
     clash.write_text("not a directory")
-    body = f"""match mkdir("{clash}") {{
+    body = f"""match mkdir("{om(clash)}") {{
     case Ok(b) => println("ok")
     case Err(e) => println("ERR")
 }}
@@ -186,15 +198,15 @@ def test_append_does_not_truncate_what_write_file_wrote(tmp_path, native):
     """The bug `O_TRUNC` instead of `O_APPEND` would cause, and the one
     thing an append must never do."""
     target = tmp_path / "kept.txt"
-    body = f"""match write_file("{target}", "first") {{
+    body = f"""match write_file("{om(target)}", "first") {{
     case Ok(b) => println("wrote")
     case Err(e) => println("ERR " + e)
 }}
-match append_file("{target}", "-second") {{
+match append_file("{om(target)}", "-second") {{
     case Ok(b) => println("appended")
     case Err(e) => println("ERR " + e)
 }}
-match read_file("{target}") {{
+match read_file("{om(target)}") {{
     case Ok(text) => println(text)
     case Err(e) => println("ERR " + e)
 }}
@@ -204,7 +216,7 @@ match read_file("{target}") {{
 
 @RUNTIMES
 def test_appending_into_a_missing_directory_is_an_err(tmp_path, native):
-    body = f"""match append_file("{tmp_path}/no/such/dir/f.txt", "x") {{
+    body = f"""match append_file("{om(tmp_path)}/no/such/dir/f.txt", "x") {{
     case Ok(b) => println("ok")
     case Err(e) => println("ERR " + e)
 }}
@@ -227,7 +239,7 @@ def test_list_dir_matches_os_listdir(tree, native):
     the comparison is against the operating system rather than a
     literal.
     """
-    body = f"""match list_dir("{tree}") {{
+    body = f"""match list_dir("{om(tree)}") {{
     case Ok(names) => println(join(names, ","))
     case Err(e) => println("ERR " + e)
 }}
@@ -243,7 +255,7 @@ def test_list_dir_is_sorted_so_both_runtimes_can_agree(tree, native):
     answer would make the two runtimes print different things for the
     same directory. Sorting makes the result a function of the
     directory's contents."""
-    body = f"""match list_dir("{tree}") {{
+    body = f"""match list_dir("{om(tree)}") {{
     case Ok(names) => {{
         var ordered = true
         var i = 1
@@ -264,7 +276,7 @@ def test_list_dir_omits_dot_and_dotdot(tree, native):
     """Matching `os.listdir` and every high-level API: a caller walking
     a tree does not want them, and forgetting to skip them is how a walk
     becomes infinite."""
-    body = f"""match list_dir("{tree}") {{
+    body = f"""match list_dir("{om(tree)}") {{
     case Ok(names) => {{
         var found = ""
         var i = 0
@@ -285,7 +297,7 @@ def test_list_dir_omits_dot_and_dotdot(tree, native):
 def test_list_dir_keeps_a_dotfile(tree, native):
     """`.hidden` starts with a dot and is not `.` or `..`. A dot check
     that matched any leading dot would drop it."""
-    body = f"""match list_dir("{tree}") {{
+    body = f"""match list_dir("{om(tree)}") {{
     case Ok(names) => println(to_string(has_name(names, ".hidden")))
     case Err(e) => println("ERR " + e)
 }}
@@ -306,7 +318,7 @@ def test_list_dir_keeps_a_dotfile(tree, native):
 def test_list_dir_of_an_empty_directory_is_an_empty_array(tmp_path, native):
     empty = tmp_path / "empty"
     empty.mkdir()
-    body = f"""match list_dir("{empty}") {{
+    body = f"""match list_dir("{om(empty)}") {{
     case Ok(names) => println("count=" + to_string(len(names)))
     case Err(e) => println("ERR " + e)
 }}
@@ -322,8 +334,8 @@ def test_list_dir_of_a_file_or_a_missing_path_is_an_err(tree, native):
         case Err(e) => return "ERR"
     }}
 }}
-println(listed("{tree}/nope"))
-println(listed("{tree}/a"))
+println(listed("{om(tree)}/nope"))
+println(listed("{om(tree)}/a"))
 """
     assert _run(body, native=native) == "ERR\nERR\n"
 
@@ -334,7 +346,7 @@ def test_list_dir_handles_many_entries(tmp_path, native):
     enough that a one-byte offset error cannot look like a short name."""
     for index in range(50):
         (tmp_path / f"entry-{index:03d}-with-a-long-name.dat").write_text("x")
-    body = f"""match list_dir("{tmp_path}") {{
+    body = f"""match list_dir("{om(tmp_path)}") {{
     case Ok(names) => println(to_string(len(names)) + " " + names[0] + " " + names[49])
     case Err(e) => println("ERR " + e)
 }}
@@ -472,10 +484,22 @@ def test_the_filesystem_calls_avoid_struct_stat():
         )
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="ctypes.CDLL(None) is POSIX-only; test_list_dir_matches_os_listdir "
+    "is the measurement there",
+)
 def test_the_dirent_name_offset_matches_this_platforms_libc(tmp_path):
     """**Measured, not asserted.** Calls the very symbols the generated
     IR declares, through this machine's own libc, and checks that the
     name really is where `_dirent_name_offset` says it is.
+
+    Not on Windows: `ctypes.CDLL(None)` means "this process's symbols",
+    which has no meaning there, so the test cannot run rather than
+    reporting something about mingw-w64's `struct dirent`. The offset
+    is still measured there — by `test_list_dir_matches_os_listdir`,
+    over names of several lengths, which is what this fixture exists
+    for and what a wrong offset truncates.
 
     This replaced a test that grepped the source for `readdir$INODE64`.
     A grep cannot fail on the platform that matters: it passes on a

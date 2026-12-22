@@ -6011,15 +6011,22 @@ class RuntimeHelpers:
         """Make a Windows process treat text the way every other platform
         already does, first thing in `main`.
 
-        Bare newlines on stdout and stderr, UTF-8 file names, and a
-        console that reads the program's UTF-8 as UTF-8 — without the
+        Bare newlines on stdin, stdout and stderr, UTF-8 file names, and
+        a console that reads the program's UTF-8 as UTF-8 — without the
         last, `println("é")` prints two wrong characters.
+
+        **stdin is in the list, and was not.** Left in text mode it
+        swallows every `\r`, so a program reading `a\r\nbb\r\n` from a
+        pipe saw two bytes fewer than `omni run` did and `read_all`
+        answered 7 where the interpreter said 9. The first Windows CI
+        run caught it. Input and output are the same rule: a compiled
+        program moves the bytes it was given.
         """
         import os
 
         i32 = lambda value: ir.Constant(_I32, value)  # noqa: E731
         setmode = self._declare("_setmode", ir.FunctionType(_I32, [_I32, _I32]))
-        for fd in (1, 2):
+        for fd in (0, 1, 2):
             builder.call(setmode, [i32(fd), i32(os.O_BINARY)])
         setlocale = self._declare("setlocale", ir.FunctionType(_I8_PTR, [_I32, _I8_PTR]))
         lc_ctype = i32(2)

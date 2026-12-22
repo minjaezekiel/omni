@@ -686,8 +686,15 @@ def test_the_filesystem_calls_still_avoid_struct_stat():
         let h = pid()
         """
     )
-    for expected in ("getenv", "setenv", "getcwd", "chdir", "unlink", "rmdir",
-                     "rename", "getpid"):
+    # Windows exports none of `setenv`, `unsetenv` or `environ`, so the
+    # backend reaches the same three through its C runtime instead; see
+    # `RuntimeHelpers._windows_putenv` and `_environ_pointer`. The point
+    # of the test is the *absence* of `stat` below, which is the same
+    # everywhere, so the presence half names each platform's spelling
+    # rather than asserting POSIX on a platform that has no POSIX.
+    required = ["getenv", "getcwd", "chdir", "unlink", "rmdir", "rename", "getpid"]
+    required += ["_putenv_s", "__p__environ"] if sys.platform == "win32" else ["setenv"]
+    for expected in required:
         assert expected in declared, sorted(declared)
     for forbidden in ("stat", "fstat", "lstat", "stat64"):
         assert forbidden not in declared, f"{forbidden} is declared"

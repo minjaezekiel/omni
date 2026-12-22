@@ -8691,8 +8691,43 @@ builds is 8 bytes and not the platform's, and there is no
 Windows, so it and `clock_read` agree by construction and there is no
 ABI between them to measure.
 
+### Then the second run: 52, and what they are
+
+Three shims later, **52 failed, 2228 passed**, and no undefined symbols
+at all. Most of the remainder was the test harness rather than the
+language: 32 tests paste a `tmp_path` straight into Omni source, and
+`C:\Users\...` in a string literal is a program full of escape
+sequences — *unknown escape sequence `\U`*, which the lexer is right to
+say. They spell it with `/` now, which Windows accepts everywhere and
+which is not an escape character. The port had already fixed exactly
+this in `test_interpreter.py`; M44's new tests reintroduced it.
+
+One was a real defect, and the kind only running finds:
+**stdin was left in text mode**. `emit_windows_startup` set stdout and
+stderr to binary and stopped there, so a program reading `a\r\nbb\r\n`
+from a pipe saw two bytes fewer than `omni run` did — `read_all`
+answered 7 where the interpreter said 9. Input and output are the same
+rule, and the list now says `(0, 1, 2)`.
+
+Three more are decisions rather than repairs, and are below rather than
+fixed here.
+
 ### Known and not done
 
+- **Windows cannot store an empty environment variable.** `_putenv_s(n,
+  "")` is how it *removes* one, so `setenv(n, "")` then `getenv(n)`
+  answers absent there and `Some("")` everywhere else
+  (`test_getenv_distinguishes_absent_from_empty`). This is the
+  operating system, not the shim: there is no call that stores an empty
+  value. Omni has to choose — say so in spec/09 and let the platforms
+  differ, or make `getenv` answer `Some("")` for a name `environ` still
+  lists. Not a port detail.
+- **`std/os.om`'s `walk` returns `/`-joined paths on Windows**, because
+  `std/os/path.om` is POSIX-only by design (see its own note). The
+  paths *work* — Windows accepts `/` — but they do not compare equal to
+  what `os.path.join` builds, which is what three `test_os.py` tests
+  do. Fixing it means deciding what `SEPARATOR` is on Windows, which is
+  the same library decision.
 - **`opm` writes Windows paths into TOML unescaped.** `C:\Users\...` in
   an `omni.toml` or `omni.lock` comes back as *Unescaped `\` in a
   string* or *Invalid hex value*, so nine `tests/test_opm.py` tests fail
@@ -8752,8 +8787,9 @@ This work changed shared code and was tested on one platform at a time.
   `self-hosting` jobs cover it, so a green pull request closes this.
 
 **2. Rerun Windows on the merged tree. — in progress.**
-The first run found three more missing symbols (above) and nine `opm`
-failures over TOML escaping. In `interpreter/`, with `PYTHONUTF8=1`:
+Two runs so far: **361 → 259 → 52** failures, and the three remaining
+groups are the decisions listed under *Known and not done*, not
+repairs. In `interpreter/`, with `PYTHONUTF8=1`:
 
 ```
 python -m pytest -q
