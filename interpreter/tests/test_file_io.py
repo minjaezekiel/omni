@@ -121,12 +121,20 @@ println(size_of(base + "/.hidden"))
 
 @RUNTIMES
 def test_file_size_of_something_missing_is_an_err(tree, native):
+    """The message is the platform's own `strerror`, so the test asserts
+    that it *is* one rather than which: Windows says "The system cannot
+    find the file specified" where POSIX says "No such file or
+    directory", and pinning either would be asserting the C library's
+    wording. That both runtimes produce the *same* message is the
+    property that matters, and `two_runtimes` checks it."""
     body = f"""match file_size("{om(tree)}/nope") {{
     case Ok(n) => println("size " + to_string(n))
     case Err(e) => println("ERR " + e)
 }}
 """
-    assert _run(body, native=native) == "ERR No such file or directory\n"
+    answer = _run(body, native=native)
+    assert answer.startswith("ERR "), answer
+    assert answer.rstrip() != "ERR", "an empty strerror is not a message"
 
 
 # -- mkdir ---------------------------------------------------------------
@@ -177,7 +185,7 @@ def test_mkdir_over_a_file_is_an_err(tmp_path, native):
 def test_append_adds_to_the_end_and_creates_what_is_missing(tmp_path, native):
     log = tmp_path / "log.txt"
     body = f"""def add(line: String) -> String {{
-    match append_file("{log}", line) {{
+    match append_file("{om(log)}", line) {{
         case Ok(b) => return "ok"
         case Err(e) => return "ERR " + e
     }}
@@ -185,7 +193,7 @@ def test_append_adds_to_the_end_and_creates_what_is_missing(tmp_path, native):
 println(add("one\\n"))
 println(add("two\\n"))
 println(add("three\\n"))
-match read_file("{log}") {{
+match read_file("{om(log)}") {{
     case Ok(text) => println("[" + text + "]")
     case Err(e) => println("ERR " + e)
 }}
@@ -472,7 +480,12 @@ def test_the_filesystem_calls_avoid_struct_stat():
         """
     )
     assert "access" in declared
-    assert "lseek" in declared
+    # Windows' plain `lseek` takes a 32-bit offset, so the backend names
+    # `_lseeki64` there; see `RuntimeHelpers._lseek`. The point of this
+    # test is the *absence* of `stat` below, which holds everywhere, so
+    # the presence half names each platform's spelling rather than
+    # asserting POSIX on a platform that has none.
+    assert ("_lseeki64" if sys.platform == "win32" else "lseek") in declared
     assert any(name.startswith("opendir") for name in declared)
     # Checked against what the module actually declares rather than by
     # grepping the runtime's source: a grep both breaks on a harmless

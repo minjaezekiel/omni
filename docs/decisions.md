@@ -8714,6 +8714,19 @@ fixed here.
 
 ### Known and not done
 
+- **`read_line` has no answer yet for `\r\n`.** Putting stdin into
+  binary mode fixed the compiled program — it now reads every byte it
+  was given — and moved the disagreement to the other runtime: the
+  interpreter reads stdin through Python, which on Windows still
+  translates `\r\n` to `\n`, so `read_all` answers 9 natively and 7
+  interpreted. Underneath that is a question the port cannot settle by
+  itself: **does `read_line` strip `\r\n` or only `\n`?** Strip only
+  `\n` and every line of a Windows text file ends in a stray `\r`;
+  strip both and a program cannot read a file that genuinely contains
+  one. CPython chose universal newlines for text and exactness for
+  binary, and Omni has one `read_line`. It belongs in spec/09 next to
+  `read_file`, with the interpreter made to match whatever it says —
+  three `tests/test_llvm_codegen.py` tests are waiting on it.
 - **Windows cannot store an empty environment variable.** `_putenv_s(n,
   "")` is how it *removes* one, so `setenv(n, "")` then `getenv(n)`
   answers absent there and `Some("")` everywhere else
@@ -8787,9 +8800,11 @@ This work changed shared code and was tested on one platform at a time.
   `self-hosting` jobs cover it, so a green pull request closes this.
 
 **2. Rerun Windows on the merged tree. — in progress.**
-Two runs so far: **361 → 259 → 52** failures, and the three remaining
-groups are the decisions listed under *Known and not done*, not
-repairs. In `interpreter/`, with `PYTHONUTF8=1`:
+Three runs so far: **361 → 259 → 52 → 23** failures. What is left is
+the four groups under *Known and not done*, each a decision about what
+Omni should mean on Windows rather than a repair: `read_line` and
+`\r\n`, empty environment variables, `std/os/path.om`'s separator, and
+`opm`'s TOML. In `interpreter/`, with `PYTHONUTF8=1`:
 
 ```
 python -m pytest -q
