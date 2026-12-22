@@ -1077,15 +1077,26 @@ class RuntimeHelpers:
         String, which is a memory tax on every program to speed up one
         pattern.
 
-        Spelled `malloc_size` on Darwin and `malloc_usable_size` on
-        glibc and musl. The host is the target (`cmd_build` shells out
-        to the host's own `cc`), so picking by `sys.platform` here is
-        picking for the target — the same reasoning, and the same shape,
-        as `_libc_errno`.
+        Spelled `malloc_size` on Darwin, `_msize` on Windows and
+        `malloc_usable_size` on glibc and musl. The host is the target
+        (`cmd_build` shells out to the host's own `cc`), so picking by
+        `sys.platform` here is picking for the target — the same
+        reasoning, and the same shape, as `_libc_errno`.
+
+        Getting this wrong on Windows did **not** fail in one place.
+        Every String append reads it, so `ld.lld: undefined symbol:
+        malloc_usable_size` was most of a 259-failure run: a program
+        that concatenates two strings would not link.
         """
         import sys
 
-        name = "malloc_size" if sys.platform == "darwin" else "malloc_usable_size"
+        # Through `IS_WINDOWS`, not `sys.platform`, so there is one
+        # answer in this file to "is the target Windows" — and so a test
+        # can ask what a Windows build would name without being one.
+        if IS_WINDOWS:
+            name = "_msize"
+        else:
+            name = "malloc_size" if sys.platform == "darwin" else "malloc_usable_size"
         return self._declare(name, ir.FunctionType(_I64, [_I8_PTR]))
 
     def string_capacity(self, builder: ir.IRBuilder, payload: ir.Value) -> ir.Value:
@@ -6854,10 +6865,16 @@ class RuntimeHelpers:
     def _environ_global(self) -> ir.GlobalVariable:
         """libc's `char **environ`.
 
-        Reachable as a plain symbol in a main executable on both
-        targets — checked with `dlsym`, which found it directly, so the
+        Reachable as a plain symbol in a main executable on Darwin and
+        glibc — checked with `dlsym`, which found it directly, so the
         Darwin-only `_NSGetEnviron()` indirection (needed only inside a
         shared library) is not required here.
+
+        **Windows exports no such symbol.** Its C runtime offers
+        `__p__environ()`, a function answering `char ***`, which is the
+        supported spelling and what the `_environ` macro expands to;
+        `_environ` itself did not link. `_environ_pointer` hides the
+        difference, so `env_all` loads one pointer either way.
         """
         existing = self.module.globals.get("environ")
         if existing is not None:
@@ -6865,6 +6882,15 @@ class RuntimeHelpers:
         g = ir.GlobalVariable(self.module, _I8_PTR.as_pointer(), "environ")
         g.linkage = "external"
         return g
+
+    def _environ_pointer(self, builder: ir.IRBuilder) -> ir.Value:
+        """`char **`, the first entry of the environment block."""
+        if not IS_WINDOWS:
+            return builder.load(self._environ_global())
+        p_environ = self._declare(
+            "__p__environ", ir.FunctionType(_I8_PTR.as_pointer().as_pointer(), [])
+        )
+        return builder.load(builder.call(p_environ, []))
 
     def _errno_message_if(
         self, builder: ir.IRBuilder, fn: ir.Function, failed: ir.Value, tag: str
@@ -7032,7 +7058,7 @@ class RuntimeHelpers:
 
         def build(fn, builder):
             table = builder.call(self.map_new(key_type, value_type), [])
-            block = builder.load(self._environ_global())
+            block = self._environ_pointer(builder)
             cursor = self._alloca(builder, _I64, "i")
             builder.store(ir.Constant(_I64, 0), cursor)
 
@@ -7283,8 +7309,98 @@ class RuntimeHelpers:
         )
 
     def _clock_gettime(self) -> ir.Function:
+        if IS_WINDOWS:
+            return self._windows_clock_gettime()
         return self._declare(
             "clock_gettime", ir.FunctionType(_I32, [_I32, _I8_PTR])
+        )
+
+    def _windows_clock_gettime(self) -> ir.Function:
+        """`clock_gettime` out of the two clocks Windows actually has.
+
+        mingw-w64 ships a `clock_gettime`, but **not in a library this
+        toolchain links** — `ld.lld: undefined symbol: clock_gettime`,
+        on the first Windows CI run. The two Win32 calls below are the
+        ones CPython's `time.time_ns()` and `time.monotonic_ns()` use
+        there, so the two runtimes read the same clocks:
+
+        - **realtime**: `GetSystemTimePreciseAsFileTime`, which counts
+          100-nanosecond ticks from 1601-01-01. 11644473600 seconds
+          separate that epoch from Unix'.
+        - **monotonic**: `QueryPerformanceCounter` over
+          `QueryPerformanceFrequency`. Divided **before** scaling as
+          well as after — `counter * 1_000_000_000` overflows a signed
+          64-bit integer about 9 seconds after boot on a 10 MHz timer,
+          so the obvious expression is wrong on every machine.
+
+        The `struct timespec` written here is the `[2 x i64]` that
+        `clock_read` allocates, and on Windows this is its only writer,
+        so the platform's own `timespec` — whose `tv_nsec` is a 32-bit
+        `long` — never comes into it.
+        """
+
+        def build(fn, builder):
+            clock, slot = fn.args
+            clock.name, slot.name = "clock", "ts"
+            words = builder.bitcast(slot, _I64.as_pointer())
+            billion = ir.Constant(_I64, 1_000_000_000)
+
+            def write(nanos):
+                builder.store(
+                    builder.sdiv(nanos, billion),
+                    builder.gep(words, [ir.Constant(_I64, 0)], inbounds=True),
+                )
+                builder.store(
+                    builder.srem(nanos, billion),
+                    builder.gep(words, [ir.Constant(_I64, 1)], inbounds=True),
+                )
+                builder.ret(ir.Constant(_I32, 0))
+
+            scratch = builder.alloca(_I64, name="raw")
+            wall = fn.append_basic_block("clock.wall")
+            steady = fn.append_basic_block("clock.steady")
+            builder.cbranch(
+                builder.icmp_signed("==", clock, ir.Constant(_I32, 0)), wall, steady
+            )
+
+            builder.position_at_end(wall)
+            as_file_time = self._declare(
+                "GetSystemTimePreciseAsFileTime",
+                ir.FunctionType(ir.VoidType(), [_I8_PTR]),
+            )
+            builder.call(as_file_time, [builder.bitcast(scratch, _I8_PTR)])
+            # 100ns ticks since 1601 -> nanoseconds since 1970.
+            write(
+                builder.mul(
+                    builder.sub(
+                        builder.load(scratch), ir.Constant(_I64, 116_444_736_000_000_000)
+                    ),
+                    ir.Constant(_I64, 100),
+                )
+            )
+
+            builder.position_at_end(steady)
+            frequency = builder.alloca(_I64, name="hz")
+            qpf = self._declare(
+                "QueryPerformanceFrequency", ir.FunctionType(_I32, [_I8_PTR])
+            )
+            qpc = self._declare(
+                "QueryPerformanceCounter", ir.FunctionType(_I32, [_I8_PTR])
+            )
+            builder.call(qpf, [builder.bitcast(frequency, _I8_PTR)])
+            builder.call(qpc, [builder.bitcast(scratch, _I8_PTR)])
+            counter, hertz = builder.load(scratch), builder.load(frequency)
+            write(
+                builder.add(
+                    builder.mul(builder.sdiv(counter, hertz), billion),
+                    builder.sdiv(
+                        builder.mul(builder.srem(counter, hertz), billion), hertz
+                    ),
+                )
+            )
+
+        return self._get_or_define(
+            "omni.clock.gettime", ir.FunctionType(_I32, [_I32, _I8_PTR]), build
         )
 
     def _nanosleep(self) -> ir.Function:

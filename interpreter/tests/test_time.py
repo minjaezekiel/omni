@@ -28,6 +28,7 @@ weighted toward negative inputs.
 from __future__ import annotations
 
 import pathlib
+import sys
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -435,6 +436,10 @@ def test_the_monotonic_clock_id_is_written_down_once():
     assert monotonic == (8 if sys.platform == "darwin" else 1)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="Windows has no POSIX clock_gettime; its shim writes the struct itself",
+)
 def test_the_timespec_layout_matches_this_platform():
     """Linux has no `clock_gettime_nsec_np`, so there `struct timespec`
     is unavoidable and the field offsets are load-bearing.
@@ -443,6 +448,13 @@ def test_the_timespec_layout_matches_this_platform():
     on, not asserted from a header — the form of test the `struct
     dirent` bug taught. On Darwin this also confirms the layout the
     fallback *would* use if the `_np` call ever went away.
+
+    **Not Windows**, on two counts, and both would have been misleading
+    rather than informative: `c_long` is 4 bytes there, so this
+    `Timespec` is 8 bytes and not the platform's; and `clock_gettime`
+    does not exist to call — `_windows_clock_gettime` is the only writer
+    of that struct, so it and `clock_read` agree by construction and
+    there is no ABI between them to measure.
     """
     import ctypes
 

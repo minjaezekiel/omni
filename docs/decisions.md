@@ -8643,19 +8643,67 @@ name is refused) would have caught some of those and not others.
 `-lbcrypt` joins the base link line for `BCryptGenRandom`: `random_bytes`
 is a builtin, so nothing in a program's source says it is used.
 
-**None of this has been run.** It is derived from documented ABIs, and
-the port's own history is that 361 tests disagreed with what the
-documentation implied. What *is* checked, on every platform, is that the
-shims exist and that what they emit is valid LLVM IR that names no
-symbol Windows lacks — `tests/test_windows.py`, which forces the
-builders to run under a patched `IS_WINDOWS` and parses the result.
-That catches a typo in code this machine never compiles; it cannot catch
-a wrong ABI.
+What *is* checked, on every platform, is that the shims exist and that
+what they emit is valid LLVM IR that names no symbol Windows lacks —
+`tests/test_windows.py`, which forces the builders to run under a
+patched `IS_WINDOWS` and parses the result. That catches a typo in code
+this machine never compiles; it cannot catch a wrong ABI.
+
+### Then the first Windows CI run, which found three more
+
+The four shims above were written from documentation and were not
+enough: **259 failed, 2018 passed**. Three symbols were still named that
+Windows does not export, and every one was a *link* error.
+
+| Named | Windows has | Shim |
+|---|---|---|
+| `malloc_usable_size` | `_msize` | one name |
+| `environ` | no such symbol; `__p__environ()` answers the same `char **` | `_environ_pointer` |
+| `clock_gettime` | nothing linkable — mingw-w64 has one, but not in a library this toolchain links | `GetSystemTimePreciseAsFileTime` for realtime, `QueryPerformanceCounter`/`Frequency` for monotonic, which is what CPython reads there |
+
+**`malloc_usable_size` was most of that 259.** It is not a filesystem
+call or a clock: `string_capacity` reads it so that `+=` can append in
+place, so *every program that concatenates two strings* failed to link.
+That is the shape of this whole class of defect — one missing name, far
+from where it is declared, and a failure count that says nothing about
+how many mistakes there were.
+
+Two things are worth keeping from it. First, the shim pass had been
+driven by reading `_declare` call sites, and these three were missed
+because they are not all spelled that way — `environ` is a
+`GlobalVariable` and `malloc_usable_size` chose its name from
+`sys.platform` directly rather than through `IS_WINDOWS`. It goes
+through `IS_WINDOWS` now, so there is one answer in that file to "is the
+target Windows", and a test can ask what a Windows build would name
+without being one. That test is what caught the first version of this
+very fix still saying `malloc_size`.
+
+Second, the monotonic clock: `counter * 1_000_000_000` overflows a
+signed 64-bit integer about **nine seconds after boot** on a 10 MHz
+performance counter, so the obvious expression is wrong on every
+machine. The shim divides first and scales the remainder.
+
+`tests/test_time.py::test_the_timespec_layout_matches_this_platform` is
+skipped on Windows, on two counts that would both have been misleading
+rather than informative: `c_long` is 4 bytes there, so the `Timespec` it
+builds is 8 bytes and not the platform's, and there is no
+`clock_gettime` to call. The shim is that struct's only writer on
+Windows, so it and `clock_read` agree by construction and there is no
+ABI between them to measure.
 
 ### Known and not done
 
-- **The merge above is unrun on Windows**, and is the first thing the
-  `windows` CI job will say something about.
+- **`opm` writes Windows paths into TOML unescaped.** `C:\Users\...` in
+  an `omni.toml` or `omni.lock` comes back as *Unescaped `\` in a
+  string* or *Invalid hex value*, so nine `tests/test_opm.py` tests fail
+  on Windows. The manifest writer needs to escape a backslash, or to
+  write paths with `/`, which Windows accepts. **Not fixed here**: it is
+  `opm`'s own bug (ADR #69), it predates this branch, and the fix is a
+  decision about what an `omni.lock` should contain rather than a port
+  detail. Tracked as the next Windows item after this merge is green.
+- **Whatever the second Windows CI run says.** The first found three
+  more missing symbols than reading the code did; there is no reason to
+  believe the second finds none.
 - **`std/os/path.om` is POSIX-only.** Windows accepts `/`, so a path the
   module *builds* opens the right file; a path a Windows user *supplies*
   — `C:\...`, backslashes — is not understood. A second `ntpath`-shaped
@@ -8679,6 +8727,19 @@ a wrong ABI.
 Ordered, and each item says what counts as finished. Items 2 and 3 are
 the ones that can still change the code; the rest are process.
 
+**0. `main` itself is red, and was before this branch.**
+Established rather than assumed, because a red pull request is otherwise
+unreadable: `main`'s last four commits have **no CI runs at all**, and
+dispatching `ci.yml` on `main`'s own tree fails
+`oracles (macos-latest)` — `dynamic_and_ffi.om`, `file_io.om` and
+`os_paths.om`, the three programs those commits added — and
+`tests (ubuntu-latest, py3.11)`, which **segfaults**: C-stack
+exhaustion in the tree-walking interpreter, which `cli.py` raises the
+recursion limit for, on a runner with less stack than a developer
+machine. Both reproduce without a line of this branch in the tree.
+Neither is this branch's to fix, and both have to be fixed before a
+green run means anything.
+
 **1. Rerun macOS and Linux. — macOS done.**
 This work changed shared code and was tested on one platform at a time.
 
@@ -8690,9 +8751,9 @@ This work changed shared code and was tested on one platform at a time.
 - Linux: not run by hand. CI's `oracles (ubuntu-latest)` and
   `self-hosting` jobs cover it, so a green pull request closes this.
 
-**2. Rerun Windows on the merged tree. — the open question.**
-Everything the merge added is unrun there. In `interpreter/`, with
-`PYTHONUTF8=1`:
+**2. Rerun Windows on the merged tree. — in progress.**
+The first run found three more missing symbols (above) and nine `opm`
+failures over TOML escaping. In `interpreter/`, with `PYTHONUTF8=1`:
 
 ```
 python -m pytest -q

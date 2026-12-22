@@ -293,6 +293,16 @@ def _windows_module(monkeypatch):
         ("_unsetenv_raw", "unsetenv", ("_putenv_s",)),
         ("_nanosleep", "nanosleep", ("Sleep",)),
         ("_read", "read", ("_read",)),
+        # The three the first Windows CI run found, after the four
+        # above were already written. Every one was a link error, and
+        # `malloc_usable_size` alone was most of a 259-failure run:
+        # every String append reads it.
+        ("_malloc_usable_size", "malloc_usable_size", ("_msize",)),
+        (
+            "_clock_gettime",
+            "clock_gettime",
+            ("QueryPerformanceCounter", "GetSystemTimePreciseAsFileTime"),
+        ),
     ],
 )
 def test_a_symbol_windows_lacks_is_never_declared(monkeypatch, helper, absent, present):
@@ -311,7 +321,15 @@ def test_the_windows_shims_build_valid_llvm_ir(monkeypatch):
 
     codegen = _windows_module(monkeypatch)
     runtime = codegen.runtime
-    for helper in ("_getentropy", "_setenv_raw", "_unsetenv_raw", "_nanosleep", "_read"):
+    for helper in (
+        "_getentropy",
+        "_setenv_raw",
+        "_unsetenv_raw",
+        "_nanosleep",
+        "_read",
+        "_clock_gettime",
+        "_malloc_usable_size",
+    ):
         getattr(runtime, helper)()
     runtime._mkdir_raw()
     llvm_binding.parse_assembly(str(codegen.module)).verify()
@@ -348,6 +366,27 @@ def test_every_library_the_shims_need_is_in_the_link_line():
     assert "-lbcrypt" in command
     # Sleep and SetConsoleOutputCP.
     assert "-lkernel32" in command
+
+
+def test_environ_is_reached_through_the_call_windows_exports(monkeypatch):
+    """`environ` is a linkable symbol on Darwin and glibc and not on
+    Windows, where `__p__environ()` answers the same `char **`."""
+    codegen = _windows_module(monkeypatch)
+    codegen.runtime.env_all()
+    declared = {f.name for f in codegen.module.functions if f.is_declaration}
+    assert "__p__environ" in declared
+    assert "environ" not in codegen.module.globals
+
+
+def test_the_monotonic_clock_scales_without_overflowing(monkeypatch):
+    """`counter * 1_000_000_000` overflows a signed 64-bit integer about
+    9 seconds after boot on a 10 MHz timer, so the shim divides first
+    and scales the remainder."""
+    codegen = _windows_module(monkeypatch)
+    codegen.runtime._clock_gettime()
+    text = str(codegen.module)
+    assert "srem" in text, "the remainder is scaled separately"
+    assert "QueryPerformanceFrequency" in text
 
 
 def test_the_dirent_name_offset_is_the_one_this_platform_uses():
