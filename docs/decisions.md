@@ -8767,7 +8767,11 @@ fixed here.
 - **Linked with the `gcc` fallback, `args` outside the legacy code page
   are not UTF-8**: the manifest comes with the bundled linker only.
 - **`stress/dynamic_and_ffi.om` writes to `/tmp`**, which Windows lacks,
-  so its file section checks only that both runtimes fail alike.
+  so its file section checks only that both runtimes fail alike. Two
+  `tests/test_export_import.py` tests did the same thing with a fixed
+  name — `/tmp/omni_m49_unit.txt` — and use `tmp_path` now; a test that
+  writes to a path it shares with every other run of itself was worth
+  fixing whatever platform found it.
 - **A compiled program leaves the console's output code page at UTF-8.**
 
 ### What is required before Windows can be called done

@@ -324,22 +324,23 @@ println(os.path.join("x", "y"))
 # -- `None` as a type ----------------------------------------------------
 
 
-def test_a_function_can_forward_write_files_own_result():
+def test_a_function_can_forward_write_files_own_result(tmp_path):
     """The wart this fixes. `write_file` answers `Result<None, String>`,
     which no Omni function could *declare* — so forwarding it meant
     unwrapping and rebuilding, as `std/os.om` had to before M49."""
+    target = (tmp_path / "fwd.txt").as_posix()
     assert two_runtimes.lines(
-        """def save(p: String, body: String) -> Result<None, String> {
+        f"""def save(p: String, body: String) -> Result<None, String> {{
     return write_file(p, body)
-}
-match save("/tmp/omni_m49_fwd.txt", "payload") {
+}}
+match save("{target}", "payload") {{
     case Ok(_written) => println("saved")
     case Err(e) => println("err " + e)
-}
-match remove_file("/tmp/omni_m49_fwd.txt") {
+}}
+match remove_file("{target}") {{
     case Ok(_x) => println("cleaned")
     case Err(e) => println("rm " + e)
-}
+}}
 """
     ) == ["saved", "cleaned"]
 
@@ -365,17 +366,18 @@ println("done")
     ) == ["hello", "non-negative 1", "done"]
 
 
-def test_none_still_means_a_unit_payload_inside_a_type():
+def test_none_still_means_a_unit_payload_inside_a_type(tmp_path):
     """Only the *return* position collapses to void. Inside
     `Result<None, String>` it stays the one-bit unit, because an enum
     variant's arity cannot differ between the checker and the layout."""
+    target = (tmp_path / "unit.txt").as_posix()
     assert two_runtimes.lines(
-        """let r: Result<None, String> = write_file("/tmp/omni_m49_unit.txt", "x")
+        f"""let r: Result<None, String> = write_file("{target}", "x")
 println(to_string(is_ok(r)))
-match remove_file("/tmp/omni_m49_unit.txt") {
+match remove_file("{target}") {{
     case Ok(_x) => println("cleaned")
     case Err(_e) => println("left behind")
-}
+}}
 """
     ) == ["true", "cleaned"]
 
