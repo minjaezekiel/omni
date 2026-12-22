@@ -43,7 +43,7 @@ def _parse(path: Path):
 
 
 class _ReadCounter:
-    """Counts `Path.read_text` calls per file, without stubbing them out.
+    """Counts `Path.read_bytes` calls per file, without stubbing them out.
 
     A spy rather than a fake: the real read still happens, so the parse
     under test is the real parse and the count is the only thing added.
@@ -51,13 +51,13 @@ class _ReadCounter:
 
     def __init__(self, monkeypatch):
         self.reads: dict[str, int] = {}
-        real = Path.read_text
+        real = Path.read_bytes
 
         def counting(inner_self, *args, **kwargs):
             self.reads[inner_self.name] = self.reads.get(inner_self.name, 0) + 1
             return real(inner_self, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_text", counting)
+        monkeypatch.setattr(Path, "read_bytes", counting)
 
 
 # -- one parse per module -------------------------------------------------

@@ -19,7 +19,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from . import ast_nodes as ast
 from .errors import OmniRuntimeError
@@ -46,6 +46,10 @@ _CTYPE = {
     # passes and the bytes ctypes passes are the same bytes.
     "String": ctypes.c_char_p,
 }
+
+#: Libraries that are part of Windows' C runtime rather than files of
+#: their own. A linked program always has it, so neither needs a `-l`.
+_WINDOWS_CRT_STEMS = frozenset({"c", "m"})
 
 _BOUNDS = {
     name: ((-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1))
@@ -110,11 +114,20 @@ FFI_ARG_CHECK: dict[str, Callable[[Any, str], Any]] = {
 }
 
 
+def _library_path(stem: str) -> str | None:
+    """`ctypes.util.find_library`, plus the two names it cannot answer
+    on Windows. There is no `libc` or `libm` there: both are the
+    Universal C Runtime, which is also what a compiled binary links."""
+    if sys.platform == "win32" and stem in _WINDOWS_CRT_STEMS:
+        return "ucrtbase"
+    return ctypes.util.find_library(stem)
+
+
 def _load(lib: str, decl_name: str) -> ctypes.CDLL:
     # `"libm"` is what the source writes and `-lm` is what the linker is
     # given; `find_library` takes the linker's spelling, so the `lib`
     # prefix comes off here and nowhere else.
-    path = ctypes.util.find_library(library_stem(lib)) or lib
+    path = _library_path(library_stem(lib)) or lib
     try:
         return ctypes.CDLL(path)
     except OSError as exc:
@@ -144,7 +157,7 @@ def _sync_output() -> None:
     global _FFLUSH
     sys.stdout.flush()
     if _FFLUSH is None:
-        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+        libc = ctypes.CDLL(_library_path("c"))
         _FFLUSH = libc.fflush
         _FFLUSH.argtypes = [ctypes.c_void_p]
         _FFLUSH.restype = ctypes.c_int
@@ -159,6 +172,16 @@ def bind(decl: ast.ExternFunctionDecl) -> Callable[..., Any]:
     # one name and `omni build` links another.
     symbol = decl.symbol
     dll = _load(decl.lib, symbol)
+    # Windows' C runtime exports the POSIX names with an underscore
+    # (`_getpid`), and mingw-w64's import library supplies the plain
+    # spelling. ctypes sees only the exports, so it is done here too.
+    if (
+        sys.platform == "win32"
+        and library_stem(decl.lib) in _WINDOWS_CRT_STEMS
+        and not hasattr(dll, symbol)
+        and hasattr(dll, f"_{symbol}")
+    ):
+        symbol = f"_{symbol}"
     try:
         fn = getattr(dll, symbol)
     except AttributeError as exc:
@@ -197,6 +220,11 @@ def library_stem(lib: str) -> str:
 _RUNTIME_LIBRARIES = ("m",)
 
 
+def _link_flags(stems: "Iterable[str]") -> list[str]:
+    implied = _WINDOWS_CRT_STEMS if sys.platform == "win32" else ()
+    return [f"-l{stem}" for stem in stems if stem not in implied]
+
+
 def runtime_link_flags() -> list[str]:
     """The `-l` flags Omni's runtime needs for *any* program.
 
@@ -206,7 +234,7 @@ def runtime_link_flags() -> list[str]:
     libm is inside libSystem, and failed on Linux with `undefined
     reference to 'fabs'` across 35 tests. One function, three callers.
     """
-    return [f"-l{stem}" for stem in _RUNTIME_LIBRARIES]
+    return _link_flags(_RUNTIME_LIBRARIES)
 
 
 def link_flags(program: ast.Program) -> list[str]:
@@ -221,4 +249,4 @@ def link_flags(program: ast.Program) -> list[str]:
         for s in program.statements
         if isinstance(s, ast.ExternFunctionDecl)
     }
-    return [f"-l{stem}" for stem in sorted(declared | set(_RUNTIME_LIBRARIES))]
+    return _link_flags(sorted(declared | set(_RUNTIME_LIBRARIES)))

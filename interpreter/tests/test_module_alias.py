@@ -29,6 +29,7 @@ import pytest
 from omnilang.errors import OmniError, ResolveNameError
 from omnilang.infer import TypeChecker
 from omnilang.lexer import tokenize
+from omnilang.linker import have_linker
 from omnilang.parser import Parser
 
 REPO = Path(__file__).resolve().parents[2]
@@ -72,7 +73,7 @@ def test_both_runtimes_agree_on_an_aliased_import(tmp_path):
     """The oracle that matters: the compiled binary and `omni run`."""
     if not __import__("importlib").util.find_spec("llvmlite"):
         pytest.skip("llvmlite not installed")
-    if not __import__("shutil").which("cc"):
+    if not have_linker():
         pytest.skip("no system linker")
     _library(tmp_path)
     main = tmp_path / "main.om"

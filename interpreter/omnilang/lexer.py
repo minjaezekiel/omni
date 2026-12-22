@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import codecs
+from pathlib import Path
+
 from .errors import LexError
 from .tokens import KEYWORDS, Token, TokenType
 
@@ -17,6 +20,27 @@ _SINGLE_CHAR = {
 }
 
 _ESCAPES = {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "$": "$"}
+
+
+def read_source(path: Path) -> str:
+    """The text of an Omni source file, which is UTF-8 everywhere.
+
+    Never the platform's default encoding: on Windows that is a legacy
+    code page, and `println("é")` read through it is a different
+    program. The byte-order marks are the ones Windows editors write —
+    Notepad for UTF-8, PowerShell's `>` for UTF-16 — and a first program
+    saved by either should simply run.
+    """
+    data = path.read_bytes()
+    encoding = "utf-8-sig"
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        line = data.count(b"\n", 0, exc.start) + 1
+        raise LexError(f"'{path}' is not UTF-8 text — save it as UTF-8", line, 1) from exc
+    return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
 class Lexer:

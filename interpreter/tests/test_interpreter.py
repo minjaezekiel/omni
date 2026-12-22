@@ -999,7 +999,7 @@ def test_args_reflects_program_args(capsys):
 
 
 def test_write_file_then_read_file_round_trips(capsys, tmp_path):
-    path = str(tmp_path / "out.txt")
+    path = (tmp_path / "out.txt").as_posix()
     run(
         f"""
         write_file("{path}", "hello from omni")?
@@ -1011,7 +1011,7 @@ def test_write_file_then_read_file_round_trips(capsys, tmp_path):
 
 
 def test_read_file_missing_path_returns_err(capsys, tmp_path):
-    missing = str(tmp_path / "does_not_exist.txt")
+    missing = (tmp_path / "does_not_exist.txt").as_posix()
     run(f'println(read_file("{missing}"))')
     assert capsys.readouterr().out.startswith("Err(")
 
@@ -1649,7 +1649,7 @@ def test_write_file_carries_bytes_that_are_not_valid_utf8(tmp_path, capsys):
     source = f'''
 let text = "Ω ohms"
 let half = substring(text, 1, len(text))
-match write_file("{target}", half) {{
+match write_file("{target.as_posix()}", half) {{
     case Ok(_) => println("wrote ${{len(half)}}")
     case Err(e) => println("failed: ${{e}}")
 }}
@@ -1673,7 +1673,7 @@ def test_read_file_accepts_a_file_that_is_not_valid_utf8(tmp_path, capsys):
     target = tmp_path / "raw.bin"
     target.write_bytes(b"\xff\xfe ohms")
     source = f'''
-match read_file("{target}") {{
+match read_file("{target.as_posix()}") {{
     case Ok(text) => println("read ${{len(text)}}")
     case Err(e) => println("failed: ${{e}}")
 }}
@@ -1687,8 +1687,8 @@ def test_a_byte_sliced_string_survives_a_file_round_trip(tmp_path, capsys):
     source = f'''
 let text = "Ω — ohms"
 let half = substring(text, 1, len(text))
-match write_file("{target}", half) {{
-    case Ok(_) => match read_file("{target}") {{
+match write_file("{target.as_posix()}", half) {{
+    case Ok(_) => match read_file("{target.as_posix()}") {{
         case Ok(back) => println("${{len(back)}} ${{back == half}}")
         case Err(e) => println("read failed: ${{e}}")
     }}

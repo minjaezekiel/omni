@@ -30,6 +30,7 @@ corrupts whatever function was mid-lowering.
 
 from __future__ import annotations
 
+import sys
 from contextlib import contextmanager
 
 from llvmlite import ir
@@ -139,6 +140,10 @@ def mangle_type(ty: ir.Type) -> str:
 # Every Array starts with room for at least this many elements, so a
 # freshly built array survives a few `push`es without a realloc.
 _MIN_ARRAY_CAPACITY = 4
+
+
+#: The host is the target, so this is a question about the target.
+IS_WINDOWS = sys.platform == "win32"
 
 
 def declare_c(module: ir.Module, name: str, fn_type: ir.FunctionType) -> ir.Function:
@@ -5160,18 +5165,22 @@ class RuntimeHelpers:
     def _open_flags() -> tuple[int, int]:
         import os
 
-        return os.O_RDONLY, os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        # Windows opens files in text mode unless told otherwise, which
+        # rewrites newlines and stops at a Ctrl-Z byte.
+        binary = getattr(os, "O_BINARY", 0)
+        return os.O_RDONLY | binary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | binary
 
     def _libc_errno(self) -> ir.Function:
         """The platform's `int *errno(void)` thunk. `errno` is a macro in
         C, so there is no symbol by that name to declare — the real one
-        is `__error` on Darwin and `__errno_location` on glibc/musl. The
+        is `__error` on Darwin, `_errno` on Windows and
+        `__errno_location` on glibc/musl. The
         host is the target (`cmd_build` shells out to the host's own
         `cc`), so picking by `sys.platform` here is picking for the
         target."""
         import sys
 
-        name = "__error" if sys.platform == "darwin" else "__errno_location"
+        name = {"darwin": "__error", "win32": "_errno"}.get(sys.platform, "__errno_location")
         return self._declare(name, ir.FunctionType(_I32.as_pointer(), []))
 
     def strerror_now(self, builder: ir.IRBuilder) -> ir.Value:
@@ -5191,16 +5200,97 @@ class RuntimeHelpers:
     def _open(self) -> ir.Function:
         # Variadic in C (`open(path, flags, ...)`), but the mode argument
         # is only read when O_CREAT is set, and both call sites pass it.
-        return self._declare("open", ir.FunctionType(_I32, [_I8_PTR, _I32, _I32]))
+        return self._declare("_open" if IS_WINDOWS else "open", ir.FunctionType(_I32, [_I8_PTR, _I32, _I32]))
 
     def _close(self) -> ir.Function:
-        return self._declare("close", ir.FunctionType(_I32, [_I32]))
+        return self._declare("_close" if IS_WINDOWS else "close", ir.FunctionType(_I32, [_I32]))
 
     def _read(self) -> ir.Function:
+        if IS_WINDOWS:
+            return self.windows_io("_read")
         return self._declare("read", ir.FunctionType(_I64, [_I32, _I8_PTR, _I64]))
 
     def _lseek(self) -> ir.Function:
-        return self._declare("lseek", ir.FunctionType(_I64, [_I32, _I64, _I32]))
+        # Windows' plain `lseek` takes and returns a 32-bit offset.
+        name = "_lseeki64" if IS_WINDOWS else "lseek"
+        return self._declare(name, ir.FunctionType(_I64, [_I32, _I64, _I32]))
+
+    def windows_io(self, name: str) -> ir.Function:
+        """POSIX `read`/`write` in terms of Windows' `_read`/`_write`.
+
+        The Windows pair count in 32 bits: declared with the POSIX
+        signature, a failing call's -1 comes back as 4294967295 and
+        reads as success. This loops over chunks that fit, and returns
+        the bytes transferred, or -1 if nothing was.
+        """
+
+        def build(fn, builder):
+            fd, buf, count = fn.args
+            crt = self._declare(name, ir.FunctionType(_I32, [_I32, _I8_PTR, _I32]))
+            entry = builder.block
+            loop = fn.append_basic_block("io.loop")
+            call = fn.append_basic_block("io.call")
+            more = fn.append_basic_block("io.more")
+            stop = fn.append_basic_block("io.stop")
+            done = fn.append_basic_block("io.done")
+            zero, limit = ir.Constant(_I64, 0), ir.Constant(_I64, 1 << 30)
+            builder.branch(loop)
+
+            builder.position_at_end(loop)
+            total = builder.phi(_I64, name="total")
+            total.add_incoming(zero, entry)
+            left = builder.sub(count, total)
+            builder.cbranch(builder.icmp_signed(">", left, zero), call, done)
+
+            builder.position_at_end(call)
+            chunk = builder.select(builder.icmp_signed("<", left, limit), left, limit)
+            got = builder.sext(
+                builder.call(
+                    crt, [fd, builder.gep(buf, [total], inbounds=True), builder.trunc(chunk, _I32)]
+                ),
+                _I64,
+            )
+            builder.cbranch(builder.icmp_signed(">", got, zero), more, stop)
+
+            builder.position_at_end(more)
+            total.add_incoming(builder.add(total, got), more)
+            builder.branch(loop)
+
+            # 0 is end of file and negative is an error; either way,
+            # anything already transferred is the answer.
+            builder.position_at_end(stop)
+            nothing_yet = builder.icmp_signed("==", total, zero)
+            builder.ret(builder.select(nothing_yet, got, total))
+
+            builder.position_at_end(done)
+            builder.ret(total)
+
+        return self._get_or_define(
+            f"omni.io{name}", ir.FunctionType(_I64, [_I32, _I8_PTR, _I64]), build
+        )
+
+    def emit_windows_startup(self, builder: ir.IRBuilder) -> None:
+        """Make a Windows process treat text the way every other platform
+        already does, first thing in `main`.
+
+        Bare newlines on stdout and stderr, UTF-8 file names, and a
+        console that reads the program's UTF-8 as UTF-8 — without the
+        last, `println("é")` prints two wrong characters.
+        """
+        import os
+
+        i32 = lambda value: ir.Constant(_I32, value)  # noqa: E731
+        setmode = self._declare("_setmode", ir.FunctionType(_I32, [_I32, _I32]))
+        for fd in (1, 2):
+            builder.call(setmode, [i32(fd), i32(os.O_BINARY)])
+        setlocale = self._declare("setlocale", ir.FunctionType(_I8_PTR, [_I32, _I8_PTR]))
+        lc_ctype = i32(2)
+        text = ir.Constant(ir.ArrayType(_I8, 7), bytearray(b".UTF-8\0"))
+        utf8 = ir.GlobalVariable(self.module, text.type, name="omni.utf8_locale")
+        utf8.linkage, utf8.global_constant, utf8.initializer = "internal", True, text
+        builder.call(setlocale, [lc_ctype, builder.bitcast(utf8, _I8_PTR)])
+        set_console_cp = self._declare("SetConsoleOutputCP", ir.FunctionType(_I32, [_I32]))
+        builder.call(set_console_cp, [i32(65001)])
 
     def read_file(self) -> ir.Function:
         """`omni.io.read_file(path, err*)` -> the contents as a +1 String,

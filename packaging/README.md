@@ -103,7 +103,7 @@ discipline as `rustc` locating `../lib/rustlib`.
 | macOS x86_64 | **no** — built from Homebrew `llvm@22` | yes | **yes** |
 | Linux x86_64 | yes | yes | **yes** — in a container |
 | Linux aarch64 | yes | yes | no |
-| Windows | wheel exists | **no** | no |
+| Windows x86_64 | yes | configured, not yet run | **yes** — Windows 11 |
 
 Linux x86_64 was verified by running CI's jobs in a `python:3.13`
 container: install, all five no-LLVM commands, the native extra,
@@ -111,11 +111,38 @@ container: install, all five no-LLVM commands, the native extra,
 (1427 passing), and `verify.py` with LeakSanitizer and
 `MALLOC_PERTURB_`. It found three real bugs first — see ADR #63.
 
-Windows is not in the matrix, and it is **unimplemented rather than
-untested**: the linker is invoked as `cc`, and the `errno` thunk picks
-between Darwin's `__error` and glibc's `__errno_location` with no third
-branch. A bundle would build and then fail at `omni build`. That is a
-port.
+## Windows
+
+```
+pip install -e "./interpreter[native]" pyinstaller
+python packaging/windows/build.py
+```
+
+This writes `dist/omni-<version>-windows-x86_64.exe`, an installer in
+the style of Python's: per-user, no administrator prompt, with optional
+components for PATH, a Start Menu prompt, a right-click "Run with Omni"
+and the examples. `/S` installs silently and `/D=C:\path` (last, no
+quotes) chooses the folder.
+
+**It carries a linker, which the other platforms do not.** macOS and
+Linux have a one-line way to get `cc`; Windows does not. So the bundle
+includes LLVM's `ld.lld` and the mingw-w64 C runtime, and
+`omnilang/linker.py` uses them. A source checkout falls back to a
+mingw-w64 `gcc` on PATH, or gets the same linker with:
+
+```
+python packaging/windows/build.py --stage-linker
+```
+
+A 61 MB download, about 300 MB installed. Verified on Windows 11 with
+nothing but `System32` on PATH: silent install, `omni run`/`exec`/`build`,
+reinstall over the top, and uninstall, which puts PATH back exactly as
+it was. The wizard was checked only as far as its first page; every
+install above was a silent one.
+
+**The installer is unsigned**, so SmartScreen warns people who download
+it ("More info", then "Run anyway"). Only a code-signing certificate
+fixes that.
 
 **No release has been cut yet**, so `install.sh` will report that it
 cannot find an asset until the first `v*` tag. Build one locally with

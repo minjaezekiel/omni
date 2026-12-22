@@ -1,0 +1,2 @@
+// Linked into every program `omni build` makes, so its arguments are UTF-8.
+1 24 "app.manifest"

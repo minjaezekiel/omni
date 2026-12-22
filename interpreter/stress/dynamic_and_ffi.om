@@ -10,7 +10,7 @@
 
 extern def sqrt(x: Float) -> Float from "libm"
 extern def pow(base: Float, exponent: Float) -> Float from "libm"
-extern def labs(x: Int) -> Int from "libc"
+extern def llabs(x: Int) -> Int from "libc"
 extern def abs(x: Int32) -> Int32 from "libc"
 // A borrowed `const char*` — no copy, no conversion, nothing
 // transferred (ADR #55). `strlen` is also declared by Omni's own
@@ -26,7 +26,7 @@ while i < 200 {
     i = i + 1
 }
 println("ffi loop total: ${total}")
-println("labs: ${labs(0 - 9223372036854775807)}")
+println("llabs: ${llabs(0 - 9223372036854775807)}")
 println("abs: ${abs(0 - 2147483647)}")
 
 // --- boxes churned through containers --------------------------------

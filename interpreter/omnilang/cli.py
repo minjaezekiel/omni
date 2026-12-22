@@ -4,11 +4,12 @@ import argparse
 import sys
 from pathlib import Path
 
+from . import __version__
 from . import ast_nodes as ast
 from .ast_nodes import Program
 from .errors import OmniError, OmniRuntimeError
 from .infer import TypeChecker
-from .lexer import tokenize
+from .lexer import read_source, tokenize
 from .parser import Parser
 
 # **`interpreter` and `ffi` are imported where they are used, not here.**
@@ -27,7 +28,12 @@ from .parser import Parser
 
 
 def _read_source(path: str) -> str:
-    return Path(path).read_text()
+    try:
+        return read_source(Path(path))
+    except OSError as exc:
+        raise SystemExit(f"error: cannot read '{path}': {exc.strerror}") from exc
+    except OmniError as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 def _load(source: str, file_path: Path | None = None) -> tuple[Program, Parser]:
@@ -240,29 +246,21 @@ def _compile_and_link(path: str, program: "Program", out_path: str) -> int:
         # `omni run` (omnilang/ffi.py) — both runtimes resolve the same
         # library from the same declaration.
         from .ffi import link_flags
+        from .linker import LinkerNotFound, link
 
-        result = subprocess.run(
-            ["cc", object_path, "-o", out_path, *link_flags(program)],
-            capture_output=True,
-            text=True,
-        )
-    except FileNotFoundError:
-        print(
-            "error: no system linker ('cc') found — required to link the native binary.\n"
-            "  --> macOS:  xcode-select --install\n"
-            "  --> Debian/Ubuntu:  sudo apt install build-essential\n"
-            "\n"
-            "Rust needs a system linker on most targets too. 'omni run', 'omni check'\n"
-            "and 'omni lint' work without one.",
-            file=sys.stderr,
-        )
+        result = link(object_path, out_path, link_flags(program))
+    except LinkerNotFound as exc:
+        print(str(exc), file=sys.stderr)
         return 1
     finally:
         Path(object_path).unlink(missing_ok=True)
 
     if result.returncode != 0:
         print("error: linking failed:", file=sys.stderr)
-        print(result.stderr, file=sys.stderr)
+        # Windows reports a linker that could not even start (a missing
+        # DLL, say) only through its exit code.
+        detail = result.stderr.strip() or f"the linker exited with code {result.returncode:#x}"
+        print(detail, file=sys.stderr)
         return 1
     return 0
 
@@ -301,8 +299,14 @@ def cmd_exec(path: str, program_args: list[str] | None = None) -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    with tempfile.TemporaryDirectory(prefix="omni-exec-") as workspace:
-        binary = str(Path(workspace) / Path(path).stem)
+    from .linker import executable_path
+
+    # Windows refuses to delete a program that something still has open,
+    # and a virus scanner often does for a moment after it exits. Leaving
+    # one temporary file behind is better than turning a program that
+    # ran correctly into a traceback.
+    with tempfile.TemporaryDirectory(prefix="omni-exec-", ignore_cleanup_errors=True) as workspace:
+        binary = executable_path(str(Path(workspace) / Path(path).stem))
         status = _compile_and_link(path, program, binary)
         if status != 0:
             return status
@@ -548,8 +552,10 @@ def _default_output(path: str) -> str:
     produce a binary named `omni`, which is fine and is what every
     other compiler does.
     """
+    from .linker import executable_path
+
     source = Path(path)
-    return str(source.with_suffix(""))
+    return executable_path(str(source.with_suffix("")))
 
 
 def cmd_build(path: str, out_path: str | None = None) -> int:
@@ -588,8 +594,26 @@ def cmd_ast(path: str) -> int:
     return 0
 
 
+def _use_portable_output() -> None:
+    """Write UTF-8 with bare newlines on Windows, as everywhere else.
+
+    Python's defaults there are the machine's legacy code page whenever
+    output is piped — which cannot represent most of Unicode — and
+    `\\r\\n`. A compiled program writes the String's own bytes, and the
+    two runtimes have to agree byte for byte.
+    """
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors=stream.errors, newline="\n")
+
+
 def main(argv: list[str] | None = None) -> int:
+    _use_portable_output()
     parser = argparse.ArgumentParser(prog="omni")
+    parser.add_argument("--version", action="version", version=f"omni {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     run_p = sub.add_parser("run", help="type-check, then run an Omni program")

@@ -40,7 +40,17 @@ from .infer import TypedProgram
 from .ir.lower import LoweringError, lower_program
 from .resolve import display_name
 from .llvm_codegen import LLVMCodegen
-from .llvm_runtime import _F64, _I1, _I8, _I8_PTR, _I32, _I64, LLVMCodegenError, declare_c
+from .llvm_runtime import (
+    _F64,
+    _I1,
+    _I8,
+    _I8_PTR,
+    _I32,
+    _I64,
+    IS_WINDOWS,
+    LLVMCodegenError,
+    declare_c,
+)
 from .types import (
     AnyType,
     ArrayType,
@@ -770,7 +780,12 @@ class IRToLLVM(LLVMCodegen):
                         element = self._read_storage(
                             _gep_field(self.builder, typed, position + 1)
                         )
-                        text = self.fold_strings(text, self.repr_value(element))
+                        text = self.fold_strings(
+                            text,
+                            self._string_constant("nil")
+                            if isinstance(field, NoneType)
+                            else self.repr_value(element),
+                        )
                     text = self.fold_strings(text, self._string_constant(")"))
                 rendered.append((text, self.builder.block))
                 self.builder.branch(done)
@@ -959,6 +974,8 @@ class IRToLLVM(LLVMCodegen):
         if function.name == "main":
             argc, argv = llvm_fn.args
             argc.name, argv.name = "argc", "argv"
+            if IS_WINDOWS:
+                self.runtime.emit_windows_startup(self.builder)
             self.builder.store(argc, self._argc_global())
             self.builder.store(argv, self._argv_global())
 
@@ -2157,6 +2174,8 @@ class IRToLLVM(LLVMCodegen):
     def _emit_to_str(self, inst: omniir.Inst) -> ir.Value:
         op_type = inst.operands[0].type
         value = self._operands(inst)[0]
+        if isinstance(op_type, NoneType):
+            return self._string_constant("nil")
         if isinstance(op_type, SizedIntType):
             # M40 — width and signedness come from the OmniIR type, which
             # the raw i8/i16/… value cannot carry. Widen to i64 and render
@@ -2466,6 +2485,11 @@ class IRToLLVM(LLVMCodegen):
             )
         value = operands[0]
         op_type = inst.operands[0].type
+        if isinstance(op_type, NoneType):
+            # `None` is stored as an `i1` (see `_llvm_type`), so only the
+            # OmniIR type can tell it from `false`.
+            self.builder.call(self._puts(), [self._string_constant("nil")])
+            return
         if isinstance(op_type, SizedIntType):
             # M40 — widen to i64 for the print helper, sign- or
             # zero-extending by the type's own signedness, then print

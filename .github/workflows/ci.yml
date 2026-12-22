@@ -111,6 +111,33 @@ jobs:
         working-directory: interpreter
         run: python -m pytest -q
 
+  # Its own job because the linker comes from this repository rather
+  # than from the machine. The runner has a gcc; `omnilang/linker.py`
+  # prefers the staged linker, which is the one users get.
+  windows:
+    name: tests and oracles (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: pip install -e "./interpreter[native]" pytest
+      - name: stage the linker the installer ships
+        run: python packaging/windows/build.py --stage-linker
+      - name: pytest
+        working-directory: interpreter
+        # The tests read and write files as UTF-8 without saying so.
+        # tests/test_windows.py clears this for the programs it checks.
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest -q
+      - name: verify.py (output, opt/no-opt, alloc==free)
+        working-directory: interpreter
+        run: python verify.py
+
   # The five-oracle sweep over every example and stress program.
   oracles:
     name: oracles (${{ matrix.os }})

@@ -519,6 +519,7 @@ from .llvm_runtime import (  # noqa: F401  (LLVMCodegenError is re-exported)
     _I32,
     _I64,
     IMMORTAL_REFCOUNT,
+    IS_WINDOWS,
     LLVMCodegenError,
     RuntimeHelpers,
 )
@@ -569,6 +570,17 @@ _FLOAT_FORMAT_MAX_PRECISION = 25
 _LLVM_VALUE_TYPES = {"Int": _I64, "Bool": _I1, "Float": _F64, "String": _I8_PTR}
 
 
+def target_triple() -> str:
+    """The host, which is always the target.
+
+    On Windows LLVM reports the MSVC environment, whose objects expect
+    Visual Studio's libraries. Omni links against mingw-w64, which can
+    be redistributed inside the installer and Visual Studio's cannot, so
+    the environment is named explicitly.
+    """
+    return llvm_binding.get_process_triple().replace("-windows-msvc", "-windows-gnu")
+
+
 class LLVMCodegen:
     def __init__(self, module_name: str = "omni_module", instrument: bool = False) -> None:
         # D1 — when set, the runtime bumps dynamic counters for
@@ -582,7 +594,7 @@ class LLVMCodegen:
         # context*, so two LLVMCodegen instances in one process would
         # otherwise collide on the second one's `set_body`.
         self.module = ir.Module(name=module_name, context=ir.Context())
-        self.module.triple = llvm_binding.get_process_triple()
+        self.module.triple = target_triple()
         self._puts_fn: ir.Function | None = None
         self._printf_fn: ir.Function | None = None
         # M24c — `exit(code)`; see _lower_exit_call.
@@ -1521,6 +1533,8 @@ class LLVMCodegen:
         # panic path, to reach fd 2 without needing the platform's
         # `stderr` FILE* global (spelled `__stderrp` on macOS, `stderr`
         # on glibc). See llvm_runtime.RuntimeHelpers.panic.
+        if self._write_fn is None and IS_WINDOWS:
+            self._write_fn = self.runtime.windows_io("_write")
         if self._write_fn is None:
             write_ty = ir.FunctionType(_I64, [_I32, _I8_PTR, _I64])
             self._write_fn = declare_c(self.module, "write", write_ty)
@@ -1864,7 +1878,7 @@ def compile_to_object(
     mod_ref = llvm_binding.parse_assembly(str(module))
     mod_ref.verify()
 
-    target = llvm_binding.Target.from_triple(llvm_binding.get_process_triple())
+    target = llvm_binding.Target.from_triple(target_triple())
     # `reloc="pic"` is required on macOS — the default relocation model
     # produces object code with text relocations that modern macOS `ld`
     # refuses to link ("Illegal text-relocations"), found by actually

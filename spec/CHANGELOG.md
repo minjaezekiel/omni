@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Windows x86_64 is supported**, with a graphical installer that needs
+  no administrator rights and includes a linker. See ADR #69.
+
+- **A compiled program displays `None` as `nil`.** `Ok(None)` printed as
+  `Ok(false)` natively and `Ok(nil)` under `omni run`, on every platform.
+
+- **Source files may start with a byte-order mark**, in UTF-8 or UTF-16,
+  which is how Windows editors and PowerShell save them. Any other
+  encoding is an error naming the line instead of a wrong character.
+
+- **`omni --version`**, and a missing source file is a one-line error
+  instead of a Python traceback.
+
 - **`s[i]` no longer allocates.** Indexing a String returned a freshly
   heap-allocated one-character String, so a character-at-a-time scan
   allocated about two objects per character. The 256 one-byte Strings are

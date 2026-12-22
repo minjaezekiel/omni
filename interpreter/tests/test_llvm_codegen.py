@@ -41,6 +41,8 @@ import pytest
 from omnilang.ffi import link_flags
 from omnilang.errors import OmniTypeError
 from omnilang.infer import TypeChecker
+from omnilang.linker import executable_path, have_linker
+from omnilang.linker import link as link_object
 from omnilang.llvm_codegen import (
     IMMORTAL_REFCOUNT,
     LLVMCodegenError,
@@ -375,11 +377,9 @@ def _run_object_bytes(object_bytes: bytes, link_libs: "list[str] | None" = None)
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(object_bytes)
         object_path = f.name
-    binary_path = object_path.replace(".o", "_bin")
+    binary_path = executable_path(object_path.replace(".o", "_bin"))
     try:
-        link = subprocess.run(
-            ["cc", object_path, "-o", binary_path, *link_libs], capture_output=True, text=True
-        )
+        link = link_object(object_path, binary_path, link_libs)
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
         return run.stdout
@@ -2025,9 +2025,9 @@ def _compiled_source_streams(source: str):
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(_compile_to_object_bytes(parse(source)))
         object_path = f.name
-    binary_path = object_path.replace(".o", "_bin")
+    binary_path = executable_path(object_path.replace(".o", "_bin"))
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
+        link = link_object(object_path, binary_path, _runtime_libs())
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
         return run.stdout, run.stderr, run.returncode
@@ -2847,13 +2847,9 @@ def _stat_counters(
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(compile_to_object(program, instrument=True, optimize=optimize))
         object_path = f.name
-    binary_path = object_path.replace(".o", "_bin")
+    binary_path = executable_path(object_path.replace(".o", "_bin"))
     try:
-        link = subprocess.run(
-            ["cc", object_path, "-o", binary_path, *link_flags(program)],
-            capture_output=True,
-            text=True,
-        )
+        link = link_object(object_path, binary_path, link_flags(program))
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
         reports = [l for l in run.stderr.splitlines() if l.startswith("[omni-stats]")]
@@ -2890,9 +2886,9 @@ def _leaked_bytes(source: str) -> int:
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(compile_to_object(parse(source)))
         object_path = f.name
-    binary_path = object_path.replace(".o", "_bin")
+    binary_path = executable_path(object_path.replace(".o", "_bin"))
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
+        link = link_object(object_path, binary_path, _runtime_libs())
         assert link.returncode == 0, link.stderr
         run = subprocess.run(
             ["leaks", "--atExit", "--", binary_path], capture_output=True, text=True
@@ -3099,12 +3095,44 @@ def test_arrays_and_maps_are_actually_reclaimed():
     assert _leaked_bytes(source) == 0
 
 
+def _run_for_peak_rss(binary_path: str) -> int:
+    """Run a program and return its peak resident memory. On macOS and
+    Linux the number is the high-water mark across every child so far,
+    which is all the caller's comparison needs."""
+    import subprocess
+    import sys
+
+    if sys.platform != "win32":
+        import resource
+
+        subprocess.run([binary_path], capture_output=True, check=True)
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+
+    import ctypes
+    from ctypes import wintypes
+
+    class Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+            (name, ctypes.c_size_t)
+            for name in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage",
+                "QuotaNonPagedPoolUsage", "PagefileUsage", "PeakPagefileUsage",
+            )
+        ]  # fmt: skip
+
+    process = subprocess.Popen([binary_path], stdout=subprocess.DEVNULL)
+    assert process.wait() == 0
+    counters = Counters(cb=ctypes.sizeof(Counters))
+    query = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+    query.argtypes = [wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD]
+    assert query(int(process._handle), ctypes.byref(counters), counters.cb)
+    return counters.PeakWorkingSetSize
+
+
 def test_memory_stays_flat_as_allocation_count_grows():
     # Reclamation, stated as the property that actually matters: ten
     # times the allocations must not mean ten times the memory.
-    import re as _re
-    import resource
-    import subprocess
     import tempfile
     from pathlib import Path
 
@@ -3122,21 +3150,17 @@ def test_memory_stays_flat_as_allocation_count_grows():
         with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
             f.write(_compile_to_object_bytes(parse(source)))
             object_path = f.name
-        binary_path = object_path.replace(".o", "_bin")
+        binary_path = executable_path(object_path.replace(".o", "_bin"))
         try:
-            link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True)
+            link = link_object(object_path, binary_path, _runtime_libs())
             assert link.returncode == 0, link.stderr
-            before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-            subprocess.run([binary_path], capture_output=True, check=True)
-            return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss - before
+            return _run_for_peak_rss(binary_path)
         finally:
             Path(object_path).unlink(missing_ok=True)
             Path(binary_path).unlink(missing_ok=True)
 
-    peak_rss(20_000)  # warm the shared high-water mark
-    small = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    peak_rss(2_000_000)
-    large = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    small = peak_rss(20_000)
+    large = peak_rss(2_000_000)
     # 100x the allocations. Leaking even the 32-byte header per instance
     # would add ~64MB; reclaiming means the high-water mark barely moves.
     assert large - small < 8 * 1024 * 1024
@@ -3207,9 +3231,9 @@ def test_instrumented_counters_are_actually_incremented():
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(compile_to_object(parse(source), instrument=True, optimize=False))
         object_path = f.name
-    binary_path = object_path.replace(".o", "_bin")
+    binary_path = executable_path(object_path.replace(".o", "_bin"))
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True)
+        link = link_object(object_path, binary_path, _runtime_libs())
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path], capture_output=True, text=True)
         assert run.stdout == "10\n"
@@ -5234,9 +5258,9 @@ def test_unboxing_an_any_whose_tag_does_match_hands_back_the_value():
 def test_read_file_and_write_file_round_trip_natively(tmp_path):
     path = tmp_path / "round.txt"
     source = (
-        f'let w = write_file("{path}", "hello from omni")\n'
+        f'let w = write_file("{path.as_posix()}", "hello from omni")\n'
         'if is_ok(w) { println("wrote it") }\n'
-        f'match read_file("{path}") {{\n'
+        f'match read_file("{path.as_posix()}") {{\n'
         '    case Ok(text) => println("read: ${text}")\n'
         '    case Err(e) => println("failed: ${e}")\n'
         "}\n"
@@ -5252,7 +5276,7 @@ def test_a_failed_read_reports_the_same_words_as_omni_run(tmp_path):
     builtins._os_error)."""
     missing = tmp_path / "not-here.txt"
     source = (
-        f'match read_file("{missing}") {{\n'
+        f'match read_file("{missing.as_posix()}") {{\n'
         '    case Ok(text) => println("unexpected")\n'
         '    case Err(e) => println("error: ${e}")\n'
         "}\n"
@@ -5265,8 +5289,8 @@ def test_file_io_leaks_nothing(tmp_path):
     path = tmp_path / "leak.txt"
     assert (
         _live_objects(
-            f'let w = write_file("{path}", "x")\n'
-            f'match read_file("{path}") {{\n'
+            f'let w = write_file("{path.as_posix()}", "x")\n'
+            f'match read_file("{path.as_posix()}") {{\n'
             "    case Ok(t) => println(t)\n"
             "    case Err(e) => println(e)\n"
             "}\n"
@@ -5291,9 +5315,9 @@ def test_args_is_argv_without_the_program_name():
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(_compile_to_object_bytes(program))
         object_path = f.name
-    binary_path = object_path.replace(".o", "_bin")
+    binary_path = executable_path(object_path.replace(".o", "_bin"))
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
+        link = link_object(object_path, binary_path, _runtime_libs())
         assert link.returncode == 0, link.stderr
         run = subprocess.run([binary_path, "alpha", "beta"], capture_output=True, text=True)
         assert run.stdout == "2\narg: alpha\narg: beta\n"
@@ -5390,7 +5414,7 @@ def test_a_file_with_a_nul_byte_is_not_text(tmp_path):
     path = tmp_path / "binary.bin"
     path.write_bytes(b"a\x00b")
     source = (
-        f'match read_file("{path}") {{\n'
+        f'match read_file("{path.as_posix()}") {{\n'
         '    case Ok(t) => println("len=${len(t)}")\n'
         '    case Err(e) => println("refused")\n'
         "}\n"
@@ -5401,9 +5425,9 @@ def test_a_file_with_a_nul_byte_is_not_text(tmp_path):
 
 def test_reading_ordinary_text_still_works(tmp_path):
     path = tmp_path / "text.txt"
-    path.write_text("héllo\nworld\n")
+    path.write_text("héllo\nworld\n", newline="\n")
     source = (
-        f'match read_file("{path}") {{\n'
+        f'match read_file("{path.as_posix()}") {{\n'
         '    case Ok(t) => println(len(t))\n'
         '    case Err(e) => println(e)\n'
         "}\n"
@@ -5859,9 +5883,9 @@ def _run_under_scribbling_allocator(source: str) -> "tuple[str, int]":
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(compile_to_object(parse(source)))
         object_path = f.name
-    binary_path = object_path.replace(".o", "_bin")
+    binary_path = executable_path(object_path.replace(".o", "_bin"))
     try:
-        link = subprocess.run(["cc", object_path, "-o", binary_path, *_runtime_libs()], capture_output=True, text=True)
+        link = link_object(object_path, binary_path, _runtime_libs())
         assert link.returncode == 0, link.stderr
         run = subprocess.run(
             [binary_path],
@@ -5916,9 +5940,7 @@ def test_construction_survives_an_allocator_that_fills_fresh_blocks(label, sourc
     `__init__`'s stores initializing: a constructor that assigns a field
     twice *must* release the first value, so only a zeroed slot makes
     both the first store and the second correct."""
-    import shutil
-
-    if shutil.which("cc") is None:  # pragma: no cover
+    if not have_linker():  # pragma: no cover
         pytest.skip("needs a system linker")
     expected = _compiled_source_output(source)
     stdout, code = _run_under_scribbling_allocator(source)

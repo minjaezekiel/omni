@@ -107,9 +107,58 @@ jobs:
           path: omni-${{ matrix.target }}.tar.gz
           if-no-files-found: error
 
+  # A graphical installer rather than an archive, because that is what
+  # Windows users expect. It is installed, used and uninstalled here
+  # before it is published.
+  windows:
+    name: windows-x86_64
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -e "./interpreter[native]" pyinstaller
+      - name: build the installer
+        run: python packaging/windows/build.py
+      - name: the installer must actually work
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $before = (Get-Item HKCU:\Environment).GetValue("Path", "", "DoNotExpandEnvironmentNames")
+          $setup = (Get-Item dist/omni-*-windows-x86_64.exe).FullName
+          $p = Start-Process $setup /S -Wait -PassThru
+          if ($p.ExitCode) { throw "install failed: $($p.ExitCode)" }
+          $app = "$env:LOCALAPPDATA\Programs\Omni"
+          Copy-Item examples/21_regex.om "$env:RUNNER_TEMP/standalone.om"
+          Copy-Item examples/expected/21_regex.expected "$env:RUNNER_TEMP/want.txt"
+          Push-Location $env:RUNNER_TEMP
+          # Nothing but Windows itself on PATH: the runner has a gcc, and
+          # finding it would hide a broken bundled linker.
+          $saved = $env:PATH; $env:PATH = "$env:SystemRoot\System32;$app"
+          foreach ($command in "run", "exec") {
+            cmd /c "omni $command standalone.om > got.txt"
+            if ($LASTEXITCODE) { throw "omni $command failed" }
+            if (Compare-Object (Get-Content got.txt) (Get-Content want.txt)) { throw "omni $command printed the wrong output" }
+          }
+          $env:PATH = $saved; Pop-Location
+          $user = [Environment]::GetEnvironmentVariable("Path", "User")
+          if (($user -split ";") -notcontains $app) { throw "not added to PATH" }
+          # `_?=` keeps the uninstaller in the foreground so it can be waited for.
+          Start-Process "$app\uninstall.exe" "/S _?=$app" -Wait
+          if (Test-Path "$app\omni.exe") { throw "uninstall left omni behind" }
+          $after = (Get-Item HKCU:\Environment).GetValue("Path", "", "DoNotExpandEnvironmentNames")
+          if ($after -ne $before) { throw "uninstall did not restore PATH" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omni-windows-x86_64
+          path: dist/omni-*-windows-x86_64.exe
+          if-no-files-found: error
+
   publish:
     name: attach to the release
-    needs: build
+    needs: [build, windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -121,11 +170,12 @@ jobs:
         run: |
           cd artifacts
           ls -la
-          shasum -a 256 omni-*.tar.gz > SHA256SUMS
+          shasum -a 256 omni-*.tar.gz omni-*.exe > SHA256SUMS
           cat SHA256SUMS
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/omni-*.tar.gz
+            artifacts/omni-*.exe
             artifacts/SHA256SUMS
           generate_release_notes: true

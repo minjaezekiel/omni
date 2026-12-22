@@ -10,7 +10,7 @@ real function, in *both* runtimes. See
 
 ```
 extern def sqrt(x: Float) -> Float from "libm"
-extern def labs(x: Int) -> Int from "libc"
+extern def llabs(x: Int) -> Int from "libc"
 extern def getpid() -> Int32 from "libc"
 ```
 
@@ -98,8 +98,12 @@ A C function declared `int` takes 32 bits; declaring it with Omni's
 
 ```
 extern def abs(x: Int32) -> Int32 from "libc"     // int abs(int)
-extern def labs(x: Int) -> Int from "libc"        // long labs(long)
+extern def llabs(x: Int) -> Int from "libc"       // long long llabs(long long)
 ```
+
+C's `long` has no portable Omni spelling: it is 64 bits on macOS and
+Linux and **32 on Windows**, so `labs` declared with `Int` gives wrong
+answers there. Prefer the `long long` function.
 
 The sized integer types (spec/03) exist partly for this. An argument
 that does not fit its declared width is **refused at the call**, in both

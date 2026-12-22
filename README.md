@@ -239,6 +239,12 @@ Python, no pip, no virtualenv and no LLVM on the machine that runs it;
 `rustup` downloads a prebuilt toolchain and nobody compiles `rustc` to
 use Rust. A 50 MB download, 149 MB unpacked.
 
+**On Windows, use the installer** instead: download
+`omni-<version>-windows-x86_64.exe` from the
+[releases page](https://github.com/minjaezekiel/omni/releases) and run
+it. It needs no administrator rights, adds `omni` to PATH, and carries
+its own linker, so `omni build` works with nothing else installed.
+
 A *directory* rather than a single file, and that is a measured
 decision: a one-file bundle re-extracts its whole archive on every
 invocation, which with LLVM inside is **8.4 seconds per run against
@@ -277,7 +283,8 @@ the fix.
 
 **What it needs from your machine.** Python 3.11+ for the source
 install (the bundle needs none), and **a C compiler on `PATH` for
-`omni build`**, which links with `cc`. Rust needs a system linker on
+`omni build`**, which links with `cc` (on Windows the installer brings
+its own linker). Rust needs a system linker on
 most targets too, so that is a prerequisite shared with Rust rather than
 a gap against it. Everything except `omni build` works without one.
 
@@ -305,9 +312,11 @@ bugs: the native backend did not link at all (`undefined reference to
 the test harness had its own link line that had drifted. See
 [docs/decisions.md](./docs/decisions.md) ADR #63.
 
-**Windows is not supported**, and that is a port rather than a packaging
-gap: the linker is invoked as `cc`, and the `errno` thunk picks between
-Darwin's `__error` and glibc's `__errno_location` with no third branch.
+**Windows was verified by hand on Windows 11 x86_64**: all 40 example
+and stress programs compile natively and match `omni run`, with
+`alloc == free`, and the installer was installed, used, reinstalled and
+uninstalled. Leak detection, AddressSanitizer and the scribbling
+allocator do not run there. What broke first, and why, is ADR #69.
 
 Nineteen example programs live in [examples/](./examples/), each paired
 with its expected output in `examples/expected/`. A good tour:

@@ -21,14 +21,14 @@ extern def hypot(x: Float, y: Float) -> Float from "libm"
 // `Int` is Omni's 64-bit integer, so it maps to `int64_t` — not to C's
 // `int`. A C function declared `int` needs `Int32` on the Omni side, and
 // the sized-integer types (M40) exist exactly so you can say so.
-extern def labs(x: Int) -> Int from "libc"
+extern def llabs(x: Int) -> Int from "libc"
 extern def abs(x: Int32) -> Int32 from "libc"
 extern def getpid() -> Int32 from "libc"
 
 println(sqrt(16.0))
 println(pow(2.0, 10.0))
 println(hypot(3.0, 4.0))
-println(labs(0 - 9000000000))
+println(llabs(0 - 9000000000))
 println(abs(0 - 42))
 
 // A real pid is different on every run, so the *value* can't be an

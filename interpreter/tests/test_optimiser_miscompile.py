@@ -39,12 +39,13 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+
+from omnilang.linker import have_linker
 
 REPO = Path(__file__).resolve().parents[2]
 INTERPRETER = REPO / "interpreter"
@@ -55,7 +56,7 @@ pytestmark = [
         importlib.util.find_spec("llvmlite") is None,
         reason="needs the native backend",
     ),
-    pytest.mark.skipif(shutil.which("cc") is None, reason="needs a system linker"),
+    pytest.mark.skipif(not have_linker(), reason="needs a system linker"),
 ]
 
 

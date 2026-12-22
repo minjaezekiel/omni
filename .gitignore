@@ -18,6 +18,9 @@ __pycache__/
 # macOS directory metadata.
 .DS_Store
 
+# Put here by `python packaging/windows/build.py --stage-linker`.
+/linker/
+
 # PyInstaller output from `pyinstaller packaging/omni.spec`.
 build/
 dist/

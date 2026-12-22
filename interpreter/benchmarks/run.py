@@ -48,7 +48,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from omnilang.ffi import runtime_link_flags  # noqa: E402
 from omnilang.infer import TypeChecker  # noqa: E402
+from omnilang.linker import link  # noqa: E402
 from omnilang.llvm_codegen import compile_to_object  # noqa: E402
 from omnilang.llvm_from_ir import compile_typed_program  # noqa: E402
 from omnilang.parser import parse  # noqa: E402
@@ -66,9 +68,7 @@ def _link(object_bytes: bytes, out_path: Path) -> None:
         f.write(object_bytes)
         object_path = Path(f.name)
     try:
-        result = subprocess.run(
-            ["cc", str(object_path), "-o", str(out_path)], capture_output=True, text=True
-        )
+        result = link(str(object_path), str(out_path), runtime_link_flags())
         if result.returncode != 0:
             raise RuntimeError(f"link failed: {result.stderr}")
     finally:

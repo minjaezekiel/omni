@@ -553,7 +553,7 @@ and the reasoning is ADR #64.
 
 ```
 extern def sqrt(x: Float) -> Float from "libm"
-extern def labs(x: Int) -> Int from "libc"
+extern def llabs(x: Int) -> Int from "libc"
 extern def abs(x: Int32) -> Int32 from "libc"
 
 println(sqrt(16.0))     // 4.0

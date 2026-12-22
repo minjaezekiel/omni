@@ -460,9 +460,9 @@ class Loader:
         cached = self._cache.get(target)
         if cached is not None:
             return cached
-        from .lexer import tokenize
+        from .lexer import read_source, tokenize
 
-        source = target.read_text()
+        source = read_source(target)
         module = Parser(tokenize(source), source, file_path=target).parse_module()
         self._cache[target] = module
         return module

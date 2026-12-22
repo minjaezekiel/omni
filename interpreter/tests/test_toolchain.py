@@ -265,7 +265,7 @@ def test_build_without_o_names_the_binary_after_the_source(tmp_path):
     program.write_text('println("hi from greet")\n')
     result = _run_cli("build", str(program))
     assert result.returncode == 0, result.stderr
-    binary = tmp_path / "greet"
+    binary = tmp_path / ("greet.exe" if sys.platform == "win32" else "greet")
     assert binary.exists() and binary.stat().st_mode & 0o111
 
     import subprocess
@@ -346,7 +346,7 @@ def test_build_and_exec_share_one_compile_and_link_path():
     everywhere else."""
     source = (REPO / "interpreter" / "omnilang" / "cli.py").read_text()
     assert source.count("def _compile_and_link(") == 1
-    assert source.count('"cc", object_path') == 1, "the linker is invoked in one place"
+    assert source.count("link(object_path, ") == 1, "the linker is invoked in one place"
     assert source.count("_compile_and_link(") == 3  # the def plus two callers
 
 
@@ -354,7 +354,7 @@ def test_a_missing_linker_is_explained_rather_than_raised():
     """`omni build` needs a system linker, as `rustc` does on most
     targets. Saying which package provides it is the difference between
     a usable error and a puzzle."""
-    source = (REPO / "interpreter" / "omnilang" / "cli.py").read_text()
+    source = (REPO / "interpreter" / "omnilang" / "linker.py").read_text(encoding="utf-8")
     assert "xcode-select --install" in source
     assert "build-essential" in source
 

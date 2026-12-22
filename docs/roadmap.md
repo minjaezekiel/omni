@@ -1175,7 +1175,7 @@ below.
 - `Array<Any>` needs a boxed dynamic value representation — belongs
   with generics. `map`/`filter`/`reduce` need function values — belong
   with closures.
-- The panic path uses POSIX `write`, so Windows will need `_write`;
+- (Done, ADR #69.) The panic path uses POSIX `write`, so Windows will need `_write`;
   tracked with the rest of the per-platform work below.
 
 **Next in the confirmed priority order: M26 — Classes/ARC**, which also
@@ -2141,7 +2141,7 @@ builtins outright, so a compiled program could not fail deliberately.
   panic's own message is released first, so the count is the program's
   own.
 - `emit_panic` writes via POSIX `write`, so Windows still needs `_write`
-  (tracked with the rest of the Windows port).
+  (tracked with the rest of the Windows port; done in ADR #69).
 
 ### M32 — `Option`/`Result` inspection builtins natively ✅
 
@@ -3218,7 +3218,10 @@ before any of E1–E3:
   today's scale; a 100k-line program would take roughly 40 seconds, and
   `omnic` itself is 3,844 lines and growing.
 
-## Toolchain distribution (future, not started)
+## Toolchain distribution (desktop started; mobile not)
+
+> Windows ships an installer with LLVM and a linker inside (ADR #69).
+> macOS and Linux still use the machine's own `cc`.
 
 Not a near-term milestone — written down now, while fresh, so it's
 tracked rather than lost. The actual end goal (stated directly by the

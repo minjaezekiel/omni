@@ -69,6 +69,9 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 IS_MACOS = platform.system() == "Darwin"
+#: No LeakSanitizer and no scribbling allocator there, and the bundled
+#: linker carries no AddressSanitizer. Reported as not run, never as ok.
+IS_WINDOWS = platform.system() == "Windows"
 
 #: macOS: fill fresh blocks (`MallocPreScribble`) and freed ones
 #: (`MallocScribble`). **`MallocNanoZone=0` is load-bearing** — the nano
@@ -108,18 +111,15 @@ def _compile(path: Path, *, instrument: bool = False, optimize: bool = True) -> 
 def _link(path: Path, obj: bytes, *, asan: bool = False) -> str:
     from omnilang.cli import _parse, _read_source
     from omnilang.ffi import link_flags
+    from omnilang.linker import executable_path, link
 
     program = _parse(_read_source(str(path)), path)[0]
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as f:
         f.write(obj)
         object_path = f.name
-    binary = object_path.replace(".o", "_bin")
+    binary = executable_path(object_path.replace(".o", "_bin"))
     flags = ["-fsanitize=address", "-g"] if asan else []
-    result = subprocess.run(
-        ["cc", object_path, "-o", binary, *flags, *link_flags(program)],
-        capture_output=True,
-        text=True,
-    )
+    result = link(object_path, binary, [*flags, *link_flags(program)])
     os.unlink(object_path)
     if result.returncode != 0:
         raise Failure(f"link failed: {result.stderr[:400]}")
@@ -131,7 +131,7 @@ def _run(binary: str, env: dict | None = None):
     environment.update(env or {})
     # Omni's own programs are small; a hang is a bug, not a slow test.
     return subprocess.run(
-        [binary], capture_output=True, text=True, env=environment, timeout=300
+        [binary], capture_output=True, encoding="utf-8", env=environment, timeout=300
     )
 
 
@@ -170,7 +170,7 @@ def check(path: Path, quick: bool = False) -> dict[str, str]:
         interpreted = subprocess.run(
             [sys.executable, "-m", "omnilang.cli", "run", str(path)],
             capture_output=True,
-            text=True,
+            encoding="utf-8",
             cwd=str(HERE),
             timeout=1800,
         )
@@ -201,6 +201,9 @@ def check(path: Path, quick: bool = False) -> dict[str, str]:
             results["alloc == free"] = "ok" if live == 0 else f"{live} STILL LIVE"
 
         # -- 7: the allocator, made hostile ------------------------------
+        if IS_WINDOWS:
+            results["scribble, leaks, asan"] = "n/a (not available on Windows)"
+            return results
         scribbled = _run(native, scribble_env())
         results["scribbling allocator"] = (
             "ok"

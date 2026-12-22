@@ -28,6 +28,12 @@ INTERPRETER = ROOT / "interpreter"
 # `omni build`.
 llvmlite_datas, llvmlite_binaries, llvmlite_hidden = collect_all("llvmlite")
 
+# Windows only: the linker `omni build` needs, staged by
+# packaging/windows/build.py. As `datas`, so that PyInstaller copies the
+# directory as it is instead of analysing the DLLs in it.
+linker_dir = os.environ.get("OMNI_BUNDLE_LINKER")
+linker_datas = [(linker_dir, "linker")] if linker_dir else []
+
 a = Analysis(
     [str(ROOT / "packaging" / "omni_entry.py")],
     pathex=[str(INTERPRETER)],
@@ -36,7 +42,7 @@ a = Analysis(
     # source tree, so `import "std/regex.om"` has to resolve against the
     # bundle — see `parser._omni_home`. Placed at the bundle root
     # because that is what `sys._MEIPASS` points at.
-    datas=llvmlite_datas + [(str(ROOT / "std"), "std")],
+    datas=llvmlite_datas + [(str(ROOT / "std"), "std")] + linker_datas,
     hiddenimports=llvmlite_hidden + collect_submodules("omnilang"),
     hookspath=[],
     runtime_hooks=[],

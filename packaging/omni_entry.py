@@ -14,4 +14,9 @@ if __name__ == "__main__":
     # than forks, or a subprocess re-runs the whole CLI. Omni does not
     # use multiprocessing itself; a dependency might.
     multiprocessing.freeze_support()
+    # The Windows installer's private way in; see windows_path.py.
+    if sys.argv[1:2] == ["--installer-path"]:
+        from omnilang.windows_path import main as edit_path
+
+        sys.exit(edit_path(sys.argv[2:]))
     sys.exit(main())

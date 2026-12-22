@@ -6673,3 +6673,100 @@ mechanism is pinned, not the time:
 - `omni.int.add`/`multiply` stay under 20 lines, and every
   `omni.overflow.*` helper is `cold` and `noreturn`;
 - the checking intrinsics are still in the IR, which is the safety claim.
+
+
+## 69. Windows: a port, an installer, and what the first real run found
+
+**Status**: accepted and implemented. Verified by hand on Windows 11
+x86_64; the CI and release jobs are written and have not run yet.
+
+**Context**: ADR #63 left Windows as "unimplemented rather than
+untested". The first run of the untouched test suite there gave
+**361 failed, 1374 passed**.
+
+### Decisions
+
+- **The installer carries the linker.** macOS and Linux have a one-line
+  way to get `cc`; Windows has none. So the bundle includes LLVM's
+  `ld.lld` and the mingw-w64 C runtime. Visual Studio's libraries cannot
+  be redistributed, which is why the target is `windows-gnu` and not
+  `windows-msvc`. Cost: 87 MB unpacked, 24 MB of download.
+- **One module links**, `omnilang/linker.py`: `omni build`, `omni exec`,
+  `verify.py`, the benchmarks and the tests. ADR #63's lesson, applied.
+- **Output is UTF-8 with bare newlines**, the same bytes as elsewhere.
+- **NSIS, per-user, no administrator prompt.** PATH is edited by
+  `omnilang/windows_path.py`, because NSIS truncates strings at 1024
+  characters and would write a long PATH back cut short.
+
+### What broke, and what fixed it
+
+| Problem on Windows | Fix | Regression test |
+|---|---|---|
+| No linker, and `cc` hard-coded | bundled `ld.lld` | `test_windows_prefers_the_bundled_linker` |
+| **The bundled linker would not start**: `libunwind.dll` was missing | ship it, and start the staged linker during the build | `test_the_build_ships_the_dlls_the_linker_loads` |
+| That failure printed `linking failed:` and nothing else | report the exit code | `test_a_linker_that_dies_silently_is_still_reported` |
+| `read`/`write`/`lseek` count in 32 bits, so a failure's -1 read as success | `_read`/`_write` in a loop, `_lseeki64` | `test_file_io_agrees_in_both_runtimes` |
+| `errno` is `_errno()`; files open in text mode | named per platform; `O_BINARY` | the same test |
+| Source and output used the legacy code page | UTF-8 everywhere, byte-order marks accepted | `test_source_reads_the_same_from_every_common_encoding`, `test_output_is_utf8_with_bare_newlines` |
+| `args` arrived in the legacy code page | a UTF-8 manifest linked into each program | `test_arguments_and_file_names_are_utf8_natively` |
+| 1 MB stack, against 8 MB elsewhere | link with 8 MB | `test_a_compiled_program_has_an_8_mb_stack` |
+| No `libc`/`libm`; `getpid` exported as `_getpid` | both map to the C runtime | `test_libc_names_resolve_in_omni_run` |
+| `labs` takes a `long`, 32 bits there | the examples use `llabs` | `examples/16` |
+
+**One bug was not Windows' at all.** A compiled program displayed
+`Ok(None)` as `Ok(false)`: `None` is stored as an `i1`, and the renderer
+went by storage type. Every platform had it. The new file test was the
+first to compare that output across runtimes
+(`test_none_is_displayed_as_nil_in_both_runtimes`).
+
+The remaining failures were tests that assumed a Unix machine:
+backslashes in paths pasted into Omni source, the `resource` module, and
+`write_text` adding `\r`. Peak memory is now measured natively on
+Windows rather than skipped.
+
+### Result
+
+- Test suite: **1752 passed, 0 failed**, 27 skipped (26 need macOS' `leaks`).
+- `verify.py`: 40 of 40 programs, for output, optimised against
+  unoptimised, and `alloc == free`.
+- The installed `omni.exe`, with only `System32` on PATH: 40 of 40
+  programs agree between `omni run` and `omni exec`.
+- `regex_sweep.py --native`: 4836 cases, zero disagreements.
+- Install, reinstall and uninstall: PATH restored exactly, files the
+  user saved beside the examples kept, and a folder holding somebody
+  else's files refused.
+
+### Known and not done
+
+- **Leaks, AddressSanitizer and the scribbling allocator do not run on
+  Windows.** `verify.py` reports them as `n/a`, not `ok`. `alloc == free`
+  is the only memory oracle there.
+- **The installer is unsigned**, so SmartScreen warns.
+- **The wizard has been seen but not clicked through**; the installs
+  above were silent ones.
+- **`compiler/bootstrap.sh` has not been run on Windows.**
+- **Linked with the `gcc` fallback, `args` outside the legacy code page
+  are not UTF-8**: the manifest comes with the bundled linker only.
+- **`stress/dynamic_and_ffi.om` writes to `/tmp`**, which Windows lacks,
+  so its file section checks only that both runtimes fail alike.
+- **A compiled program leaves the console's output code page at UTF-8.**
+
+### Next steps, in order
+
+1. **Rerun macOS and Linux.** This work changed shared code (`cli.py`,
+   `ffi.py`, `lexer.py`, the LLVM backend) and was tested only on
+   Windows. In `interpreter/`: `python -m pytest -q`, then
+   `python verify.py`.
+2. **Click through the wizard once** on Windows, including the PATH
+   checkbox and the uninstaller.
+3. **Push a branch and open a pull request**, and watch the new `windows`
+   job in `ci.yml`. Then start `release.yml` by hand
+   (`workflow_dispatch`), which builds and tests the installer without
+   publishing anything.
+4. **Decide on code signing**, or tell users to expect SmartScreen.
+5. **Tag `v0.1.0`.** That publishes the installer and the macOS and Linux
+   archives together.
+
+To work on Windows from source: `pip install -e "./interpreter[native]"
+pytest`, then `python packaging/windows/build.py --stage-linker`, and set
+`PYTHONUTF8=1` before running the tests.

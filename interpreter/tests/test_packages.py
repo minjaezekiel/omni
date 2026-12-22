@@ -33,6 +33,7 @@ import pytest
 from omnilang.errors import OmniError, ResolveNameError
 from omnilang.infer import TypeChecker
 from omnilang.lexer import tokenize
+from omnilang.linker import executable_path, have_linker, link
 from omnilang.loader import splice
 from omnilang.parser import Parser
 from omnilang.resolver import DefaultResolver
@@ -110,7 +111,7 @@ def test_two_packages_may_each_export_the_same_name(workspace):
 def test_the_native_binary_and_the_interpreter_agree(workspace):
     """The oracle. A package import must not be a backend-only feature."""
     pytest.importorskip("llvmlite")
-    if not __import__("shutil").which("cc"):
+    if not have_linker():
         pytest.skip("no system linker")
     from omnilang.ffi import link_flags
     from omnilang.interpreter import Interpreter
@@ -136,10 +137,8 @@ def test_the_native_binary_and_the_interpreter_agree(workspace):
     with tempfile.TemporaryDirectory() as directory:
         obj = Path(directory) / "a.o"
         obj.write_bytes(compile_to_object(program, module_name="app"))
-        binary = Path(directory) / "a"
-        subprocess.run(
-            ["cc", str(obj), "-o", str(binary), *link_flags(program)], check=True
-        )
+        binary = Path(executable_path(str(Path(directory) / "a")))
+        link(str(obj), str(binary), link_flags(program)).check_returncode()
         compiled = subprocess.run([str(binary)], capture_output=True, text=True).stdout
 
     assert compiled == interpreted == "4\n8\n7\n4\n"
