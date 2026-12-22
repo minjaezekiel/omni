@@ -8674,25 +8674,80 @@ a wrong ABI.
   so its file section checks only that both runtimes fail alike.
 - **A compiled program leaves the console's output code page at UTF-8.**
 
-### Next steps, in order
+### What is required before Windows can be called done
 
-1. ~~Rerun macOS~~ — done, on the merge rather than only the port:
-   **2297 passed, 0 failed**, 7 skipped, 1 xfail, and `verify.py`
-   reports **all 46 programs passing every oracle** — output against
-   `omni run`, the optimiser off, `alloc == free`, the scribbling
-   allocator, `leaks --atExit` and AddressSanitizer. Linux still wants a
-   run; CI covers it.
-2. **Rerun Windows on the merged tree.** This is the open question. In
-   `interpreter/`: `python -m pytest -q`, then `python verify.py`. The
-   five shims above and the `dirent` offset are what to watch.
-3. **Click through the wizard once** on Windows, including the PATH
-   checkbox and the uninstaller.
-4. **Open a pull request** and watch the new `windows` job in `ci.yml`.
-   Then start `release.yml` by hand (`workflow_dispatch`), which builds
-   and tests the installer without publishing anything.
-5. **Decide on code signing**, or tell users to expect SmartScreen.
-6. **Tag `v0.1.0`.** That publishes the installer and the macOS and Linux
-   archives together.
+Ordered, and each item says what counts as finished. Items 2 and 3 are
+the ones that can still change the code; the rest are process.
+
+**1. Rerun macOS and Linux. — macOS done.**
+This work changed shared code and was tested on one platform at a time.
+
+- macOS, on the merged tree: **2297 passed, 0 failed**, 7 skipped,
+  1 xfail, and `verify.py` reports **all 46 programs passing every
+  oracle** — output against `omni run`, the optimiser off,
+  `alloc == free`, the scribbling allocator, `leaks --atExit` and
+  AddressSanitizer.
+- Linux: not run by hand. CI's `oracles (ubuntu-latest)` and
+  `self-hosting` jobs cover it, so a green pull request closes this.
+
+**2. Rerun Windows on the merged tree. — the open question.**
+Everything the merge added is unrun there. In `interpreter/`, with
+`PYTHONUTF8=1`:
+
+```
+python -m pytest -q
+python verify.py
+python stress/regex_sweep.py --native
+```
+
+Watch, in this order, because this is the order they will break in:
+
+- **Link failures first.** A missing symbol names itself. The five
+  shims above exist precisely so there are none; if one is still
+  wrong, `omni build` fails outright and says which.
+- **`list_dir`**, against `os.listdir`, over names of several lengths —
+  `tests/test_file_io.py` already does this. A wrong `dirent` offset
+  reads from the middle of a name, and the empty-name guard catches
+  only some of those.
+- **`random_bytes`**, which is the only caller of `BCryptGenRandom`.
+  Check it answers the right *number* of bytes as well as different
+  ones each call.
+- **`sleep_ns`** under a millisecond: it must advance `monotonic_ns()`,
+  not return instantly.
+- **`setenv`/`unsetenv`** round-tripping through `getenv`, including
+  removing a variable that is not there.
+- **`std/time.om`'s calendar**, which is the heaviest user of the new
+  clock, and `std/json.om`, the heaviest user of the new filesystem.
+
+Done when both commands are clean and `regex_sweep --native` reports
+zero disagreements, as they were on the pre-merge port.
+
+**3. Click through the installer wizard once**, on Windows, by hand.
+Every install verified so far was a silent one (`/S`). Cover: the
+components page, the directory page's refusal of a non-empty folder,
+the PATH checkbox both on and off, the Start Menu shortcut, the
+right-click "Run with Omni" verb, and the uninstaller — which must
+leave a file the user saved beside the examples alone and put PATH back
+byte for byte.
+
+**4. Watch CI on the pull request.** The `windows` job in `ci.yml` has
+never run. Then start `release.yml` by hand (`workflow_dispatch`): it
+builds the installer, installs it with only `System32` on PATH, runs
+`omni run`, `omni exec` and `opm`, uninstalls, and checks PATH was
+restored — all without publishing anything.
+
+**5. Decide on code signing.** The installer is unsigned, so SmartScreen
+warns on download. Either buy a certificate and wire it into
+`release.yml`, or say plainly in the README that "More info → Run
+anyway" is expected. Doing neither is the only wrong answer.
+
+**6. Tag `v0.1.0`.** That publishes the Windows installer, the macOS
+`.pkg` and the Linux archives together. Not before 1–4 are green.
+
+Deliberately **not** blocking a release, and tracked above under *Known
+and not done*: `compiler/bootstrap.sh` on Windows, `std/os/path.om`
+understanding `C:\` and backslashes, and leaks/ASan/scribble, which
+have no Windows equivalent and are reported as `n/a` rather than `ok`.
 
 To work on Windows from source: `pip install -e "./interpreter[native]"
 pytest`, then `python packaging/windows/build.py --stage-linker`, and set

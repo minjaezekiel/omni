@@ -3491,7 +3491,10 @@ for macOS and Linux:
   one-line way to get a `cc` and Visual Studio's libraries cannot be
   redistributed. `omnilang/linker.py` is now the one place that links.
   Verified by hand on Windows 11 x86_64; leaks, ASan and the scribbling
-  allocator do not run there. ADR #81.
+  allocator do not run there. ADR #81 — whose *What is required before
+  Windows can be called done* section is the open checklist, because
+  the port was merged forward over M44–M49 and that merge has not run
+  on Windows.
 - [ ] A `.deb`/`.rpm`. `install.sh` covers Linux; a distribution package
   is a policy commitment (dependencies, a maintainer, a repository)
   rather than a build script.
