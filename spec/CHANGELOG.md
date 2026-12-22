@@ -3,10 +3,15 @@
 ## Unreleased
 
 - **Windows x86_64 is supported**, with a graphical installer that needs
-  no administrator rights and includes a linker. See ADR #69.
+  no administrator rights and carries its own linker, and that installs
+  `opm` beside `omni`. `getentropy`, `setenv`, `unsetenv`, `nanosleep`
+  and `mkdir` are supplied there by shims over the C runtime Windows
+  does have. See ADR #81, which also says what about this is unrun.
 
-- **A compiled program displays `None` as `nil`.** `Ok(None)` printed as
-  `Ok(false)` natively and `Ok(nil)` under `omni run`, on every platform.
+- **A compiled program renders `Ok(None)` as `Ok(None)`.** It printed
+  `Ok(false)`: the unit value is an `i1`, and the variant renderer went
+  by storage type. The third of the three paths ADR #80 named, and wrong
+  on every platform.
 
 - **Source files may start with a byte-order mark**, in UTF-8 or UTF-16,
   which is how Windows editors and PowerShell save them. Any other
@@ -14,6 +19,172 @@
 
 - **`omni --version`**, and a missing source file is a one-line error
   instead of a Python traceback.
+
+- **Time.** `now_ns()`, `monotonic_ns()` and `sleep_ns()` as builtins,
+  and `std/time.om` on top: durations, the civil calendar, and RFC 3339
+  parsing and formatting. Nanoseconds as an `Int` rather than seconds as
+  a `Float`, because a Float cannot hold an epoch nanosecond count
+  without losing precision. UTC only. See
+  [spec/09](./09-standard-library.md) and ADR #77.
+
+- **The process and its environment.** `getenv`, `setenv`, `unsetenv`,
+  `environ`, `cwd`, `chdir`, `remove_file`, `rmdir`, `rename` and `pid`,
+  with `std/os.om` for the composite operations (`walk`, `remove_tree`,
+  `copy_file`, `write_under`, `home`, `temp_dir`, `env_or`, `is_file`)
+  and `std/os/path.om` for lexical path manipulation. `getenv` answers
+  an `Option`, because an unset variable and an empty one are different
+  states. `rmdir` removes one empty directory and is **not** recursive.
+  See ADR #78.
+
+  `std/os/path.om` is reachable both as `os.path` and as its own
+  import. `std/os.om` declares it with `export import` (see below), so
+  `os.path.join` resolves because `os` says it does. It exports `join`,
+  which shadows the builtin of that name under an *unqualified* import —
+  loudly, as a type error — which is why it is always reached through an
+  alias.
+
+- **SHA-256, HMAC-SHA256 and encodings**, in `std/crypto.om`, with
+  `random_bytes` as the only builtin because a CSPRNG has to come from
+  the operating system. Checked against CPython's `hashlib`, `hmac` and
+  `base64` rather than against copied test vectors. `random_bytes`
+  answers `Array<Int>` rather than `String`, since random bytes include
+  `0x00` and an Omni String cannot hold one. No password hashing
+  function is offered, deliberately. See ADR #79.
+
+- **`export import` — a submodule as a member of its parent.** A module
+  may declare a submodule as part of itself:
+
+  ```omni
+  export import "std/os/path.om" as path   // in std/os.om
+  ```
+
+  which makes `os.path.join("etc", "hosts")` resolve for anyone who
+  imports `std/os.om`. A qualified reference is no longer capped at two
+  segments, but the hazard the cap existed to prevent is still ruled
+  out: `os.path` resolves because `std/os.om` **declares** it, so no
+  other import anywhere in the program can change whether it works.
+  There is no partial-import state to be in. One level only — a
+  re-exported module may not re-export a third, since `a.b.c.d` has no
+  spelling — an alias is required, and a module is still not a value at
+  any depth. See [spec/14](./14-modules-and-packages.md) and ADR #80.
+
+- **`None` is spellable, as a type and as a value.** The type already
+  printed in signatures the compiler handed back — `write_file` answers
+  `Result<None, String>` — but could not be written down, so a function
+  forwarding that result could not declare its own return type.
+  `-> None` lowers as `void`, exactly like no annotation at all; inside
+  `Result<None, String>` it remains the one-bit unit, because an enum
+  variant's arity cannot differ between the checker and the layout.
+  `let x: None = f()` is refused, and `let x = None` with it: both ask
+  to store a value that does not exist. No existing program changes
+  meaning, because no existing program could contain the name.
+
+  `None` is also a **value** — the unit of the unit type, so that
+  `Ok(None)` can be built and `Result<None, String>` is constructible
+  rather than only forwardable. It is a builtin binding, like `none`
+  and `args`, so `let None = 5` shadows it by the ordinary scoping
+  rule. It is *not* `Option`'s empty variant, which is lowercase
+  `none`. `println(None)` prints `None`, and `None == None` is `true`.
+
+  `os.copy_file`, `os.write_under` and `std/json.om`'s `expect` answer
+  `Result<None, String>` as a result; every caller already discarded
+  the payload. `mkdir` and `append_file` keep their `Result<Bool,
+  String>` — see [spec/09](./09-standard-library.md). ADR #80.
+
+- **Fixed: a `var` holding a String and conditionally reassigned inside
+  a function failed to compile.** `var sign = "a"` followed by
+  `if n < 0 { sign = "b" }` produced `Instruction does not dominate all
+  uses!` from LLVM, while `omni run` executed it. A string literal's
+  pointer was emitted as an instruction in whichever block was current,
+  so a literal that outlived its block made the module malformed. It is
+  now a constant expression, which has no position and therefore
+  dominates every use. ADR #77.
+
+- **`==` compares structurally on every type that has it, in both
+  runtimes.** It previously worked on `Int`, `String` and `Float` in
+  compiled code and on everything in the reference interpreter, so
+  `Bool`, `Option`, `Result`, `Array`, `Map`, `Any` and any class with a
+  container field were programs `omni run` executed and `omni build`
+  refused. `a == b` on two `Bool`s was a compile error. See
+  [spec/03](./03-types-and-inference.md) and ADR #76.
+
+  Recursion goes all the way down, which **changes two answers** the
+  reference interpreter used to give: `[nan] == [nan]` is now `false`
+  (it was `true`, while `nan == nan` was already `false`), and
+  `[true] == [1]` is now `false` (it was `true`, while `true == 1` was
+  already `false`). Both came from handing a container to Python's `==`,
+  whose list comparison checks identity first and whose hashing treats
+  `True` as `1`; compiled code had always given the new answers. Rust
+  and Swift agree on the NaN case.
+
+  `==` and `!=` only: there is no structural ordering, so `<` on two
+  Arrays remains an error.
+
+  **`x in a` compares the same way**, which it did not in compiled code:
+  its comparison was a separate one that handled only scalars, so `in`
+  failed to compile for an Array of Arrays, of class instances, of
+  `Option`s or of `Any`. `true in [0, 1, 2]` is `false`, as
+  [spec/09](./09-standard-library.md) has always said.
+
+- **`x == none` is how you ask whether an option is empty.** It was a
+  type error — `cannot compare Option<Int> and Option<Any>` — because
+  `none` on its own is an `Option<Any>`, so `is_none()` was the only
+  way. The bare literal now adopts the other side's `Option` type. A
+  variable that genuinely holds an `Option<Any>` still does not compare
+  against an `Option<Int>`.
+
+- **A generic class literal takes its type arguments from the expected
+  type.** `let b: Bag<Int> = Bag { items: [] }` inferred `Bag<Any>`,
+  because an empty literal carries nothing to bind `T` from — accepted
+  by `omni run` and refused by `omni build`. The expected type now
+  pre-binds the parameters before the fields are checked. Inference from
+  content is unchanged where the literal has any.
+
+- **Building a string is no longer quadratic.** `acc = acc + piece`
+  allocated a new buffer and copied the whole accumulator into it every
+  time, so building `n` bytes copied `n²/2`. When the accumulator is a
+  local and nothing else references its buffer, the piece is now
+  appended in place, and a reallocation doubles the headroom — so 200
+  appends cost 5 allocations instead of 200, and 800 cost 7.
+
+  Observable behaviour is unchanged, including for a String that is
+  shared: `let b = a` before `a = a + "c"` leaves `b` as it was. The
+  two runtime checks that guarantee it, and why a literal is excluded
+  without a second test, are in ADR #73. `word_frequency` runs 32.8%
+  faster with 70.5% fewer allocations.
+
+- **`omni flatten` rewrites a module-qualified reference** to the bare
+  name, rather than printing a program that cannot compile.
+  `import geo` + `geo.area(3)` flattens to `area(3)`; a local that
+  shadows the alias keeps its field access. Two modules declaring one
+  name is refused, naming both. See
+  [spec/14](./14-modules-and-packages.md) and ADR #71.
+
+- **Packages have a manifest, and a tool that writes it — `opm`.**
+  [spec/14](./14-modules-and-packages.md) said "the package map — a name
+  to a directory — is the only thing the compiler needs to be told about
+  packages, and is what a manifest and a lockfile produce", and nothing
+  produced one: `import geo` could only answer "no package named 'geo'
+  is available". `omni.toml` and `omni.lock` are now normative **as the
+  source of that map and as nothing else** — the compiler reads them and
+  resolves against what they name, and has no code path that can fetch.
+
+  The map is discovered by walking up from the file being compiled,
+  never from the current directory, which is the resolution rule spec/14
+  already states. With no manifest the map is empty and resolution is
+  byte-for-byte what it was, so a program outside a project cannot
+  observe that any of this exists.
+
+  Three dependency sources — `path`, `git`, `url` — and no bare version,
+  because there is no registry: `geo = "1.2.3"` is a refusal naming the
+  three forms that work. git is pinned by commit id (a `rev = "main"` is
+  locked to the commit it pointed at, and the checkout is verified after
+  fetching); an archive by the SHA-256 of its bytes, checked before
+  anything is unpacked. **No build scripts**, no post-install hooks: no
+  code from a package is ever executed by installing it.
+
+  `opm init`, `opm add`, `opm remove`, `opm install`, `opm update`,
+  `opm list`. Reasoning, and why this is not `omni add`: ADR #69.
 
 - **`s[i]` no longer allocates.** Indexing a String returned a freshly
   heap-allocated one-character String, so a character-at-a-time scan

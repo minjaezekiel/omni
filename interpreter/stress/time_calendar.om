@@ -1,0 +1,149 @@
+// `std/time.om` under the five oracles.
+//
+// **Every timestamp here is a literal.** Output is compared against
+// `omni run`, so a program that printed `now()` would differ between
+// the two runs for a reason that is not a bug. The clocks are therefore
+// exercised only for properties that hold regardless of the reading —
+// that monotonic does not go backwards, and that a sleep waits.
+//
+// The loops are the point for the memory oracles: formatting allocates
+// a String per call and `civil_from_days` allocates an Array per
+// conversion, so an imbalance of one reference per iteration becomes
+// visible to `alloc == free` and `leaks` while the printed output stays
+// identical. See ADR #77.
+
+import "std/time.om" as time
+
+// -- fixed points ----------------------------------------------------
+
+let marks: Array<Int> = [
+    0,
+    1,
+    -1,
+    1000000000,
+    -1000000000,
+    1700000000123456789,
+    951782400000000000,
+    -2208988800000000000,
+    4107542400000000000
+]
+
+for m in marks {
+    println(time.format(m))
+}
+
+// -- the round trip, in a loop ---------------------------------------
+
+var exact = 0
+var i = 0
+while i < 400 {
+    let ns = (i - 200) * 86400000000000 + i * 1000000
+    let dt = time.utc(ns)
+    if time.timestamp(dt) == ns {
+        exact = exact + 1
+    }
+    i = i + 1
+}
+println("roundtrip " + to_string(exact))
+
+// -- format then parse, in a loop ------------------------------------
+
+var parsed = 0
+var j = 0
+while j < 300 {
+    let ns = (j - 150) * 3600000000000
+    let text = time.format(ns)
+    match time.parse_iso8601(text) {
+        case Ok(back) => {
+            if time.timestamp(back) == ns {
+                parsed = parsed + 1
+            }
+        }
+        case Err(_e) => {}
+    }
+    j = j + 1
+}
+println("reparsed " + to_string(parsed))
+
+// -- refusals, which build error Strings -----------------------------
+
+let bad: Array<String> = [
+    "2024-01-15T12:30:45+05:00",
+    "2024-02-30T00:00:00Z",
+    "2023-02-29T00:00:00Z",
+    "2024-01-15T24:00:00Z",
+    "2024-01-15T12:30:60Z",
+    "2024-01-15T12:30:45.Z",
+    "",
+    "nonsense"
+]
+var refused = 0
+var k = 0
+while k < 40 {
+    for text in bad {
+        match time.parse_iso8601(text) {
+            case Ok(_p) => {}
+            case Err(_e) => refused = refused + 1
+        }
+    }
+    k = k + 1
+}
+println("refused " + to_string(refused))
+
+// -- calendar queries ------------------------------------------------
+
+var leaps = 0
+var y = 1800
+while y < 2200 {
+    if time.is_leap_year(y) {
+        leaps = leaps + 1
+    }
+    y = y + 1
+}
+println("leaps " + to_string(leaps))
+
+var days = 0
+var yy = 2020
+while yy < 2025 {
+    var mm = 1
+    while mm <= 12 {
+        days = days + time.days_in_month(yy, mm)
+        mm = mm + 1
+    }
+    yy = yy + 1
+}
+println("days " + to_string(days))
+
+let sample = time.utc(1700000000000000000)
+println("weekday " + to_string(time.weekday(sample)))
+println("doy " + to_string(time.day_of_year(sample)))
+
+// -- durations -------------------------------------------------------
+
+println("seconds " + to_string(time.seconds(90)))
+println("millis " + to_string(time.millis(1500)))
+println("micros " + to_string(time.micros(250)))
+println("as_seconds " + to_string(time.as_seconds(2500000000)))
+
+// -- the clocks, only for properties that do not vary ----------------
+
+let before = time.monotonic()
+time.sleep_millis(5)
+let waited = time.elapsed(before)
+println("slept " + to_string(waited >= 5000000))
+
+var forward = true
+var last = time.monotonic()
+var n = 0
+while n < 2000 {
+    let reading = time.monotonic()
+    if reading < last {
+        forward = false
+    }
+    last = reading
+    n = n + 1
+}
+println("monotonic " + to_string(forward))
+
+let wall = time.now()
+println("wall sane " + to_string(wall > 1700000000000000000 && wall < 4000000000000000000))

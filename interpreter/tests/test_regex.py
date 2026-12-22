@@ -23,36 +23,13 @@ import tempfile
 
 import pytest
 
+import two_runtimes
+
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 def _run(body: str, *, native: bool) -> str:
-    """Run `body` with `std/regex.om` imported, through one runtime."""
-    source = 'import "std/regex.om"\n\n' + body
-    with tempfile.TemporaryDirectory() as tmp:
-        path = pathlib.Path(tmp) / "driver.om"
-        path.write_text(source)
-        from omnilang.cli import main as omni_main
-
-        if native:
-            binary = pathlib.Path(tmp) / "driver"
-            assert omni_main(["build", str(path), "-o", str(binary)]) == 0
-            done = subprocess.run([str(binary)], capture_output=True, text=True)
-        else:
-            done = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "import sys; from omnilang.cli import main; sys.exit(main(sys.argv[1:]))",
-                    "run",
-                    str(path),
-                ],
-                capture_output=True,
-                text=True,
-                cwd=str(ROOT / "interpreter"),
-            )
-        assert done.returncode == 0, done.stderr
-        return done.stdout
+    return two_runtimes.output(body, native=native, prelude='import "std/regex.om"\n\n')
 
 
 #: Both runtimes, for every test below. `omni run` is fast; the native

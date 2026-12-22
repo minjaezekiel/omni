@@ -198,6 +198,54 @@ Its *reuse* half — recycling a dying object's allocation for a new one
 of the same shape — is a separate optimization from elision and should
 be its own milestone after D3.
 
+**The dynamic form of reuse is older than Perceus and much cheaper to
+adopt.** Where Perceus *proves* uniqueness, a refcounted runtime can
+simply *test* it, at the point of use:
+
+- **Rust** — `String + &str` consumes the left operand by value and
+  appends into its existing buffer; `Arc::get_mut` and
+  `Arc::make_mut` test `strong == 1` with an `Acquire` load and hand
+  out `&mut` or clone accordingly. The ordering is the interesting
+  part: a count of 1 has to mean every write another thread made is
+  visible before this thread mutates.
+- **Swift** — `isKnownUniquelyReferenced`, the public form of the same
+  test, is what every copy-on-write collection in the standard library
+  is built on.
+- **CPython** — `unicode_concatenate`/`PyUnicode_Append` resize in place
+  when the refcount is 1, which is why `s += x` in a loop is not
+  quadratic in CPython despite `str` being immutable.
+
+**Measured here rather than taken on the citation** (§ ground rule), on
+this machine, in CPython 3.13 — `s += "x"` in a loop, once with the
+accumulator uniquely referenced and once with a second name bound to it
+each iteration so the refcount is never 1:
+
+| appends | `strong == 1` | aliased |
+|---|---|---|
+| 20,000 | 2.0 ms | 6.8 ms |
+| 40,000 | 4.5 ms | 29.1 ms |
+| 80,000 | 8.9 ms | 132.1 ms |
+
+Doubling the work doubles the first column and **quadruples** the
+second. That is the mechanism and its absence in one table: the
+refcount test is not an optimisation on top of a linear algorithm, it is
+what makes the algorithm linear. It is also why the aliasing case has to
+stay correct rather than merely fast — the fallback *is* the old
+quadratic behaviour, and Omni's is the same.
+
+All three pair the test with **geometric growth**, which is what makes
+the loop amortised O(1) rather than merely cheaper. Omni does this for
+`acc = acc + piece` on a String (ADR #73): the test is `strong == 1`
+with `acquire`, the capacity comes from the allocator
+(`malloc_size`/`malloc_usable_size`) so no object grows a field, and a
+reallocation doubles. Measured: 200 appends cost 5 allocations instead
+of 200.
+
+It does *not* make reuse analysis redundant — the static version removes
+the branch and generalises past one pattern on one type — but it is the
+cheapest way to find out what the prize is worth, and it is what the
+three implementations above all ship.
+
 **Recommendation for D3, in order:** (a) delete `dup` whose result is
 unused and `drop` of a `TRIVIAL` value, which is pure bookkeeping;
 (b) Lobster-style ownership matching across branches, so a value owned

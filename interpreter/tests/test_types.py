@@ -1634,3 +1634,99 @@ def test_a_method_must_also_return_on_every_path():
             "    def sign(self) -> Int { if self.n > 0 { return 1 } }\n"
             "}"
         )
+
+
+# -- M45: a generic class literal takes the expected type ----------------
+#
+# `Bag { items: [] }` has nothing in the literal to bind `T` from, so
+# bottom-up it synthesizes `Array<Any>` and the class comes out `Bag$Any`
+# where a `Bag$Int` was asked for. The reference interpreter does not
+# care — it is untyped at runtime — but the native backend refuses, so it
+# was a two-runtime divergence on an ordinary line of code. The fix
+# pre-binds the class's type parameters from the expected type, which is
+# only enough to make each field's declared type concrete before the
+# field's value is synthesized; the existing unification then arrives at
+# the right binding by itself. See ADR #76.
+
+
+def test_empty_array_literal_in_a_generic_class_literal():
+    check(
+        """
+        class Bag<T> { items: Array<T> }
+        let b: Bag<Int> = Bag { items: [] }
+        push(b.items, 1)
+        """
+    )
+
+
+def test_empty_map_literal_in_a_generic_class_literal():
+    check(
+        """
+        class Table<K, V> { rows: Map<K, V> }
+        let t: Table<String, Int> = Table { rows: {} }
+        t.rows["k"] = 1
+        """
+    )
+
+
+def test_a_generic_class_with_one_empty_field_and_one_given():
+    check(
+        """
+        class Pair<A, B> { first: A, second: B }
+        let p: Pair<Array<Int>, String> = Pair { first: [], second: "x" }
+        push(p.first, 1)
+        """
+    )
+
+
+def test_a_nested_generic_class_literal():
+    check(
+        """
+        class Bag<T> { items: Array<T> }
+        let b: Bag<Array<Int>> = Bag { items: [] }
+        push(b.items, [1])
+        """
+    )
+
+
+def test_an_expected_type_does_not_override_a_wrong_field():
+    """The pre-binding must not make a wrong field pass. With `T` bound
+    to `Int`, `["x"]` is checked against `Array<Int>` and has to fail —
+    otherwise this change would have traded a refusal for a miscompile.
+    """
+    with pytest.raises(OmniTypeError):
+        check(
+            """
+            class Bag<T> { items: Array<T> }
+            let b: Bag<Int> = Bag { items: ["x"] }
+            """
+        )
+
+
+def test_inference_from_content_still_wins_without_an_annotation():
+    """No expectation to pre-bind from, so this is the untouched
+    bottom-up path. Pinned because the fix must be additive: the
+    docstring on `_synth_with_expected` records that the bottom-up
+    machinery already handles the non-empty case correctly, and that is
+    the claim being kept."""
+    check(
+        """
+        class Bag<T> { items: Array<T> }
+        let b = Bag { items: [1, 2] }
+        push(b.items, 3)
+        """
+    )
+
+
+def test_an_any_argument_does_not_pre_bind():
+    """`Bag<Any>` carries `Any` because inference failed or because the
+    programmer asked for `Any`; either way, taking it as a binding would
+    spread it. Bottom-up still produces `Bag$Any` here, which is what
+    the annotation says."""
+    check(
+        """
+        class Bag<T> { items: Array<T> }
+        let b: Bag<Any> = Bag { items: [] }
+        push(b.items, 1)
+        """
+    )

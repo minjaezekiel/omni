@@ -1,0 +1,190 @@
+// The process and its filesystem.
+//
+//     import "std/os.om" as os
+//     import "std/os/path.om" as path
+//
+// **This module does not re-export the primitives.** `getenv`,
+// `setenv`, `cwd`, `exists`, `is_dir`, `list_dir`, `mkdir`,
+// `remove_file`, `rmdir`, `rename`, `read_file`, `write_file`,
+// `append_file`, `file_size`, `args` and `pid` are **builtins** and are
+// already in scope everywhere. Wrapping each in an `os.`-prefixed alias
+// would create a second name for one thing, which is how two names
+// drift apart.
+//
+// What is here is what the primitives do not give you: the composite
+// operations (`walk`, `remove_tree`, `copy_file`), and the two or three
+// environment lookups every program makes (`home`, `temp_dir`,
+// `env_or`). Each one is several primitives with a decision in the
+// middle, which is exactly what belongs in a library rather than a
+// builtin.
+//
+// `path` is a separate module, not `os.path`: Omni has no namespace
+// tree (spec/14), and `std/os/path.om` documents why.
+
+// **Re-exported**, so a file importing this module reaches
+// `os.path.join(...)` without importing the submodule itself.
+//
+// `os.path` is a member of `os` because *this line* says so, not
+// because the importing file happened to import `std/os/path.om` —
+// which is exactly what makes a three-segment reference safe where a
+// general namespace tree would not be. See ADR #80.
+export import "std/os/path.om" as path
+
+//: The current user's home directory, if the environment names one.
+//:
+//: An `Option`, because `HOME` genuinely can be unset — in a daemon, a
+//: container, or a cron job — and a program that assumes otherwise
+//: writes to a path beginning `/` by accident.
+export def home() -> Option<String> {
+    return getenv("HOME")
+}
+
+//: The directory for temporary files.
+//:
+//: `TMPDIR` when set, `/tmp` otherwise, which is the rule
+//: `tempfile.gettempdir` and `mktemp(3)` both follow. Not an `Option`:
+//: there is always an answer, because `/tmp` is the answer when there
+//: is nothing better.
+export def temp_dir() -> String {
+    match getenv("TMPDIR") {
+        case Some(dir) => {
+            if len(dir) > 0 {
+                return dir
+            }
+            return "/tmp"
+        }
+        case none => return "/tmp"
+    }
+}
+
+//: An environment variable, or `fallback` when it is unset.
+//:
+//: **Unset only.** A variable set to the empty string returns the empty
+//: string, not the fallback: `PAGER=""` means "no pager", and
+//: collapsing the two would make that unsayable. This is the whole
+//: reason `getenv` is an `Option`.
+export def env_or(name: String, fallback: String) -> String {
+    match getenv(name) {
+        case Some(value) => return value
+        case none => return fallback
+    }
+}
+
+//: Whether `p` names something that is not a directory.
+//:
+//: `exists(p) && !is_dir(p)` — two syscalls, and deliberately not one:
+//: answering it with `stat` would mean reading `st_mode` at a
+//: hardcoded offset that differs between Darwin and glibc (ADR #74).
+export def is_file(p: String) -> Bool {
+    return exists(p) && !is_dir(p)
+}
+
+//: Every file beneath `root`, depth first, as full paths.
+//:
+//: Directories themselves are **not** included — a caller that wants
+//: them can test `is_dir`, while a caller that wants to read every file
+//: would otherwise have to filter. Symlinked directories are not
+//: followed, because `list_dir` does not tell us a symlink from a
+//: directory and a loop would not terminate; a symlink appears as the
+//: file it is named by.
+export def walk(root: String) -> Result<Array<String>, String> {
+    var found: Array<String> = []
+    match collect_into(root, found) {
+        case Ok(_done) => return Ok(found)
+        case Err(e) => return Err(e)
+    }
+}
+
+//: `walk`'s recursion. Appends into `into`, which is an Array and so is
+//: a handle — the recursion shares one buffer rather than concatenating
+//: a new Array per directory, which would be quadratic in the depth.
+def collect_into(dir: String, into: Array<String>) -> Result<Bool, String> {
+    match list_dir(dir) {
+        case Err(e) => return Err(e)
+        case Ok(names) => {
+            for name in names {
+                let full = path.join(dir, name)
+                if is_dir(full) {
+                    match collect_into(full, into) {
+                        case Err(e) => return Err(e)
+                        case Ok(_done) => {}
+                    }
+                } else {
+                    push(into, full)
+                }
+            }
+            return Ok(true)
+        }
+    }
+}
+
+//: Delete `root` and everything under it.
+//:
+//: **The recursion is here, in Omni, on purpose.** `rmdir` the builtin
+//: removes one empty directory and nothing else, because an unbounded
+//: delete behind a short name is how a wrong path destroys everything
+//: reachable. This function is that operation spelled out, with the two
+//: guards that make the usual catastrophe impossible: an empty path and
+//: `/` are refused outright.
+//:
+//: Still not safe against a hostile filesystem — a symlink swapped in
+//: mid-walk is a race no userspace loop can close — so it is for trees
+//: the program itself created, which is what the guards assume.
+export def remove_tree(root: String) -> Result<Bool, String> {
+    if len(root) == 0 {
+        return Err("remove_tree refuses an empty path")
+    }
+    let cleaned = path.normalize(root)
+    if cleaned == "/" {
+        return Err("remove_tree refuses '/'")
+    }
+    if !exists(cleaned) {
+        // Already gone is success, for `mkdir -p`'s reason: the caller
+        // wanted it absent and it is absent.
+        return Ok(true)
+    }
+    if !is_dir(cleaned) {
+        return remove_file(cleaned)
+    }
+    match list_dir(cleaned) {
+        case Err(e) => return Err(e)
+        case Ok(names) => {
+            for name in names {
+                match remove_tree(path.join(cleaned, name)) {
+                    case Err(e) => return Err(e)
+                    case Ok(_done) => {}
+                }
+            }
+        }
+    }
+    return rmdir(cleaned)
+}
+
+//: Copy a file's contents to a new path, replacing what is there.
+//:
+//: Whole-file, through memory, because that is what `read_file` and
+//: `write_file` give us; it is not for files larger than will fit. It
+//: copies **contents only** — not the mode, owner or timestamps — and
+//: says so rather than implying a `cp -p` it does not do.
+export def copy_file(source: String, destination: String) -> Result<None, String> {
+    match read_file(source) {
+        case Err(e) => return Err(e)
+        // `write_file` answers `Result<None, String>`, which since M49
+        // is a type this function can *declare* — so its result is
+        // forwarded rather than unwrapped and rebuilt as an `Ok(true)`
+        // carrying nothing. ADR #80.
+        case Ok(contents) => return write_file(destination, contents)
+    }
+}
+
+//: Create `dir` and write `contents` to `name` inside it, in one step.
+//:
+//: The pairing that every "write my output somewhere" path needs, and
+//: the one people get wrong by writing the file before the directory
+//: exists.
+export def write_under(dir: String, name: String, contents: String) -> Result<None, String> {
+    match mkdir(dir) {
+        case Err(e) => return Err(e)
+        case Ok(_made) => return write_file(path.join(dir, name), contents)
+    }
+}

@@ -380,6 +380,26 @@ def process(n: Int) {
 — it unwinds past every enclosing call, including out of a `spawn`ed
 async task. See `examples/14_exit_and_panic_model.om`.
 
+**When success carries nothing, say so**: `Result<None, String>`. `None`
+is the unit type — one value, written `None` — so the result reports
+only whether the work happened:
+
+```
+def save(path: String, body: String) -> Result<None, String> {
+    return write_file(path, body)      // already Result<None, String>
+}
+
+def check(n: Int) -> Result<None, String> {
+    if n < 0 { return Err("negative") }
+    return Ok(None)                    // nothing to carry
+}
+```
+
+Use it rather than a `Result<Bool, ...>` whose `true` means nothing.
+`None` is an ordinary name, not a keyword, so `let None = 5` shadows it
+like any other binding — and it cannot be *stored*, since `let x = None`
+asks for a variable holding nothing.
+
 ### 3.7 Null safety — `Option<T>`, `.?`, `??`
 
 ```
@@ -394,7 +414,14 @@ println(opt_box.?value)            // Some(7) — optional chaining
 ```
 
 No implicit null anywhere — a value is either its declared type or
-explicitly `Option<T>`. Note the chaining operator is `.?`, **not** the
+explicitly `Option<T>`.
+
+**`none` is not `None`.** Lowercase `none` is `Option`'s empty case —
+"a value of this type is missing". Capitalised `None` is the unit type
+and its single value (§3.6) — "there was never a value to have". An
+`Option<Int>` that is `none` might have held an `Int`; a
+`Result<None, String>` that is `Ok(None)` succeeded and had nothing to
+return. Note the chaining operator is `.?`, **not** the
 more familiar `?.` — `?.` would collide with the existing `?` try-operator
 followed by ordinary `.member` access (`result?.field` already meant
 "unwrap then access a field" before optional chaining existed), so
@@ -523,11 +550,17 @@ println(toml.parse(text))
 ```
 
 **Every import binds exactly one name, or an explicit list of names.**
-`import geo.vec` binds `vec`, not a navigable `geo` — so a qualified
-reference is always two segments, and `geo.vec.f()` is an error. That is
-Go's rule, and it is why a partially-imported package (where `import a`
-makes `a.b.c()` work or not depending on what else got imported first)
-cannot happen here.
+`import geo.vec` binds `vec`, not a navigable `geo` — so `geo.vec.f()`
+is an error. That is Go's rule, and it is why a partially-imported
+package (where `import a` makes `a.b.c()` work or not depending on what
+else got imported first) cannot happen here.
+
+A third segment exists in exactly one case: a module that the one you
+imported **declared as its own member**, with `export import` (§3.19,
+and spec/14). `os.path.join` works because `std/os.om` says `path` is
+part of it — not because anything else imported `std/os/path.om`. The
+name belongs to the module you asked for, so there is still no
+import-order dependence and still nothing to navigate.
 
 A **module is not a value**: `let m = geo` is an error that tells you to
 write `geo.name` instead. A module path is static, as in Rust, Go and
@@ -548,6 +581,69 @@ Full details — symbol mangling, resolution rules, containment,
 initialization order — are in
 [spec/14-modules-and-packages.md](../spec/14-modules-and-packages.md),
 and the reasoning is ADR #64.
+
+### 3.11b Packages — `opm`
+
+`import json` needs somewhere to look, and that somewhere is a manifest.
+`opm` is the Omni package manager — a separate command from `omni`, the
+way `cargo` is separate from `rustc`, and it ships in the same
+toolchain.
+
+```
+opm init                                    # writes omni.toml
+opm add geo --path ../geo                   # a directory
+opm add json --git https://github.com/you/json.om --rev v1.2.0
+opm add toml --url https://example.com/toml-1.0.0.tar.gz
+opm install                                 # fetch and verify
+opm list                                    # the locked graph
+```
+
+`omni.toml` is the manifest you edit; `omni.lock` is generated, and you
+commit it:
+
+```toml
+[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+geo  = { path = "../geo" }
+json = { git = "https://github.com/you/json.om", rev = "v1.2.0" }
+toml = { url = "https://example.com/toml-1.0.0.tar.gz", version = "^1.0.0" }
+```
+
+Three sources — `path`, `git`, `url` — and **no bare version**, because
+there is no registry yet; a bare `geo = "1.2.3"` is an error naming the
+three forms that do work. A package's root module is its `lib.om`
+(`import geo`), and `import geo.vec` is `geo/vec.om`.
+
+**The pin is the point.** `rev = "main"` in the manifest is resolved to
+a 40-hex commit in `omni.lock` and verified after checkout, so a branch
+that moves does not move your project; an archive is pinned by the
+SHA-256 of its bytes, checked before anything is unpacked. `opm update`
+is the only thing that moves a pin.
+
+**There are no build scripts.** Nothing in a package is ever executed by
+installing it — no `build.rs`, no post-install hook, no plugin. And the
+compiler cannot fetch at all: `omni run` *reads* `omni.toml` and
+`omni.lock` and has no code path that reaches the network, which is why
+this is `opm add` and not `omni add`.
+
+Fetched sources land in `.omni/packages/`, which `opm init` adds to your
+`.gitignore` — they are reproducible from the lockfile, so they are
+build output rather than source.
+
+Dependencies are not installed? Only the files that import them fail,
+and the error says what to do:
+
+```
+package 'json' is declared in omni.toml but not installed — run `opm install`
+```
+
+The manifest is found by walking up from the file being compiled, never
+from the current directory, so `omni run app/main.om` and `cd app &&
+omni run main.om` see the same packages. Reasoning and the full list of
+what `opm` deliberately does not do: ADR #69.
 
 ### 3.12 FFI
 
@@ -817,6 +913,192 @@ has an xorshift64 that matches a reference implementation exactly, and
 `interpreter/stress/bitwise.om` runs a Sieve of Eratosthenes over a
 `UInt64` bitset.
 
+### 3.17 Comparing values
+
+`==` and `!=` compare **contents**, never addresses, on every type:
+
+```omni
+class Point { x: Int, y: Int }
+Point { x: 1, y: 2 } == Point { x: 1, y: 2 }   // true
+
+[1, 2, 3] == [1, 2, 3]                          // true
+{"a": 1} == {"a": 1}                            // true -- order is irrelevant
+Some(3) == Some(3)                              // true
+Ok(1) == Err(1)                                 // false -- the variant differs
+```
+
+Two values built separately are equal if their contents are, which is
+what you almost always want and what Python gives you. It recurses as
+deep as the value goes, so an `Array<Map<String, Point>>` compares fine.
+
+Only equality, though — there is no structural ordering. `<` on two
+Arrays is an error rather than a lexicographic guess.
+
+Two rules worth knowing, because a shallower implementation would give
+different answers:
+
+```omni
+let nan: Float = 0.0 / 0.0
+nan == nan          // false, as in every IEEE 754 language
+[nan] == [nan]      // false -- the element is compared, not the container
+
+let yes: Any = true
+let one: Any = 1
+yes == one          // false -- `true` is not `1`, however it is stored
+[yes] == [one]      // false, for the same reason, one level in
+```
+
+To ask whether an `Option` is empty, compare it with `none`:
+
+```omni
+let found: Option<Int> = lookup("k")
+if found == none {
+    println("nothing there")
+}
+```
+
+`is_none()` and `is_some()` do the same job and read better in a chain.
+
+### 3.18 Time
+
+```omni
+import "std/time.om" as time
+
+let started = time.monotonic()      // for measuring; never goes backwards
+work()
+println("took " + to_string(time.as_millis(time.elapsed(started))) + "ms")
+
+println(time.format(time.now()))    // 2024-01-15T12:30:45.123456789Z
+```
+
+Durations are `Int` nanoseconds everywhere — one machine word, no
+allocation, and exact. `time.seconds(3)`, `time.millis(250)` and
+`time.micros(7)` build them; `time.as_seconds` and `time.as_millis`
+convert out, which is the one place precision is given away.
+
+Use `time.now()` for a *timestamp* and `time.monotonic()` for a
+*duration*. They are not interchangeable: the wall clock is adjustable,
+so NTP can step it backwards and a duration measured with it can come
+out negative.
+
+The calendar is UTC:
+
+```omni
+let dt = time.utc(1700000000000000000)
+println(to_string(dt.year) + "-" + to_string(dt.month))  // 2023-11
+println(to_string(time.weekday(dt)))                      // 2 (Tuesday, ISO)
+println(time.iso8601(dt))
+match time.parse_iso8601("2024-02-29T00:00:00Z") {
+    case Ok(when) => println(to_string(time.timestamp(when)))
+    case Err(e) => println("bad timestamp: " + e)
+}
+```
+
+`parse_iso8601` requires the trailing `Z`. A numeric offset is refused
+rather than quietly read as UTC, because `+05:00` treated as `Z` is
+wrong by five hours and looks like it worked. There is no local time:
+that needs the IANA time-zone database, which changes several times a
+year, and a stale embedded copy is worse than none.
+
+### 3.19 The process, the environment, and paths
+
+```omni
+import "std/os.om" as os                    // os.path.join(...) works
+import "std/os/path.om" as path             // or import it directly
+```
+
+Reachable either way. `std/os.om` declares the submodule as a member of
+itself —
+
+```omni
+export import "std/os/path.om" as path
+```
+
+— so `os.path` resolves because `os` **says it does**, not because
+something else in the program happened to import it first. Importing
+`std/os/path.om` on its own still works, and gives you the shorter
+`path.join`; `os.path.join` is the same function reached through its
+parent. (Python's `os.path` is a separate module too, which is why it is
+spelled this way rather than being merged into `os`.)
+
+One level only: a re-exported module may not re-export a third, because
+`a.b.c.d` has no spelling. And `os.path` is not a value — `let p =
+os.path` is an error, the same way a bare module alias always was.
+
+```omni
+println(os.path.join("etc", "hosts"))       // etc/hosts
+println(path.join("etc", "hosts"))          // the same function
+println(path.basename("/var/log/x.log"))    // x.log
+println(path.extension("a.tar.gz"))         // .gz
+println(path.normalize("a//b/./c/../d"))    // a/b/d
+```
+
+Path functions are pure text and never touch the disk, so they cannot
+fail — and they do not follow symlinks, so `normalize` may name a
+different file than resolving the path would.
+
+The environment, where "unset" and "empty" are different answers:
+
+```omni
+match getenv("EDITOR") {
+    case Some(editor) => println("editor: " + editor)
+    case none => println("no EDITOR set")
+}
+println(os.env_or("PAGER", "less"))   // falls back only when unset
+```
+
+Files and directories:
+
+```omni
+match os.walk("/tmp/project") {
+    case Ok(files) => for f in files { println(f) }
+    case Err(e) => println(e)
+}
+match os.write_under("/tmp/out/reports", "today.txt", body) {
+    case Ok(_done) => println("written")
+    case Err(e) => println(e)
+}
+```
+
+`rmdir` removes **one empty** directory. For a whole tree use
+`os.remove_tree`, which recurses and refuses `""` and `/` — the builtin
+is not recursive on purpose, because an unbounded delete behind a short
+name is how a wrong path destroys everything reachable.
+
+### 3.20 Hashing and randomness
+
+```omni
+import "std/crypto.om" as crypto
+
+println(crypto.sha256("abc"))
+println(crypto.hmac_sha256(secret_key, message))
+
+match crypto.random_token(24) {
+    case Ok(session_id) => println(session_id)
+    case Err(e) => println("no entropy: " + e)
+}
+```
+
+Compare secrets with `crypto.constant_time_equal`, not `==`: `==`
+returns at the first difference, so how long it takes reveals how many
+leading bytes an attacker guessed right — enough to forge a signature
+one byte at a time.
+
+```omni
+if crypto.constant_time_equal(expected_mac, crypto.hmac_sha256(key, body)) {
+    accept()
+}
+```
+
+`random_bytes(n)` gives `Array<Int>` rather than a String, because
+random bytes include `0x00` and an Omni String cannot hold one.
+`crypto.hex_encode` and `crypto.base64_encode` turn bytes into text.
+
+**Do not hash passwords with this.** A password needs a deliberately
+slow, memory-hard function (scrypt, Argon2); SHA-256 is built to be
+fast, which is exactly wrong for the job. Omni does not ship one yet, so
+use a vetted external tool rather than `sha256`.
+
 ## 4. Standard library
 
 Full signatures: [spec/09-standard-library.md](../spec/09-standard-library.md).
@@ -855,7 +1137,28 @@ Everything below is a **free function** — `push(arr, x)`, never
   ([§3.15](#315-regular-expressions)), reached with
   `import "std/regex.om"`. This is the preferred shape for anything new:
   a module both runtimes execute *as Omni* cannot drift between them.
-- **Explicitly out of scope for v1**: network I/O, `read_line`.
+- **Filesystem**: `exists`, `is_dir`, `file_size`, `mkdir` (parents
+  included, idempotent), `append_file`, `list_dir` (sorted, without `.`
+  and `..`) — alongside the existing whole-file `read_file`/`write_file`.
+- **Time**: `std/time.om` — clocks, durations, the UTC civil calendar,
+  RFC 3339.
+- **Process/filesystem**: `std/os.om` and `std/os/path.om` — the
+  environment, directory walking, lexical path manipulation.
+- **Cryptography**: `std/crypto.om` — SHA-256, HMAC-SHA256, hex,
+  base64, constant-time comparison, CSPRNG tokens.
+- **JSON**: `std/json.om` — `parse`/`render` plus `Option`-returning
+  accessors. The document is a recursive `enum`, so reading a field is a
+  checked `match` rather than a cast. Written in Omni.
+- **Bytes**: `byte_at(s, i)` and `from_byte(v)` — the two directions
+  between a byte and a number, which UTF-8, hex, base64 and hashing all
+  need and which nothing provided before.
+- **Sorting**: `sort(arr)` for `Int`/`Float`/`String` (in place,
+  unstable, introsort) and `sort_with(arr, less)` for any element type
+  and any ordering (in place, **stable**) —
+  `sort_with(people, def (a: P, b: P) -> Bool { return a.age > b.age })`.
+- **Standard input**: `read_line() -> Option<String>` (`none` at end of
+  input, terminator stripped) and `read_all() -> String`.
+- **Explicitly out of scope for v1**: network I/O.
 
 ## 5. Tooling reference
 
@@ -865,14 +1168,14 @@ Everything below is a **free function** — `push(arr, x)`, never
 | `omni check` | shipped | Type-check only |
 | `omni run --trace-arc` | shipped | Execute, printing every retain/release |
 | `omni tokens` / `omni ast` | shipped | Debug dumps |
-| `omni flatten` | shipped | The whole program as one source file, imports resolved away. What `compiler/bootstrap.sh` hands to the self-hosted compiler |
+| `omni flatten` | shipped | The whole program as one source file, imports resolved away — a module-qualified reference (`geo.area(3)`) is rewritten to the bare name, and the result is type-checked before it is printed. What `compiler/bootstrap.sh` hands to the self-hosted compiler |
 | `omni lint` | shipped | Warnings for legal-but-probably-wrong code: unused bindings and parameters, unused and duplicate imports, unreachable code, shadowing. Exits 1 on any finding so CI can gate; never affects `omni run`/`omni build`. A leading underscore (`_unused`) silences a binding — a *linter* convention only, with no meaning to the type checker or codegen |
 | `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
 | `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |
 | `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |
 | `omni build` | shipped | Compile and link; `-o` is optional and defaults to the source's name |
 | `omni exec` | shipped | Compile natively and run, forwarding arguments and exit status (`go run`'s shape) |
-| `omni add` | **PLANNED** | Package manager, reads `omni.toml` |
+| `opm` | shipped | The package manager, a separate command (ADR #69): `opm init`, `opm add`, `opm remove`, `opm install`, `opm update`, `opm list`. Manifest `omni.toml`, lockfile `omni.lock`, `path`/`git`/`url` dependencies, SHA-256 and commit-id pinning, **no build scripts**. The compiler only ever *reads* the manifest — it has no code path that can fetch, which is why this is not `omni add` |
 | `omni analyze` / `omni symbols` | shipped | LSP-shaped JSON for editors; `--json` is also on `check` and `lint` |
 | VS Code extension | shipped | `editors/vscode/` — highlighting, diagnostics, outline, snippets. Zero dependencies, no build step |
 | Language server (`omni lsp`) | **PLANNED** | Hover, completion, rename, find-references. `Diagnostic` is already the shape it would publish |

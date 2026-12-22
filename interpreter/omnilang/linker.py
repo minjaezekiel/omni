@@ -95,6 +95,11 @@ def _bundled_command(directory: Path, object_path: str, out_path: str, flags: li
         *flags,
         "--start-group",
         "-lmingw32", "-lclang_rt.builtins-x86_64", "-lmoldname", "-lmingwex", "-lmsvcrt",
+        # `bcrypt` is `BCryptGenRandom`, which is Windows' `getentropy`
+        # (see `RuntimeHelpers._windows_getentropy`). It is in the base
+        # line and not added per program because `random_bytes` is a
+        # builtin: nothing in the source says a program uses it.
+        "-lbcrypt",
         "-ladvapi32", "-lshell32", "-luser32", "-lkernel32",
         "--end-group",
         str(lib / "crtend.o"),

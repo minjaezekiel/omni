@@ -10,7 +10,9 @@ from .ast_nodes import Program
 from .errors import OmniError, OmniRuntimeError
 from .infer import TypeChecker
 from .lexer import read_source, tokenize
+from .manifest import ManifestError
 from .parser import Parser
+from .tokens import TokenType
 
 # **`interpreter` and `ffi` are imported where they are used, not here.**
 # `interpreter` pulls in `asyncio` (27 ms of a 187 ms startup) and `ffi`
@@ -510,7 +512,24 @@ def cmd_flatten(path: str) -> int:
     except OmniError as exc:
         print(str(exc), file=sys.stderr)
         return 1
-    chunks = [source_without_imports(module) for module in parser.modules]
+    # **A module-qualified reference has to become the bare name.**
+    # `import geo` and `import "./x.om" as g` bind one name, and the
+    # code that follows says `geo.area(...)`. Flattening removes the
+    # import, so the prefix has nothing left to refer to; printing it
+    # unchanged produced a program that does not compile, silently, with
+    # a name error further down.
+    #
+    # Which `g.x` is a module path and which is a field access on a
+    # local `g` is a scope question, and `resolve.py` is the one
+    # implementation of it in this compiler. So the rewrite is driven by
+    # what resolution *recorded* (`parser.module_paths`) rather than by
+    # a second pass over the tokens — see `Resolver._record_module_path`.
+    try:
+        modules = _rewrite_module_paths(parser)
+    except OmniError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    chunks = [source_without_imports(module) for module in modules]
     flattened = "\n".join(chunks)
     # A flattened file that still contains an import would be handed to a
     # parser that cannot resolve one. Cheap to check, and the failure it
@@ -523,8 +542,138 @@ def cmd_flatten(path: str) -> int:
                 file=sys.stderr,
             )
             return 1
+    # **A rewritten program is verified; a copied one needs no proof.**
+    # With no module paths the output is the input files concatenated,
+    # and they already parsed and resolved as a program — there is
+    # nothing a check could find. With rewrites, the whole claim is that
+    # the edited text means what the original did, so it is type-checked
+    # before it is printed. That turns "silently broken output" into a
+    # loud failure, which is the property the old code did not have.
+    if parser.module_paths:
+        try:
+            checked, checked_parser = _load(flattened, None)
+            TypeChecker().check_program(checked, checked_parser.positions, flattened)
+        except OmniError as exc:
+            print(
+                f"error: flattening produced a program that does not compile. "
+                f"This is a bug in `omni flatten`, not in your program — the "
+                f"original compiles.\n{exc}",
+                file=sys.stderr,
+            )
+            return 1
     print(flattened)
     return 0
+
+
+def _rewrite_module_paths(parser: Parser) -> list:
+    """Every module, with `alias.name` rewritten to `name` in its source.
+
+    Returns `parser.modules` unchanged when the program has no module
+    paths, which is every program `compiler/bootstrap.sh` flattens — so
+    the proven path stays byte-identical and pays nothing.
+    """
+    import dataclasses
+
+    if not parser.module_paths:
+        return list(parser.modules)
+    _refuse_collisions(parser)
+    edits: dict[object, list] = {}
+    for path in parser.module_paths:
+        edits.setdefault(path.owner, []).append(path)
+    return [
+        dataclasses.replace(module, source=_rewrite_source(module, edits[module.path]))
+        if module.path in edits
+        else module
+        for module in parser.modules
+    ]
+
+
+def _refuse_collisions(parser: Parser) -> None:
+    """Refuse when two modules declare the same name.
+
+    Qualification is exactly what lets two packages each declare
+    `parse`: they become different symbols (spec/14). One flat file
+    cannot hold both, and renaming one would mean printing the program
+    from the AST rather than from its source — which is `omni fmt`, a
+    separate tool that does not exist yet.
+
+    Refused with both modules named, rather than left for the
+    type-check below to report as a duplicate declaration, because this
+    message can say which import caused it.
+    """
+    from .resolve import module_symbols
+
+    declared: dict[str, object] = {}
+    for module in parser.modules:
+        for name in module_symbols(module.statements, ""):
+            first = declared.setdefault(name, module.path)
+            if first is not module.path:
+                raise OmniError(
+                    f"cannot flatten: '{name}' is declared in both "
+                    f"{_describe(first)} and {_describe(module.path)}. Qualified "
+                    f"imports let both exist in one program; one flat file cannot "
+                    f"hold two declarations of one name. Rename one of them.",
+                    0,
+                    1,
+                )
+
+
+def _describe(path: object) -> str:
+    return "the entry file" if path is None else str(path)
+
+
+def _rewrite_source(module, paths: list) -> str:
+    """`module.source` with each recorded `alias.name` cut down to `name`.
+
+    The span is found in the **token stream**, not by matching text: a
+    recorded position identifies the `alias` token, and the two tokens
+    after it are the `.` and the name. So a `g.area` inside a string or
+    a comment cannot be touched, and `g . area` across whitespace or a
+    line break is the same edit as `g.area`.
+
+    Edits are applied last-first so that an earlier one cannot move a
+    later one's position.
+    """
+    lines = module.source.splitlines()
+    tokens = tokenize(module.source)
+    starts = {(tok.line, tok.column): index for index, tok in enumerate(tokens)}
+    spans = []
+    for path in paths:
+        index = starts.get((path.line, path.column))
+        # Each of these would mean the recorded position does not
+        # describe the token stream, which can only happen if the parser
+        # and this function disagree about what a member chain is.
+        assert index is not None, f"no token at {path.line}:{path.column}"
+        # Three tokens for `g.area`, five for `os.path.join` — M49's
+        # re-exported submodule. The recorded position is the first
+        # token either way, and the replacement is the final name, so
+        # the only difference is how far the span reaches.
+        if path.extra is None:
+            alias, dot, name = tokens[index : index + 3]
+            middle_ok = True
+        else:
+            alias, dot, middle, dot2, name = tokens[index : index + 5]
+            middle_ok = (
+                middle.lexeme == path.extra and dot2.type is TokenType.DOT
+            )
+        assert alias.lexeme == path.alias, (alias.lexeme, path.alias)
+        assert dot.type is TokenType.DOT, dot.type
+        assert middle_ok, path.extra
+        assert name.lexeme == path.name, (name.lexeme, path.name)
+        spans.append(
+            (
+                (alias.line, alias.column),
+                (name.line, name.column + len(name.lexeme)),
+                path.name,
+            )
+        )
+    for (start_line, start_col), (end_line, end_col), replacement in sorted(
+        spans, reverse=True
+    ):
+        head = lines[start_line - 1][: start_col - 1]
+        tail = lines[end_line - 1][end_col - 1 :]
+        lines[start_line - 1 : end_line] = [head + replacement + tail]
+    return "\n".join(lines)
 
 
 def cmd_tokens(path: str) -> int:
@@ -699,6 +848,18 @@ def main(argv: list[str] | None = None) -> int:
     ast_p.add_argument("file")
 
     args = parser.parse_args(argv)
+    try:
+        return _dispatch(args)
+    except ManifestError as error:
+        # A broken `omni.toml` is not a program error and has no line in
+        # any `.om` file, so it is caught once here rather than added to
+        # each command's `except OmniError`. Every command reads the
+        # manifest, because that is where the package map comes from.
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "run":
         program_args = args.program_args
         if program_args and program_args[0] == "--":

@@ -48,7 +48,7 @@ from .parser import (
     _decl_name,
     _top_level_names,
 )
-from .resolve import active_prefix, module_symbols, resolve_module
+from .resolve import ModulePath, active_prefix, module_symbols, resolve_module
 from .resolver import ROOT_MODULE, DefaultResolver, ModuleId, ModuleResolver, ResolveError
 
 
@@ -70,6 +70,18 @@ class Brought:
     #: `(alias, how-to-name-it, that module's symbols)` for an
     #: `import "..." as geo`, or None.
     alias: "tuple[str, str, dict[str, str]] | None" = None
+    #: M49 — the modules the target itself re-exports with
+    #: `export import "..." as name`, as `name -> (described, symbols)`.
+    #: These become *nested* members of this alias, so a file importing
+    #: `std/os.om` as `os` reaches `os.path.join`.
+    #:
+    #: Carried from the target rather than discovered by the importer,
+    #: which is the whole safety property: `os.path` resolves because
+    #: `os` says it does, not because something else in the program
+    #: happened to import `std/os/path.om` first.
+    nested: "dict[str, tuple[str, dict[str, str]]]" = dataclasses.field(
+        default_factory=dict
+    )
 
 
 class Loader:
@@ -112,6 +124,12 @@ class Loader:
         self.records: list[ImportRecord] = []
         #: Statement positions, merged across every module.
         self.positions: dict[int, tuple[int, int]] = {}
+        #: Every `alias.name` that resolution decided was a module path,
+        #: with the file and span it was written at. Collected for
+        #: `omni flatten`, which has to rewrite each one to its bare
+        #: name; empty for a program that aliases nothing, which is
+        #: every program `compiler/bootstrap.sh` flattens.
+        self.module_paths: list[ModulePath] = []
         #: Which file each statement came from, by `id`. Keyed the same
         #: way as `positions` and for the same reason: AST nodes are
         #: structurally-equal frozen dataclasses, so two `return 1`
@@ -141,14 +159,28 @@ class Loader:
         # program happened to.
         taken: list[tuple[int, list[Stmt]]] = []
         imported: dict[str, str] = {}
-        aliases: dict[str, tuple[str, dict[str, str]]] = {}
+        aliases: dict[str, tuple[str, dict[str, str], dict[str, tuple[str, dict[str, str]]]]] = {}
         for request in module.imports:
+            if request.exported and self._exported_aliases(
+                self._parse(self._resolve(request, module, module_id)[0]),
+                self._resolve(request, module, module_id)[1],
+            ):
+                # One level only. `a.b.c.d` has no spelling, so letting
+                # a re-exported module re-export a third would declare
+                # something unreachable.
+                raise self._error(
+                    request,
+                    module,
+                    f"'{request.path}' itself re-exports a module, and a "
+                    f"qualified reference reaches at most two names past the "
+                    f"alias — so it cannot be re-exported again from here",
+                )
             brought = self._take(request, module, module_id, loading)
             taken.append((request.index, brought.statements))
             imported.update(brought.bindings)
             if brought.alias is not None:
                 name, described, symbols = brought.alias
-                aliases[name] = (described, symbols)
+                aliases[name] = (described, symbols, brought.nested)
         own = self._resolve_names(module, module_id, imported, aliases)
         if all(seen.path != module.path for seen in self.order):
             # After its imports, so dependencies come first.
@@ -184,6 +216,8 @@ class Loader:
                 imported,
                 aliases,
                 module.source,
+                member_starts=module.member_starts,
+                module_paths=self.module_paths,
             )
         cached = self._resolved.get(module.path)
         if cached is None:
@@ -202,6 +236,8 @@ class Loader:
                 module.source,
                 self.owners,
                 module.path,
+                member_starts=module.member_starts,
+                module_paths=self.module_paths,
             )
             self._resolved[module.path] = cached
         return cached
@@ -307,8 +343,40 @@ class Loader:
             # of the target's names directly. `geo.circle_area` is a
             # static path, resolved in `resolve.py`; `geo` on its own is
             # not a value.
-            return Brought(spliced, {}, (request.alias, request.path, bindings))
+            return Brought(
+                spliced,
+                {},
+                (request.alias, request.path, bindings),
+                self._exported_aliases(self._parse(target), target_id),
+            )
         return Brought(spliced, bindings)
+
+    def _exported_aliases(
+        self, module: ParsedModule, module_id: ModuleId
+    ) -> "dict[str, tuple[str, dict[str, str]]]":
+        """The modules `module` re-exports, as `name -> (described, symbols)`.
+
+        One level, deliberately. `export import` makes a submodule a
+        member of its parent, so `os.path.join` works — but `path` may
+        not re-export a third, because `a.b.c.d` has no spelling and
+        allowing the declaration without the reference would be a
+        promise the language cannot keep. Refused in `splice` rather
+        than silently ignored.
+        """
+        found: dict[str, tuple[str, dict[str, str]]] = {}
+        for request in module.imports:
+            if not request.exported or request.alias is None:
+                continue
+            nested_target, nested_id = self._resolve(request, module, module_id)
+            found[request.alias] = (
+                request.path,
+                self.exports_of(
+                    self._parse(nested_target),
+                    nested_id,
+                    exported_only=request.package is not None,
+                ),
+            )
+        return found
 
     def _take_named(
         self,
@@ -530,7 +598,19 @@ def splice(
     commands already read — an import leaves no trace in the AST, so a
     side table is the only place the fact that one was written can live.
     """
-    resolver = DefaultResolver(entry=root.path) if resolver is None else resolver
+    if resolver is None:
+        # **The package map, discovered rather than passed.** Every
+        # caller of `splice` -- `omni run`, `check`, `lint`, `build`,
+        # `analyze`, the LSP commands -- becomes package-aware here, in
+        # one place, instead of each growing a manifest flag it would
+        # have to remember to pass. Discovery is from the entry *file*
+        # upward (see `manifest.find_manifest`), never from the current
+        # directory, so it cannot change what an import means depending
+        # on where the shell is. With no manifest the map is empty and
+        # this is exactly `DefaultResolver()` again.
+        from .manifest import project_packages
+
+        resolver = DefaultResolver(entry=root.path, packages=project_packages(root.path))
     loader = Loader(root, resolver)
     start = (root.path,) if root.path is not None else ()
     root_id = resolver.root_id(root.path) if root.path is not None else ROOT_MODULE
@@ -542,6 +622,7 @@ def splice(
     # the ordinary case and already report correctly, with a real source
     # line; recording them here would only invite a needless comparison.
     parser.modules = list(loader.order)
+    parser.module_paths = list(loader.module_paths)
     parser.statement_files.update(
         {
             key: owner

@@ -86,13 +86,45 @@ reason.
 | `from "./x.om" import a, b` | `a` and `b`, and nothing else |
 | `import pkg` / `import pkg.sub` | one name — the module — reached as `pkg.thing` |
 | `import "./x.om" as g` | one name — the module — reached as `g.thing` |
+| `export import "./x.om" as g` | the same, **and** makes `g` a member of *this* module |
 
 **Every import binds exactly one name, or an explicit list of names.**
-`import geo.vec` binds `vec`, not a navigable `geo`. A qualified
-reference is therefore always exactly two segments, which is why there
-is no namespace tree and why a partially-imported package — where
-`import a` makes `a.b.c()` work or not depending on what else was
-imported first — cannot exist.
+`import geo.vec` binds `vec`, not a navigable `geo`. There is no
+namespace tree: a partially-imported package — where `import a` makes
+`a.b.c()` work or not depending on what else was imported first — cannot
+exist.
+
+### `export import` — a submodule as a member (M49)
+
+A qualified reference is two segments, *or three when the middle one is a
+module the target itself re-exported*:
+
+```omni
+// in std/os.om
+export import "std/os/path.om" as path
+```
+
+```omni
+import "std/os.om" as os
+os.path.join("etc", "hosts")      // three segments
+```
+
+**This is not a namespace tree, and the difference is the whole point.**
+`os.path` resolves because `std/os.om` *declares* that it does. It
+cannot work or not depending on what else the importing file imported,
+which is the hazard the rule above rules out. The name is a member of
+the module, exactly like a `def` it exports.
+
+`export import` requires an alias — without one the target's
+declarations are spliced in unqualified and there is no single name to
+export.
+
+**One level.** A re-exported module may not itself re-export a third:
+`a.b.c.d` has no spelling, so declaring it would promise a reference the
+language cannot express. Refused, naming the file that tried.
+
+A module is still not a value, at any depth: `let m = os.path` is an
+error that tells you to write `os.path.name`.
 
 ### A quoted path offers everything; a package offers its exports
 
@@ -151,7 +183,11 @@ an `.om` file is refused.
 
 The package map — a name to a directory — is the only thing the compiler
 needs to be told about packages, and is what a manifest and a lockfile
-produce.
+produce. `omni.toml` and `omni.lock` are **normative as the source of
+that map and as nothing else**: the compiler reads them and resolves
+against what they name, and has no code path that can fetch. What
+produces them is `opm` (ADR #69), which is a separate command for
+exactly that reason.
 
 ## Initialization order
 
@@ -190,6 +226,27 @@ It exists because `compiler/bootstrap.sh` needs it: the self-hosted
 parser does not splice imports (see
 [10-self-hosting.md](./10-self-hosting.md)), so omnic's source must be
 one file before omnic can compile it.
+
+**A module-qualified reference is rewritten to the bare name.**
+`import geo`, `import geo.vec` and `import "./x.om" as g` each bind a
+single name, and the code that follows says `geo.area(...)`. Flattening
+removes the import, so the prefix would refer to nothing; `geo.area(3)`
+is therefore emitted as `area(3)`.
+
+Which `g.x` is a module path is decided by name resolution and not by
+the text — a local binding shadows an alias, and then `g.x` is an
+ordinary field access and is left alone.
+
+**One case is refused**: two modules that declare the same name. That is
+what qualification exists for, and one flat file cannot hold both
+declarations; the error names both modules. Renaming one of them would
+require printing the program from its AST rather than from its source.
+
+A rewritten program is type-checked before it is printed, so `flatten`
+either emits a program that compiles or fails saying so. A program with
+no module-qualified references is emitted as a plain concatenation, with
+no rewrite and no check — which is every program `bootstrap.sh`
+flattens.
 
 ## Deliberately not in v1
 

@@ -793,7 +793,7 @@ class LLVMCodegen:
         The one place the per-class helpers below ask what a class's
         fields are called. Factored out so the IR-driven backend can
         answer from an `ir.ClassLayout` instead of from a `ClassDecl`
-        without reimplementing `_class_str`, `_class_equals` and
+        without reimplementing `_class_str` and
         `_field_index` alongside it. Field *types* are not asked for
         here: the identified struct's own `elements` already holds them,
         resolved once."""
@@ -1201,55 +1201,6 @@ class LLVMCodegen:
             build,
         )
 
-    def _class_equals(self, class_name: str) -> ir.Function:
-        """Structural, field-by-field equality — matching `values.equals`,
-        which compares `class_name` and then the whole field mapping.
-        Never a pointer comparison: two separately built instances with
-        equal fields are equal, and `examples/05` checks exactly that."""
-        field_names = self._class_field_names(class_name)
-        # Field types come from the identified struct, which already
-        # holds them resolved — re-resolving the annotation here would be
-        # a second answer free to disagree with the first.
-        for field_name, field_type in zip(field_names, self._class_types[class_name].elements):
-            if self._container_of_type(field_type) is not None:
-                raise LLVMCodegenError(
-                    f"the native backend can't compare '{class_name}' instances yet — "
-                    f"field '{field_name}' is a container, and container equality isn't "
-                    f"supported yet"
-                )
-
-        def build(fn, builder):
-            left, right = fn.args
-            left.name, right.name = "left", "right"
-            unequal_block = fn.append_basic_block(name="unequal")
-            for index in range(len(field_names)):
-                left_value = self.read_slot(
-                    builder, self._class_field_ref(builder, left, index)
-                )
-                right_value = self.read_slot(
-                    builder, self._class_field_ref(builder, right, index)
-                )
-                nested = self._class_of(left_value.type)
-                if nested is not None:
-                    same = builder.call(self._class_equals(nested), [left_value, right_value])
-                else:
-                    same = self.emit_equals(left_value, right_value)
-                next_block = fn.append_basic_block(name=f"field{index}.ok")
-                builder.cbranch(same, next_block, unequal_block)
-                builder.position_at_end(next_block)
-            builder.ret(ir.Constant(_I1, 1))
-            builder.position_at_end(unequal_block)
-            builder.ret(ir.Constant(_I1, 0))
-
-        return self.runtime.define_helper(
-            f"omni.class.eq.{class_name}",
-            ir.FunctionType(
-                _I1,
-                [self._class_types[class_name].as_pointer()] * 2,
-            ),
-            build,
-        )
-
     def _concat_strings(self, left: ir.Value, right: ir.Value) -> ir.Value:
         """`left + right` as a fresh +1 String, borrowing both operands.
 
@@ -1564,12 +1515,35 @@ class LLVMCodegen:
         # libc `memcpy`, not the `llvm.memcpy` intrinsic: the intrinsic's
         # signature is spelled differently across LLVM's opaque-pointer
         # transition, and this backend already links libc for `strlen`
-        # and friends. Every use here copies within a freshly allocated
-        # buffer, so the regions never overlap.
+        # and friends.
+        #
+        # **Every caller of *this* copies into a freshly allocated
+        # buffer, so the regions never overlap.** That used to be a
+        # property of the whole backend; `string_append`'s in-place path
+        # writes into a buffer it is also reading from (`s = s + s`), so
+        # it calls `_memmove` instead. Said here because this comment
+        # previously asserted the invariant for all uses, and an
+        # invariant that has quietly acquired an exception is worse than
+        # none.
         if self._memcpy_fn is None:
             memcpy_ty = ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I64])
             self._memcpy_fn = declare_c(self.module, "memcpy", memcpy_ty)
         return self._memcpy_fn
+
+    def _memmove(self) -> ir.Function:
+        """libc `memmove` — defined when source and destination overlap.
+
+        Needed by exactly one caller, `string_append`'s in-place path,
+        and for exactly one program shape: `s = s + s`. Appending a
+        String to itself reads from the buffer it is writing into, and
+        the regions overlap by one byte — the original's NUL sits where
+        the copy's first byte goes. `memcpy` is undefined there and
+        *happened* to produce the right answer on this libc at this
+        size, which is the worst way for a bug to behave.
+        """
+        return declare_c(
+            self.module, "memmove", ir.FunctionType(_I8_PTR, [_I8_PTR, _I8_PTR, _I64])
+        )
 
     def _memcmp(self) -> ir.Function:
         # Backs `starts_with`/`ends_with`. Not `strncmp`: an Omni String
@@ -1836,17 +1810,42 @@ class LLVMCodegen:
         return global_var
 
     def _string_constant(self, text: str) -> ir.Value:
-        # Instruction form (a real `getelementptr` in the current
-        # block) — for use inside a function/`main` body, where a
-        # builder position exists. Field 2 is the character data; fields
-        # 0 and 1 are the cached length and the ARC header, neither of
-        # which anything outside this file names.
-        assert self.builder is not None
+        """A string literal's payload pointer, as a **constant**.
+
+        Field 2 is the character data; fields 0 and 1 are the cached
+        length and the ARC header, neither of which anything outside
+        this file names.
+
+        **A constant expression, not a `getelementptr` instruction.** It
+        used to be the latter — emitted into whatever block the builder
+        happened to be positioned in — and that is only correct while
+        the pointer is used in that same block. The moment a literal
+        outlives its block the module is malformed, and LLVM says so:
+
+            def f(n: Int) -> String {
+                var sign = "a"
+                if n < 0 { sign = "b" }
+                return sign
+            }
+
+        failed to compile with `Instruction does not dominate all
+        uses!`, because the GEP for `"a"` was emitted in the entry block
+        while the release of the overwritten value sits in the branch.
+        A `var` holding a String and conditionally reassigned -- which
+        is about as ordinary as code gets -- could not be compiled at
+        all, though `omni run` ran it fine. Found by writing
+        `std/time.om`, whose `pad()` is exactly that shape.
+
+        A GEP on a global with constant indices *is* a constant: it has
+        no position, so it dominates every use by construction, and the
+        defect cannot come back in a different shape. It also emits no
+        instruction, so this is strictly less code as well as correct
+        code -- and it needs no builder, which is what let the two
+        former call paths (body and global initialiser) become one.
+        """
         global_var = self._get_or_create_string_global(text)
         zero = ir.Constant(_I32, 0)
-        return self.builder.gep(
-            global_var, [zero, ir.Constant(_I32, 2), zero], inbounds=True
-        )
+        return global_var.gep([zero, ir.Constant(_I32, 2), zero])
 
 def compile_to_object(
     program: Program,

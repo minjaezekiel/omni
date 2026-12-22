@@ -64,6 +64,10 @@ native = ["llvmlite>=0.48,<0.49"]
 
 [project.scripts]
 omni = "omnilang.cli:main"
+# `opm` is the package manager (ADR #69). A second entry point into the
+# same wheel rather than a second package: it shares the manifest reader
+# with the compiler, and a toolchain is one install.
+opm = "omnilang.opm:main"
 
 [build-system]
 requires = ["setuptools>=68"]

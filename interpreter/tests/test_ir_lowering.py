@@ -23,6 +23,7 @@ from omnilang.cli import _parse
 from omnilang.infer import TypeChecker
 from omnilang.ir import Ownership, format_module, verify_module
 from omnilang.ir.lower import LoweringError, lower_program
+from omnilang.types import ArrayType
 
 EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
 BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks" / "programs"
@@ -383,15 +384,35 @@ def test_option_and_result_are_lowered_as_ordinary_enums():
     assert [name for name, _ in layout.variants] == ["none", "Some"]
 
 
-def test_comparing_two_arrays_is_rejected_rather_than_lowered_wrong():
-    """An Array handle is a pointer, so comparing two would answer a
-    different question than the interpreter's structural equality. A
-    named gap, not a silent divergence."""
-    with pytest.raises(LoweringError, match="on Array or Map operands yet"):
-        _lower(
-            """
-            let a = [1]
-            let b = [2]
-            println(a == b)
-            """
-        )
+def test_comparing_two_arrays_lowers_to_a_structural_walk():
+    """An Array handle is a pointer, so an `icmp` on two of them would
+    answer *identity* where the reference interpreter answers equality.
+
+    This used to assert that the lowering **refused** — a named gap
+    rather than a silent divergence, which was the right call while
+    there was nothing to lower it to. There is now: `value_eq` carries
+    the operands' type and the backend derives the walk from it. The
+    original concern is unchanged and is still what is asserted, just
+    positively: the comparison must not become an `icmp` on the
+    handles. See ADR #76.
+    """
+    module = _lower(
+        """
+        let a = [1]
+        let b = [2]
+        println(a == b)
+        """
+    )
+    ops = [inst.op for fn in module.functions.values() for inst in fn.instructions()]
+    assert "value_eq" in ops
+    icmps = [
+        inst
+        for fn in module.functions.values()
+        for inst in fn.instructions()
+        if inst.op == "icmp"
+    ]
+    assert not any(
+        isinstance(operand.type, ArrayType)
+        for inst in icmps
+        for operand in inst.operands
+    ), "an Array reached an icmp — that compares addresses"

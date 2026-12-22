@@ -132,6 +132,53 @@ time:
   and there was previously no way to get one at all (`_read_index` only
   handled `Array`/`Map`).
 
+## `None` as a spellable type and value (M49)
+
+The same addition as `Any` above, for the same reason and found the same
+way — by writing code that needed it rather than by planning.
+
+`None` is the **unit type**: exactly one value, written `None`. It is
+the type the checker already gave an expression with no value, and it
+already appeared in signatures the compiler printed back —
+`write_file(path, contents)` answers `Result<None, String>`. It simply
+could not be *written down*, so a function forwarding that result could
+not declare its own return type, and `Ok(None)` was an undefined
+variable.
+
+```
+def save(path: String, body: String) -> Result<None, String> {
+    return write_file(path, body)       // forwards
+}
+
+def check(n: Int) -> Result<None, String> {
+    if n < 0 { return Err("negative") }
+    return Ok(None)                     // constructs
+}
+```
+
+**Typing and representation.**
+
+- In a **return position**, `-> None` means what no annotation means:
+  `void`. The two disagreed before M49, so a bare `return` compiled in
+  one spelling and was refused in the other.
+- **Inside a type**, as in `Result<None, String>`, it is the one-bit
+  unit — one always-zero `i1`. It does not collapse there, because an
+  enum variant's arity cannot differ between the checker and the layout.
+  `Any`'s box carries it under a `None` tag.
+- **It cannot be bound.** `let x: None = f()` and `let x = None` both
+  ask to store a value that does not exist, and both are refused in the
+  checker, so the two runtimes agree rather than only the compiler
+  objecting.
+- `None == None` is `true`; `println(None)` prints `None`.
+
+**`None` is not `none`.** Lowercase `none` is `Option`'s empty variant —
+a value of some type is missing. Capitalised `None` is the unit type and
+its value — there was no value to have. `None` is also an ordinary
+builtin *binding*, not a keyword, so a program may shadow the name with
+`let None = ...` by the ordinary scoping rule.
+
+See [../docs/decisions.md](../docs/decisions.md) ADR #80.
+
 ## Bitwise operations (M41)
 
 `&`, `|`, `^`, `~`, `<<`, `>>` and their compound assignments, on the
@@ -193,6 +240,69 @@ naming `UInt8` rather than `Int`. Applies to the arithmetic operators,
 the bitwise ones, and the `wrapping_*` builtins — never to a shift
 count, and never to a comparison, which is already lenient about mixing
 a sized value with `Int`.
+
+## Equality (M45)
+
+`==` and `!=` are **structural**, on every type that has them, in both
+runtimes.
+
+| operands | compared by |
+|---|---|
+| `Int`, `Bool`, sized ints | the value |
+| `Float` | IEEE 754 `==`, so `nan != nan` |
+| `String` | contents, never the address |
+| a class | its fields, in order, recursively |
+| an `enum` | the variant, then the payload, recursively |
+| `Option`, `Result` | the same rule — they are enums the language spells |
+| `Array` | length, then elements in order |
+| `Map` | size, then each key's value — order of insertion is irrelevant |
+| `Any` | the tag, then the payload *as that tag's type* |
+
+Only `==` and `!=`: there is no structural ordering, so `<` on two
+Arrays is an error rather than a lexicographic comparison nobody asked
+for.
+
+**None of these is a pointer comparison.** A class instance, an enum
+box, an Array, a Map and an `Any` are all pointers at runtime, so
+comparing the pointers would answer *identity* instead, and two
+separately built values with equal contents would come back unequal.
+`hero == Player { x: 1 }` compares fields.
+
+**Recursion goes all the way down.** This matters in two places where a
+shallower rule gives a different answer:
+
+```omni
+let nan: Float = 0.0 / 0.0
+nan == nan              // false
+[nan] == [nan]          // false -- the element is compared, not the container
+
+let yes: Any = true
+let one: Any = 1
+yes == one              // false
+[yes] == [one]          // false
+```
+
+A container holding NaN is unequal to itself because its *element* is,
+and `true` is never equal to `1` however deeply either is nested. Rust
+and Swift answer the NaN case the same way, for the same reason:
+structural equality is element-wise or it is not structural.
+
+### `x == none`
+
+The bare literal `none` takes the other side's `Option` type, so
+`x == none` is how you ask whether an option is empty:
+
+```omni
+let x: Option<Int> = Some(3)
+x == none               // false
+x != none               // true
+```
+
+`none` on its own is an `Option<Any>` — that is all it is on its own —
+so without this rule the comparison failed to unify and `is_none()` was
+the only way to ask. Only the literal adopts: a variable that genuinely
+holds an `Option<Any>` is a different type from an `Option<Int>`, and
+comparing those two stays an error.
 
 ## User-defined generics (M6b)
 

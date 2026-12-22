@@ -83,11 +83,74 @@ INT = IntType()
 FLOAT = FloatType()
 BOOL = BoolType()
 STRING = StringType()
+#: The unit type. One always-zero bit as an enum payload; `void` in a
+#: return position (`_return_type_of`). M49.
+NONE = NoneType()
 ANY = AnyType()
 
 PRINT_BUILTINS = ("print", "println")
 #: M38 — `read_file`/`write_file`, each one opcode.
-FILE_BUILTINS = {"read_file": 1, "write_file": 2}
+FILE_BUILTINS = {
+    "read_file": 1,
+    "write_file": 2,
+    # M44 — each returns a `Result`, so each goes through the same
+    # path: the checker gives the result type and the enum layout
+    # is registered before the emitter asks for it.
+    "file_size": 1,
+    "mkdir": 1,
+    "append_file": 2,
+    "list_dir": 1,
+}
+#: `exists`/`is_dir` — a `Bool`, so no enum layout to register.
+PATH_PREDICATES = ("exists", "is_dir")
+#: Standard input. Zero operands, like `args`: the stream is a property
+#: of the process, not a value anything was passed.
+STDIN_BUILTINS = ("read_line", "read_all")
+#: M46 — the clocks, by operand count. `sleep_ns` is here rather than
+#: with the file builtins because it returns nothing: there is no
+#: `Result` to unwrap, since a sleep that is interrupted has still
+#: slept, and the caller that cares re-reads the clock.
+CLOCK_BUILTINS = {"now_ns": 0, "monotonic_ns": 0, "sleep_ns": 1}
+#: M47 — the process and its environment, by operand count. Every one
+#: of these returns a value, so they all go through the same path as
+#: `FILE_BUILTINS`: whatever enum the checker gave the result (`Option`
+#: for `getenv`, `Result` for the rest) is registered before the emitter
+#: asks for it. `pid` returns a plain `Int` and `environ` a `Map`.
+PROCESS_BUILTINS = {
+    "getenv": 1,
+    "setenv": 2,
+    "unsetenv": 1,
+    "environ": 0,
+    "cwd": 0,
+    "chdir": 1,
+    "remove_file": 1,
+    "rmdir": 1,
+    "rename": 2,
+    "pid": 0,
+}
+
+
+def _contains_assignment(node: object) -> bool:
+    """Is there an `AssignExpr` anywhere under `node`?
+
+    Walked over dataclass fields rather than over a list of node types,
+    so a node kind this function has never been taught about is still
+    searched. The only caller uses it to *decline* an optimisation, so
+    the safe answer when in doubt is True — and a generic walk cannot
+    accidentally answer False by not knowing about something.
+    """
+    import dataclasses
+
+    if isinstance(node, ast.AssignExpr):
+        return True
+    if isinstance(node, (list, tuple)):
+        return any(_contains_assignment(item) for item in node)
+    if not dataclasses.is_dataclass(node):
+        return False
+    return any(
+        _contains_assignment(getattr(node, field.name))
+        for field in dataclasses.fields(node)
+    )
 
 
 def _contains_any(type_: Type) -> bool:
@@ -210,6 +273,31 @@ SHIFT_OPS = {"<<": "shl", ">>": "shr"}
 FLOAT_ARITH_OPS = {"+": "fadd", "-": "fsub", "*": "fmul", "/": "fdiv", "%": "frem"}
 ORDER_OPS = frozenset({"<", ">", "<=", ">="})
 EQ_OPS = frozenset({"==", "!="})
+
+
+def _is_composite(type_: Type) -> bool:
+    """Whether `==` on this type means a structural walk.
+
+    Every one of these is a pointer at runtime, which is exactly why the
+    list matters: lowering `==` to a pointer compare for any of them
+    would compile, run, and answer the wrong question silently.
+    """
+    return isinstance(
+        type_,
+        (
+            ClassTypeRef,
+            EnumTypeRef,
+            OptionType,
+            ResultType,
+            ArrayType,
+            MapType,
+            # `Any` is a tagged box, so `==` on it is a tag comparison
+            # and then a payload comparison *as that tag's type* -- not
+            # a comparison of the raw payload words, in which an `Int` 1
+            # and a `Bool` true are the same bits.
+            AnyType,
+        ),
+    )
 
 
 class LoweringError(Exception):
@@ -771,7 +859,23 @@ class ASTToIR:
         """
         if decl.return_type is None:
             return VOID
-        return declared.inner if isinstance(declared, TaskType) else declared
+        unwrapped = declared.inner if isinstance(declared, TaskType) else declared
+        if isinstance(unwrapped, NoneType):
+            # M49 — `-> None` written out means exactly what writing no
+            # annotation means, so it has to lower to the same thing.
+            # Without this the two spellings diverged: an unannotated
+            # function returned `void` while `-> None` returned the
+            # `i1` that `NoneType` uses as an enum payload, and a bare
+            # `return` was then refused by the backend while `omni run`
+            # accepted it.
+            #
+            # Only in the *return* position. Inside a type --
+            # `Result<None, String>`, which is what `write_file`
+            # answers -- `None` stays the one-bit unit payload, because
+            # an enum variant's arity cannot differ between the checker
+            # and the layout.
+            return VOID
+        return unwrapped
 
     def _declare_methods(self) -> None:
         for class_name, layout in self.module.classes.items():
@@ -1289,7 +1393,15 @@ class ASTToIR:
         than left to `_llvm_type` — which only ever sees the bare `Any`
         and can say nothing about where it came from.
         """
+        if stmt.type_annotation is not None or not _contains_any(declared):
+            return  # the annotation, or inference, already answered
         if isinstance(stmt.value, ast.CallExpr):
+            # **Checked after the annotation, not before.** `None` is a
+            # spellable type as of M49, so `let x: None = f()` says
+            # exactly what it means and is allowed; it was refused here
+            # only because this ran first and never looked at the
+            # annotation. Without an annotation there is still nothing
+            # to infer, and saying so beats building a box of nothing.
             callee = stmt.value.callee
             name = callee.name if isinstance(callee, ast.Identifier) else "this call"
             if self.function_types.get(name, (None, None))[1] is VOID or (
@@ -1300,8 +1412,6 @@ class ASTToIR:
                     f"'{name}' is a void function — it returns no value, so it can't "
                     f"initialize '{stmt.name}'"
                 )
-        if stmt.type_annotation is not None or not _contains_any(declared):
-            return  # the annotation, or inference, already answered
         if isinstance(stmt.value, ast.ArrayLiteral) and not stmt.value.elements:
             raise LoweringError(
                 f"an empty array literal needs a type annotation to say what it holds — "
@@ -2022,6 +2132,16 @@ class ASTToIR:
                     return self._own_temporary(
                         self.builder.emit("args", (), ArrayType(STRING), origin=expr)
                     )
+                if expr.name == "None":
+                    # M49 -- the unit value, as a constant. One
+                    # always-zero bit, which is the representation
+                    # `Result<None, String>`'s `Ok` payload has always
+                    # had (`llvm_from_ir._llvm_type`), so constructing
+                    # one here and forwarding `write_file`'s produce the
+                    # identical enum. Resolved after the program's own
+                    # names, like `args` above, so a user binding
+                    # shadows it in both runtimes.
+                    return Const(NONE, 0)
                 # A payload-less variant used as a value: `Empty`, or the
                 # built-in `none`. The checker hoists these as ordinary
                 # bindings of the enum's own type, so the type it
@@ -2099,29 +2219,59 @@ class ASTToIR:
         right = self._lower_expr(expr.right)
         op = expr.op
 
-        if isinstance(left.type, ClassTypeRef) and left.type == right.type:
-            # Structural, field-by-field equality — never a pointer
-            # compare. `examples/05` prints `hero == Player { ... }`
-            # expecting fields to be compared, not identity.
+        if _is_composite(left.type) or _is_composite(right.type):
+            # Structural equality — never a pointer compare. An Array
+            # handle, a class instance and an enum box are all pointers,
+            # so comparing the pointers would answer a different
+            # question than the reference interpreter's `values.equals`.
+            # `examples/05` prints `hero == Player { ... }` expecting
+            # fields to be compared, not identity.
             if op not in EQ_OPS:
                 raise LoweringError(
-                    f"the native backend doesn't support '{op}' on class instances"
+                    f"the native backend doesn't support '{op}' on {left.type} "
+                    "operands — only '==' and '!='"
                 )
-            same = self.builder.emit(
-                "call",
-                (FuncRef(BOOL, self._class_eq_symbol(left.type.name)), left, right),
-                BOOL,
-            )
+            if left.type != right.type:
+                raise LoweringError(
+                    f"cannot compare {left.type} and {right.type} — different types"
+                )
+            same = self.builder.emit("value_eq", (left, right), BOOL)
             return same if op == "==" else self.builder.emit("not", (same,), BOOL)
 
-        if isinstance(left.type, (ArrayType, MapType)) or isinstance(right.type, (ArrayType, MapType)):
-            # An Array handle is a pointer, so comparing two of them
-            # would answer a different question than the interpreter's
-            # structural equality. Rejected outright rather than lowered
-            # wrong — a narrow, named gap.
-            raise LoweringError(
-                f"the native backend doesn't support '{op}' on Array or Map operands yet"
-            )
+        if isinstance(left.type, NoneType) and isinstance(right.type, NoneType):
+            # M49 — the unit type has exactly one value, so `None ==
+            # None` is `true`. It is still emitted as the `icmp` a Bool
+            # gets rather than folded to a constant: the operands are
+            # `i1 0` by construction, so the comparison is provably the
+            # same answer, and an `icmp` would expose a payload that
+            # somehow was not zeroed instead of hiding it.
+            #
+            # This is the Bool divergence below, found the same way: the
+            # interpreter compared two Nones happily and the native
+            # backend refused to compile, because `_is_int` says no to
+            # an `i1`. Needed for more than `None == None` directly —
+            # comparing two `Result<None, String>`s structurally has to
+            # compare their payloads.
+            if op not in EQ_OPS:
+                raise LoweringError(
+                    f"the native backend doesn't support '{op}' on None operands "
+                    "— only '==' and '!='"
+                )
+            return self.builder.emit("icmp", (left, right), BOOL, {"pred": op})
+
+        if isinstance(left.type, BoolType) and isinstance(right.type, BoolType):
+            # A Bool is an `i1`, so `==` is the same single `icmp` an Int
+            # gets. It reached the Int-only refusal below purely because
+            # `_is_int` says no to it, which made `a == b` on two Bools a
+            # compile error in the native backend while the interpreter
+            # compared them happily — a two-runtime divergence over the
+            # most ordinary expression there is.
+            if op not in EQ_OPS:
+                raise LoweringError(
+                    f"the native backend doesn't support '{op}' on Bool operands "
+                    "— only '==' and '!='"
+                )
+            return self.builder.emit("icmp", (left, right), BOOL, {"pred": op})
 
         if isinstance(left.type, StringType) or isinstance(right.type, StringType):
             return self._lower_string_binary(op, left, right)
@@ -2284,6 +2434,9 @@ class ASTToIR:
             raise LoweringError(
                 f"the native backend doesn't support this use of '{target.name}' yet"
             )
+        appended = self._try_string_append(target, value_expr, declared, local)
+        if appended is not None:
+            return appended
         value = self._coerce(self._lower_expr(value_expr, declared), declared)
 
         if local is not None and not local.key.startswith("@"):
@@ -2302,6 +2455,71 @@ class ASTToIR:
         else:
             self.builder.emit("global_store", (GlobalRef(declared, target.name), value))
         return value
+
+    def _try_string_append(
+        self, target: ast.Identifier, value_expr: ast.Expr, declared: Type, local
+    ) -> "Value | None":
+        """`s = s + piece` as one consuming `str_append`, or None.
+
+        The pattern is worth recognising because it is how every program
+        builds a string, and because the ordinary lowering makes it
+        O(n²): `str_concat` allocates a new buffer and copies the whole
+        accumulator into it, every time round the loop. Handing the
+        accumulator's `+1` to the runtime instead lets it append in
+        place when nothing else refers to the buffer — see
+        `llvm_runtime.string_append` for the two runtime checks that
+        make that safe.
+
+        Returns None, and changes nothing, unless all of this holds:
+
+        - the variable is a `String`;
+        - it is an **SSA local**, not a slot. A `@`-keyed local or a
+          global can be reached from somewhere this function cannot see,
+          and `read_variable` would not be the only reference;
+        - the right-hand side is `<this same variable> + <something>`;
+        - that something contains no assignment. `s = s + (s = x)` would
+          make "the value the variable holds" differ before and after
+          the right operand is evaluated, and then the `+1` being
+          consumed is not the one the old code released. Rare to the
+          point of being hypothetical, and cheaper to exclude than to
+          reason about.
+        """
+        assert self.builder is not None
+        if not isinstance(declared, StringType):
+            return None
+        if local is None or local.key.startswith("@"):
+            return None
+        if not isinstance(value_expr, ast.BinaryExpr) or value_expr.op != "+":
+            return None
+        left = value_expr.left
+        if not isinstance(left, ast.Identifier) or left.name != target.name:
+            return None
+        if _contains_assignment(value_expr.right):
+            return None
+        right = self._lower_expr(value_expr.right, declared)
+        if not isinstance(right.type, StringType):
+            # `s + 3` is an interpolation-shaped error elsewhere; leave
+            # the ordinary path to report it the way it always has.
+            return None
+        # **The `+1` in the variable is what gets consumed**, which is
+        # exactly the one the general path releases with `drop` two
+        # lines below. So no `drop` is emitted here: `consumes=(0,)` on
+        # the opcode means dropping it again would be a double free, and
+        # the verifier says so.
+        result = self.builder.emit(
+            "str_append",
+            (self.builder.read_variable(local.key), right),
+            STRING,
+        )
+        # Registered as a temporary and immediately claimed, which is
+        # the move into the variable — the same two steps the general
+        # path takes (`_own_temporary` inside `_lower_expr`, then
+        # `_as_owned` here). Without the claim the cleanup stack would
+        # drop it at the end of the statement *as well as* the variable
+        # owning it, and the verifier calls that what it is.
+        owned = self._as_owned(self._own_temporary(result))
+        self.builder.write_variable(local.key, owned, display=target.name)
+        return owned
 
     def _lower_field_assign(self, target: ast.MemberExpr, value_expr: ast.Expr) -> Value:
         assert self.builder is not None
@@ -2543,6 +2761,49 @@ class ASTToIR:
                 pass
             else:
                 return self._lower_enum_construct(constructed, name, expr.args)
+        if name in PATH_PREDICATES:
+            if len(expr.args) != 1:
+                raise LoweringError(
+                    f"'{name}' expects 1 argument, got {len(expr.args)}"
+                )
+            path = self._coerce(self._lower_expr(expr.args[0], STRING), STRING)
+            return self.builder.emit(name, (path,), BOOL, origin=expr)
+        if name == "byte_at":
+            if len(expr.args) != 2:
+                raise LoweringError(
+                    f"'byte_at' expects 2 arguments, got {len(expr.args)}"
+                )
+            text = self._coerce(self._lower_expr(expr.args[0], STRING), STRING)
+            index = self._coerce(self._lower_expr(expr.args[1], INT), INT)
+            return self.builder.emit("byte_at", (text, index), INT, origin=expr)
+        if name == "from_byte":
+            if len(expr.args) != 1:
+                raise LoweringError(
+                    f"'from_byte' expects 1 argument, got {len(expr.args)}"
+                )
+            value = self._coerce(self._lower_expr(expr.args[0], INT), INT)
+            return self._own_temporary(
+                self.builder.emit("from_byte", (value,), STRING, origin=expr)
+            )
+        if name == "sort_with":
+            return self._lower_sort_with(expr)
+        if name in STDIN_BUILTINS:
+            return self._lower_stdin_builtin(name, expr)
+        if name in CLOCK_BUILTINS:
+            return self._lower_clock_builtin(name, expr)
+        if name in PROCESS_BUILTINS:
+            return self._lower_process_builtin(name, expr)
+        if name == "random_bytes":
+            if len(expr.args) != 1:
+                raise LoweringError(
+                    f"'random_bytes' expects 1 argument, got {len(expr.args)}"
+                )
+            count = self._coerce(self._lower_expr(expr.args[0], INT), INT)
+            result_type = self._type_of(expr)
+            self._enum_of(result_type)
+            return self._own_temporary(
+                self.builder.emit("random_bytes", (count,), result_type, origin=expr)
+            )
         if name in FILE_BUILTINS:
             return self._lower_file_builtin(name, expr)
         if name in PRINT_BUILTINS:
@@ -2611,6 +2872,70 @@ class ASTToIR:
         operands = tuple(self._coerce(self._lower_expr(arg, STRING), STRING) for arg in expr.args)
         return self._own_temporary(
             self.builder.emit(name, operands, result_type, origin=expr)
+        )
+
+    def _lower_process_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`getenv` / `setenv` / `cwd` / `rename` / ... — M47.
+
+        All String arguments, and the result is whatever the checker
+        said: an `Option` for `getenv`, a `Result` for every mutation, a
+        `Map` for `environ`, a plain `Int` for `pid`. The enum layout is
+        registered here so the emitter can find it, the same thing
+        `_lower_file_builtin` does.
+        """
+        assert self.builder is not None
+        arity = PROCESS_BUILTINS[name]
+        if len(expr.args) != arity:
+            raise LoweringError(
+                f"'{name}' expects {arity} argument(s), got {len(expr.args)}"
+            )
+        operands = tuple(
+            self._coerce(self._lower_expr(arg, STRING), STRING) for arg in expr.args
+        )
+        result_type = self._type_of(expr)
+        if isinstance(result_type, (OptionType, ResultType)):
+            self._enum_of(result_type)
+        value = self.builder.emit(name, operands, result_type, origin=expr)
+        if isinstance(result_type, IntType):
+            # A number owns nothing, so there is no temporary to track.
+            return value
+        return self._own_temporary(value)
+
+    def _lower_clock_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`now_ns()` / `monotonic_ns()` / `sleep_ns(n)`.
+
+        Nothing is owned either way: a clock reading is an `Int` and
+        `sleep_ns` hands back nothing, so none of the three needs a
+        temporary registered.
+        """
+        assert self.builder is not None
+        arity = CLOCK_BUILTINS[name]
+        if len(expr.args) != arity:
+            raise LoweringError(
+                f"'{name}' expects {arity} argument(s), got {len(expr.args)}"
+            )
+        if arity == 0:
+            return self.builder.emit(name, (), INT, origin=expr)
+        amount = self._coerce(self._lower_expr(expr.args[0], INT), INT)
+        return self.builder.emit(name, (amount,), VOID, origin=expr)
+
+    def _lower_stdin_builtin(self, name: str, expr: ast.CallExpr) -> Value:
+        """`read_line()` / `read_all()` — no operands.
+
+        `read_line`'s result is `Option<String>`, so its enum layout is
+        registered here before the emitter asks for it, exactly as
+        `_lower_file_builtin` does for `Result`.
+        """
+        assert self.builder is not None
+        if expr.args:
+            raise LoweringError(f"'{name}' takes no arguments, got {len(expr.args)}")
+        result_type = self._type_of(expr)
+        if isinstance(result_type, OptionType):
+            self._enum_of(result_type)
+        elif not isinstance(result_type, StringType):
+            raise LoweringError(f"the native backend can't type the result of '{name}'")
+        return self._own_temporary(
+            self.builder.emit(name, (), result_type, origin=expr)
         )
 
     def _lower_direct_call(self, symbol: str, args: tuple[ast.Expr, ...], expr: ast.CallExpr) -> Value:
@@ -3282,6 +3607,32 @@ class ASTToIR:
         # range check that keeps `fptosi` from producing poison.
         return self.builder.emit("f_to_int", operands, INT, {"mode": name})
 
+    def _lower_sort_with(self, expr: ast.CallExpr) -> Value:
+        """`sort_with(arr, less)` — one opcode, in place.
+
+        The comparator is lowered as an ordinary function value, so a
+        named function, a literal and a closure over locals all reach
+        the same indirect call. Unlike `sort`, nothing here depends on
+        the element type having a built-in ordering — the element only
+        has to be something the comparator accepts, which the checker
+        has already established.
+        """
+        assert self.builder is not None
+        if len(expr.args) != 2:
+            raise LoweringError(
+                f"'sort_with' expects 2 arguments, got {len(expr.args)}"
+            )
+        array = self._lower_expr(expr.args[0])
+        if not isinstance(array.type, ArrayType):
+            raise LoweringError(f"'sort_with' expects an Array, got {array.type}")
+        comparator = self._lower_expr(expr.args[1])
+        if not isinstance(comparator.type, FunctionType):
+            raise LoweringError(
+                f"'sort_with' expects a comparator function, got {comparator.type}"
+            )
+        self.builder.emit("array_sort_with", (array, comparator), VOID)
+        return Const(VOID, None)
+
     def _lower_array_order_builtin(self, name: str, expr: ast.CallExpr) -> Value:
         """`sort(arr)` and `reverse(arr)` — in place, like `push`."""
         assert self.builder is not None
@@ -3307,8 +3658,8 @@ class ASTToIR:
             order = "string"
         else:
             raise LoweringError(
-                f"'sort' has no built-in ordering for {element} — sorting by a "
-                f"comparator needs function values (see docs/roadmap.md M35)"
+                f"'sort' has no built-in ordering for {element} — use "
+                f"`sort_with(arr, less)` and say how two of them compare"
             )
         self.builder.emit("array_sort", (array,), VOID, {"order": order})
         return Const(VOID, None)
@@ -3468,10 +3819,6 @@ class ASTToIR:
             raise LoweringError(f"'{name}' doesn't support a Map yet")
 
         raise LoweringError(f"'{name}' doesn't support a {container_type} yet")
-
-    @staticmethod
-    def _class_eq_symbol(class_name: str) -> str:
-        return f"{class_name}.__eq__"
 
     # -- types --------------------------------------------------------------------------
 

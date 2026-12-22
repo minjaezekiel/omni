@@ -66,7 +66,8 @@ would get written once and rewritten again once these features existed.
 Non-gating items from the same audit (package manager, testing framework,
 formatter, doc generator, governance, LICENSE, security model, IDE
 auto-import) are tracked separately below, under "Ecosystem & Process" —
-none of those blocked this phase, and most are still open.
+none of those blocked this phase. The package manager and LICENSE have
+since shipped (`opm`, ADR #69); the rest are still open.
 
 - [x] M13 — Enums + pattern matching. `enum Shape { Circle(Float),
   Square(Float) }` (payload-carrying variants). `match value { case
@@ -209,20 +210,33 @@ From the same completeness audit as Phase A2, but none of these change
 Sequencing notes are per-item below; pick these up whenever convenient,
 including in parallel with Phase A2/B.
 
-- [ ] Package manager — **`opm`**, the Omni Package Manager. A separate
-  binary shipped in the same toolchain, which is Cargo's relationship to
-  `rustc`; the plan of record here was `omni add`, and ADR #65 will have
-  to say why that was wrong. Manifest `omni.toml` and lockfile
-  `omni.lock` (TOML for the same reason Rust/Python both converged on
-  it, and so a manifest can carry comments). Path, git and HTTPS
-  dependencies, semver solving, SHA-256 pinning, and **no build
-  scripts** — Cargo's `build.rs` is its largest attack surface and
-  `opm` has no equivalent.
+- [x] Package manager — **`opm`**, the Omni Package Manager (complete).
+  A separate command, which is Cargo's relationship to `rustc`; the plan
+  of record here was `omni add`, and **ADR #69 says why that was
+  wrong**: the compiler must not be the binary that can fetch.
+  `omnilang/manifest.py` reads `omni.toml`/`omni.lock` and has no
+  network import and no `subprocess`; everything that fetches lives in
+  `omnilang/opm.py`, which the compiler never imports. One executable
+  under two names (`argv[0]` dispatch), so the toolchain is still one
+  download.
+
+  Shipped: manifest `omni.toml`, lockfile `omni.lock`, `path`/`git`/
+  `url` dependencies, transitive resolution, SHA-256 pinning on
+  archives and commit-id pinning on git (verified after checkout, and a
+  `rev = "main"` is locked to the commit it pointed at), `^`/`>=`/exact
+  version checking, and **no build scripts** — asserted against
+  `opm.py`'s own source, not demonstrated with a package, because the
+  claim is that no code path could run one. Commands: `init`, `add`,
+  `remove`, `install`, `update`, `list`.
+
+  Deliberately not shipped: a registry, and therefore version *search*
+  rather than a conflict check. ADR #69 has the full table and says
+  where MVS goes when one exists.
 
   The stated prerequisite — "needs `export`/real modules" — was right,
-  and is **done**: see M43 below. Two dependencies that each declared
-  `parse` could not coexist in one program, which made a package manager
-  meaningless until that was fixed.
+  and was **done** first: see M43 below. Two dependencies that each
+  declared `parse` could not coexist in one program, which made a
+  package manager meaningless until that was fixed.
 - [ ] Testing framework. `test "adds two numbers" { assert(add(1,2) == 3,
   "should be 3") }` (new `TEST` token, reuses existing `assert`/`panic`).
   `omni test` CLI discovers and runs all `test` blocks in a file/directory.
@@ -1175,7 +1189,7 @@ below.
 - `Array<Any>` needs a boxed dynamic value representation — belongs
   with generics. `map`/`filter`/`reduce` need function values — belong
   with closures.
-- (Done, ADR #69.) The panic path uses POSIX `write`, so Windows will need `_write`;
+- (Done, ADR #81.) The panic path uses POSIX `write`, so Windows will need `_write`;
   tracked with the rest of the per-platform work below.
 
 **Next in the confirmed priority order: M26 — Classes/ARC**, which also
@@ -2141,7 +2155,7 @@ builtins outright, so a compiled program could not fail deliberately.
   panic's own message is released first, so the count is the program's
   own.
 - `emit_panic` writes via POSIX `write`, so Windows still needs `_write`
-  (tracked with the rest of the Windows port; done in ADR #69).
+  (tracked with the rest of the Windows port; done in ADR #81).
 
 ### M32 — `Option`/`Result` inspection builtins natively ✅
 
@@ -2808,6 +2822,23 @@ refinement of machinery OmniIR already has, not a new subsystem:
 Reuse analysis (Perceus's other half) after all of it, as its own
 milestone.
 
+**One instance of it has landed early, deliberately dynamic.**
+`acc = acc + piece` on a String now appends into the accumulator's own
+buffer when its strong count is 1 — a uniqueness test at *runtime*,
+where Perceus proves uniqueness at compile time. It took string building
+from O(n²) copying to amortised O(n) and `word_frequency` from 1.70x Go
+to 1.39x (ADR #73).
+
+It is early because it needed no analysis: `s = s + piece` names the
+value being overwritten, so the `+1` to hand over is already identified
+by the syntax, and the one fact an analysis would have to prove —
+"nothing else refers to this" — is a refcount load. That makes it a
+*lower bound* on what reuse analysis is worth here, not a substitute:
+the static version removes the check, and applies to objects and arrays
+rather than to one pattern on one type. The dynamic version is what can
+be had without the dataflow framework, and shipping it first measures
+the prize.
+
 #### D3a — ownership forwarding, block-local ✅
 
 `interpreter/omnilang/ir/opt.py`. Step 2's core, where it needs no
@@ -3160,6 +3191,221 @@ bundled ASan runtime refuses `detect_leaks=1` on x86_64 macOS
 oracle and LSan has to run somewhere else to be part of the ordinary
 sanitizer pass. See `docs/references.md` §6.4.
 
+### M43 — `acc = acc + piece` appends in place ✅
+
+**Complete — see ADR #73.** Decomposition by deletion put 46% of
+`word_frequency` in one line: 288,000 concatenations, each allocating a
+new string and copying the old one. `s = s + piece` now appends into the
+existing buffer when the target is the only owner, which it checks the
+way `Arc::get_mut` does. −32.8% on the program, bringing it level with
+`clang -O2` and to 1.39x Go.
+
+### M44 — the five holes a program hits first ✅
+
+**Complete — see ADR #74.** With the language complete and `opm`
+shipped, the question became what a *program* cannot do:
+
+- **stdin** — `read_line()` / `read_all()`, over a 64 KiB buffer scanned
+  with `memchr`. Without it there are no filters, no REPLs, no piped
+  tools at all.
+- **`sort_with(a, less)`** — a stable bottom-up merge sort beside the
+  existing introsort, because once a comparator exists stability is
+  observable. Measured at 24.2 ms against introsort's 24.3 ms on
+  300,000 `Int`s: the indirect call is free.
+- **`byte_at` / `from_byte`** — Omni had **no** conversion between a
+  character and a number in either direction, which made UTF-8, hex,
+  base64 and hashing unwritable. Found by `std/json.om` needing
+  `\uXXXX`. `from_byte` allocates nothing.
+- **the rest of the filesystem** — `exists`, `is_dir`, `file_size`,
+  `mkdir -p`, `append_file`, `list_dir` (sorted, so the two runtimes
+  agree). No `struct stat` anywhere: its layout differs between Darwin
+  and glibc, so `access`, `opendir` and `lseek` do the work instead.
+
+The `sort_with` crash on a value class is the entry worth remembering:
+the runtime and the comparator-builder each held their own copy of the
+calling convention, and they disagreed. The fix was not to correct one
+copy but to leave the runtime with no convention to guess — the thunk
+type is now fixed and the unpacking is generated from the OmniIR types.
+
+`list_dir` is the other one: it returned `bcdef.txt` for `abcdef.txt`,
+because on Darwin the `readdir` *symbol* decides the `struct dirent`
+layout and the IR had declared the legacy one while reading at the
+modern offset. Two probes agreed with the wrong answer before a third
+settled it.
+
+### M45 — `==` is derived from the type ✅
+
+**Complete — see ADR #76.** Re-checking a claim found that the native
+backend's `==` handled `Int`, `String` and `Float` and refused
+everything else, while the reference interpreter compared all of it —
+`Bool`, `Option`, `Result`, `Array`, `Map`, `Any`, and any class with a
+container field. Seven two-runtime divergences, from one missing
+abstraction: the lowering had encoded the type in a synthesized symbol
+name (`Point.__eq__`) that the backend parsed back out, so it could only
+ever name a shape someone had thought to spell.
+
+`x in a` had the same defect a layer down — its comparison was a
+*separate* one, dispatched on the LLVM type, so `in` failed to compile
+for every composite element type. Four more. The runtime now takes the
+comparison as a parameter from the caller that has the Omni type, so
+`in` and `==` cannot disagree.
+
+One opcode now carries the operands' type and one generator derives the
+walk from it, recursing on the type's own components. Writing the
+two-runtime tests then found divergences in the **interpreter**: `values.equals` handed containers to Python's `==`, so
+`[nan] == [nan]` was `true` while `nan == nan` was `false`, and
+`[true] == [1]` was `true` while `true == 1` was `false`. It
+contradicted itself one level in.
+
+Two ergonomic holes closed alongside, both of which had been worked
+around in `std/json.om`:
+
+- `x == none` was a **type error** — `none` is `Option<Any>` and failed
+  to unify with `Option<Int>`, so `is_none()` was the only way to ask.
+  The bare literal now adopts the other side's `Option` type.
+- `let b: Bag<Int> = Bag { items: [] }` on a *generic* class compiled to
+  `Bag$Any`: an empty literal carries nothing to bind `T` from, and the
+  field's declared type `Array<T>` was not concrete enough to check it
+  against. The expected type now pre-binds the parameters. The
+  interpreter accepted this and the native backend refused it, so it was
+  a divergence on an entirely ordinary line of code.
+
+**Was still open**: `None` is not spellable as a type annotation, so a
+function that returns nothing cannot say so in a generic position —
+`Result<None, String>` has to be written `Result<Bool, String>` with a
+`true` that carries nothing. **Closed by M49** below.
+
+### M46 — Time ✅
+
+**Complete — see ADR #77.** `now_ns`, `monotonic_ns`, `sleep_ns`, and
+`std/time.om`: durations, Hinnant's civil-calendar conversions, RFC
+3339. Nanoseconds as an `Int` throughout, because a `Float` cannot hold
+an epoch nanosecond count. UTC only — local time needs the IANA
+database, and a stale embedded copy is worse than none.
+
+`CLOCK_MONOTONIC` is **not** the monotonic clock to read on Darwin: it
+is `6` there against `1` on Linux, and it counts time the machine spent
+asleep. `CLOCK_UPTIME_RAW` (`8`) is the one that matches, and is what
+CPython reads. The three readings that settle it are in the ADR.
+
+Writing the module found that **a `var` holding a String and
+conditionally reassigned inside a function could not be compiled at
+all** — a string literal's pointer was a `getelementptr` *instruction*,
+so it died with its block. It is a constant expression now.
+
+### M47 — The process, its environment, and paths ✅
+
+**Complete — see ADR #78.** Ten builtins (`getenv`, `setenv`,
+`unsetenv`, `environ`, `cwd`, `chdir`, `remove_file`, `rmdir`, `rename`,
+`pid`), `std/os.om` for what they do not give you, and
+`std/os/path.om` matching `posixpath` exactly.
+
+`os.path.join` **could not exist** when this landed: spec/14 fixed a
+qualified reference at exactly two segments, so `path` was a sibling
+module imported `as path` — which is what Python's `os.path` actually
+is. **M49 made it work** without reintroducing the hazard the
+two-segment rule existed to prevent; it is reachable both ways now.
+
+`rmdir` removes one empty directory and is not recursive; `rm -rf`
+behind a short builtin name is an unbounded delete. The recursive form
+is `os.remove_tree`, in Omni, refusing `""` and `/`.
+
+### M48 — Hashing, MACs, encodings, randomness ✅
+
+**Complete — see ADR #79.** `random_bytes` as the one builtin, because a
+CSPRNG must come from the kernel, and `std/crypto.om` for the rest:
+SHA-256, HMAC-SHA256, hex, base64, constant-time comparison.
+
+`getentropy` refuses more than **256 bytes** at a time — 257 is
+`EINVAL`, measured — so a larger request must loop or it fails outright.
+`getrandom` is Linux-only, so `getentropy` is the single symbol that
+serves both targets.
+
+No password hashing function, deliberately: a password needs a slow,
+memory-hard function, and SHA-256 is the opposite by design.
+
+**Was still open**: `None` is not spellable as a type annotation, and
+M47 made it concrete rather than cosmetic. `write_file` returns
+`Result<None, String>`, which an Omni function **could not declare** —
+so `os.copy_file` and `os.write_under` had to unwrap and rebuild the
+result rather than forward it. **Closed by M49** below, which also had
+to settle how `-> None` lowers.
+
+### M49 — A submodule as a member, and `None` as a type and a value ✅
+
+**Complete — see ADR #80.** The two limitations M47 and M48 reported,
+both closed without changing the meaning of any program that already
+compiled.
+
+**`export import` makes a submodule a member.** `std/os.om` contains
+`export import "std/os/path.om" as path`, so `os.path.join("etc",
+"hosts")` resolves — and resolves because `os` *declares* it, never
+because some other file imported `std/os/path.om` first. That was the
+whole reason for the two-segment rule: a namespace tree admits a
+partially imported package, where the same source compiles or does not
+for a reason that is nowhere in the file. The rule was wider than its
+reason; the hazard is the third segment being *discovered*, not the
+third segment. One level only (`a.b.c.d` has no spelling, so declaring
+it would promise a reference the language cannot express), an alias is
+required, and a module is still not a value at any depth.
+
+Resolution collapses the whole chain to a single mangled `Identifier`,
+exactly as two segments already did, so nothing downstream ever sees a
+module and the call stays on the direct-call path.
+
+**`None` is spellable, as a type and as a value.** The checker already
+*printed* the type — `write_file` answers `Result<None, String>` — it
+just could not be written down, so `os.copy_file` forwards that result
+now instead of rebuilding it. `-> None` lowers as `void`, like no
+annotation at all; they disagreed, so a bare `return` compiled in one
+spelling and was refused in the other. Inside `Result<None, String>` it
+stays the one-bit unit, because an enum variant's arity cannot differ
+between the checker and the layout. `let x: None = f()` is refused in
+the checker — and `let x = None` with it — so both runtimes agree
+rather than only the compiler objecting.
+
+The type alone was half a feature: it made `Result<None, String>`
+forwardable and not constructible, because `Ok(None)` was an undefined
+variable. `None` is a value too — a builtin binding like `none` and
+`args`, so `let None = 5` shadows it by the ordinary scoping rule and
+the lexer never learns the word. Nothing new was needed to represent
+it: `NoneType` has been one always-zero `i1` since M38, and `Any`'s box
+has carried a `None` tag just as long. `std/json.om`'s `expect` builds
+one now instead of an `Ok(true)` carrying nothing.
+
+**Writing it exposed two divergences, both the same mistake.** The unit
+value *is* an `i1`, so anything in the backend dispatching on the LLVM
+type saw a `Bool`: `println(None)` gave `nil` interpreted and `false`
+native, and `None == None` gave `true` interpreted and *a compile
+error* native. The second is exactly the hole M45 closed for `Bool`, in
+the same function — missed then because the type had no spelling to be
+compared with. Both dispatch on the OmniIR type now, and the
+interpreter's `nil` became `None`, a word that at least appears
+elsewhere in the language.
+
+**`omni flatten` broke, and said so**, with ADR #71's guard: *"flattening
+produced a program that does not compile."* The parser recorded a span
+for the first `.` of a chain only, under a comment citing the rule this
+milestone changed. It records the second too, capped at three.
+
+**And a test that could not fail**: `two_runtimes.output`'s
+`expect_failure` returned `""` for the native runtime, because an
+in-process build writes its diagnostic to the test runner's own stderr.
+Every assertion about a compile error's *message* was vacuous. It runs
+out of process now. Same shape as M44's dirent test — a check that
+cannot fail is worse than no check, because it also reports success.
+
+**Still open, and larger than it looks**: the native backend treats
+**every** unannotated function's return as void, while the interpreter
+infers it from the `return` statements. `def f() { return 5 }` with
+`let x = f()` prints `5` under `omni run` and does not compile. Closing
+it means either inferring the return type or requiring an annotation
+when a function returns a value — a language decision, and either way a
+strictness change for programs that have only ever been run
+interpreted. Held as a **strict xfail**
+(`test_an_unannotated_return_means_the_same_in_both_runtimes`) so that
+fixing it reports as an unexpected pass rather than being forgotten.
+
 ## Phase E — Omni compiles itself to native code (after Phase D)
 
 **Not a rewrite in C.** That was asked, researched and rejected — see ADR
@@ -3218,10 +3464,41 @@ before any of E1–E3:
   today's scale; a 100k-line program would take roughly 40 seconds, and
   `omnic` itself is 3,844 lines and growing.
 
-## Toolchain distribution (desktop started; mobile not)
+## Toolchain distribution (desktop shipped; mobile future)
 
-> Windows ships an installer with LLVM and a linker inside (ADR #69).
-> macOS and Linux still use the machine's own `cc`.
+**Status, ahead of the plan below.** The desktop half of this is done
+for macOS and Linux:
+
+- [x] A self-contained toolchain — frozen CPython *and* LLVM 22, no
+  Python, no pip, no virtualenv, no LLVM on the target machine. Built by
+  `packaging/omni.spec`, four targets in CI on a `v*` tag, tested before
+  it is published. ADR #62.
+- [x] `curl | sh` — `packaging/install.sh`, rustup's shape and layout.
+  Installs `omni` and `opm`.
+- [x] **A standalone installer** — `Omni-<version>-<arch>.pkg`, the
+  shape python.org ships: double-click, Installer.app, one
+  administrator password, `omni` and `opm` in `/usr/local/bin`. Built
+  by `packaging/build-pkg.sh` with `pkgbuild`/`productbuild` only, so
+  it adds no dependency to this project. Unsigned — the signing and
+  notarization hooks are in place and named. ADR #70.
+- [x] A pinned LLVM per release, enforced by
+  `interpreter/tests/test_toolchain.py` rather than by policy. ADR #62.
+- [x] **Windows.** This was a *port*, not a packaging gap — the linker
+  was invoked as `cc` and the `errno` thunk had no third branch — and
+  the untouched suite gave 361 failures there. Done: a per-user
+  graphical installer (`packaging/windows/`) that **carries LLVM's
+  `ld.lld` and the mingw-w64 C runtime**, because Windows has no
+  one-line way to get a `cc` and Visual Studio's libraries cannot be
+  redistributed. `omnilang/linker.py` is now the one place that links.
+  Verified by hand on Windows 11 x86_64; leaks, ASan and the scribbling
+  allocator do not run there. ADR #81.
+- [ ] A `.deb`/`.rpm`. `install.sh` covers Linux; a distribution package
+  is a policy commitment (dependencies, a maintainer, a repository)
+  rather than a build script.
+- [ ] Mobile as compile *targets* — unstarted, and the largest piece
+  left here.
+
+The original plan, kept as written:
 
 Not a near-term milestone — written down now, while fresh, so it's
 tracked rather than lost. The actual end goal (stated directly by the

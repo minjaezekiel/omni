@@ -1,0 +1,114 @@
+// M44 stress — the filesystem calls, under all five oracles.
+//
+//   omni run stress/file_io.om > /tmp/a
+//   omni build stress/file_io.om -o /tmp/s && /tmp/s > /tmp/b
+//   diff /tmp/a /tmp/b
+//
+// A fixed path under /tmp, the same convention `dynamic_and_ffi.om`
+// already uses for `read_file`/`write_file`.
+//
+// **Idempotent on purpose**, because `verify.py` runs this program
+// twice — once interpreted, once native — and diffs the two outputs. So
+// every file is written with `write_file`, which truncates, rather than
+// grown with `append_file`; the one append happens after a truncating
+// write, so its result is the same on every run however many times it
+// has run before. There is no `remove_file` builtin to clean up with,
+// which is what makes idempotence the only available answer.
+//
+// `list_dir` is the reason this exists at all: it allocates an `Array`
+// of `String`s, one per entry, which is the only filesystem call here
+// with ARC traffic — so `alloc == free` has something to say about it.
+
+let dir = "/tmp/omni_stress_m44"
+
+match mkdir(dir + "/nested/deeper") {
+    case Ok(_b) => println("mkdir ok")
+    case Err(e) => println("mkdir failed: " + e)
+}
+// Again, to show an existing directory is success rather than a clash.
+match mkdir(dir + "/nested/deeper") {
+    case Ok(_b) => println("mkdir again ok")
+    case Err(e) => println("mkdir again failed: " + e)
+}
+
+// Three names of different lengths: a `d_name` offset that is wrong by
+// one truncates every one of them, and a single short name can look
+// plausible on its own.
+let names = ["a", "bb.txt", "ccc-a-much-longer-name.json"]
+var i = 0
+while i < len(names) {
+    match write_file(dir + "/" + names[i], repeat("x", i + 1)) {
+        case Ok(_b) => println("wrote " + names[i])
+        case Err(e) => println("write failed: " + e)
+    }
+    i = i + 1
+}
+
+match write_file(dir + "/log.txt", "first") {
+    case Ok(_b) => println("log written")
+    case Err(e) => println("log failed: " + e)
+}
+match append_file(dir + "/log.txt", "-second") {
+    case Ok(_b) => println("log appended")
+    case Err(e) => println("append failed: " + e)
+}
+match read_file(dir + "/log.txt") {
+    case Ok(text) => println("log=" + text)
+    case Err(e) => println("read failed: " + e)
+}
+
+// Sizes, which must match what was written.
+var j = 0
+while j < len(names) {
+    match file_size(dir + "/" + names[j]) {
+        case Ok(n) => println("size " + names[j] + "=" + to_string(n))
+        case Err(e) => println("size failed: " + e)
+    }
+    j = j + 1
+}
+
+// The listing: sorted, dots excluded, every name intact. Run in a loop
+// so the array is allocated and released many times over.
+var rounds = 0
+var total = 0
+while rounds < 50 {
+    match list_dir(dir) {
+        case Ok(entries) => {
+            var k = 0
+            while k < len(entries) {
+                total = total + len(entries[k])
+                k = k + 1
+            }
+        }
+        case Err(e) => println("list failed: " + e)
+    }
+    rounds = rounds + 1
+}
+println("listed 50 times, name bytes=" + to_string(total))
+
+match list_dir(dir) {
+    case Ok(entries) => println("entries=" + join(entries, ","))
+    case Err(e) => println("list failed: " + e)
+}
+
+// Predicates, including on things that are not there.
+println("exists dir=" + to_string(exists(dir)))
+println("exists file=" + to_string(exists(dir + "/a")))
+println("exists missing=" + to_string(exists(dir + "/nope")))
+println("is_dir dir=" + to_string(is_dir(dir)))
+println("is_dir file=" + to_string(is_dir(dir + "/a")))
+println("is_dir missing=" + to_string(is_dir(dir + "/nope")))
+
+// Refusals, which must read identically in both runtimes.
+match file_size(dir + "/nope") {
+    case Ok(n) => println("unexpected size " + to_string(n))
+    case Err(e) => println("size err=" + e)
+}
+match list_dir(dir + "/a") {
+    case Ok(_entries) => println("unexpected listing")
+    case Err(e) => println("list err=" + e)
+}
+match append_file(dir + "/nope/deeper/f.txt", "x") {
+    case Ok(_b) => println("unexpected append")
+    case Err(e) => println("append err=" + e)
+}

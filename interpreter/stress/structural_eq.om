@@ -1,0 +1,216 @@
+// `==` on every shape that is a pointer at runtime.
+//
+// The point of this program is the **ownership** half, which output
+// alone cannot show. `==` borrows both operands: it reads them and owns
+// neither. A walk that retained what it loaded would leak one reference
+// per element compared, and output would be identical -- so this
+// compares inside loops, where a per-element imbalance becomes large
+// enough for `alloc == free` and `leaks` to see.
+//
+// See ADR #76. Every case here is also asserted against the reference
+// interpreter in tests/test_structural_eq.py; this file is what puts it
+// under the sanitizers.
+
+class Point { x: Int, y: Int }
+ref class Boxed { label: String, items: Array<Int> }
+enum Tree { Leaf(Int), Node(Array<Tree>) }
+
+// -- scalars and classes ---------------------------------------------
+
+let p1 = Point { x: 1, y: 2 }
+let p2 = Point { x: 1, y: 2 }
+println("point " + to_string(p1 == p2) + " " + to_string(p1 != p2))
+
+let t: Bool = true
+let f: Bool = false
+println("bool " + to_string(t == t) + " " + to_string(t == f))
+
+// -- a class holding containers, which was refused outright before ---
+
+let b1 = Boxed { label: "a", items: [1, 2, 3] }
+let b2 = Boxed { label: "a", items: [1, 2, 3] }
+let b3 = Boxed { label: "a", items: [1, 2, 4] }
+println("boxed " + to_string(b1 == b2) + " " + to_string(b1 == b3))
+
+// -- Option and Result -----------------------------------------------
+
+let some1: Option<String> = Some("hello")
+let some2: Option<String> = Some("hello")
+let nothing: Option<String> = none
+println("option " + to_string(some1 == some2) + " " + to_string(some1 == nothing) + " " + to_string(nothing == nothing))
+
+let ok1: Result<Array<Int>, String> = Ok([1, 2])
+let ok2: Result<Array<Int>, String> = Ok([1, 2])
+let err1: Result<Array<Int>, String> = Err("bad")
+println("result " + to_string(ok1 == ok2) + " " + to_string(ok1 == err1) + " " + to_string(err1 == err1))
+
+// -- a recursive enum ------------------------------------------------
+
+let tree1: Tree = Node([Leaf(1), Node([Leaf(2)])])
+let tree2: Tree = Node([Leaf(1), Node([Leaf(2)])])
+let tree3: Tree = Node([Leaf(1), Node([Leaf(9)])])
+println("tree " + to_string(tree1 == tree2) + " " + to_string(tree1 == tree3))
+
+// -- the loops: an imbalance of one reference per element shows here --
+
+let left: Array<String> = []
+let right: Array<String> = []
+var i: Int = 0
+while i < 400 {
+    push(left, "item-" + to_string(i))
+    push(right, "item-" + to_string(i))
+    i = i + 1
+}
+var same_count: Int = 0
+var j: Int = 0
+while j < 200 {
+    if left == right {
+        same_count = same_count + 1
+    }
+    j = j + 1
+}
+println("array loop " + to_string(same_count))
+
+let map_left: Map<String, Array<Int>> = {}
+let map_right: Map<String, Array<Int>> = {}
+var k: Int = 0
+while k < 120 {
+    map_left["key-" + to_string(k)] = [k, k + 1]
+    map_right["key-" + to_string(k)] = [k, k + 1]
+    k = k + 1
+}
+var map_same: Int = 0
+var m: Int = 0
+while m < 150 {
+    if map_left == map_right {
+        map_same = map_same + 1
+    }
+    m = m + 1
+}
+println("map loop " + to_string(map_same))
+
+// A difference in the last slot, so the walk runs to the end every time
+// rather than short-circuiting on the first element.
+let tail_differs: Array<Point> = []
+let tail_same: Array<Point> = []
+var n: Int = 0
+while n < 150 {
+    push(tail_differs, Point { x: n, y: n })
+    push(tail_same, Point { x: n, y: n })
+    n = n + 1
+}
+push(tail_differs, Point { x: 0, y: 0 })
+push(tail_same, Point { x: 0, y: 1 })
+var differ_count: Int = 0
+var q: Int = 0
+while q < 150 {
+    if tail_differs != tail_same {
+        differ_count = differ_count + 1
+    }
+    q = q + 1
+}
+println("tail loop " + to_string(differ_count))
+
+// Comparing inside a Map's values and an enum payload, nested two deep.
+let nested_left: Map<String, Map<String, Int>> = {"outer": {"inner": 1}}
+let nested_right: Map<String, Map<String, Int>> = {"outer": {"inner": 1}}
+let nested_other: Map<String, Map<String, Int>> = {"outer": {"inner": 2}}
+println("nested " + to_string(nested_left == nested_right) + " " + to_string(nested_left == nested_other))
+
+let opt_tree_left: Option<Tree> = Some(Node([Leaf(5)]))
+let opt_tree_right: Option<Tree> = Some(Node([Leaf(5)]))
+println("optenum " + to_string(opt_tree_left == opt_tree_right))
+
+// -- Any, whose scalars all share one payload word -------------------
+
+let any_one: Any = 1
+let any_one_too: Any = 1
+let any_yes: Any = true
+let any_text: Any = "1"
+println("any " + to_string(any_one == any_one_too) + " " + to_string(any_one == any_yes) + " " + to_string(any_one == any_text))
+
+// A String inside an `Any` is the managed case: the box holds a +1
+// reference, and comparing must not take or drop one.
+let any_left: Array<Any> = []
+let any_right: Array<Any> = []
+var a: Int = 0
+while a < 200 {
+    push(any_left, "text-" + to_string(a))
+    push(any_right, "text-" + to_string(a))
+    a = a + 1
+}
+var any_same: Int = 0
+var c: Int = 0
+while c < 120 {
+    if any_left == any_right {
+        any_same = any_same + 1
+    }
+    c = c + 1
+}
+println("any loop " + to_string(any_same))
+
+// NaN is unequal to itself, and that has to survive being inside a
+// container -- where the walk, not the lowering, picks the predicate.
+let nan: Float = 0.0 / 0.0
+let nan_left: Array<Float> = [nan, 1.0]
+let nan_right: Array<Float> = [nan, 1.0]
+println("nan " + to_string(nan == nan) + " " + to_string(nan_left == nan_right))
+
+// -- `in`, which shares the comparison -------------------------------
+//
+// Membership is a scan whose comparison *is* `==`. Looped, because the
+// scan reads every element and must not retain any of them: a leak here
+// would be one reference per element per lookup, and the printed answer
+// would be the same.
+
+let haystack: Array<Array<Int>> = []
+var h: Int = 0
+while h < 120 {
+    push(haystack, [h, h + 1])
+    h = h + 1
+}
+var hits: Int = 0
+var probe: Int = 0
+while probe < 120 {
+    if [probe, probe + 1] in haystack {
+        hits = hits + 1
+    }
+    probe = probe + 1
+}
+println("in loop " + to_string(hits))
+
+let mixed: Array<Any> = [0, 1, 2]
+println("in any " + to_string(1 in mixed) + " " + to_string(true in mixed))
+
+let boxes: Array<Option<String>> = [Some("a"), none]
+println("in opt " + to_string(Some("a") in boxes) + " " + to_string(Some("z") in boxes))
+
+// M49 — the unit value. `None == None` was `true` interpreted and a
+// compile error native, because the value is an `i1` and the backend
+// dispatched on the LLVM type. Looped so that a retain the comparison
+// forgot to balance shows up as a leak rather than as a wrong answer,
+// and so that printing it goes through the same path many times.
+
+def unit_check(which: Int) -> Result<None, String> {
+    if which % 7 == 0 { return Err("multiple of seven") }
+    return Ok(None)
+}
+
+var same: Int = 0
+var errs: Int = 0
+var u: Int = 0
+while u < 200 {
+    if None == None {
+        same = same + 1
+    }
+    match unit_check(u) {
+        case Ok(_x) => {}
+        case Err(_e) => errs = errs + 1
+    }
+    u = u + 1
+}
+println("unit eq " + to_string(same) + " errs " + to_string(errs))
+println("unit prints " + to_string(None) + " " + "${None}")
+
+let anyunit: Array<Any> = [None, 1, None]
+println("unit in any " + to_string(len(anyunit)) + " " + to_string(anyunit[0]))

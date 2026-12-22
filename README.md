@@ -226,15 +226,24 @@ against Python's `re`, through both runtimes, zero disagreements.
 
 ## Quickstart
 
-**Rust's model: one download, no prerequisites.**
+**Rust's model: one download, no prerequisites.** Two ways in, for two
+different people.
+
+On macOS, a **standalone installer** — download
+`Omni-<version>-<arch>.pkg` from the release page and double-click it.
+Installer.app, the licence, one administrator password; `omni` and `opm`
+land in `/usr/local/bin`. This is python.org's shape, and it assumes
+nothing about having a terminal open (ADR #70).
+
+Or the shell one-liner, on macOS and Linux:
 
 ```
 curl -LsSf https://raw.githubusercontent.com/minjaezekiel/omni/main/packaging/install.sh | sh
 ```
 
 That unpacks a self-contained toolchain into `~/.omni/toolchain` and
-puts `omni` in `~/.omni/bin` — `rustup`'s layout, one entry to add to
-PATH. It carries a frozen CPython **and LLVM 22**, so it needs no
+puts `omni` and `opm` in `~/.omni/bin` — `rustup`'s layout, one entry to
+add to PATH. It carries a frozen CPython **and LLVM 22**, so it needs no
 Python, no pip, no virtualenv and no LLVM on the machine that runs it;
 `rustup` downloads a prebuilt toolchain and nobody compiles `rustc` to
 use Rust. A 50 MB download, 149 MB unpacked.
@@ -313,10 +322,18 @@ the test harness had its own link line that had drifted. See
 [docs/decisions.md](./docs/decisions.md) ADR #63.
 
 **Windows was verified by hand on Windows 11 x86_64**: all 40 example
-and stress programs compile natively and match `omni run`, with
+and stress programs compiled natively and matched `omni run`, with
 `alloc == free`, and the installer was installed, used, reinstalled and
 uninstalled. Leak detection, AddressSanitizer and the scribbling
-allocator do not run there. What broke first, and why, is ADR #69.
+allocator do not run there. What broke first, and why, is ADR #81.
+
+That run predates M44–M49 (stdin, the filesystem, JSON, time, the
+process, SHA-256). Those landed afterwards and name POSIX functions
+Windows' C runtime does not export, so the merge carries five shims and
+a corrected `struct dirent` offset that **have not been run on
+Windows** — written from documented ABIs, checked on every platform for
+valid IR and for naming no missing symbol, and nothing more. ADR #81
+says which.
 
 Nineteen example programs live in [examples/](./examples/), each paired
 with its expected output in `examples/expected/`. A good tour:
@@ -328,6 +345,25 @@ omni run ../examples/08_async_await.om
 omni run ../examples/11_enums_and_pattern_matching.om
 omni run ../examples/19_string_library.om
 ```
+
+A project with dependencies uses **`opm`**, the package manager — a
+separate command, the way `cargo` is separate from `rustc`, in the same
+toolchain:
+
+```
+opm init                                    # writes omni.toml
+opm add geo --path ../geo                   # path, git or url sources
+opm add json --git https://github.com/you/json.om --rev v1.2.0
+opm install                                 # fetch and verify
+omni run main.om                            # `import json` now resolves
+```
+
+`omni.lock` pins every dependency to one exact source — a git commit id,
+or the SHA-256 of an archive, verified on every fetch — so two checkouts
+compile the same code. **No build scripts**: nothing in a package is
+ever executed by installing it, and the compiler has no code path that
+can fetch at all, which is why this is `opm add` and not `omni add`
+(ADR #69).
 
 Also available: `omni check file.om` (type-check without running),
 `omni lint file.om` (warnings for legal-but-probably-wrong code — unused
@@ -390,7 +426,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 65 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 73 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone

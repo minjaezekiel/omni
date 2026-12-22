@@ -55,15 +55,20 @@ _SIZED_INT_NAMES: dict[str, tuple[int, bool]] = {
     "UInt64": (64, False),
 }
 
-#: M33 — the String library, as (parameter types, return type).
+#: Every builtin whose signature is just (parameter types, return type),
+#: checked off one table.
 #:
-#: A table rather than seventeen `_synth_builtin_*` methods, because the
+#: A table rather than one `_synth_builtin_*` method each, because these
 #: signatures differ only in shape and reading them off one list is how
 #: they stay in step with spec/09's table and `builtins.BUILTINS`. The
 #: parameter entries are spelled as constructors so each call gets fresh
 #: type objects; `None` means "any type" and appears only for
 #: `to_string`.
-_STRING_BUILTIN_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
+#:
+#: Introduced for M33's String library and named for it until M46 added
+#: the clocks, which need exactly the same checking and no more. The
+#: mechanism was never string-specific — only the name was.
+_SIMPLE_BUILTIN_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
     "split": ((StringType, StringType), lambda: ArrayType(StringType())),
     "join": ((lambda: ArrayType(StringType()), StringType), StringType),
     "trim": ((StringType,), StringType),
@@ -82,6 +87,40 @@ _STRING_BUILTIN_SIGNATURES: dict[str, tuple[tuple[Any, ...], Any]] = {
     "to_int": ((StringType,), lambda: OptionType(IntType())),
     "to_float": ((StringType,), lambda: OptionType(FloatType())),
     "to_string": ((None,), StringType),
+    # M46 — the clocks. Both return `Int` nanoseconds; see
+    # `builtins._now_ns` for why not `Float` seconds.
+    "now_ns": ((), IntType),
+    "monotonic_ns": ((), IntType),
+    "sleep_ns": ((IntType,), NoneType),
+    # M47 — the process and its environment. `getenv` is an `Option`
+    # because an absent variable and an empty one are different states;
+    # the mutations are `Result` because `setenv(3)` really can fail.
+    "getenv": ((StringType,), lambda: OptionType(StringType())),
+    "setenv": (
+        (StringType, StringType),
+        lambda: ResultType(BoolType(), StringType()),
+    ),
+    "unsetenv": ((StringType,), lambda: ResultType(BoolType(), StringType())),
+    "environ": ((), lambda: MapType(StringType(), StringType())),
+    "cwd": ((), lambda: ResultType(StringType(), StringType())),
+    "chdir": ((StringType,), lambda: ResultType(BoolType(), StringType())),
+    "remove_file": (
+        (StringType,),
+        lambda: ResultType(BoolType(), StringType()),
+    ),
+    "rmdir": ((StringType,), lambda: ResultType(BoolType(), StringType())),
+    "rename": (
+        (StringType, StringType),
+        lambda: ResultType(BoolType(), StringType()),
+    ),
+    "pid": ((), IntType),
+    # M48 — randomness. `Array<Int>` of byte values rather than a
+    # String, because random bytes include `0x00` and an Omni String
+    # cannot hold one.
+    "random_bytes": (
+        (IntType,),
+        lambda: ResultType(ArrayType(IntType()), StringType()),
+    ),
 }
 
 
@@ -342,14 +381,25 @@ class TypeChecker:
             "map": self._synth_builtin_map,
             "filter": self._synth_builtin_filter,
             "reduce": self._synth_builtin_reduce,
+            "exists": self._synth_builtin_path_predicate,
+            "is_dir": self._synth_builtin_path_predicate,
+            "file_size": self._synth_builtin_file_size,
+            "mkdir": self._synth_builtin_mkdir,
+            "append_file": self._synth_builtin_append_file,
+            "list_dir": self._synth_builtin_list_dir,
+            "byte_at": self._synth_builtin_byte_at,
+            "from_byte": self._synth_builtin_from_byte,
+            "sort_with": self._synth_builtin_sort_with,
             "read_file": self._synth_builtin_read_file,
+            "read_line": self._synth_builtin_read_line,
+            "read_all": self._synth_builtin_read_all,
             "write_file": self._synth_builtin_write_file,
-            # M33 — the String library. Each is checked by the shared
-            # `_synth_string_builtin` below rather than by seventeen
-            # near-identical methods: their signatures differ only in
-            # how many Strings they take and what they hand back, and a
-            # table is one place to read them off.
-            **{name: self._synth_string_builtin for name in _STRING_BUILTIN_SIGNATURES},
+            # Every builtin with a fixed signature, checked by the
+            # shared `_synth_simple_builtin` below rather than by one
+            # near-identical method each: they differ only in what they
+            # take and what they hand back, and a table is one place to
+            # read that off. M33's String library and M46's clocks.
+            **{name: self._synth_simple_builtin for name in _SIMPLE_BUILTIN_SIGNATURES},
             # M34 — numbers and Array ordering.
             "abs": self._synth_builtin_abs,
             "min": self._synth_builtin_min_max,
@@ -433,6 +483,20 @@ class TypeChecker:
         self._builtin_env.define("println", VariadicAnyFunctionType(), False)
         self._builtin_env.define("none", OptionType(AnyType()), False)
         self._builtin_env.define("args", ArrayType(StringType()), False)
+        # M49 -- `None` as a *value*, so that `Result<None, String>` is
+        # constructible and not only forwardable. The type was already
+        # spellable and already had a representation (one always-zero
+        # bit, `llvm_from_ir._llvm_type`); without the value, a function
+        # could declare `Result<None, String>` only by returning
+        # something else's, which makes the annotation half a feature.
+        #
+        # A builtin *binding* rather than a literal, like `none` and
+        # `args` above: so `let None = ...` shadows it in both runtimes
+        # by the ordinary scoping rule, and so `None` stays one concept
+        # -- the unit value of the unit type -- rather than becoming a
+        # keyword the lexer has to know about. Distinct from Option's
+        # empty variant, which is lowercase `none`.
+        self._builtin_env.define("None", NoneType(), False)
 
         for stmt in program.statements:
             if isinstance(stmt, ast.TraitDecl):
@@ -620,6 +684,18 @@ class TypeChecker:
             # to declare "this field can hold any type"). Surfaced by
             # Phase B's lexer.om needing a mixed-type token literal field.
             return AnyType()
+        if name == "None":
+            # M49 — `None` is spellable. It is the type of an expression
+            # that yields no value, and it was already the type the
+            # checker *gave* such expressions (`NoneType` prints as
+            # `None`) and already appeared in signatures the compiler
+            # printed back: `write_file` answers
+            # `Result<None, String>`. It simply could not be written
+            # down, so a function forwarding that result could not
+            # declare its own return type and had to unwrap and rebuild
+            # it. Accepting the name the checker already prints closes
+            # that without changing a single existing program.
+            return NoneType()
         if name == "Int":
             return IntType()
         if name in _SIZED_INT_NAMES:
@@ -1488,9 +1564,33 @@ class TypeChecker:
         method = getattr(self, f"_check_{type(stmt).__name__}")
         method(stmt, env, expected_return)
 
+    def _refuse_binding_nothing(self, name: str, type_: Type, keyword: str) -> None:
+        """A binding needs a value, and `None` is the type of *no value*.
+
+        M49 made `None` spellable, which is what lets a function declare
+        `-> Result<None, String>` and forward `write_file`'s own result
+        instead of unwrapping and rebuilding it. Naming it in a *binding*
+        is a different thing: `let x: None = f()` asks to store something
+        that does not exist, and `let x = f()` on a void `f` asks the
+        same question without saying so.
+
+        Refused here, in the checker, so **both runtimes agree**. The
+        native backend already refused the second form while `omni run`
+        bound a nil and carried on — a divergence that predates `None`
+        being spellable, and one no compilable program could rely on,
+        since the compiler never accepted it.
+        """
+        if isinstance(type_, NoneType):
+            raise self._error(
+                f"'{name}' cannot be bound with '{keyword}': the value has type "
+                f"None, which means there is no value. Call it as a statement "
+                f"instead of binding its result."
+            )
+
     def _check_LetStmt(self, stmt: ast.LetStmt, env: TypeEnv, expected_return: Type) -> None:
         if stmt.type_annotation is not None:
             declared = self._resolve_type(stmt.type_annotation)
+            self._refuse_binding_nothing(stmt.name, declared, "let")
             value_type = self._synth_with_expected(stmt.value, env, declared)
             if not assignable(declared, value_type):
                 raise self._error(
@@ -1501,6 +1601,7 @@ class TypeChecker:
             self.stmt_types[id(stmt)] = declared
         else:
             value_type = self._synth(stmt.value, env)
+            self._refuse_binding_nothing(stmt.name, value_type, "let")
             env.define(stmt.name, value_type, False)
             # D2 — the *slot's* type, which is the declared annotation
             # when there is one and the value's type otherwise. The IR
@@ -1978,6 +2079,58 @@ class TypeChecker:
             return right, right
         return left, right
 
+    def _adopt_none(
+        self,
+        left_expr: ast.Expr,
+        right_expr: ast.Expr,
+        left: Type,
+        right: Type,
+    ) -> tuple[Type, Type]:
+        """`x == none` — the bare `none` takes the other side's `Option`
+        type.
+
+        `none` is defined as `Option<Any>`, because on its own that is
+        all it is. Comparing it against an `Option<Int>` then failed to
+        unify, so the obvious way to ask whether an option is empty was
+        a **type error** — `cannot compare Option<Int> and Option<Any>`
+        — and callers had to know to reach for `is_none()` instead. For
+        a language whose north star is being as easy to write as Python,
+        `x == none` not working is the kind of thing that costs a reader
+        ten minutes and teaches them nothing.
+
+        Stamping the other side's type onto the literal is the same
+        device `_adopt_sized` uses to let an integer literal take a
+        sized width, and it matters here for the same reason: the
+        **lowering** reads `expr_types`, so without the stamp the two
+        operands would arrive at the backend as different types and the
+        structural comparison would have no single type to walk.
+
+        Only the literal `none` identifier adopts, never an arbitrary
+        expression that happens to be an `Option<Any>`. A variable of
+        that type really is a different type from `Option<Int>` — they
+        hold different things — and quietly restamping one would hand
+        the backend a box whose payload is not what the type says.
+        """
+
+        def is_bare_none(expr: ast.Expr, type_: Type) -> bool:
+            return (
+                isinstance(expr, ast.Identifier)
+                and expr.name == "none"
+                and isinstance(type_, OptionType)
+                and isinstance(type_.some, AnyType)
+            )
+
+        def adoptable(type_: Type) -> bool:
+            return isinstance(type_, OptionType) and not isinstance(type_.some, AnyType)
+
+        if is_bare_none(left_expr, left) and adoptable(right):
+            self.expr_types[id(left_expr)] = right
+            return right, right
+        if is_bare_none(right_expr, right) and adoptable(left):
+            self.expr_types[id(right_expr)] = left
+            return left, left
+        return left, right
+
     def _stamp_literal(self, chain: "list[ast.Expr]", sized: SizedIntType) -> None:
         """Record `sized` on every node of a literal chain, range-checking
         the value the source actually wrote."""
@@ -2108,6 +2261,7 @@ class TypeChecker:
             return result
 
         if op in _EQUALITY_OPS:
+            left, right = self._adopt_none(expr.left, expr.right, left, right)
             # M17 — same leniency as the ordered comparisons below: a
             # sized int compared against the ordinary unsized Int (e.g.
             # `x == 0`) is fine; two *different* sized types aren't.
@@ -2312,6 +2466,14 @@ class TypeChecker:
                 return self._record(expr, self._synth_ArrayLiteral_expected(expr, env, expected))
             if isinstance(expr, ast.MapLiteral) and isinstance(expected, MapType):
                 return self._record(expr, self._synth_MapLiteral_expected(expr, env, expected))
+            if isinstance(expr, ast.ClassLiteral) and isinstance(expected, ClassTypeRef):
+                # A *generic* class literal needs the expectation for
+                # the same reason an Array literal does, one level
+                # further in: `Bag { items: [] }` has nothing in the
+                # literal to bind `T` from. See `_synth_ClassLiteral`.
+                return self._record(
+                    expr, self._synth_ClassLiteral(expr, env, expected)
+                )
         return self._synth(expr, env)
 
     def _contains_type_var(self, type_: Type) -> bool:
@@ -2482,7 +2644,37 @@ class TypeChecker:
             raise self._error(f"range end must be an Int, got {end_type}")
         return RangeType()
 
-    def _synth_ClassLiteral(self, expr: ast.ClassLiteral, env: TypeEnv) -> Type:
+    def _synth_ClassLiteral(
+        self,
+        expr: ast.ClassLiteral,
+        env: TypeEnv,
+        expected: Type | None = None,
+    ) -> Type:
+        """A class literal's type, inferring a generic class's arguments
+        from the field values.
+
+        `expected` is used for **one** thing: pre-binding the class's
+        type parameters so that each field's declared type is concrete
+        before the field's value is synthesized. That is what makes
+
+            let b: Bag<Int> = Bag { items: [] }
+
+        work. Bottom-up, `items`'s declared type is `Array<T>`, which
+        contains an unbound parameter, so `_synth_with_expected` passes
+        the empty literal nothing and it synthesizes as `Array<Any>` --
+        binding `T = Any` and producing a `Bag$Any` where a `Bag$Int`
+        was asked for. The reference interpreter does not care, because
+        it is untyped at runtime; the native backend refuses. A
+        two-runtime divergence on about the most ordinary line of code
+        there is.
+
+        It only has to reach the field *expectations*: once `items` is
+        checked against `Array<Int>` and comes back as `Array<Int>`, the
+        existing `_unify_type_var` pass below arrives at `T = Int` by
+        itself. So the bottom-up machinery is untouched and this adds no
+        second source of truth for the bindings -- it only stops the
+        bottom-up pass from being asked a question that has no answer.
+        """
         if expr.class_name not in self.class_fields:
             raise self._error(f"unknown class '{expr.class_name}'")
         # M22 — a class with a constructor, or any private field, has
@@ -2505,9 +2697,30 @@ class TypeChecker:
                 )
         fields = self.class_fields[expr.class_name]
 
+        # Only a *concrete* argument pre-binds. An `AnyType` argument is
+        # what the expected type carries when inference already failed
+        # somewhere, so taking it here would spread that rather than fix
+        # it, and would change what a `Bag<Any>` annotation means today.
+        prebound: dict[str, Type] = {}
+        params = self.class_type_params.get(expr.class_name, ())
+        if (
+            isinstance(expected, ClassTypeRef)
+            and expected.name == expr.class_name
+            and params
+            and len(expected.type_args) == len(params)
+        ):
+            prebound = {
+                param.name: arg
+                for param, arg in zip(params, expected.type_args)
+                if not isinstance(arg, AnyType)
+            }
+
         provided: dict[str, Type] = {}
         for field_name, value_expr in expr.fields:
-            provided[field_name] = self._synth_with_expected(value_expr, env, fields.get(field_name))
+            want = fields.get(field_name)
+            if want is not None and prebound:
+                want = substitute(want, prebound)
+            provided[field_name] = self._synth_with_expected(value_expr, env, want)
 
         expected_names = set(fields)
         provided_names = set(provided)
@@ -2795,8 +3008,8 @@ class TypeChecker:
         element = actual.element
         if not isinstance(element, (IntType, FloatType, StringType, AnyType)):
             raise self._error(
-                f"'sort' has no built-in ordering for {element} — sorting by a "
-                f"comparator needs function values (see docs/roadmap.md M35)"
+                f"'sort' has no built-in ordering for {element} — use "
+                f"`sort_with(arr, less)` and say how two of them compare"
             )
         return NoneType()
 
@@ -2807,8 +3020,8 @@ class TypeChecker:
             raise self._error(f"'reverse' expects an Array, got {actual}")
         return NoneType()
 
-    def _synth_string_builtin(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
-        """M33 — every String-library builtin, off one table.
+    def _synth_simple_builtin(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """Every builtin with a fixed signature, off one table.
 
         `AnyType` is accepted wherever a concrete type is expected, the
         same latitude every other builtin here gives it: it is the
@@ -2816,7 +3029,7 @@ class TypeChecker:
         would turn an inference gap into a spurious type error.
         """
         name = expr.callee.name  # type: ignore[union-attr]
-        params, result = _STRING_BUILTIN_SIGNATURES[name]
+        params, result = _SIMPLE_BUILTIN_SIGNATURES[name]
         self._require_arity(expr, name, len(params))
         for position, (arg, expected) in enumerate(zip(expr.args, params)):
             actual = self._synth(arg, env)
@@ -2972,6 +3185,127 @@ class TypeChecker:
         if not isinstance(t, (StringType, AnyType)):
             raise self._error(f"'read_file' expects a String path, got {t}")
         return ResultType(StringType(), StringType())
+
+    def _require_path(self, expr: ast.CallExpr, env: TypeEnv, who: str) -> None:
+        self._require_arity(expr, who, 1)
+        t = self._synth(expr.args[0], env)
+        if not isinstance(t, (StringType, AnyType)):
+            raise self._error(f"'{who}' expects a String path, got {t}")
+
+    def _synth_builtin_path_predicate(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """`exists` / `is_dir` — a `Bool`, not a `Result`.
+
+        "It is not there" is the answer to both questions, not a failure
+        to answer them.
+        """
+        self._require_path(expr, env, expr.callee.name)
+        return BoolType()
+
+    def _synth_builtin_file_size(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_path(expr, env, "file_size")
+        return ResultType(IntType(), StringType())
+
+    def _synth_builtin_mkdir(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_path(expr, env, "mkdir")
+        return ResultType(BoolType(), StringType())
+
+    def _synth_builtin_list_dir(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_path(expr, env, "list_dir")
+        return ResultType(ArrayType(StringType()), StringType())
+
+    def _synth_builtin_append_file(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "append_file", 2)
+        path_t = self._synth(expr.args[0], env)
+        contents_t = self._synth(expr.args[1], env)
+        if not isinstance(path_t, (StringType, AnyType)):
+            raise self._error(f"'append_file' expects a String path, got {path_t}")
+        if not isinstance(contents_t, (StringType, AnyType)):
+            raise self._error(
+                f"'append_file' expects String contents, got {contents_t}"
+            )
+        return ResultType(BoolType(), StringType())
+
+    def _synth_builtin_byte_at(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """`byte_at(s, i) -> Int` — the byte value at an index."""
+        self._require_arity(expr, "byte_at", 2)
+        text = self._synth(expr.args[0], env)
+        if not isinstance(text, (StringType, AnyType)):
+            raise self._error(f"'byte_at' expects a String, got {text}")
+        index = self._synth(expr.args[1], env)
+        if not isinstance(index, (IntType, AnyType)):
+            raise self._error(f"'byte_at' expects an Int index, got {index}")
+        return IntType()
+
+    def _synth_builtin_from_byte(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """`from_byte(v) -> String` — a length-1 String holding byte `v`."""
+        self._require_arity(expr, "from_byte", 1)
+        value = self._synth(expr.args[0], env)
+        if not isinstance(value, (IntType, AnyType)):
+            raise self._error(f"'from_byte' expects an Int, got {value}")
+        return StringType()
+
+    def _synth_builtin_sort_with(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """`sort_with(arr, less) -> None` — sorts in place.
+
+        `less` is a **strictly-less predicate**, `(T, T) -> Bool`, not a
+        three-way comparison and not a key function. One primitive, and
+        the one that every other shape is written in terms of:
+        descending is the arguments swapped, by-field is a field read in
+        the body, and a key function is a closure over the key. A
+        three-way `Int` result would be a second convention for the
+        same thing, and a key function would need an ordering on the key
+        type, which needs trait bounds Omni does not have yet.
+
+        Returns `None`, like `sort`: it mutates the array it was given,
+        and a function that both mutates and hands back the same object
+        invites the belief that it did not mutate.
+        """
+        self._require_arity(expr, "sort_with", 2)
+        array_t = self._synth(expr.args[0], env)
+        if not isinstance(array_t, (ArrayType, AnyType)):
+            raise self._error(f"'sort_with' expects an Array, got {array_t}")
+        less_t = self._synth(expr.args[1], env)
+        if isinstance(array_t, AnyType) or isinstance(less_t, AnyType):
+            return NoneType()
+        element = array_t.element
+        if not isinstance(less_t, FunctionType):
+            raise self._error(
+                f"'sort_with' expects a comparator function as its second "
+                f"argument, got {less_t}"
+            )
+        if len(less_t.params) != 2:
+            raise self._error(
+                f"'sort_with' expects a comparator taking 2 arguments, got "
+                f"{len(less_t.params)}"
+            )
+        for param in less_t.params:
+            if not assignable(param, element):
+                raise self._error(
+                    f"'sort_with' comparator takes {param}, but the Array holds "
+                    f"{element}"
+                )
+        if not isinstance(less_t.ret, (BoolType, AnyType)):
+            raise self._error(
+                f"'sort_with' expects a comparator returning Bool — is this "
+                f"element less than that one — got {less_t.ret}"
+            )
+        return NoneType()
+
+    def _synth_builtin_read_line(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        """`read_line() -> Option<String>` — `none` is end of input.
+
+        An `Option` rather than a `Result`: end of input is the ordinary
+        way reading stops, not a failure, and making every caller unwrap
+        an `Err` that only ever means "the terminal went away" would be
+        the kind of ceremony this language is trying not to have. A real
+        read error panics — see `builtins._stdin_text`.
+        """
+        self._require_arity(expr, "read_line", 0)
+        return OptionType(StringType())
+
+    def _synth_builtin_read_all(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
+        self._require_arity(expr, "read_all", 0)
+        return StringType()
 
     def _synth_builtin_write_file(self, expr: ast.CallExpr, env: TypeEnv) -> Type:
         self._require_arity(expr, "write_file", 2)

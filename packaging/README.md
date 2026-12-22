@@ -7,15 +7,29 @@ downloads a prebuilt toolchain and nobody compiles `rustc` to use Rust.
 
 ## What a user does
 
+Two ways in, because they are for two different people.
+
+**A double-clickable installer (macOS)** — download
+`Omni-<version>-<arch>.pkg` from the release page and open it.
+Installer.app, a welcome page, the licence, one administrator password.
+This is python.org's shape, and it assumes nothing about the person
+having a terminal open. The toolchain goes to `/usr/local/omni`, and
+`omni` and `opm` are symlinked into `/usr/local/bin` — already on PATH
+in every macOS shell, which a GUI installer has to rely on because it
+cannot edit a shell profile for you. Reasoning: ADR #70.
+
+**A shell one-liner (macOS and Linux)** — for anyone already in a
+terminal, and for CI:
+
 ```
 curl -LsSf https://raw.githubusercontent.com/minjaezekiel/omni/main/packaging/install.sh | sh
 ```
 
 A self-contained toolchain unpacks into `~/.omni/toolchain` and `omni`
-lands in `~/.omni/bin` — `rustup`'s layout, so one entry goes on PATH
-and the toolchain beside it can be replaced wholesale. It carries a
-frozen CPython **and LLVM 22**, so it needs no Python, no pip, no
-virtualenv and no LLVM on the machine that runs it. A 50 MB download,
+and `opm` land in `~/.omni/bin` — `rustup`'s layout, so one entry goes
+on PATH and the toolchain beside it can be replaced wholesale. It
+carries a frozen CPython **and LLVM 22**, so it needs no Python, no pip,
+no virtualenv and no LLVM on the machine that runs it. A 50 MB download,
 149 MB unpacked.
 
 Then one command gets you from source to a running program:
@@ -24,6 +38,21 @@ Then one command gets you from source to a running program:
 omni exec hello.om          # compile natively and run
 omni build hello.om         # ...or keep ./hello
 ```
+
+and `opm` for a project with dependencies:
+
+```
+opm init && opm add geo --path ../geo && omni run main.om
+```
+
+## Two commands, one executable
+
+`opm` is a separate *command* from `omni` (ADR #69 — the compiler must
+not be the binary that can fetch) but not a separate download:
+`packaging/omni_entry.py` dispatches on the name it was invoked under,
+the installers make a second symlink, and the wheel declares a second
+console script. A second PyInstaller bundle would have duplicated the
+117 MB LLVM payload for a tool that never compiles anything.
 
 ## Why a directory and not one file: 45x
 
@@ -70,11 +99,57 @@ need no linker at all.
 ```
 pip install -e "./interpreter[native]" pyinstaller
 pyinstaller --noconfirm packaging/omni.spec
+sh packaging/build-pkg.sh                     # macOS: the standalone .pkg
 ```
 
-`dist/omni` is the artifact. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
+`dist/omni` is the artifact and `dist/Omni-<version>-<arch>.pkg` wraps
+it. [`.github/workflows/release.yml`](../.github/workflows/release.yml)
 does this for four targets on a `v*` tag and attaches them to a GitHub
 Release with checksums.
+
+### The standalone .pkg
+
+[`build-pkg.sh`](./build-pkg.sh) uses **`pkgbuild` and `productbuild`
+only** — both ship with the Xcode Command Line Tools, which `omni build`
+already requires for the system linker, so the standalone installer adds
+no dependency to this project at all.
+
+It inspects what it produces, because `pkgbuild` succeeds on an empty
+payload and a 4 KB installer that installs nothing looks exactly like a
+real one until somebody runs it: the build fails unless
+`pkgutil --payload-files` contains `./usr/local/omni/omni`. It checks
+its *input* too — a bundle with no `std/` would install cleanly and then
+fail on `import "std/regex.om"`, which is the bug this packaging hit the
+first time it was done by hand.
+
+### Gatekeeper: the .pkg is unsigned
+
+A double-click gets **"cannot be opened because it is from an
+unidentified developer"**. Right-click → Open works, and so does
+`installer -pkg Omni-0.1.0-arm64.pkg -target /`.
+
+Fixing it properly needs two things this project does not have: a
+Developer ID Installer certificate, and an App Store Connect key for
+notarization. The hooks are in place for when it does —
+
+```
+OMNI_PKG_SIGN_IDENTITY="Developer ID Installer: ..." sh packaging/build-pkg.sh
+xcrun notarytool submit dist/Omni-*.pkg --keychain-profile omni --wait
+xcrun stapler staple dist/Omni-*.pkg
+```
+
+— and the build prints `signed    no` on every unsigned run so it is
+never a surprise.
+
+### No Windows or Linux installer, for two different reasons
+
+**Windows**: the platform is not supported (see the matrix below —
+unimplemented, not untested). An installer for a port that does not
+exist would install a toolchain that fails on the first `omni build`.
+
+**Linux**: python.org ships no Linux installer either; distributions do.
+`install.sh` covers it. A `.deb`/`.rpm` is a packaging-policy commitment
+— dependencies, a maintainer, a repository — rather than a build script.
 
 ## Two things only a real packaging attempt found
 
@@ -103,7 +178,7 @@ discipline as `rustc` locating `../lib/rustlib`.
 | macOS x86_64 | **no** — built from Homebrew `llvm@22` | yes | **yes** |
 | Linux x86_64 | yes | yes | **yes** — in a container |
 | Linux aarch64 | yes | yes | no |
-| Windows x86_64 | yes | configured, not yet run | **yes** — Windows 11 |
+| Windows x86_64 | yes | configured, not yet run | **port: yes** — Windows 11; the M44–M49 merge on top, no |
 
 Linux x86_64 was verified by running CI's jobs in a `python:3.13`
 container: install, all five no-LLVM commands, the native extra,
@@ -134,11 +209,23 @@ mingw-w64 `gcc` on PATH, or gets the same linker with:
 python packaging/windows/build.py --stage-linker
 ```
 
+It installs `omni` **and `opm`**, the package manager, which is the same
+executable under a second name. Every other platform symlinks it; here
+it is a copy, because a symlink on Windows needs administrator rights or
+Developer Mode and this installer asks for neither. The copy is only the
+PyInstaller bootstrapper — the payload stays in `_internal` and is not
+duplicated.
+
 A 61 MB download, about 300 MB installed. Verified on Windows 11 with
 nothing but `System32` on PATH: silent install, `omni run`/`exec`/`build`,
 reinstall over the top, and uninstall, which puts PATH back exactly as
 it was. The wizard was checked only as far as its first page; every
 install above was a silent one.
+
+**That verification predates M44–M49.** The port was written against an
+older `main`; the merge brought in a native runtime that needed five
+shims for C functions Windows does not have, and none of them has run on
+Windows. ADR #81 lists them.
 
 **The installer is unsigned**, so SmartScreen warns people who download
 it ("More info", then "Run anyway"). Only a code-signing certificate

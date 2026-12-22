@@ -50,6 +50,7 @@ from .llvm_runtime import (
     IS_WINDOWS,
     LLVMCodegenError,
     declare_c,
+    mangle_type,
 )
 from .types import (
     AnyType,
@@ -782,7 +783,15 @@ class IRToLLVM(LLVMCodegen):
                         )
                         text = self.fold_strings(
                             text,
-                            self._string_constant("nil")
+                            # The same dispatch as `_emit_to_str` and
+                            # `_emit_print`, for the same reason: the unit
+                            # value is an `i1`, so `repr_value` sees a
+                            # `Bool` and renders `Ok(None)` as `Ok(false)`.
+                            # Only the OmniIR field type can tell them
+                            # apart. M49 fixed the other two paths; a
+                            # payload rendered inside its variant is the
+                            # third, and the one `write_file` returns.
+                            self._string_constant("None")
                             if isinstance(field, NoneType)
                             else self.repr_value(element),
                         )
@@ -1243,7 +1252,12 @@ class IRToLLVM(LLVMCodegen):
             return self._globals[value.global_name]
         if isinstance(value, omniir.FuncRef):
             target = self._functions_by_name.get(value.func_name)
-            return target if target is not None else self._class_helper(value.func_name)
+            if target is None:
+                raise LLVMCodegenError(
+                    f"the native backend doesn't know the function "
+                    f"'{value.func_name}'"
+                )
+            return target
         existing = self._values.get(id(value))
         if existing is None:  # pragma: no cover - the verifier rules this out
             raise LLVMCodegenError(f"OmniIR value {value} was used before it was defined")
@@ -2091,9 +2105,16 @@ class IRToLLVM(LLVMCodegen):
         return self.builder.call(self.runtime.array_pop(element), arguments)
 
     def _emit_array_contains(self, inst: omniir.Inst) -> ir.Value:
+        """`x in a` — the scan comes from the runtime, the comparison
+        from the same type-directed generator `==` uses, so the two
+        cannot drift apart about what equality means."""
         array, value = self._operands(inst)
+        element = inst.operands[1].type
         return self.builder.call(
-            self.runtime.array_contains(self._element_storage(inst.operands[1].type)),
+            self.runtime.array_contains(
+                self._element_storage(element),
+                lambda builder, a, b: self._equal_values(builder, element, a, b),
+            ),
             [array, value],
         )
 
@@ -2149,6 +2170,13 @@ class IRToLLVM(LLVMCodegen):
         left, right = self._operands(inst)
         return self._concat_strings(left, right)
 
+    def _emit_str_append(self, inst: omniir.Inst) -> ir.Value:
+        # One call, because the body is a branch, two memcpys and an
+        # atomic load — real code, and it belongs next to the other
+        # String internals rather than inlined at every `acc = acc + x`
+        # in the program.
+        return self.builder.call(self.runtime.string_append(), self._operands(inst))
+
     def _emit_str_cmp(self, inst: omniir.Inst) -> ir.Value:
         left, right = self._operands(inst)
         # `strcmp` returns negative / zero / positive, so every one of
@@ -2175,7 +2203,14 @@ class IRToLLVM(LLVMCodegen):
         op_type = inst.operands[0].type
         value = self._operands(inst)[0]
         if isinstance(op_type, NoneType):
-            return self._string_constant("nil")
+            # M49 -- the unit value renders as `None`, the same text the
+            # `Any` box's own `to_string` emits for its `None` tag above.
+            # Dispatched on the OmniIR type, not the LLVM one, because
+            # the representation is an `i1` and is therefore
+            # indistinguishable from a `Bool` by the time
+            # `_stringify_value` sees it -- which is exactly how this
+            # printed `false` against the interpreter's `None`.
+            return self._string_constant("None")
         if isinstance(op_type, SizedIntType):
             # M40 — width and signedness come from the OmniIR type, which
             # the raw i8/i16/… value cannot carry. Widen to i64 and render
@@ -2257,7 +2292,16 @@ class IRToLLVM(LLVMCodegen):
         assert isinstance(callee, omniir.FuncRef)
         target = self._functions_by_name.get(callee.func_name)
         if target is None:
-            target = self._class_helper(callee.func_name)
+            # Every synthesized helper now has its own opcode, so a
+            # `call` naming something the module does not define is a
+            # real missing function rather than a per-class helper to
+            # conjure. `Point.__eq__` used to arrive here as a symbol
+            # that this re-parsed to decide what to build; `value_eq`
+            # carries the type instead.
+            raise LLVMCodegenError(
+                f"the native backend doesn't support calling "
+                f"'{callee.func_name}' yet"
+            )
         ir_callee = self._ir_module.functions.get(callee.func_name) if self._ir_module else None
         arguments = self._operands(inst)[1:]
         sret_class = (
@@ -2380,14 +2424,500 @@ class IRToLLVM(LLVMCodegen):
         self.builder = ir.IRBuilder(ready)
         return self._read_promise(handle, inst.type)
 
-    def _class_helper(self, symbol: str) -> ir.Function:
-        """`Point.__eq__` — the structural comparison the lowering emits
-        for `==` on class instances. Not a user-written method, so it is
-        synthesized here rather than looked up."""
-        class_name, _, kind = symbol.rpartition(".")
-        if kind == "__eq__" and class_name in self._layouts:
-            return self._class_equals(class_name)
-        raise LLVMCodegenError(f"the native backend doesn't support calling '{symbol}' yet")
+    # -- M48: randomness -----------------------------------------------------
+
+    def _emit_random_bytes(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        err_slot = self.builder.alloca(_I8_PTR, name="rand.err")
+        bytes_ = self.builder.call(
+            self.runtime.random_bytes(), [self._operands(inst)[0], err_slot]
+        )
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned(
+                "!=", bytes_, ir.Constant(bytes_.type, None)
+            ),
+            lambda: [bytes_],
+            lambda: [self.builder.load(err_slot)],
+        )
+
+    # -- M47: the process and its environment -------------------------------
+    #
+    # The six mutations all return null-or-message, so each is one line
+    # through `_message_result` — the `Result` is built by the helper
+    # `write_file` and `mkdir` already share rather than per call.
+
+    def _emit_getenv(self, inst: omniir.Inst) -> ir.Value:
+        """`getenv(name) -> Option<String>`.
+
+        Null means absent, which is `none` — not an `Err`. An absent
+        variable is an answer, and the one place a `Result` would be
+        actively harmful is here, where every caller would unwrap an
+        error that only ever means what `none` already says.
+        """
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        value = self.builder.call(
+            self.runtime.env_get(), [self._operands(inst)[0]], name="env"
+        )
+        return self._optional(
+            layout,
+            self.builder.icmp_unsigned("!=", value, ir.Constant(_I8_PTR, None)),
+            lambda: [value],
+        )
+
+    def _emit_setenv(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.env_set(), self._operands(inst)
+        )
+
+    def _emit_unsetenv(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.env_unset(), self._operands(inst)
+        )
+
+    def _emit_chdir(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.change_directory(), self._operands(inst)
+        )
+
+    def _emit_remove_file(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.remove_file(), self._operands(inst)
+        )
+
+    def _emit_rmdir(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.remove_directory(), self._operands(inst)
+        )
+
+    def _emit_rename(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.rename_path(), self._operands(inst)
+        )
+
+    def _emit_environ(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.env_all(), [], name="environ")
+
+    def _emit_cwd(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        err_slot = self.builder.alloca(_I8_PTR, name="io.err")
+        path = self.builder.call(self.runtime.working_directory(), [err_slot])
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned("!=", path, ir.Constant(_I8_PTR, None)),
+            lambda: [path],
+            lambda: [self.builder.load(err_slot)],
+        )
+
+    def _emit_pid(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.process_id(), [], name="pid")
+
+    # -- M46: the clocks ---------------------------------------------------
+
+    def _emit_now_ns(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.clock_read("realtime"), [], name="now")
+
+    def _emit_monotonic_ns(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(
+            self.runtime.clock_read("monotonic"), [], name="mono"
+        )
+
+    def _emit_sleep_ns(self, inst: omniir.Inst) -> None:
+        self.builder.call(
+            self.runtime.sleep_nanoseconds(), [self._operands(inst)[0]]
+        )
+        return None
+
+    # -- structural equality ----------------------------------------------
+    #
+    # `==` on anything that is a pointer at runtime -- a class instance,
+    # an enum box (so `Option` and `Result` too), an Array, a Map -- is a
+    # structural walk, matching `values.equals` in the reference
+    # interpreter. Comparing the pointers instead would compile, run,
+    # and quietly answer a different question.
+    #
+    # **One generator, driven by the OmniIR type**, recursing on that
+    # type's own components. What this replaced encoded the type in a
+    # synthetic symbol name that the backend parsed back out of the
+    # string (`Point.__eq__`), which meant it could only ever name the
+    # one shape someone had thought to spell -- and `Bool`, `Option`,
+    # `Result`, `Array` and `Map` were all shapes nobody had, so `==` on
+    # each of them was a compile error in the native backend while the
+    # interpreter compared them happily. Five two-runtime divergences
+    # from one missing abstraction. Here, listing a type in the
+    # lowering's `_is_composite` is the whole change, because the walk is
+    # derived from the type rather than written out per shape.
+    #
+    # Recursion terminates on a **recursive** type -- `std/json.om`'s
+    # `Json` holds `Array<Json>` and `Map<String, Json>` -- because
+    # `define_helper` registers the function before building its body,
+    # so the inner request finds the outer function already there. The
+    # same property `_enum_destroy` relies on for the same reason.
+
+    def _emit_value_eq(self, inst: omniir.Inst) -> ir.Value:
+        left, right = self._operands(inst)
+        return self.builder.call(
+            self._equality(inst.operands[0].type), [left, right], name="eq"
+        )
+
+    def _equality(self, type_: Type) -> ir.Function:
+        """`i1 (T, T)` answering `a == b` structurally for `type_`."""
+        llvm = self._llvm_type(type_)
+        return self.runtime.define_helper(
+            f"omni.eq.{mangle_type(llvm)}",
+            ir.FunctionType(_I1, [llvm, llvm]),
+            lambda fn, builder: self._build_equality(fn, builder, type_),
+        )
+
+    def _equal_values(
+        self, builder: ir.IRBuilder, type_: Type, left: ir.Value, right: ir.Value
+    ) -> ir.Value:
+        """`left == right` as an `i1` -- inline for a scalar, a call to
+        the per-type helper for anything with parts.
+
+        Every composite goes through `_equality` rather than being
+        expanded here, so a type that contains itself produces one
+        function that calls itself instead of an infinite expansion.
+        """
+        if isinstance(type_, StringType):
+            result = builder.call(self._strcmp(), [left, right])
+            return builder.icmp_signed("==", result, ir.Constant(_I32, 0))
+        if isinstance(type_, FloatType):
+            # `oeq`, so two NaNs are unequal -- which is what Python's
+            # `==` does in the reference interpreter, and what IEEE 754
+            # says.
+            return builder.fcmp_ordered("oeq", left, right)
+        if isinstance(type_, (IntType, SizedIntType, BoolType)):
+            return builder.icmp_signed("==", left, right)
+        return builder.call(self._equality(type_), [left, right])
+
+    def _build_equality(self, fn: ir.Function, builder: ir.IRBuilder, type_: Type) -> None:
+        left, right = fn.args
+        left.name, right.name = "a", "b"
+        enum = self._enum_layout(type_)
+        if isinstance(type_, ClassTypeRef):
+            self._build_class_equality(fn, builder, type_.name, left, right)
+        elif enum is not None:
+            self._build_enum_equality(fn, builder, enum, left, right)
+        elif isinstance(type_, ArrayType):
+            self._build_array_equality(fn, builder, type_, left, right)
+        elif isinstance(type_, MapType):
+            self._build_map_equality(fn, builder, type_, left, right)
+        elif isinstance(type_, AnyType):
+            self._build_any_equality(fn, builder, left, right)
+        else:
+            raise LLVMCodegenError(
+                f"the native backend can't compare {type_} values yet"
+            )
+
+    def _build_class_equality(
+        self,
+        fn: ir.Function,
+        builder: ir.IRBuilder,
+        class_name: str,
+        left: ir.Value,
+        right: ir.Value,
+    ) -> None:
+        """Field by field, in layout order, short-circuiting on the first
+        difference -- matching `values.equals`, which compares the class
+        name and then the whole field mapping.
+
+        Field *types* come from the `ir.ClassLayout` rather than from the
+        LLVM struct, because the recursion needs the Omni type: an `i8*`
+        field could be a String or an object, and the two compare
+        differently. The version this replaced read the LLVM struct's
+        elements and so had to refuse any field whose type was a
+        container -- `class Bag { items: Array<Int> }` could not be
+        compared at all. It can now, for free, because the walk recurses
+        on the field's declared type.
+        """
+        layout = self._layouts[class_name]
+        unequal = fn.append_basic_block(name="unequal")
+        for index, (_, field_type) in enumerate(layout.fields):
+            same = self._equal_values(
+                builder,
+                field_type,
+                self.read_slot(builder, self._class_field_ref(builder, left, index)),
+                self.read_slot(builder, self._class_field_ref(builder, right, index)),
+            )
+            ok = fn.append_basic_block(name=f"field{index}.ok")
+            builder.cbranch(same, ok, unequal)
+            builder.position_at_end(ok)
+        builder.ret(ir.Constant(_I1, 1))
+        builder.position_at_end(unequal)
+        builder.ret(ir.Constant(_I1, 0))
+
+    def _build_enum_equality(
+        self,
+        fn: ir.Function,
+        builder: ir.IRBuilder,
+        layout: omniir.EnumLayout,
+        left: ir.Value,
+        right: ir.Value,
+    ) -> None:
+        """Same variant, then equal payloads -- which is `values.equals`
+        on an `EnumInstance`, and on `Some`/`none` and `Ok`/`Err`, since
+        those are enums the language spells rather than the programmer.
+
+        Two variants with no payload are equal once their tags are, so
+        `none == none` is one `icmp` and never reaches the switch.
+        """
+        unequal = fn.append_basic_block(name="unequal")
+        equal = fn.append_basic_block(name="equal")
+        tag_left = builder.load(_gep_field(builder, left, 0), name="tag.a")
+        tag_right = builder.load(_gep_field(builder, right, 0), name="tag.b")
+        matched = fn.append_basic_block(name="same.tag")
+        builder.cbranch(
+            builder.icmp_signed("==", tag_left, tag_right), matched, unequal
+        )
+        builder.position_at_end(matched)
+
+        carrying = [
+            (index, variant, fields)
+            for index, (variant, fields) in enumerate(layout.variants)
+            if fields
+        ]
+        if carrying:
+            switch = builder.switch(tag_left, equal)
+            for index, variant, fields in carrying:
+                block = fn.append_basic_block(name=f"{variant}.payload")
+                switch.add_case(ir.Constant(_I64, index), block)
+                arm = ir.IRBuilder(block)
+                struct = self._variant_struct(layout, variant).as_pointer()
+                typed_left = arm.bitcast(left, struct)
+                typed_right = arm.bitcast(right, struct)
+                for position, field in enumerate(fields):
+                    same = self._equal_values(
+                        arm,
+                        field,
+                        self.read_slot(arm, _gep_field(arm, typed_left, position + 1)),
+                        self.read_slot(arm, _gep_field(arm, typed_right, position + 1)),
+                    )
+                    ok = fn.append_basic_block(name=f"{variant}.{position}.ok")
+                    arm.cbranch(same, ok, unequal)
+                    arm = ir.IRBuilder(ok)
+                arm.branch(equal)
+        else:
+            builder.branch(equal)
+
+        builder.position_at_end(equal)
+        builder.ret(ir.Constant(_I1, 1))
+        builder.position_at_end(unequal)
+        builder.ret(ir.Constant(_I1, 0))
+
+    def _build_array_equality(
+        self,
+        fn: ir.Function,
+        builder: ir.IRBuilder,
+        type_: ArrayType,
+        left: ir.Value,
+        right: ir.Value,
+    ) -> None:
+        """Equal lengths, then element by element -- Python's own list
+        `==`, which is what the reference interpreter ends up calling.
+
+        Length first, so two arrays of different sizes cost one load
+        each and no loop at all.
+        """
+        element = type_.element
+        unequal = fn.append_basic_block(name="unequal")
+        sized = fn.append_basic_block(name="same.len")
+        length = self.runtime.array_len(builder, left)
+        builder.cbranch(
+            builder.icmp_signed("==", length, self.runtime.array_len(builder, right)),
+            sized,
+            unequal,
+        )
+
+        builder.position_at_end(sized)
+        data_left = self.runtime.array_data(builder, left)
+        data_right = self.runtime.array_data(builder, right)
+        cursor = builder.alloca(_I64, name="i")
+        builder.store(ir.Constant(_I64, 0), cursor)
+        cond = fn.append_basic_block(name="eq.cond")
+        body = fn.append_basic_block(name="eq.body")
+        step = fn.append_basic_block(name="eq.step")
+        equal = fn.append_basic_block(name="equal")
+        builder.branch(cond)
+
+        builder.position_at_end(cond)
+        index = builder.load(cursor)
+        builder.cbranch(builder.icmp_signed("<", index, length), body, equal)
+
+        builder.position_at_end(body)
+        at = builder.load(cursor)
+        same = self._equal_values(
+            builder,
+            element,
+            self.read_slot(builder, builder.gep(data_left, [at], inbounds=True)),
+            self.read_slot(builder, builder.gep(data_right, [at], inbounds=True)),
+        )
+        builder.cbranch(same, step, unequal)
+
+        builder.position_at_end(step)
+        builder.store(builder.add(builder.load(cursor), ir.Constant(_I64, 1)), cursor)
+        builder.branch(cond)
+
+        builder.position_at_end(equal)
+        builder.ret(ir.Constant(_I1, 1))
+        builder.position_at_end(unequal)
+        builder.ret(ir.Constant(_I1, 0))
+
+    def _build_any_equality(
+        self, fn: ir.Function, builder: ir.IRBuilder, left: ir.Value, right: ir.Value
+    ) -> None:
+        """Same tag, then the payload compared as that tag's type.
+
+        The tag has to be compared first and the payload *per tag*,
+        because the box stores every scalar in one `i64` slot: an `Int`
+        1 and a `Bool` true are the same bits there. Comparing the words
+        directly would make `true == 1` answer true, which is the one
+        thing `values.equals` opens by ruling out — Python's own
+        `bool`-is-an-`int` quirk, which the reference interpreter guards
+        against explicitly and the native backend must agree with.
+        """
+        unequal = fn.append_basic_block(name="unequal")
+        equal = fn.append_basic_block(name="equal")
+        tag = builder.load(_gep_field(builder, left, 0), name="tag.a")
+        matched = fn.append_basic_block(name="same.tag")
+        builder.cbranch(
+            builder.icmp_signed(
+                "==", tag, builder.load(_gep_field(builder, right, 0), name="tag.b")
+            ),
+            matched,
+            unequal,
+        )
+
+        builder.position_at_end(matched)
+        word_left = builder.load(_gep_field(builder, left, 1), name="word.a")
+        word_right = builder.load(_gep_field(builder, right, 1), name="word.b")
+        # `None` carries no information, so two `None`s are equal as soon
+        # as their tags are -- the default arm, reached without touching
+        # the payload word.
+        switch = builder.switch(tag, equal)
+        for index, name in enumerate(omniir.ANY_TAGS):
+            if name == "None":
+                continue
+            block = fn.append_basic_block(name=f"any.{name}")
+            switch.add_case(ir.Constant(_I64, index), block)
+            arm = ir.IRBuilder(block)
+            if name == "String":
+                a = arm.inttoptr(word_left, _I8_PTR)
+                b = arm.inttoptr(word_right, _I8_PTR)
+                same = arm.icmp_signed(
+                    "==", arm.call(self._strcmp(), [a, b]), ir.Constant(_I32, 0)
+                )
+            elif name == "Float":
+                same = arm.fcmp_ordered(
+                    "oeq", arm.bitcast(word_left, _F64), arm.bitcast(word_right, _F64)
+                )
+            else:
+                # `Int` is the whole word; `Bool` was zero-extended into
+                # it, so comparing the words compares the bits that mean
+                # anything either way.
+                same = arm.icmp_signed("==", word_left, word_right)
+            arm.cbranch(same, equal, unequal)
+
+        builder.position_at_end(equal)
+        builder.ret(ir.Constant(_I1, 1))
+        builder.position_at_end(unequal)
+        builder.ret(ir.Constant(_I1, 0))
+
+    def _build_map_equality(
+        self,
+        fn: ir.Function,
+        builder: ir.IRBuilder,
+        type_: MapType,
+        left: ir.Value,
+        right: ir.Value,
+    ) -> None:
+        """Equal counts, then every key of the left present in the right
+        with an equal value.
+
+        That is sufficient *because* the counts are equal and keys are
+        unique: a key the right has and the left does not would make the
+        right's count larger. Checking containment in one direction only
+        is what makes this O(n) rather than O(n^2), and it is also what
+        Python's `dict.__eq__` does.
+
+        Iterating the left's entry array directly, skipping the dead
+        slots, rather than materialising `keys()` -- an allocation, and a
+        set of retains and releases, to answer a question.
+        """
+        key_storage = self._storage_type(type_.key)
+        value_storage = self._storage_type(type_.value)
+        unequal = fn.append_basic_block(name="unequal")
+        sized = fn.append_basic_block(name="same.count")
+        builder.cbranch(
+            builder.icmp_signed(
+                "==",
+                self.runtime.map_len(builder, left),
+                self.runtime.map_len(builder, right),
+            ),
+            sized,
+            unequal,
+        )
+
+        builder.position_at_end(sized)
+        entries = builder.load(self.runtime.struct_field(builder, left, 3))
+        entry_len = builder.load(self.runtime.struct_field(builder, left, 1))
+        other_entries = builder.load(self.runtime.struct_field(builder, right, 3))
+        cursor = builder.alloca(_I64, name="i")
+        builder.store(ir.Constant(_I64, 0), cursor)
+        cond = fn.append_basic_block(name="eq.cond")
+        body = fn.append_basic_block(name="eq.body")
+        live = fn.append_basic_block(name="eq.live")
+        found = fn.append_basic_block(name="eq.found")
+        step = fn.append_basic_block(name="eq.step")
+        equal = fn.append_basic_block(name="equal")
+        builder.branch(cond)
+
+        builder.position_at_end(cond)
+        index = builder.load(cursor)
+        builder.cbranch(builder.icmp_signed("<", index, entry_len), body, equal)
+
+        def entry_field(b, table, at, field):
+            return self.runtime.struct_field(b, b.gep(table, [at], inbounds=True), field)
+
+        builder.position_at_end(body)
+        at = builder.load(cursor)
+        # Field 3 is the slot's live flag: a Map's entry array keeps dead
+        # slots, and comparing one would read a key that is not there.
+        builder.cbranch(
+            builder.load(entry_field(builder, entries, at, 3)), live, step
+        )
+
+        builder.position_at_end(live)
+        at = builder.load(cursor)
+        key = self.read_slot(builder, entry_field(builder, entries, at, 0))
+        slot = builder.call(
+            self.runtime.map_lookup(key_storage, value_storage), [right, key]
+        )
+        builder.cbranch(
+            builder.icmp_signed(">=", slot, ir.Constant(_I64, 0)), found, unequal
+        )
+
+        builder.position_at_end(found)
+        at = builder.load(cursor)
+        same = self._equal_values(
+            builder,
+            type_.value,
+            self.read_slot(builder, entry_field(builder, entries, at, 1)),
+            self.read_slot(builder, entry_field(builder, other_entries, slot, 1)),
+        )
+        builder.cbranch(same, step, unequal)
+
+        builder.position_at_end(step)
+        builder.store(builder.add(builder.load(cursor), ir.Constant(_I64, 1)), cursor)
+        builder.branch(cond)
+
+        builder.position_at_end(equal)
+        builder.ret(ir.Constant(_I1, 1))
+        builder.position_at_end(unequal)
+        builder.ret(ir.Constant(_I1, 0))
 
     # -- M38: the program's arguments -------------------------------------
 
@@ -2440,6 +2970,221 @@ class IRToLLVM(LLVMCodegen):
             lambda: [self.builder.load(err_slot)],
         )
 
+    # M44 — the rest of the filesystem. Each `Result` is built here
+    # rather than by a runtime helper, for `_emit_read_file`'s reason:
+    # the enum layout is a backend fact and a helper returning one would
+    # be a second place that knows it.
+
+    def _emit_exists(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.path_exists(), self._operands(inst))
+
+    def _emit_is_dir(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.path_is_dir(), self._operands(inst))
+
+    def _emit_file_size(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        path = self._operands(inst)[0]
+        err_slot = self.builder.alloca(_I8_PTR, name="io.err")
+        size = self.builder.call(self.runtime.file_size(), [path, err_slot])
+        return self._io_result(
+            layout,
+            self.builder.icmp_signed(">=", size, ir.Constant(_I64, 0)),
+            lambda: [size],
+            lambda: [self.builder.load(err_slot)],
+        )
+
+    def _emit_mkdir(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.make_directory(), self._operands(inst)
+        )
+
+    def _emit_append_file(self, inst: omniir.Inst) -> ir.Value:
+        return self._message_result(
+            inst, self.runtime.append_file(), self._operands(inst)
+        )
+
+    def _message_result(self, inst: omniir.Inst, helper, operands) -> ir.Value:
+        """`Result<Bool, String>` from a helper that returns null or a
+        message — `write_file`'s shape, shared by `mkdir` and
+        `append_file`.
+
+        `Ok` carries `true` rather than a unit, because `None` is not a
+        type an Omni program can write in an annotation and these are
+        declared as `Result<Bool, String>` for that reason.
+        """
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        message = self.builder.call(helper, operands)
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned("==", message, ir.Constant(_I8_PTR, None)),
+            lambda: [ir.Constant(_I1, 1)],
+            lambda: [message],
+        )
+
+    def _emit_list_dir(self, inst: omniir.Inst) -> ir.Value:
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        path = self._operands(inst)[0]
+        err_slot = self.builder.alloca(_I8_PTR, name="io.err")
+        names = self.builder.call(self.runtime.list_directory(), [path, err_slot])
+        return self._io_result(
+            layout,
+            self.builder.icmp_unsigned(
+                "!=", names, ir.Constant(names.type, None)
+            ),
+            lambda: [names],
+            lambda: [self.builder.load(err_slot)],
+        )
+
+    def _emit_byte_at(self, inst: omniir.Inst) -> ir.Value:
+        text, index = self._operands(inst)
+        return self.builder.call(self.runtime.string_byte_at(), [text, index])
+
+    def _emit_from_byte(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(
+            self.runtime.string_from_byte(), self._operands(inst)
+        )
+
+    def _emit_array_sort_with(self, inst: omniir.Inst) -> None:
+        array, comparator = self._operands(inst)
+        element = self.runtime.array_element_type(array.type)
+        assert element is not None, array.type
+        self.builder.call(
+            self.runtime.array_sort_with(element),
+            [
+                array,
+                self._comparator_thunk(inst.operands[1].type, element),
+                self.builder.bitcast(comparator, _I8_PTR),
+            ],
+        )
+        return None
+
+    def _comparator_thunk(
+        self, comparator_type: Type, element: ir.Type
+    ) -> ir.Function:
+        """`i1 (i8* closure, i8* a, i8* b)` around one comparator type.
+
+        **This exists so that `llvm_runtime` cannot be wrong about a
+        calling convention it does not implement.** The sort runs in
+        generated code that has only the element's *storage* type; how a
+        value of an Omni type crosses a call is a different question,
+        answered by `_llvm_type`, and the first version of the sort
+        answered it a second time and got value classes wrong — a
+        bitcast between function-pointer types is always legal, so
+        nothing caught it until it segfaulted. See
+        `RuntimeHelpers.comparator_thunk_type`.
+
+        Here the call is built from the comparator's own OmniIR
+        parameter types, by the code that owns them, and it is an
+        ordinary typed call rather than a bitcast — so a mistake is an
+        LLVM verifier error at build time instead of a crash at run
+        time.
+        """
+        assert isinstance(comparator_type, FunctionType), comparator_type
+        params = tuple(comparator_type.params)
+        assert len(params) == 2, params
+        name = f"omni.sort.thunk.{mangle_type(element)}"
+        existing = self.module.globals.get(name)
+        if isinstance(existing, ir.Function):
+            return existing
+
+        thunk = ir.Function(self.module, self.runtime.comparator_thunk_type(), name)
+        thunk.linkage = "internal"
+        closure, left, right = thunk.args
+        closure.name, left.name, right.name = "closure", "a", "b"
+        builder = ir.IRBuilder(thunk.append_basic_block("entry"))
+
+        def unpack(address: ir.Value, param: Type) -> ir.Value:
+            """One element address, in the shape the comparator declared.
+
+            Exactly two shapes are possible and both are checked: the
+            parameter is the element itself (load it) or a pointer to
+            the element (hand the address over — a value class, which is
+            an address everywhere it is passed). Anything else means
+            `_llvm_type` has grown a case this thunk has not been taught,
+            and that is an assertion rather than a guess, because
+            guessing here is the bug this function was written to make
+            impossible.
+            """
+            wanted = self._llvm_type(param)
+            if wanted == element:
+                return builder.load(builder.bitcast(address, element.as_pointer()))
+            assert wanted == element.as_pointer(), (
+                f"a comparator parameter of {param} crosses as {wanted}, which is "
+                f"neither {element} nor a pointer to it — teach this thunk how to "
+                f"unpack it rather than letting the call be built on a guess"
+            )
+            return builder.bitcast(address, wanted)
+
+        code = builder.load(
+            builder.bitcast(closure, _I8_PTR.as_pointer()), name="code"
+        )
+        signature = ir.FunctionType(
+            _I1,
+            [
+                self._closure_prefix_type().as_pointer(),
+                *(self._llvm_type(param) for param in params),
+            ],
+        )
+        target = builder.bitcast(code, signature.as_pointer())
+        answer = builder.call(
+            target,
+            [
+                builder.bitcast(closure, self._closure_prefix_type().as_pointer()),
+                unpack(left, params[0]),
+                unpack(right, params[1]),
+            ],
+        )
+        builder.ret(answer)
+        return thunk
+
+    def _emit_read_line(self, inst: omniir.Inst) -> ir.Value:
+        """`Some(line)` or `none`, from a pointer that is null at EOF.
+
+        The same shape as `_emit_read_file`'s `Result`, and for the same
+        reason: the enum layout is a backend fact, so it is built here
+        rather than by a runtime helper that would be a second place
+        knowing it.
+        """
+        layout = self._enum_layout(inst.type)
+        assert layout is not None, inst.type
+        line = self.builder.call(self.runtime.stdin_read_line(), [])
+        return self._optional(
+            layout,
+            self.builder.icmp_unsigned("!=", line, ir.Constant(_I8_PTR, None)),
+            lambda: [line],
+        )
+
+    def _emit_read_all(self, inst: omniir.Inst) -> ir.Value:
+        return self.builder.call(self.runtime.stdin_read_all(), [])
+
+    def _optional(self, layout, some_flag: ir.Value, some_values) -> ir.Value:
+        """Branch on `some_flag` and build `Some(...)` or `none`.
+
+        `none` carries no payload, which is what keeps this from being
+        `_io_result` with different variant names.
+        """
+        some_block = self.builder.append_basic_block("opt.some")
+        none_block = self.builder.append_basic_block("opt.none")
+        merge = self.builder.append_basic_block("opt.merge")
+        slot = self.builder.alloca(
+            self._enum_struct(layout.name).as_pointer(), name="opt.result"
+        )
+        self.builder.cbranch(some_flag, some_block, none_block)
+
+        self.builder.position_at_end(some_block)
+        self.builder.store(self._construct_enum(layout, "Some", some_values()), slot)
+        self.builder.branch(merge)
+
+        self.builder.position_at_end(none_block)
+        self.builder.store(self._construct_enum(layout, "none", []), slot)
+        self.builder.branch(merge)
+
+        self.builder.position_at_end(merge)
+        return self.builder.load(slot)
+
     def _emit_write_file(self, inst: omniir.Inst) -> ir.Value:
         layout = self._enum_layout(inst.type)
         assert layout is not None, inst.type
@@ -2486,9 +3231,12 @@ class IRToLLVM(LLVMCodegen):
         value = operands[0]
         op_type = inst.operands[0].type
         if isinstance(op_type, NoneType):
-            # `None` is stored as an `i1` (see `_llvm_type`), so only the
-            # OmniIR type can tell it from `false`.
-            self.builder.call(self._puts(), [self._string_constant("nil")])
+            # M49 — `println(None)` prints `None`. Checked against the
+            # OmniIR type before the LLVM dispatch below, because the
+            # unit value *is* an `i1` and so would otherwise fall into
+            # `_print_bool` and print `false` against the interpreter's
+            # `None`. Same reason, same fix, as `_emit_to_str`.
+            self.builder.call(self._puts(), [self._string_constant("None")])
             return
         if isinstance(op_type, SizedIntType):
             # M40 — widen to i64 for the print helper, sign- or

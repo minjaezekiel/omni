@@ -1,0 +1,257 @@
+// Paths — pure string manipulation, no filesystem access at all.
+//
+// **Import this `as path`:**
+//
+//     import "std/os/path.om" as path
+//     path.join("etc", "hosts")
+//
+// Also reachable as `os.path.join`, because `std/os.om` declares this
+// module as a member of itself with `export import` (ADR #80). That is
+// the only way a third segment exists: the name `path` belongs to
+// `std/os.om`, so no other import in the program can change whether it
+// resolves, and the partially-imported package that spec/14's
+// two-segment rule ruled out still cannot exist. This remains a module
+// alongside `std/os.om` rather than part of it — which is what
+// Python's `os.path` actually is too.
+//
+// The alias also matters because this module exports `join`, which is
+// also the name of a builtin. An unqualified `import "std/os/path.om"`
+// shadows that builtin — loudly, as a type error naming
+// `std::os::path::join` rather than silently, but it is still not what
+// anyone wants. With `as path` both are reachable: `join(parts, "-")`
+// is the builtin and `path.join(a, b)` is this.
+//
+// **Lexical only, and that is the point.** Nothing here touches the
+// disk: `normalize` resolves `..` by *text*, so it does not follow
+// symlinks and cannot fail. A path function that stats the filesystem
+// is a different thing with a different failure mode, and mixing the
+// two is how `..` through a symlink becomes a security bug. The POSIX
+// rules are matched exactly against CPython's `posixpath`, which is the
+// oracle in the tests.
+
+//: The POSIX separator, on every platform.
+//:
+//: **Windows runs Omni (ADR #81) but does not change this module.**
+//: Every Windows filesystem call accepts `/` as a separator, so a path
+//: these functions build opens the file it names there. What they do
+//: not understand is Windows' *other* spellings: a `\` separator, and
+//: a `C:` drive prefix, which `is_absolute` reads as a relative path
+//: and `join` will happily put a separator in front of. A program that
+//: only ever builds paths here is portable; one that takes a path from
+//: a Windows user is not yet. Making it so means either a second
+//: `ntpath`-shaped module or a platform-sensitive one, which is a
+//: language-library decision and not a repair — ADR #81 records it as
+//: open.
+export let SEPARATOR = "/"
+
+//: Whether `p` starts from the root.
+export def is_absolute(p: String) -> Bool {
+    return len(p) > 0 && byte_at(p, 0) == 47
+}
+
+//: The index after the last `/`, or 0 when there is none.
+def after_last_separator(p: String) -> Int {
+    var i = len(p)
+    while i > 0 {
+        if byte_at(p, i - 1) == 47 {
+            return i
+        }
+        i = i - 1
+    }
+    return 0
+}
+
+//: Everything after the last `/`. `basename("a/")` is `""`, matching
+//: `posixpath.basename` — a trailing slash means the path names a
+//: directory and has no final component.
+export def basename(p: String) -> String {
+    return substring(p, after_last_separator(p), len(p))
+}
+
+//: Everything before the last `/`, with trailing separators stripped.
+//:
+//: `dirname("a")` is `""` (not `"."`), `dirname("/a")` is `"/"`, and
+//: `dirname("/")` is `"/"` — all three matching `posixpath.dirname`.
+export def dirname(p: String) -> String {
+    let cut = after_last_separator(p)
+    if cut == 0 {
+        return ""
+    }
+    // Strip the separators themselves, but never the leading root.
+    var end = cut
+    while end > 1 && byte_at(p, end - 1) == 47 {
+        end = end - 1
+    }
+    return substring(p, 0, end)
+}
+
+//: The index of the extension's `.` within `p`, or -1.
+//:
+//: Only a dot in the final component counts, and a leading dot does
+//: not: `.bashrc` has no extension, and `a.b/c` has none either.
+//: `posixpath.splitext`'s rule exactly.
+def extension_start(p: String) -> Int {
+    let first = after_last_separator(p)
+    var at = -1
+    var i = len(p)
+    while i > first {
+        if byte_at(p, i - 1) == 46 {
+            at = i - 1
+            i = first
+        } else {
+            i = i - 1
+        }
+    }
+    if at < 0 {
+        return -1
+    }
+    // **Everything before the dot must contain something that is not a
+    // dot.** So `.bashrc`, `..`, `...` and `....` have no extension,
+    // while `a..b`'s extension is `.b`. Checking only for a *single*
+    // leading dot was the first version, and it called `...`'s
+    // extension `"."` where `posixpath.splitext` says there is none.
+    var j = first
+    while j < at {
+        if byte_at(p, j) != 46 {
+            return at
+        }
+        j = j + 1
+    }
+    return -1
+}
+
+//: The extension, **including** the dot, or `""`.
+export def extension(p: String) -> String {
+    let at = extension_start(p)
+    if at < 0 {
+        return ""
+    }
+    return substring(p, at, len(p))
+}
+
+//: `p` with its extension removed.
+export def stem(p: String) -> String {
+    let at = extension_start(p)
+    if at < 0 {
+        return p
+    }
+    return substring(p, 0, at)
+}
+
+//: Join two path segments.
+//:
+//: An absolute `b` **replaces** `a` rather than being appended, which
+//: is `posixpath.join`'s rule and the one that makes
+//: `join(base, user_input)` behave predictably: a caller that wants to
+//: force containment has to say so, and `std/opm` does.
+export def join(a: String, b: String) -> String {
+    if is_absolute(b) {
+        return b
+    }
+    if len(a) == 0 {
+        return b
+    }
+    if byte_at(a, len(a) - 1) == 47 {
+        return a + b
+    }
+    // **An empty `b` still adds the separator**, so `join("a", "")` is
+    // `"a/"`. That looks like a quirk and is load-bearing: it marks the
+    // result as naming a directory, and it is what `posixpath.join`
+    // does, so `join_all(["a", ""])` agrees with
+    // `posixpath.join("a", "")`. Returning `a` unchanged here was the
+    // first version and it disagreed with the oracle.
+    return a + SEPARATOR + b
+}
+
+//: Join many segments, left to right.
+export def join_all(parts: Array<String>) -> String {
+    var out = ""
+    for part in parts {
+        out = join(out, part)
+    }
+    return out
+}
+
+//: The non-empty components of `p`, with the root dropped.
+//:
+//: Named `components` rather than `split` so that it does not collide
+//: with the `split` builtin the way `join` does.
+export def components(p: String) -> Array<String> {
+    var out: Array<String> = []
+    var current = ""
+    var i = 0
+    while i < len(p) {
+        let c = byte_at(p, i)
+        if c == 47 {
+            if len(current) > 0 {
+                push(out, current)
+                current = ""
+            }
+        } else {
+            current = current + from_byte(c)
+        }
+        i = i + 1
+    }
+    if len(current) > 0 {
+        push(out, current)
+    }
+    return out
+}
+
+//: `p` with `//`, `.` and `..` resolved **textually**.
+//:
+//: Matches `posixpath.normpath`, including its awkward corners:
+//: `normalize("")` is `"."`, `normalize("a/..")` is `"."`,
+//: `normalize("/..")` is `"/"` (you cannot go above the root) and
+//: `normalize("../a")` keeps the `..` because a relative path has no
+//: root to stop at.
+//:
+//: **It does not follow symlinks**, and so can name a different file
+//: than resolving the path on disk would. That is the documented
+//: contract rather than a limitation: it cannot fail, cannot block, and
+//: cannot be raced.
+export def normalize(p: String) -> String {
+    let rooted = is_absolute(p)
+    // **Exactly two leading slashes survive.** POSIX leaves a path
+    // beginning `//` implementation-defined, so `posixpath.normpath`
+    // preserves two and collapses three or more: `//` and `//a` keep
+    // both, `///a` becomes `/a`. Matching it rather than collapsing
+    // everything, because on the systems where `//host/share` means
+    // something, collapsing it changes which machine the path names.
+    var leading = 0
+    if rooted {
+        leading = 1
+        if len(p) > 1 && byte_at(p, 1) == 47 {
+            if len(p) < 3 || byte_at(p, 2) != 47 {
+                leading = 2
+            }
+        }
+    }
+    var stack: Array<String> = []
+    for part in components(p) {
+        if part == "." {
+            // Nothing: `.` is where we already are.
+        } else if part == ".." {
+            if len(stack) > 0 && stack[len(stack) - 1] != ".." {
+                pop(stack)
+            } else if !rooted {
+                // A relative path keeps a leading `..`; an absolute one
+                // discards it, because `/..` is `/`.
+                push(stack, "..")
+            }
+        } else {
+            push(stack, part)
+        }
+    }
+    var out = ""
+    for part in stack {
+        out = join(out, part)
+    }
+    if rooted {
+        return repeat(SEPARATOR, leading) + out
+    }
+    if len(out) == 0 {
+        return "."
+    }
+    return out
+}

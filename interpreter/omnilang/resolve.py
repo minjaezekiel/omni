@@ -173,6 +173,28 @@ def _declared_name(stmt: ast.Stmt) -> "str | None":
     return getattr(stmt, "name", None) if isinstance(stmt, _NAMED_DECLS) else None
 
 
+@dataclasses.dataclass(frozen=True)
+class ModulePath:
+    """One `alias.name` that resolution decided was a module path.
+
+    Carries the source span's start, the two names as written, and which
+    file wrote them, which is everything needed to rewrite it back to
+    `name` in that file's text. Produced only when a caller asks — see
+    `Resolver._record_module_path`.
+    """
+
+    #: The module this was written in, as `resolve_module` was told it.
+    owner: object
+    line: int
+    column: int
+    alias: str
+    name: str
+    #: M49 — the middle segment of `os.path.join`, or None for the
+    #: ordinary two-segment `geo.area`. `flatten` needs it because the
+    #: span to replace is five tokens rather than three.
+    extra: "str | None" = None
+
+
 def module_symbols(
     statements: "tuple[ast.Stmt, ...]", prefix: str, *, exported_only: bool = False
 ) -> dict[str, str]:
@@ -216,10 +238,12 @@ class Resolver:
         self,
         symbols: dict[str, str],
         positions: "dict[int, tuple[int, int]] | None" = None,
-        aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
+        aliases: "dict[str, tuple[str, dict[str, str], dict[str, tuple[str, dict[str, str]]]]] | None" = None,
         source_lines: "list[str] | None" = None,
         owners: "dict[int, object] | None" = None,
         owner: "object | None" = None,
+        member_starts: "dict[int, tuple[int, int]] | None" = None,
+        module_paths: "list[ModulePath] | None" = None,
     ):
         self.symbols = symbols
         self.positions = positions if positions is not None else {}
@@ -240,6 +264,13 @@ class Resolver:
         #: type checker already reports at — so a resolution error is
         #: attributed to its statement rather than to a sub-expression.
         self._statement: "ast.Stmt | None" = None
+        #: Where each `a.b` over a bare identifier starts in the source
+        #: (`Parser.member_starts`), and where to report the ones that
+        #: turn out to be module paths. Both optional: only
+        #: `omni flatten` asks, and resolution must cost the same when
+        #: nobody does.
+        self.member_starts = member_starts or {}
+        self.module_paths = module_paths
 
     # -- entry -----------------------------------------------------------
 
@@ -272,7 +303,7 @@ class Resolver:
         pass can name precisely — and because the import line is right
         there in the message.
         """
-        for alias, (described, _symbols) in self.aliases.items():
+        for alias, (described, _symbols, _nested) in self.aliases.items():
             if alias not in self.symbols:
                 continue
             self._statement = next(
@@ -293,6 +324,46 @@ class Resolver:
             else ""
         )
         return ResolveNameError(message, line, column, source_line)
+
+    def _record_module_path(
+        self, expr: "ast.MemberExpr", alias: str, *, extra: "str | None" = None
+    ) -> None:
+        """Note that this `alias.name` was a module path, and where.
+
+        `extra` is the middle segment of a three-segment reference
+        (`os.path.join`), which `flatten` needs because the text to
+        replace is five tokens wide rather than three.
+
+        **This is the only place in the compiler that knows.** The
+        decision needs the scope — a local `g` shadows the alias `g`,
+        and then `g.area` is an ordinary field access — and this walk is
+        the one implementation of that question (see this module's
+        docstring on why it is not two). Recording what it decided lets
+        `omni flatten` reuse the answer instead of re-deriving it from
+        the token stream, which would be the second implementation.
+
+        Costs nothing when nobody is listening: `module_paths` is None
+        for every caller but `flatten`.
+        """
+        if self.module_paths is None:
+            return
+        where = self.member_starts.get(id(expr))
+        if where is None:
+            # No recorded start means this node did not come from a
+            # parser that kept the table (a synthesised or hand-built
+            # AST). Nothing to point at, so nothing is claimed.
+            return
+        line, column = where
+        self.module_paths.append(
+            ModulePath(
+                owner=self.owner,
+                line=line,
+                column=column,
+                alias=alias,
+                name=expr.name,
+                extra=extra,
+            )
+        )
 
     # -- statements ------------------------------------------------------
 
@@ -654,15 +725,59 @@ class Resolver:
                 # invariant that a `MemberExpr` is always a class field
                 # or a method, and the call stays on the direct-call
                 # path rather than becoming dynamic dispatch.
-                described, symbols = self.aliases[base.name]
+                described, symbols, nested = self.aliases[base.name]
                 symbol = symbols.get(expr.name)
                 if symbol is None:
-                    known = ", ".join(sorted(symbols)) or "nothing"
+                    if expr.name in nested:
+                        # `os.path` on its own — a module, reached but
+                        # not called. Same rule as a bare alias: a
+                        # module is not a value.
+                        raise self._error(
+                            f"'{base.name}.{expr.name}' is a module, not a value "
+                            f"— use '{base.name}.{expr.name}.name' to reach "
+                            f"something in it"
+                        )
+                    known = ", ".join(sorted(symbols) + sorted(nested)) or "nothing"
                     raise self._error(
                         f"'{expr.name}' is not declared in '{described}' "
                         f"(imported as '{base.name}') — it has: {known}"
                     )
+                self._record_module_path(expr, base.name)
                 return ast.Identifier(symbol)
+            if (
+                isinstance(base, ast.MemberExpr)
+                and isinstance(base.object, ast.Identifier)
+                and base.object.name not in bound
+                and base.object.name in self.aliases
+            ):
+                # M49 — `os.path.join`: three segments, where the middle
+                # one is a module `os` itself re-exported with
+                # `export import "..." as path`.
+                #
+                # This is not a namespace tree. `os.path` resolves
+                # because `std/os.om` declares it, so it cannot work or
+                # not depending on what else the importing file
+                # imported — which is the hazard spec/14 ruled out when
+                # it fixed a qualified reference at two segments. One
+                # level only; the loader refuses a second.
+                outer = base.object.name
+                described, _symbols, nested = self.aliases[outer]
+                entry = nested.get(base.name)
+                if entry is not None:
+                    nested_described, nested_symbols = entry
+                    symbol = nested_symbols.get(expr.name)
+                    if symbol is None:
+                        known = ", ".join(sorted(nested_symbols)) or "nothing"
+                        raise self._error(
+                            f"'{expr.name}' is not declared in "
+                            f"'{nested_described}' (reached as "
+                            f"'{outer}.{base.name}') — it has: {known}"
+                        )
+                    # Recorded against the *outer* alias, because that is
+                    # the name `omni flatten` removes: the whole
+                    # `os.path.join` becomes the bare `join`.
+                    self._record_module_path(expr, outer, extra=base.name)
+                    return ast.Identifier(symbol)
             # `.name` is a field or a method, reached through the object,
             # so it is not a module symbol and is left alone.
             return self._rebuild(expr, object=self._expr(expr.object, bound))
@@ -747,10 +862,12 @@ def resolve_module(
     module_id: "ModuleId",
     positions: "dict[int, tuple[int, int]] | None" = None,
     imported: "dict[str, str] | None" = None,
-    aliases: "dict[str, tuple[str, dict[str, str]]] | None" = None,
+    aliases: "dict[str, tuple[str, dict[str, str], dict[str, tuple[str, dict[str, str]]]]] | None" = None,
     source: str = "",
     owners: "dict[int, object] | None" = None,
     owner: "object | None" = None,
+    member_starts: "dict[int, tuple[int, int]] | None" = None,
+    module_paths: "list[ModulePath] | None" = None,
 ) -> "tuple[ast.Stmt, ...]":
     """One module's statements, with its declarations module-qualified.
 
@@ -770,5 +887,12 @@ def resolve_module(
     # that imports `parse` and also declares one means its own.
     symbols.update(module_symbols(statements, active_prefix(module_id)))
     return Resolver(
-        symbols, positions, aliases, source.splitlines(), owners, owner
+        symbols,
+        positions,
+        aliases,
+        source.splitlines(),
+        owners,
+        owner,
+        member_starts,
+        module_paths,
     ).module(statements)

@@ -79,6 +79,16 @@ Section "Omni (required)" SecOmni
   File /r "${BUNDLE}\*.*"
   File "${REPO}\LICENSE"
 
+  ; `opm`, the package manager, is the same executable under a second
+  ; name — `omni_entry.py` dispatches on the name it was invoked under.
+  ; A **copy**, where install.sh and the .pkg make a symlink: a symlink
+  ; on Windows needs either administrator rights or Developer Mode, and
+  ; this installer deliberately asks for neither. The copy is only the
+  ; PyInstaller bootstrapper; the payload it loads stays in `_internal`
+  ; and is not duplicated.
+  Delete "$INSTDIR\opm.exe"
+  CopyFiles /SILENT "$INSTDIR\omni.exe" "$INSTDIR\opm.exe"
+
   DetailPrint "Checking that omni runs..."
   nsExec::ExecToLog '"$INSTDIR\omni.exe" --version'
   Pop $0
@@ -86,6 +96,14 @@ Section "Omni (required)" SecOmni
     MessageBox MB_ICONSTOP "Omni was copied to $INSTDIR but does not start (code $0). Antivirus software may have blocked it." /SD IDOK
     SetErrorLevel 3
     Abort
+  ${EndIf}
+
+  ; The same check for the second name, because the dispatch that makes
+  ; it work reads `argv[0]` and nothing else would notice it failing.
+  nsExec::ExecToLog '"$INSTDIR\opm.exe" --help'
+  Pop $0
+  ${If} $0 != "0"
+    MessageBox MB_ICONEXCLAMATION "Omni is installed, but 'opm' (the package manager) does not start. Use 'omni' as normal and report this." /SD IDOK
   ${EndIf}
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -152,6 +170,7 @@ Section "Uninstall"
   !include "${EXAMPLES_REMOVE}"
   RMDir /r "$INSTDIR\_internal"
   Delete "$INSTDIR\omni.exe"
+  Delete "$INSTDIR\opm.exe"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
