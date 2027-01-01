@@ -167,8 +167,14 @@ def check(path: Path, quick: bool = False) -> dict[str, str]:
             "ok" if _streams(got) == _streams(_run(unoptimised)) else "DIFFER"
         )
 
+        # `--interpret`, explicitly and not by default: plain `omni run`
+        # compiles now, so without this flag both sides of this
+        # comparison would be the native backend, every program would
+        # agree with itself, and the oracle would report "ok" forever
+        # while checking nothing. `cli.run_backend` is unit-tested for
+        # the same reason.
         interpreted = subprocess.run(
-            [sys.executable, "-m", "omnilang.cli", "run", str(path)],
+            [sys.executable, "-m", "omnilang.cli", "run", "--interpret", str(path)],
             capture_output=True,
             encoding="utf-8",
             cwd=str(HERE),

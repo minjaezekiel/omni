@@ -249,6 +249,46 @@ function runInTerminal(subcommand, extra) {
   });
 }
 
+/**
+ * Format-on-save and `Format Document`, from `omni fmt --stdout`.
+ *
+ * The formatter's own answer, not this extension's: `omni fmt` is the
+ * thing CI gates on, and a buffer formatted even slightly differently
+ * here would be rejected by a check the author's editor said was fine.
+ *
+ * One edit spanning the whole document, because the formatter answers
+ * with a whole file. A file that does not parse returns no edits at
+ * all -- format-on-save fires mid-edit, and rewriting a buffer from a
+ * half-parsed guess is how a formatter loses someone's work.
+ */
+const formattingProvider = {
+  provideDocumentFormattingEdits(document) {
+    return new Promise((resolve) => {
+      execFile(
+        executable(),
+        ["fmt", "--stdout", document.uri.fsPath],
+        { timeout: 15000 },
+        (error, stdout, stderr) => {
+          if (error || !stdout) {
+            if (stderr) output.appendLine(stderr.trim());
+            resolve([]);
+            return;
+          }
+          if (stdout === document.getText()) {
+            resolve([]);
+            return;
+          }
+          const whole = new vscode.Range(
+            document.positionAt(0),
+            document.positionAt(document.getText().length)
+          );
+          resolve([vscode.TextEdit.replace(whole, stdout)]);
+        }
+      );
+    });
+  },
+};
+
 function activate(context) {
   diagnostics = vscode.languages.createDiagnosticCollection("omni");
   output = vscode.window.createOutputChannel("Omni");
@@ -256,6 +296,10 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.languages.registerDocumentSymbolProvider({ language: "omni" }, symbolProvider),
+    vscode.languages.registerDocumentFormattingEditProvider(
+      { language: "omni" },
+      formattingProvider
+    ),
     vscode.workspace.onDidOpenTextDocument(analyze),
     vscode.workspace.onDidSaveTextDocument(analyze),
     vscode.workspace.onDidChangeTextDocument((event) => schedule(event.document)),

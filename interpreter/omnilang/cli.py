@@ -88,6 +88,114 @@ _RECURSION_ERROR_MESSAGE = (
 # bake into a reusable library class.
 
 
+# 512 MiB of C stack for the thread the program runs on.
+# `sys.setrecursionlimit` below raises Python's *own* frame counter, but
+# the real ceiling is the C stack that each `_eval`/`_exec`/`_call` frame
+# sits on, and those are different numbers. Linux's default 8 MiB main
+# stack runs out well before 50000 Python frames do, and running out of
+# C stack is `Fatal Python error: Segmentation fault` — not a catchable
+# `RecursionError`, so the handler below never gets to run and the
+# process dies without a diagnostic. That is what CI saw on
+# ubuntu/py3.11 while macOS, with a larger default stack, stayed clean:
+# the limit was validated on one machine and was never a limit on the
+# other. Raising both together is what makes 50000 an actual bound.
+#
+# A thread is the only portable way to ask for a bigger stack —
+# `resource.setrlimit(RLIMIT_STACK)` cannot grow the stack of a thread
+# that is already running, which the main thread always is.
+_INTERPRETER_STACK_BYTES = 512 * 1024 * 1024
+
+
+def _call_with_deep_stack(fn):
+    """Run `fn()` on a thread with a stack sized for the recursion limit.
+
+    Whatever `fn` raised is re-raised in the calling thread, so every
+    `except` clause around the call site keeps working unchanged.
+    """
+    import threading
+
+    box: dict[str, object] = {}
+
+    def target() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 - re-raised below
+            box["exc"] = exc
+
+    previous = threading.stack_size()
+    size = _INTERPRETER_STACK_BYTES
+    while size >= 8 * 1024 * 1024:
+        try:
+            threading.stack_size(size)
+            break
+        except (ValueError, RuntimeError):
+            # Not a multiple of the page size, or over this platform's
+            # cap: halve and retry rather than give up on the first no.
+            size //= 2
+    else:
+        # No larger stack available. Run inline, exactly as before.
+        return fn()
+
+    try:
+        # daemon: on Ctrl-C the KeyboardInterrupt lands in *this* thread
+        # and `join()` gives up, so a non-daemon worker would keep the
+        # process alive until the program it is running finished on its
+        # own — which is exactly what Ctrl-C was asking it not to do.
+        worker = threading.Thread(target=target, name="omni-run", daemon=True)
+        worker.start()
+        worker.join()
+    finally:
+        try:
+            threading.stack_size(previous)
+        except (ValueError, RuntimeError):
+            pass
+
+    if "exc" in box:
+        raise box["exc"]  # type: ignore[misc]
+    return box.get("value")
+
+
+def _native_backend_available() -> bool:
+    """Whether this install can compile at all.
+
+    `llvmlite` is an optional extra (`pip install omni[native]`), so a
+    plain install has no native backend. `omni run` compiling by
+    default must not turn that install's most basic command into an
+    error: a missing *toolchain* is a fact about the machine, not a
+    defect in the program, and the interpreter answers the question
+    correctly -- just slower.
+
+    This is not the same as a program the native backend cannot
+    compile. That is a codegen gap, it gets a loud failure rather than
+    a quiet fallback, and `--interpret` is the documented way past it.
+    Falling back there would let a codegen regression ride in CI with
+    nothing to show for it but a slower job.
+    """
+    from importlib.util import find_spec
+
+    try:
+        return find_spec("llvmlite") is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def run_backend(interpret: bool, trace_arc: bool, check_leaks: bool) -> str:
+    """Which backend `omni run` will use, as a word.
+
+    Split out and tested directly (`tests/test_toolchain.py`) because
+    the whole correctness story of this repository rests on the two
+    runtimes being *different*. If this ever answered "native" for the
+    interpreted side, `verify.py` and `tests/two_runtimes.py` would
+    compare the native backend against itself, pass every program, and
+    detect nothing -- silently, and for as long as nobody looked.
+
+    `--trace-arc` and `--check-leaks` are the tree-walker's own
+    instruments (simulated ARC events, and its `alloc - free` ledger),
+    so asking for either is asking for the interpreter.
+    """
+    return "interpreter" if (interpret or trace_arc or check_leaks) else "native"
+
+
 def cmd_run(
     path: str,
     trace_arc: bool = False,
@@ -120,7 +228,7 @@ def cmd_run(
         interpreter = Interpreter(
             track_arc=trace_arc, trace_arc=trace_arc, program_args=program_args, typed=typed
         )
-        interpreter.run_sync(program)
+        _call_with_deep_stack(lambda: interpreter.run_sync(program))
     except ExitSignal as exit_signal:
         return exit_signal.code
     except (OmniError, OmniRuntimeError) as exc:
@@ -268,16 +376,22 @@ def _compile_and_link(path: str, program: "Program", out_path: str) -> int:
 
 
 def cmd_exec(path: str, program_args: list[str] | None = None) -> int:
-    """`omni exec file.om [args...]` — compile natively, then run it.
+    """Compile natively, then run it — what plain `omni run` now does.
 
-    **One command from source to a running native program**, which is
-    what `go run` is and what `omni run` is not: `omni run` is the
-    reference *interpreter*, a tree-walker that is a permanent
-    differential oracle (ADR #1) and is deliberately slow —
-    `examples/21_regex.om` takes 4.2 seconds there and 8 milliseconds
-    compiled. Changing what `omni run` means would have broken the
-    oracle every other check in this repository is built on, so this is
-    a separate verb.
+    This was `omni exec`, a second verb that existed because flipping
+    `omni run` would have pointed the differential oracle (ADR #1) at
+    the native backend on both sides, where it would have passed
+    everything and caught nothing. The fix for that is one explicit
+    flag, not a second verb: `omni run --interpret` is the tree-walker,
+    and it is what `verify.py` and `tests/two_runtimes.py` ask for by
+    name.
+
+    Two verbs for "execute this" cost more than the duplication. The
+    choice between them is a *performance* choice the programmer cannot
+    see and has no way to make correctly -- and measured on this
+    machine, `examples/21_regex.om` takes 10.8s interpreted against
+    2.9s compiled-and-run from cold, with no cache. The obvious verb
+    was also the slow one, by almost 4x, with nothing gained.
 
     The binary goes to a temporary directory and is removed afterwards,
     because a command that silently drops an executable beside your
@@ -323,6 +437,189 @@ def cmd_exec(path: str, program_args: list[str] | None = None) -> int:
         return completed.returncode
 
 
+def _om_files(target: str) -> "list[Path] | None":
+    """The `.om` files a command was pointed at, file or directory.
+
+    None, having said why, when the path does not exist -- a typo'd
+    directory would otherwise look like a tree with no tests in it,
+    and report success.
+    """
+    candidate = Path(target)
+    if candidate.is_dir():
+        return sorted(candidate.rglob("*.om"))
+    if not candidate.exists():
+        print(f"error: no such file or directory: {target}", file=sys.stderr)
+        return None
+    return [candidate]
+
+
+def _tests_in(source: str, path: Path) -> "list[tuple[str, str]]":
+    """Every `test "..." { }` block in one file, as (function, name).
+
+    Parsed with `parse_module`, deliberately **not** with the spliced
+    `Program` the driver is built from. Splicing rebuilds statements
+    to scope them to their module, so the `FunctionDecl` in the
+    spliced program is a different object and `test_names`, which is
+    keyed by identity, no longer finds it -- `omni test` reported "no
+    tests found" for any file with an `import` in it.
+
+    Matching up by *name* across the two parses is exact: the
+    synthesized `<test N>` is numbered per file, and only statements
+    from *imported* modules get a module prefix. So this finds the
+    tests belonging to the file it was pointed at, and not the ones
+    belonging to that file's dependencies -- which is right, since a
+    directory walk covers those on their own terms.
+    """
+    parser = Parser(tokenize(source), source, file_path=path)
+    module = parser.parse_module()
+    return [
+        (stmt.name, parser.test_names[id(stmt)])
+        for stmt in module.statements
+        if isinstance(stmt, ast.FunctionDecl) and id(stmt) in parser.test_names
+    ]
+
+
+def _test_dispatcher(tests: "list[tuple[str, str]]") -> "list[ast.Stmt]":
+    """`if args[0] == "0" { <test 0>() } ...`, built as AST.
+
+    One binary that can run any single test, selected by argument, so
+    the file is compiled **once** and then run once per test. Per-test
+    isolation is not a luxury here: a failed `assert` ends the process
+    in both runtimes, so a single run could only ever report the first
+    failure, and "one test failed, the rest unknown" is the least
+    useful thing a test runner can say.
+    """
+    selector = ast.IndexExpr(ast.Identifier("args"), ast.IntLiteral(0))
+    out: list[ast.Stmt] = []
+    for index, (function_name, _) in enumerate(tests):
+        out.append(
+            ast.IfStmt(
+                ast.BinaryExpr("==", selector, ast.StringLiteral(str(index))),
+                ast.Block((ast.ExprStmt(ast.CallExpr(ast.Identifier(function_name), ())),)),
+                None,
+            )
+        )
+    return out
+
+
+def cmd_test(target: str, interpret: bool = False) -> int:
+    """`omni test file.om` / `omni test dir/` — run every `test` block.
+
+    A separate verb from `omni run` on purpose. `run`, `exec` and
+    `build` all answered "execute this program" and differed only in
+    how fast, which is a choice a programmer cannot see and should
+    never have been asked to make -- they are one verb now. "What is
+    broken in this tree?" is a different question, and answering it
+    because a file happens to contain a `test` block would be guessing
+    at intent rather than resolving it. A file may legitimately have
+    both.
+    """
+    import subprocess
+    import tempfile
+
+    paths = _om_files(target)
+    if paths is None:
+        return 1
+
+    total_failed = 0
+    total_ran = 0
+    for path in paths:
+        source = _read_source(str(path))
+        try:
+            program, parser = _load(source, path)
+            TypeChecker().check_program(
+                program, parser.positions, source, owners=parser.statement_files
+            )
+        except OmniError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        tests = _tests_in(source, path)
+        if not tests:
+            continue
+        print(f"{path}: {len(tests)} test(s)")
+        total_ran += len(tests)
+
+        driver = ast.Program(tuple(program.statements) + tuple(_test_dispatcher(tests)))
+        if interpret or not _native_backend_available():
+            failed = _run_tests_interpreted(driver, tests)
+        else:
+            with tempfile.TemporaryDirectory(
+                prefix="omni-test-", ignore_cleanup_errors=True
+            ) as workspace:
+                from .linker import executable_path
+
+                binary = executable_path(str(Path(workspace) / path.stem))
+                if _compile_and_link(str(path), driver, binary) != 0:
+                    return 1
+                failed = _run_tests_native(binary, tests, subprocess)
+        total_failed += failed
+
+    if total_ran == 0:
+        print("no tests found", file=sys.stderr)
+        return 0
+    print(f"\n{total_ran - total_failed} passed, {total_failed} failed")
+    return 1 if total_failed else 0
+
+
+def _report(name: str, ok: bool, detail: str = "") -> None:
+    print(f"  {'PASS' if ok else 'FAIL'}  {name}")
+    if not ok and detail:
+        for line in detail.strip().splitlines():
+            print(f"        {line}")
+
+
+def _run_tests_native(binary: str, tests, subprocess) -> int:
+    """One process per test, so every failure is reported, not just the
+    first. The compile happened once, so this costs a process spawn."""
+    failed = 0
+    for index, (_, name) in enumerate(tests):
+        done = subprocess.run(
+            [binary, str(index)], capture_output=True, text=True, input=""
+        )
+        ok = done.returncode == 0
+        failed += not ok
+        _report(name, ok, done.stderr or done.stdout)
+    return failed
+
+
+def _run_tests_interpreted(driver: "Program", tests) -> int:
+    """The same, in process: the tree-walker raises on a failed
+    assertion rather than ending the process, so each one is caught
+    here instead of costing a subprocess."""
+    from .interpreter import ExitSignal, Interpreter
+
+    failed = 0
+    for index, (_, name) in enumerate(tests):
+        try:
+            interpreter = Interpreter(program_args=[str(index)])
+            _call_with_deep_stack(lambda: interpreter.run_sync(driver))
+            ok, detail = True, ""
+        except (OmniError, OmniRuntimeError) as exc:
+            ok, detail = False, str(exc)
+        except ExitSignal as exit_signal:
+            ok = exit_signal.code == 0
+            detail = f"exited with code {exit_signal.code}"
+        except BaseExceptionGroup as group:
+            leaf = _unwrap_exception_group(group)
+            ok, detail = False, str(leaf)
+        failed += not ok
+        _report(name, ok, detail)
+    return failed
+
+
+def cmd_lsp() -> int:
+    """`omni lsp` — the language server, on stdin/stdout.
+
+    Every answer it gives comes from a module the CLI already uses, so
+    an editor cannot disagree with `omni check` or `omni fmt`. See
+    `omnilang/lsp.py`.
+    """
+    from .lsp import serve
+
+    return serve()
+
+
 def cmd_analyze(path: str) -> int:
     """`omni analyze file.om` — every diagnostic, as LSP JSON.
 
@@ -342,7 +639,7 @@ def cmd_analyze(path: str) -> int:
 
     source = _read_source(path)
     diagnostics = analyze(source, Path(path))
-    print(json.dumps(to_json(diagnostics, Path(path)), indent=None))
+    print(json.dumps(to_json(diagnostics, Path(path), source), indent=None))
     return 0
 
 
@@ -384,6 +681,69 @@ def cmd_symbols(path: str) -> int:
         )
     )
     return 0
+
+
+def cmd_fmt(paths: list[str], *, check: bool = False, to_stdout: bool = False) -> int:
+    """`omni fmt file.om ...` — one way to write an Omni program.
+
+    Rewrites each file in place. `--check` writes nothing and exits 1 if
+    anything would change, which is the form a CI job gates on;
+    `--stdout` prints the result instead, for an editor's format-on-save
+    that wants the text rather than a file write.
+
+    A directory argument is walked for `.om` files, so `omni fmt .` is
+    the whole project.
+
+    **A file that does not parse is left alone** and reported. There is
+    no AST to print otherwise, and guessing at a half-written file is
+    how a formatter loses someone's work.
+    """
+    from .fmt import format_source
+
+    targets: list[Path] = []
+    for raw in paths:
+        found = _om_files(raw)
+        if found is None:
+            return 1
+        targets.extend(found)
+
+    changed, failed = [], []
+    for target in targets:
+        try:
+            source = _read_source(str(target))
+        except SystemExit as exc:
+            print(str(exc), file=sys.stderr)
+            failed.append(target)
+            continue
+        try:
+            formatted = format_source(source, target)
+        except (OmniError, OmniRuntimeError) as exc:
+            print(f"{target}: not formatted — it does not parse", file=sys.stderr)
+            print(str(exc), file=sys.stderr)
+            failed.append(target)
+            continue
+        if to_stdout:
+            sys.stdout.write(formatted)
+            continue
+        if formatted != source:
+            changed.append(target)
+            if not check:
+                target.write_text(formatted, encoding="utf-8")
+
+    # Report before returning, even when something failed to parse: a
+    # run that hid the rest of its findings because one file was
+    # unparseable would make `omni fmt --check .` useless on a tree
+    # that contains a deliberate error fixture.
+    if not to_stdout:
+        verb = "would reformat" if check else "reformatted"
+        for target in changed:
+            print(f"{verb} {target}")
+        if check and changed:
+            print(f"{len(changed)} file(s) would be reformatted", file=sys.stderr)
+    if failed:
+        print(f"{len(failed)} file(s) could not be parsed", file=sys.stderr)
+        return 1
+    return 1 if (check and changed) else 0
 
 
 def cmd_lint(
@@ -765,8 +1125,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=f"omni {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    run_p = sub.add_parser("run", help="type-check, then run an Omni program")
+    run_p = sub.add_parser(
+        "run", help="type-check, compile, and run an Omni program"
+    )
     run_p.add_argument("file")
+    run_p.add_argument(
+        "--interpret",
+        action="store_true",
+        help="run on the reference tree-walking interpreter instead of compiling"
+        " (slower; the other half of the differential oracle)",
+    )
     run_p.add_argument(
         "--trace-arc", action="store_true", help="print simulated ARC retain/release/dealloc events"
     )
@@ -784,6 +1152,21 @@ def main(argv: list[str] | None = None) -> int:
 
     check_p.add_argument(
         "--json", action="store_true", help="emit every error as LSP JSON (for editors and CI)"
+    )
+
+    fmt_p = sub.add_parser(
+        "fmt", help="rewrite Omni source in the standard style (in place)"
+    )
+    fmt_p.add_argument("file", nargs="+", help="files, or directories to walk for .om")
+    fmt_p.add_argument(
+        "--check",
+        action="store_true",
+        help="write nothing; exit 1 if any file would change (for CI)",
+    )
+    fmt_p.add_argument(
+        "--stdout",
+        action="store_true",
+        help="print the formatted source instead of rewriting the file",
     )
 
     lint_p = sub.add_parser(
@@ -806,13 +1189,28 @@ def main(argv: list[str] | None = None) -> int:
 
     exec_p = sub.add_parser(
         "exec",
-        help="compile to a native binary and run it, in one command (like `go run`)",
+        help="deprecated alias for `run` — it is what `run` does now",
     )
     exec_p.add_argument("file")
     exec_p.add_argument(
         "program_args",
         nargs=argparse.REMAINDER,
         help="arguments passed to the Omni program, available via `args`",
+    )
+
+    test_p = sub.add_parser(
+        "test", help="run every `test` block in a file or directory"
+    )
+    test_p.add_argument("file")
+    test_p.add_argument(
+        "--interpret",
+        action="store_true",
+        help="run the tests on the reference tree-walking interpreter",
+    )
+
+    sub.add_parser(
+        "lsp",
+        help="run the language server on stdin/stdout (what an editor starts)",
     )
 
     analyze_p = sub.add_parser(
@@ -827,7 +1225,8 @@ def main(argv: list[str] | None = None) -> int:
     symbols_p.add_argument("file")
 
     build_p = sub.add_parser(
-        "build", help="type-check, then compile to a native binary (Phase C, M19 — a minimal subset only)"
+        "build",
+        help="type-check, then compile to a native binary without running it",
     )
     build_p.add_argument("file")
     build_p.add_argument(
@@ -864,6 +1263,16 @@ def _dispatch(args: argparse.Namespace) -> int:
         program_args = args.program_args
         if program_args and program_args[0] == "--":
             program_args = program_args[1:]
+        backend = run_backend(args.interpret, args.trace_arc, args.check_leaks)
+        if backend == "native" and not _native_backend_available():
+            print(
+                "note: no native backend in this install — running on the interpreter."
+                '\n      `pip install "omni[native]"` to compile.',
+                file=sys.stderr,
+            )
+            backend = "interpreter"
+        if backend == "native":
+            return cmd_exec(args.file, program_args)
         return cmd_run(
             args.file,
             trace_arc=args.trace_arc,
@@ -872,12 +1281,18 @@ def _dispatch(args: argparse.Namespace) -> int:
         )
     if args.command == "check":
         return cmd_check(args.file, as_json=args.json)
+    if args.command == "fmt":
+        return cmd_fmt(args.file, check=args.check, to_stdout=args.stdout)
     if args.command == "lint":
         return cmd_lint(
             args.file,
             as_json=args.json,
             audit_shared_containers=args.audit_shared_containers,
         )
+    if args.command == "test":
+        return cmd_test(args.file, interpret=args.interpret)
+    if args.command == "lsp":
+        return cmd_lsp()
     if args.command == "analyze":
         return cmd_analyze(args.file)
     if args.command == "symbols":
@@ -885,6 +1300,10 @@ def _dispatch(args: argparse.Namespace) -> int:
     if args.command == "build":
         return cmd_build(args.file, args.out)
     if args.command == "exec":
+        print(
+            "note: `omni exec` is now what `omni run` does; this alias will be removed",
+            file=sys.stderr,
+        )
         forwarded = args.program_args
         if forwarded and forwarded[0] == "--":
             forwarded = forwarded[1:]

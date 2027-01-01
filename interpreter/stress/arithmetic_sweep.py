@@ -91,7 +91,9 @@ def main() -> int:
 
             native = streams([str(binary)])
             interpreted = streams(
-                [sys.executable, "-m", "omnilang.cli", "run", str(source)]
+                # `--interpret`: compared against `native` above, so it has to
+                # be the other backend.
+                [sys.executable, "-m", "omnilang.cli", "run", "--interpret", str(source)]
             )
             if native != interpreted:
                 failures.append((left, op, right, native, interpreted))

@@ -237,11 +237,25 @@ including in parallel with Phase A2/B.
   and was **done** first: see M43 below. Two dependencies that each
   declared `parse` could not coexist in one program, which made a
   package manager meaningless until that was fixed.
-- [ ] Testing framework. `test "adds two numbers" { assert(add(1,2) == 3,
+- [x] Testing framework. `test "adds two numbers" { assert(add(1,2) == 3,
   "should be 3") }` (new `TEST` token, reuses existing `assert`/`panic`).
-  `omni test` CLI discovers and runs all `test` blocks in a file/directory.
-- [ ] Formatter. `omni fmt` — no new syntax; a pretty-printer over the AST
-  `compiler/omnic/parser.om` already produces.
+  `omni test` discovers and runs all `test` blocks in a file or
+  directory. A block lowers to a zero-argument function under an
+  unspellable name, so the type checker, both runtimes and the
+  differential oracle cover test bodies with no changes, and nothing
+  calls it under `omni run`. Each test runs isolated — a failed
+  `assert` ends the process in *both* runtimes, so a single run could
+  only ever report the first failure.
+- [x] Formatter. `omni fmt` — `interpreter/omnilang/fmt.py`, with
+  `--check` for CI and `--stdout` for format-on-save. No new syntax.
+  **The AST was not enough on its own**: the lexer discarded comments
+  before the parser saw them, so a pretty-printer over the AST deleted
+  every comment in the file. `lexer.py` now records them as well as
+  skipping them (`tokenize_with_comments`), which is also the
+  groundwork the `///` item below needs. Correctness is three
+  properties checked over every `.om` file in the repository, not a
+  sample: re-parsing the output gives an equal AST, formatting twice
+  changes nothing, and no comment is lost.
 - [ ] Doc comments + generator. `///` doc comments (Rust/Swift
   convention) directly above a declaration. Needs a small lexer change:
   `_skip_whitespace_and_comments` currently discards *all* `//`/`/* */`
@@ -676,9 +690,19 @@ on. See **ADR #61**.
   `Parser._param_list` records them now, and a binding's squiggle covers
   the name's own extent rather than the statement's.
 
-**Still not built:** a language server (so no hover, completion, rename
-or find-references), and no `omni fmt` for format-on-save. Both are
-tracked above; `Diagnostic` is already the shape a server would publish.
+**Built:** `omni lsp`, a language server on stdin/stdout —
+diagnostics against the *unsaved buffer*, document symbols, hover,
+go-to-definition and formatting. Every answer comes from the module
+the CLI already uses (`diagnostics`, `symbols`, `fmt`), so an editor
+cannot disagree with `omni check` or `omni fmt`; a disagreement there
+is invisible until CI rejects a file the editor said was fine.
+
+**Still not built:** completion, rename and find-references. Hover and
+go-to-definition resolve by *name* against the open document rather
+than by scope, so a local shadowing a top-level function points at the
+function — a real limit, and still the answer a reader wants most of
+the time. Scope-aware resolution is what those three want too, so it
+is one piece of work rather than four.
 
 ## Phase C — LLVM native backend
 

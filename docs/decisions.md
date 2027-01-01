@@ -8868,3 +8868,216 @@ have no Windows equivalent and are reported as `n/a` rather than `ok`.
 To work on Windows from source: `pip install -e "./interpreter[native]"
 pytest`, then `python packaging/windows/build.py --stage-linker`, and set
 `PYTHONUTF8=1` before running the tests.
+
+## 82. `omni run` compiles, and the oracle asks for the interpreter by name
+
+`omni run` was the tree-walking reference interpreter. Compiling and
+running was a second verb, `omni exec`. ADR #1 is the reason: the two
+runtimes are each other's oracle, and nearly every check in this
+repository is some form of "run it both ways, compare." Flipping
+`omni run` would have pointed both sides of those comparisons at the
+native backend, where they would agree with each other on every
+program and detect nothing — silently, and for as long as nobody
+looked.
+
+So the split was load-bearing. It was also the wrong fix.
+
+### What it cost
+
+The choice between `run` and `exec` is a *performance* choice. A
+programmer cannot see it, has no basis to make it, and the obvious
+verb was the slow one. Measured on `examples/21_regex.om`:
+
+| | wall clock |
+|---|---|
+| `omni run` (tree-walker) | 10.8s |
+| `omni build` then run the binary | 2.4s + 0.6s |
+
+**Compiling and running wins outright from cold, paying for the
+compile, with no cache.** There was never a trade-off to manage — only
+a default that was wrong, costing roughly 4x for typing the obvious
+thing. A language promising Python's ease at systems speed cannot have
+its first command be the slow one.
+
+A prerequisite checked before any of this was written, because the
+plan depends on it entirely: every `.om` file in `examples/` and
+`interpreter/stress/` — 46 programs — compiles natively today. The
+CLI's own help still described `build` as "a minimal subset only",
+which had not been true for some time.
+
+### The decision
+
+One flag, not a second verb. `omni run --interpret` is the
+tree-walker. `omni exec` is a deprecated alias that prints a note.
+
+What makes this safe is that the flag is **explicit at every oracle
+site**, not defaulted: `verify.py`, `tests/two_runtimes.py`,
+`compiler/bootstrap.sh` (both the stage-0 compile and the
+`compile_and_compare` reference), `benchmarks/run.py` and
+`stress/regex_sweep.py` each name `--interpret` with a comment saying
+why. `cli.run_backend` is a separate, directly tested function for the
+same reason, and `test_run_backend_keeps_the_two_runtimes_apart`
+asserts the two answers differ. A differential oracle comparing a
+backend against itself passes 100% of the time and catches 0% of bugs;
+it had to be impossible to re-break by accident.
+
+`--trace-arc` and `--check-leaks` imply `--interpret`. They are the
+tree-walker's own instruments — simulated ARC events and its
+`alloc - free` ledger — so asking for either is asking for it.
+
+### Two failure modes, deliberately different
+
+- **No native backend installed.** `llvmlite` is an optional extra, so
+  a plain install cannot compile at all. `omni run` says so in one
+  line and interprets. A missing toolchain is a fact about the
+  machine, not a defect in the program, and making the language's most
+  basic command fail on a supported install would be absurd.
+- **A program the native backend cannot compile.** Fails loudly;
+  `--interpret` is the documented way past it. A quiet fallback here
+  would let a codegen regression ship with nothing to show for it but
+  a slower CI job — which is exactly the kind of thing nobody
+  investigates.
+
+### What was rejected
+
+A concrete syntax tree, at this point. The suggestion was to separate
+the semantic AST from a lossless CST (rust-analyzer's green/red trees)
+so `omni fmt` and the LSP get byte-exact fidelity without the parser
+carrying formatting trivia.
+
+Right eventually, wrong now, and for a reason worth recording: the
+motivation given was formatting fidelity, and formatting fidelity is
+already solved and pinned by 18 regression tests. Rewriting tested,
+working code for tidiness buys nothing. The real argument for a CST is
+**error recovery** — the LSP has to parse half-typed code, and this
+parser raises and bails — so that is the trigger to build one.
+
+The cost is also higher than it looks from outside: Omni is
+self-hosting, `compiler/omnic/parser.om` is a second parser tracking
+its own positions, and `bootstrap.sh` requires a byte-identical fixed
+point. A green/red tree has to land in both or the fixed point breaks.
+
+### The side tables, and the bug the invariant found
+
+`omni fmt` needs what the AST throws away: redundant parentheses, a
+number's base, a string's raw slice, trailing commas, `x += 1` before
+it desugars, `T?` before it becomes `Option<T>`, and the lines a
+collection's elements were grouped on. The parser records these in
+tables keyed by `id()`.
+
+CPython reuses a freed object's `id()`, so a recorded node that is
+then discarded leaves a row behind for whatever is allocated at that
+address next — and the formatter reads *that* node's source spelling.
+The contract that prevents it ("every recorded node outlives the
+parse") was true, and unstated, and one speculative parse away from
+being false.
+
+It is enforced now. `Parser._key` pins each recorded node, and
+`test_every_recorded_node_outlives_the_parse` asserts over all 133
+`.om` files that every row still points into the tree.
+
+That test failed on its first run, on three files. `_mark_exported`
+rebuilds a declaration rather than mutating it, so `export enum Tag {
+A, B }` recorded where its body ended and then threw that node away —
+a dead row, and a formatter that could no longer tell the enum had
+been written on one line. `Parser._inherit` moves the rows across a
+rebuild. The invariant found a live instance immediately, which is the
+argument for asserting invariants rather than believing them.
+
+## 83. `test` blocks are functions nobody calls, and `omni test` is its own verb
+
+The roadmap scoped a testing framework as a new `TEST` token reusing
+the existing `assert`, with `omni test` discovering blocks in a file
+or directory. Two things were open: what a `test` block *is* in the
+AST, and whether `omni test` should exist at all given ADR #82 had
+just collapsed three verbs into one.
+
+### A test block is a zero-argument function
+
+The obvious shape is a `TestDecl` node. It was written that way first,
+and then thrown away: every backend filters statements with
+`isinstance(stmt, ast.FunctionDecl)`, so a new node means teaching the
+type checker, the interpreter, the IR lowering and the LLVM backend
+about a construct that behaves *exactly* like one they already have —
+four changes, four chances to make it subtly different, and a test
+body that is then checked by different code than the function beside
+it.
+
+Instead `Parser._test_decl` produces a real `FunctionDecl` named
+`<test 0>` and records the reported name in `Parser.test_names`.
+Angle brackets because no Omni identifier can contain one, so a
+synthesized name can never collide with a written one — the same
+trick `<closure>` already used.
+
+The whole of the rest is then free. Test bodies are type-checked,
+lowered and compiled by the same code as any other body, and the
+differential oracle (ADR #1) covers them because it covers functions.
+Nothing generates a call, so under `omni run` a test block is dead
+code rather than something that needs suppressing. The only component
+that knows a test exists is `omni fmt`, which reads `test_names` to
+print `test "..."` back instead of its lowering — and that is exactly
+the side-table mechanism ADR #82 built.
+
+### Each test runs isolated, because a failed assert ends the process
+
+Measured rather than assumed: `assert(1 == 2, "boom")` exits 1 with
+the same message in *both* runtimes. Neither can recover in process.
+
+So a single pass over the tests could only ever report up to the first
+failure, and "one test failed, the rest unknown" is the least useful
+thing a test runner can say. `omni test` compiles the file **once**
+into a binary carrying a dispatcher — `if args[0] == "0" { <test 0>()
+}` — and then runs that binary once per test. The compile is paid
+once; each test costs a process spawn. `--interpret` does the same
+in-process, since the tree-walker raises `OmniRuntimeError` on a
+failed assertion instead of exiting, so there is nothing to isolate
+against.
+
+### Why it is a separate verb, when ADR #82 removed two
+
+ADR #82 collapsed `run`, `exec` and `build` because they all answered
+"execute this program" and differed only in how fast — a choice the
+programmer cannot see and has no basis to make. The rule that came out
+of it is about *intent*: merge verbs that ask the same question,
+never verbs that ask different ones.
+
+"What is broken in this tree?" is a different question from "run this
+program." The tempting alternative — `omni run` notices a file has
+`test` blocks and runs them instead — is implicit mode-switching, and
+a file may legitimately have both a program and its tests. Guessing
+there is the compiler overreaching rather than resolving: nothing is
+actually ambiguous about a `test` block, and nothing needs deciding.
+
+A tree with no tests exits 0 and says so, because a CI step that went
+red on a new package with nothing in it yet would be wrong. A path
+that does not exist is an error, because a typo'd directory would
+otherwise be indistinguishable from a tree with no tests and would
+report success.
+
+### Discovery is from the unspliced module, and why that matters
+
+`test_names` is keyed by node identity, and the first version read it
+against the spliced `Program`. `parse_program` rebuilds each statement
+to scope it to its module, so the `FunctionDecl` in the spliced
+program is a different object and the lookup found nothing: **every
+test in a file containing an `import` went undiscovered**, and
+`omni test` reported "no tests found" and exited 0. Green CI, no
+tests run.
+
+That is the same failure ADR #82's `_mark_exported` bug was — a
+rebuild stranding a side table — in a second place, which is the
+argument for the invariant test existing at all. Discovery now parses
+the entry file with `parse_module`, where identity is exact, and
+matches the tests into the spliced program by name. Names line up
+because `<test N>` is numbered per file and only *imported* modules
+get a module prefix, so a file's own tests are found and its
+dependencies' are not — which is right, since a directory walk covers
+those on their own terms rather than once per importer.
+
+### Not done
+
+`compiler/omnic/lexer.om` has its own keyword table and does not know
+`test`. Nothing that the bootstrap compiles contains a test block
+today, so the fixed point is unaffected — but a `test` block added to
+`examples/` or to anything else omnic compiles needs the self-hosted
+front end taught the keyword first.

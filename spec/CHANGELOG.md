@@ -2,6 +2,141 @@
 
 ## Unreleased
 
+- **`omni lsp` — the language server.** JSON-RPC on stdin/stdout:
+  diagnostics, document symbols, hover, go-to-definition and
+  formatting.
+
+  **Every answer comes from the module the CLI already uses** —
+  `diagnostics.analyze`, `symbols.document_symbols`,
+  `fmt.format_source`. Nothing here re-implements an answer, because
+  an editor showing a different error than `omni check`, or
+  formatting a buffer differently than `omni fmt`, is worse than an
+  editor with no support at all: the disagreement is invisible until
+  CI rejects a file the editor said was fine. `test_lsp.py` asserts
+  the diagnostics match `analyze` exactly rather than leaving it to
+  the docstring.
+
+  **Diagnostics are computed from the editor's buffer**, which is the
+  whole reason the process exists. The VS Code extension shelled out
+  to `omni analyze` per change, paying a Python startup on every
+  keystroke and able to see only the file on disk — never the text
+  being typed.
+
+  Hover and go-to-definition resolve by *name* against the open
+  document, not by scope: a local shadowing a top-level function
+  points at the function. A stated limit rather than a hidden one.
+  Both aim at the declaration's **name**, not the `def` keyword that
+  `Parser.positions` records, which would otherwise land the cursor
+  four characters to the left of what it said it was finding.
+
+  The VS Code extension does not use the server yet (that needs
+  `vscode-languageclient`, and with it an npm dependency and a build
+  step it has never had), but it now registers a
+  `DocumentFormattingEditProvider` backed by `omni fmt --stdout`, so
+  `Format Document` and format-on-save work. Neovim and Helix
+  configuration is in `editors/vscode/README.md`.
+
+- **`test "name" { ... }` blocks, and `omni test` to run them.** New
+  `TEST` keyword, reusing the existing `assert(cond, msg)` builtin —
+  no new assertion machinery.
+
+  A block lowers to an ordinary zero-argument function under an
+  unspellable name (`<test 0>`), with the reported name kept beside
+  it. That *is* the implementation: the type checker, the
+  interpreter, the IR and the LLVM backend each see a function and
+  need no changes, test bodies are type-checked and compiled like any
+  other code, and the differential oracle covers them for free.
+  Nothing generates a call, so a test block is dead code under `omni
+  run` rather than something to suppress.
+
+  Each test runs isolated. A failed `assert` ends the process in
+  *both* runtimes, so a single pass could only ever report the first
+  failure — and "one test failed, the rest unknown" is the least
+  useful thing a runner can say. `omni test` compiles the file once
+  and runs the binary once per test, selected by argument;
+  `--interpret` does the same in-process, since the tree-walker
+  raises rather than exiting.
+
+  A separate verb from `omni run` deliberately. `run`/`exec`/`build`
+  all answered "execute this program" and differed only in speed, so
+  they collapsed into one. "What is broken in this tree?" is a
+  different question, and running a file's tests because it happens
+  to contain a `test` block would be guessing at intent rather than
+  resolving it — a file may legitimately have both.
+
+- **Breaking: `omni run` compiles now.** It was the tree-walking
+  reference interpreter, and compiling was a second verb, `omni exec`.
+  The split existed because `omni run` is one half of the differential
+  oracle (ADR #1): flipping it would have pointed the oracle at the
+  native backend on both sides, where it would agree with itself on
+  every program and detect nothing.
+
+  That is fixed with one flag rather than a second verb. `omni run
+  --interpret` is the tree-walker, and it is what `verify.py`,
+  `tests/two_runtimes.py`, `compiler/bootstrap.sh`, the benchmark
+  checker and the regex sweep now ask for **by name**. `omni exec` is
+  a deprecated alias that prints a note.
+
+  The reason to change it: the choice between the two verbs was a
+  performance choice the programmer could not see and had no way to
+  make correctly, and the obvious one was the slow one.
+  `examples/21_regex.om` measures **10.8s interpreted against 2.9s
+  compiled-and-run from cold** — the compiled path wins outright even
+  paying for the compile, with no cache. There was nothing to trade.
+
+  Two behaviours worth knowing. Without the `native` extra installed
+  there is no compiler, so `omni run` says so in one line and
+  interprets — a missing toolchain is a fact about the machine, not a
+  defect in the program. A program the native backend *cannot* compile
+  is the opposite case and fails loudly, with `--interpret` as the
+  documented way past it: a quiet fallback there would let a codegen
+  regression ride in CI with nothing to show for it but a slower job.
+
+- **The parser keeps the source spellings the AST throws away.**
+  Redundant parentheses, the base a number was written in, a string's
+  raw slice, trailing commas, `x += 1` before it desugars to `x = x +
+  1`, `T?` before it desugars to `Option<T>`, and the line a
+  collection's elements were grouped on. `omni fmt` is the only
+  consumer. Without them it rewrote `s ^ (s << 13)` as `s ^ s << 13`
+  and `0x100000001b3` as `1099511628211` — the same program every
+  time, and not the same code.
+
+  Class and trait members are recorded too, which also fixed a
+  diagnostic: `'Counter.bump' ... not declared 'mutating'` used to
+  report `line 0, column 0` with no snippet, because a method had no
+  position to report.
+
+  These tables are keyed by `id()`, and CPython reuses a freed
+  object's `id()`. `Parser._key` pins every recorded node so a row can
+  never come to describe a different node, `Parser._inherit` moves the
+  rows when a node is rebuilt (`export enum Tag { A, B }` was losing
+  its own, and with them the fact that it was written on one line),
+  and `test_parser.py` asserts over the whole corpus that every
+  recorded node is still reachable from the tree it came from.
+
+- **`omni fmt` — one way to write an Omni program.** Rewrites files in
+  place, `--check` writes nothing and exits 1 if anything would change
+  (the form CI gates on), `--stdout` prints the result for
+  format-on-save. A directory argument is walked, so `omni fmt .` is
+  the whole project. A file that does not parse is reported and left
+  untouched.
+
+  **The AST was not enough on its own.** The lexer discarded comments
+  before the parser ever saw them, so a pretty-printer over the AST —
+  which is how the roadmap scoped this — would have deleted every
+  comment in the file, and `std/json.om` opens with twenty-four lines
+  of design prose. `tokenize_with_comments` now records comments
+  alongside the tokens; `tokenize` is unchanged and the parser still
+  never sees them. That is also the groundwork `///` doc comments need.
+
+  Correctness is three properties checked over **every `.om` file in
+  the repository**, not over samples: re-parsing the output yields an
+  equal AST, formatting twice changes nothing, and no comment is lost.
+  The first found four round-trips that produced a *different program*
+  — `a?.b` for `a.?b` (which parses as `(a?).b`), `{:}` for an empty
+  map, `case else` for `else`, and a `compute(pure)` that dropped its
+  `def`. Each is now its own regression test.
+
 - **Windows x86_64 is supported**, with a graphical installer that needs
   no administrator rights and carries its own linker, and that installs
   `opm` beside `omni`. `getentropy`, `setenv`, `unsetenv`, `nanosleep`

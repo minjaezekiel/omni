@@ -5,11 +5,11 @@ A general-purpose, compiled programming language: easier than Rust
 static typing), composition over inheritance, and plain-English compiler
 errors.
 
-Omni programs run two ways, and both are held to the same output:
-`omni run` walks the AST in a Python-hosted reference interpreter, and
-`omni build` compiles through **OmniIR** to native machine code via
-LLVM. Every example and every stress program in this repository is
-diffed byte-for-byte between them.
+Omni programs run two ways, and both are held to the same output.
+`omni run` and `omni build` compile through **OmniIR** to native
+machine code via LLVM; `omni run --interpret` walks the AST in a
+Python-hosted reference interpreter. Every example and every stress
+program in this repository is diffed byte-for-byte between them.
 
 ```
 def greet(name: String) -> String {
@@ -49,14 +49,15 @@ for how this is being carried out, and
 |---|---|---|
 | **A / A2** | Python-hosted reference interpreter, covering the whole language design | complete |
 | **B** | `omnic`, an Omni compiler written in Omni, transpiling to Python | complete |
-| **C** | LLVM native backend — `omni build` produces a real binary | **complete — the language is feature-complete (M0–M41)** |
+| **C** | LLVM native backend — `omni build` produces a real binary | **complete — the language is feature-complete (M0–M49)** |
 | **D** | Efficiency, memory safety, concurrency safety | D1–D2e, D3a, D4a and D4b complete; the rest designed |
 | **E** | `omnic` gains the native backend; Python leaves the shipping toolchain | after Phase D |
 
 **Every example in this repository compiles to a native binary and
-matches `omni run` byte for byte.** Static types with inference,
-functions and recursion, closures and `map`/`filter`/`reduce`, generics
-by monomorphization, classes/traits/methods with real encapsulation,
+matches the reference interpreter byte for byte.** Static types with
+inference, functions and recursion, closures and `map`/`filter`/`reduce`,
+generics by monomorphization, classes/traits/methods with real
+encapsulation,
 `enum`s with exhaustive `match`, `Option`/`Result` with `?`/`.?`/`??`,
 `Array`/`Map`/`String` as real values, `weak`/`unowned` references,
 `for`/`while`/`break`/`continue`, modules, `async`/`spawn`/`await` on
@@ -64,7 +65,9 @@ LLVM coroutines, `exit`, the panic and `assert` failure model, sized
 integers with checked arithmetic at every width, bitwise operations, a
 dynamic `Any` with a checked unbox, `extern` FFI that links and calls
 for real, file I/O and `args`, the String library, the numeric builtins
-with `sort`/`reverse`, and regular expressions.
+with `sort`/`reverse`, regular expressions, and a standard library of
+Omni-source modules — `std/regex.om`, `std/json.om`, `std/time.om`,
+`std/crypto.om` and `std/os.om` with its `std/os/path.om` submodule.
 
 The rule that got it there is still in force: **a gap is a refusal to
 compile**, never a wrong answer at runtime, and a refusal names the
@@ -265,23 +268,33 @@ yourself (`packaging/README.md`) or work from source:
 
 ```
 cd interpreter
-pip install -e ".[native]"   # omitting [native] skips `omni build`/`exec`
+pip install -e ".[native]"   # omitting [native] makes `omni run` interpret
 
-omni exec ../examples/01_hello.om    # compile natively and run — one command
+omni run ../examples/01_hello.om     # compile natively and run — one command
 omni build ../examples/01_hello.om   # ...or keep the binary: ./01_hello
-omni run ../examples/01_hello.om     # ...or interpret it (the oracle)
+omni run --interpret ../examples/01_hello.om   # ...or tree-walk it (the oracle)
 ```
 
-**`omni exec` is the one-command path**, `go run`'s shape: compile to a
+**`omni run` is the one-command path**, `go run`'s shape: compile to a
 native binary, run it, forward its arguments and its exit status, keep
 nothing. `omni build` keeps the binary and names it after the source
 (`rustc file.rs` producing `./file`), so `-o` is optional.
 
-`omni run` stays the **reference interpreter** and is deliberately not
-the fast path: it is a permanent differential oracle (ADR #1), and
-`examples/21_regex.om` takes 4.1 seconds there against 1.2 including
-compilation under `omni exec`. Changing what `omni run` means would
-break the oracle every other check here is built on.
+`omni run --interpret` is the **reference interpreter**: a permanent
+differential oracle (ADR #1), and the other half of every check here.
+It used to be what plain `omni run` meant, which made the obvious verb
+the slow one — `examples/21_regex.om` takes 10.8 seconds interpreted
+against 2.9 compiled-and-run from cold, with no cache. That is a
+performance choice a programmer cannot see and has no way to make
+correctly, so the default now compiles and the oracle asks for the
+tree-walker by name. `omni exec` was the old compiling verb and is a
+deprecated alias.
+
+Without the `native` extra there is nothing to compile with, so `omni
+run` says so in one line and interprets instead. A program the native
+backend *cannot* compile is a different thing — that fails loudly, and
+`--interpret` is the way past it — because falling back quietly there
+would hide a codegen regression behind nothing but a slower run.
 
 **The interpreter is pure Python and installs anywhere Python does.**
 LLVM is the `native` extra rather than a hard dependency, because
@@ -308,11 +321,18 @@ act and `tests/test_toolchain.py` fails if the installed LLVM is not the
 pinned one.
 
 **Where it is verified.** [CI](./.github/workflows/ci.yml) runs every
-oracle on macOS *and* Linux, and both pass in full: 1453 tests on macOS,
-1427 on Linux (the difference is macOS-only tools like `leaks`), and all
-35 examples and stress programs clean on every oracle on both — output
-against `omni run`, `alloc == free`, a leak detector, AddressSanitizer,
-and a scribbling allocator.
+oracle on macOS *and* Linux: all 46 examples and stress programs clean
+on every oracle on both — output against the reference interpreter,
+`alloc == free`, a leak detector, AddressSanitizer, and a scribbling
+allocator — plus the regex engine against Python's `re`, the benchmarks,
+a clean install, and the standard library linting clean.
+
+The numbers this README quotes come from a local run, not from a CI
+badge: **2905 tests, 46 of 46 programs passing every oracle, and
+`omnic` reaching its Stage 0/1/2 byte-identical fixed point.** CI's two
+`tests` jobs are red on `main` and its last run there predates this
+work, so treat the CI link as what is *checked*, not as a claim that it
+is currently green.
 
 Linux was *untested* until it was run, and running it found three real
 bugs: the native backend did not link at all (`undefined reference to
@@ -335,8 +355,8 @@ Windows** — written from documented ABIs, checked on every platform for
 valid IR and for naming no missing symbol, and nothing more. ADR #81
 says which.
 
-Nineteen example programs live in [examples/](./examples/), each paired
-with its expected output in `examples/expected/`. A good tour:
+Twenty-three example programs live in [examples/](./examples/), each
+paired with its expected output in `examples/expected/`. A good tour:
 
 ```
 omni run ../examples/05_classes_and_traits.om
@@ -365,6 +385,53 @@ ever executed by installing it, and the compiler has no code path that
 can fetch at all, which is why this is `opm add` and not `omni add`
 (ADR #69).
 
+## Tests, formatting, and the editor
+
+Three verbs that exist because a language nobody can read, check or
+format consistently is a language people write once.
+
+```
+omni test .          # run every `test` block under this directory
+omni fmt .           # format in place; --check fails instead of writing
+omni lsp             # the language server, over stdin/stdout
+```
+
+A **test** is a named block, not a function anyone has to call or
+register:
+
+```
+test "split keeps empty fields" {
+    assert(len(split("a,,b", ",")) == 3, "an empty field is a field")
+}
+```
+
+`omni test` finds them, runs each one **in its own process**, and
+reports PASS/FAIL per test with a count at the end. The isolation is
+not a style choice: a failed `assert` ends the process in *both*
+runtimes, so tests sharing one would stop at the first failure and
+report nothing about the rest. `omni run` never executes a test block,
+so they cost a shipping program nothing (ADR #83).
+
+The **formatter** is an AST pretty-printer, which is the only design
+that cannot emit something that parses differently from what it read.
+Three properties are tested over every `.om` file in the repository,
+not sampled: the AST is unchanged, a second pass changes nothing, and
+no comment is lost. What the AST does *not* carry — whether you wrote
+`0xFF` or `255`, `x += 1` or `x = x + 1`, `T?` or `Option<T>`, your
+parentheses, your trailing commas, your blank lines and where your
+comments sit — is kept in parser side tables, so formatting a file is
+not an argument about how you spell things. That took the repository's
+formatting churn from 2552 changed lines to 116.
+
+The **language server** speaks JSON-RPC over stdin/stdout and answers
+diagnostics, document symbols, formatting, hover and go-to-definition.
+Every answer comes from the same module the CLI uses — `omni analyze`,
+`omni symbols`, `omni fmt` — so an editor cannot disagree with CI about
+whether a file is valid. Positions are converted to UTF-16 code units
+in both directions, because that is what the protocol counts and not
+what Python does; a file with an emoji in it used to underline the
+wrong token.
+
 Also available: `omni check file.om` (type-check without running),
 `omni lint file.om` (warnings for legal-but-probably-wrong code — unused
 bindings, unreachable code, shadowing; a leading underscore silences
@@ -373,12 +440,13 @@ what an editor runs), `omni flatten file.om` (the whole program as one
 source file, imports resolved away), `omni tokens file.om` /
 `omni ast file.om` (debug dumps), and
 `omni run --trace-arc file.om` (print simulated retain/release events).
+`omni exec` is a deprecated alias for `omni run` and says so.
 
 ## In your editor
 
 [editors/vscode/](./editors/vscode/) is a VS Code extension: syntax
 highlighting, every error and warning shown as you type, an outline,
-go-to-symbol, and snippets. It installs by symlinking one folder — **no
+go-to-symbol, format-on-save, and snippets. It installs by symlinking one folder — **no
 `npm install` and no build step**, because a toolchain you have to
 maintain in order to read your own code is the kind of friction this
 project exists to avoid.
@@ -389,9 +457,11 @@ ln -s "$PWD/../editors/vscode" ~/.vscode/extensions/omni-lang
 ```
 
 **The compiler is the single source of truth.** The squiggles come from
-`omni analyze` and the outline from `omni symbols` — LSP-shaped JSON
-from the real parser and type checker, so the editor cannot disagree
-with the compiler about what the language is. Syntax highlighting is the
+`omni analyze`, the outline from `omni symbols`, and format-on-save from
+`omni fmt` — all from the real parser and type checker, so the editor
+cannot disagree with the compiler about what the language is. Any editor
+that speaks LSP gets the same answers from `omni lsp` without an
+extension at all. Syntax highlighting is the
 one unavoidable exception, since a TextMate grammar colours text before
 anything has run; a test therefore checks the grammar against the
 lexer's own keyword table, and the grammar was validated by tokenising
@@ -426,7 +496,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 73 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 83 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone

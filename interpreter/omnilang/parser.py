@@ -287,6 +287,36 @@ class Parser:
         # *statement* containing the error, not sub-expression-precise —
         # a deliberate scope cut, see spec/03-types-and-inference.md.
         self.positions: dict[int, tuple[int, int]] = {}
+        #: id(Block) -> line of its closing '}', for `fmt.py`.
+        self.block_ends: dict[int, int] = {}
+        #: Source spellings the AST throws away, kept for `omni fmt`
+        #: and read by nothing else. The parser is the only place that
+        #: still knows them, and a formatter that cannot see them
+        #: rewrites `0xFF` as `255` and deletes the parentheses an
+        #: author put around `s ^ (s << 13)` -- both the same program,
+        #: neither the same code.
+        self.parenthesised: set[int] = set()
+        self.raw_literals: dict[int, str] = {}
+        self.trailing_commas: set[int] = set()
+        #: `x += 1` desugars to `x = x + 1` in the AST, so the only
+        #: record that the author wrote the short form is this one.
+        self.compound_assigns: dict[int, str] = {}
+        self.optional_sugar: set[int] = set()
+        #: The human name of each `test "..." { }` block, keyed by the
+        #: `FunctionDecl` it became. Read by `omni test` to report
+        #: them and by `omni fmt` to print them back.
+        self.test_names: dict[int, str] = {}
+        #: Every node the tables above mention, kept alive on purpose.
+        #:
+        #: The tables are keyed by `id()`, and CPython reuses an `id()`
+        #: once the object behind it is freed. That is safe only while
+        #: every recorded node outlives the parse -- true today, since
+        #: each one ends up in the tree, but an unstated invariant that
+        #: a single speculative parse added later would break silently,
+        #: handing the formatter another node's source spelling. Holding
+        #: a reference makes it true by construction instead of by
+        #: luck. `test_parser.py` asserts the tables stay reachable.
+        self._pinned: list[object] = []
         # **Where a `a.b` chain starts in the source, for `MemberExpr`
         # nodes whose object is a bare identifier.** Those are the only
         # expressions that can turn out to be a module path
@@ -450,7 +480,14 @@ class Parser:
             )
         stmt = self._declaration_body()
         exported = _mark_exported(stmt)
-        self.positions[id(exported)] = (tok.line, tok.column)
+        # `_mark_exported` returns a *new* node, so everything recorded
+        # against the one just parsed -- where its body ends, above all
+        # -- would otherwise be stranded on an object nothing points at
+        # any more. `omni fmt` then cannot tell that `export enum Tag {
+        # A, B }` was written on one line, and the stranded row is free
+        # to be matched by a later node that reuses the freed `id()`.
+        self._inherit(stmt, exported)
+        self.positions[self._key(exported)] = (tok.line, tok.column)
         return exported
 
     def _consume_import_path(self, keyword: str) -> "tuple[Token, tuple[str, ...] | None]":
@@ -740,7 +777,7 @@ class Parser:
     def _declaration(self) -> Stmt:
         tok = self._peek()
         stmt = self._declaration_body()
-        self.positions[id(stmt)] = (tok.line, tok.column)
+        self.positions[self._key(stmt)] = (tok.line, tok.column)
         return stmt
 
     def _declaration_body(self) -> Stmt:
@@ -775,7 +812,51 @@ class Parser:
             return self._enum_decl()
         if self._check(TokenType.EXTERN):
             return self._extern_decl()
+        if self._check(TokenType.TEST):
+            return self._test_decl()
         return self._statement()
+
+    def _test_decl(self) -> FunctionDecl:
+        """`test "name" { ... }` — a named check, at top level only.
+
+        Produces an ordinary zero-argument `FunctionDecl` under an
+        unspellable name, with the name a person reads kept beside it
+        in `test_names`. That is the whole implementation in both
+        runtimes: the type checker, the interpreter, the IR and the
+        LLVM backend each see a function, check it and compile it like
+        any other, and the differential oracle covers test bodies for
+        free. Nothing generates a call to it, so under `omni run` a
+        test block is dead code rather than something to suppress.
+
+        A dedicated AST node would have meant teaching four backends
+        about a construct that behaves exactly like one they already
+        have, and four chances to get it subtly different.
+
+        Top level only: a test nested in a function would exist only
+        while that function ran, which is not something `omni test`
+        could discover or report. The name is a string rather than an
+        identifier because it is read in a report -- "parses an empty
+        object" beats `parses_an_empty_object`, and there is no reason
+        to make it the second.
+        """
+        self._advance()  # 'test'
+        if not self._check(TokenType.STRING):
+            raise self._error(
+                "expected a quoted name after 'test' — "
+                'write `test "what this checks" { ... }`'
+            )
+        name_token = self._advance()
+        if not self._check(TokenType.LBRACE):
+            raise self._error(
+                f"expected '{{' to start the body of test {name_token.literal!r}"
+            )
+        body = self._block()
+        # Angle brackets, as `<closure>` already does here: no Omni
+        # identifier can contain them, so a synthesized name can never
+        # collide with one a person wrote.
+        decl = FunctionDecl(f"<test {len(self.test_names)}>", (), None, body)
+        self.test_names[self._key(decl)] = name_token.literal
+        return decl
 
     def _statement(self) -> Stmt:
         if self._check(TokenType.RETURN):
@@ -867,8 +948,16 @@ class Parser:
         statements = []
         while not self._check(TokenType.RBRACE) and not self._at_end():
             statements.append(self._declaration())
+        closing = self._peek()
         self._consume(TokenType.RBRACE, "expected '}' to close a block")
-        return Block(tuple(statements))
+        block = Block(tuple(statements))
+        # Where the `}` is, for `omni fmt`: a comment on the last line
+        # of a block has no following statement to be attached above,
+        # so without this it drifts out past the brace and lands in
+        # whatever comes next. Keyed by id() for the same reason
+        # `positions` is -- equal dataclasses collide as dict keys.
+        self.block_ends[self._key(block)] = closing.line
+        return block
 
     def _expr_statement(self) -> ExprStmt:
         expr = self._expression()
@@ -965,7 +1054,7 @@ class Parser:
             # warning underlines the whole `def` line, which in an editor
             # reads as "something about this function" rather than
             # "this parameter".
-            self.positions[id(param)] = (name_tok.line, name_tok.column)
+            self.positions[self._key(param)] = (name_tok.line, name_tok.column)
             params.append(param)
             if not self._match(TokenType.COMMA):
                 break
@@ -999,6 +1088,9 @@ class Parser:
             # rest of the checker/interpreter never has to know it wasn't
             # spelled out as Option<T> in the first place. M6b.
             result = TypeExpr("Option", (result,))
+            # `omni fmt` does have to know: printing the desugaring back
+            # rewrites every `Target?` in the tree as `Option<Target>`.
+            self.optional_sugar.add(self._key(result))
         return result
 
     def _function_type_expr(self) -> FunctionTypeExpr:
@@ -1037,6 +1129,13 @@ class Parser:
         fields: list[ClassField] = []
         methods: list[FunctionDecl] = []
         while not self._check(TokenType.RBRACE) and not self._at_end():
+            # Where this member starts, modifiers included. Only `omni
+            # fmt` reads it, and only to know which comments sit above
+            # which member: without it every doc comment in a class
+            # body stays pending until the first *statement* with a
+            # position, which is inside the first method's body, and
+            # the whole class's commentary ends up there.
+            member_tok = self._peek()
             # M22 — `private` prefixes either a field or a method; which
             # one is decided by what follows it, same as `weak`/`unowned`
             # already only make sense on fields.
@@ -1048,6 +1147,7 @@ class Parser:
                     raise self._error(
                         "'__init__' is already mutating — remove the keyword"
                     )
+                self.positions[self._key(method)] = (member_tok.line, member_tok.column)
                 methods.append(method)
             else:
                 # M15 — `weak`/`unowned` field modifiers, mutually
@@ -1059,12 +1159,18 @@ class Parser:
                 fname = self._consume(TokenType.IDENT, "expected a field name or 'def' inside class body").lexeme
                 self._consume(TokenType.COLON, f"expected ':' after field name '{fname}'")
                 ftype = self._type_expr()
-                fields.append(ClassField(fname, ftype, weak=is_weak, unowned=is_unowned, private=is_private))
-                self._match(TokenType.COMMA)
+                field = ClassField(fname, ftype, weak=is_weak, unowned=is_unowned, private=is_private)
+                self.positions[self._key(field)] = (member_tok.line, member_tok.column)
+                fields.append(field)
+                if self._match(TokenType.COMMA):
+                    self.trailing_commas.add(self._key(field))
+        closing = self._peek()
         self._consume(TokenType.RBRACE, f"expected '}}' to close class '{name}'")
-        return ClassDecl(
+        decl = ClassDecl(
             name, trait_name, tuple(fields), tuple(methods), type_params, is_ref=is_ref
         )
+        self.block_ends[self._key(decl)] = closing.line
+        return decl
 
     def _trait_decl(self) -> TraitDecl:
         self._advance()  # 'trait'
@@ -1076,15 +1182,21 @@ class Parser:
             # interface-private-method pattern: usable only from this
             # trait's own other default method bodies, never part of the
             # public contract implementers/callers see. See infer.py.
+            member_tok = self._peek()  # see `_class_decl` -- for `omni fmt`
             is_private = bool(self._match(TokenType.PRIVATE))
             # M1 — `mutating` is part of a trait method's *signature*, so
             # a conforming class's override has to agree about it. The
             # trait's own default body is checked against it too, since
             # those bodies get monomorphized into each conforming class.
             is_mutating = self._match_mutating()
-            methods.append(self._function_decl(private=is_private, mutating=is_mutating))
+            method = self._function_decl(private=is_private, mutating=is_mutating)
+            self.positions[self._key(method)] = (member_tok.line, member_tok.column)
+            methods.append(method)
+        closing = self._peek()
         self._consume(TokenType.RBRACE, f"expected '}}' to close trait '{name}'")
-        return TraitDecl(name, tuple(methods))
+        decl = TraitDecl(name, tuple(methods))
+        self.block_ends[self._key(decl)] = closing.line
+        return decl
 
     def _enum_decl(self) -> EnumDecl:
         """`enum Shape { Circle(Float), Square(Float) }` — payload-carrying
@@ -1107,13 +1219,18 @@ class Parser:
                             if self._check(TokenType.RPAREN):  # trailing comma
                                 break
                     self._consume(TokenType.RPAREN, f"expected ')' to close variant '{vname}'")
-                variants.append(EnumVariant(vname, tuple(fields)))
+                variant = EnumVariant(vname, tuple(fields))
+                variants.append(variant)
                 if not self._match(TokenType.COMMA):
                     break
+                self.trailing_commas.add(self._key(variant))
                 if self._check(TokenType.RBRACE):  # trailing comma
                     break
+        closing = self._peek()
         self._consume(TokenType.RBRACE, f"expected '}}' to close enum '{name}'")
-        return EnumDecl(name, tuple(variants))
+        decl = EnumDecl(name, tuple(variants))
+        self.block_ends[self._key(decl)] = closing.line
+        return decl
 
     def _extern_decl(self) -> ExternFunctionDecl:
         """`extern def sqrt(x: Float) -> Float from "libm"` — a foreign
@@ -1184,7 +1301,9 @@ class Parser:
             op = _COMPOUND_ASSIGN_OPS[self._advance().type]
             self._require_assignable(expr)
             value = self._assignment()
-            return AssignExpr(expr, BinaryExpr(op, expr, value))
+            assignment = AssignExpr(expr, BinaryExpr(op, expr, value))
+            self.compound_assigns[self._key(assignment)] = op + "="
+            return assignment
 
         return expr
 
@@ -1339,7 +1458,10 @@ class Parser:
         if self._check(TokenType.RPAREN):
             return args
         while True:
-            args.append(self._expression())
+            arg_tok = self._peek()
+            arg = self._expression()
+            args.append(arg)
+            self.positions[self._key(arg)] = (arg_tok.line, arg_tok.column)
             if not self._match(TokenType.COMMA):
                 break
             if self._check(TokenType.RPAREN):  # trailing comma
@@ -1356,11 +1478,20 @@ class Parser:
             # with a literal.
             return self._function_expr()
         if self._match(TokenType.INT):
-            return IntLiteral(tok.literal)
+            literal = IntLiteral(tok.literal)
+            self.raw_literals[self._key(literal)] = tok.lexeme
+            return literal
         if self._match(TokenType.FLOAT):
-            return FloatLiteral(tok.literal)
+            literal = FloatLiteral(tok.literal)
+            self.raw_literals[self._key(literal)] = tok.lexeme
+            return literal
         if self._match(TokenType.STRING):
-            return StringLiteral(tok.literal)
+            literal = StringLiteral(tok.literal)
+            # The lexeme is the raw slice between the quotes, so this
+            # keeps a multi-line string multi-line and `\t` spelled
+            # `\t` instead of re-escaped from the decoded value.
+            self.raw_literals[self._key(literal)] = tok.lexeme
+            return literal
         if self._check(TokenType.ISTRING_PART):
             return self._interpolated_string()
         if self._match(TokenType.TRUE):
@@ -1375,6 +1506,7 @@ class Parser:
             with self._class_literal_allowed():
                 expr = self._expression()
             self._consume(TokenType.RPAREN, "expected ')' after expression")
+            self.parenthesised.add(self._key(expr))
             return expr
         if self._match(TokenType.LBRACKET):
             return self._array_literal()
@@ -1384,14 +1516,20 @@ class Parser:
 
     def _interpolated_string(self) -> InterpolatedStringExpr:
         parts: list[Expr] = []
+
+        def piece(token) -> StringLiteral:
+            literal = StringLiteral(token.literal)
+            self.raw_literals[self._key(literal)] = token.lexeme
+            return literal
+
         part_tok = self._consume(TokenType.ISTRING_PART, "expected string content")
-        parts.append(StringLiteral(part_tok.literal))
+        parts.append(piece(part_tok))
         while self._match(TokenType.INTERP_START):
             with self._class_literal_allowed():
                 parts.append(self._expression())
             self._consume(TokenType.INTERP_END, "expected '}' to close string interpolation")
             part_tok = self._consume(TokenType.ISTRING_PART, "expected string content after interpolation")
-            parts.append(StringLiteral(part_tok.literal))
+            parts.append(piece(part_tok))
         return InterpolatedStringExpr(tuple(parts))
 
     def _class_literal(self, class_name: str) -> ClassLiteral:
@@ -1400,9 +1538,12 @@ class Parser:
         with self._class_literal_allowed():
             if not self._check(TokenType.RBRACE):
                 while True:
+                    field_tok = self._peek()
                     fname = self._consume(TokenType.IDENT, "expected a field name in class literal").lexeme
                     self._consume(TokenType.COLON, f"expected ':' after field name '{fname}'")
-                    fields.append((fname, self._expression()))
+                    value = self._expression()
+                    fields.append((fname, value))
+                    self.positions[self._key(value)] = (field_tok.line, field_tok.column)
                     if not self._match(TokenType.COMMA):
                         break
                     if self._check(TokenType.RBRACE):  # trailing comma
@@ -1410,34 +1551,88 @@ class Parser:
         self._consume(TokenType.RBRACE, f"expected '}}' to close '{class_name}' class literal")
         return ClassLiteral(class_name, tuple(fields))
 
+    def _key(self, node: object) -> int:
+        """This node's table key, with the node pinned for the parse."""
+        self._pinned.append(node)
+        return id(node)
+
+    def _inherit(self, old: object, new: object) -> None:
+        """Move `old`'s source-spelling rows onto the node replacing it.
+
+        Anywhere the parser rebuilds a node rather than mutating it,
+        every table keyed on the original stops describing anything.
+        """
+        if old is new:
+            return
+        source, target = id(old), self._key(new)
+        for table in (
+            self.positions,
+            self.block_ends,
+            self.raw_literals,
+            self.compound_assigns,
+            self.test_names,
+        ):
+            if source in table:
+                # Moved, not copied: a row left behind describes a node
+                # nothing references, which is the dead row this whole
+                # mechanism exists to prevent.
+                table[target] = table.pop(source)
+        for members in (self.parenthesised, self.trailing_commas, self.optional_sugar):
+            if source in members:
+                members.discard(source)
+                members.add(target)
+
+    def _previous_consumed_line(self) -> int:
+        """The line of the token about to be consumed -- a closer."""
+        return self._peek().line
+
     def _array_literal(self) -> ArrayLiteral:
         elements: list[Expr] = []
+        had_trailing_comma = False
         with self._class_literal_allowed():
             if not self._check(TokenType.RBRACKET):
                 while True:
-                    elements.append(self._expression())
+                    element_tok = self._peek()
+                    element = self._expression()
+                    elements.append(element)
+                    self.positions[self._key(element)] = (element_tok.line, element_tok.column)
                     if not self._match(TokenType.COMMA):
                         break
                     if self._check(TokenType.RBRACKET):  # trailing comma
+                        had_trailing_comma = True
                         break
+        closing = self._previous_consumed_line()
         self._consume(TokenType.RBRACKET, "expected ']' after array elements")
-        return ArrayLiteral(tuple(elements))
+        literal = ArrayLiteral(tuple(elements))
+        self.block_ends[self._key(literal)] = closing
+        if had_trailing_comma:
+            self.trailing_commas.add(self._key(literal))
+        return literal
 
     def _map_literal(self) -> MapLiteral:
         pairs: list[tuple[Expr, Expr]] = []
+        had_trailing_comma = False
         with self._class_literal_allowed():
             if not self._check(TokenType.RBRACE):
                 while True:
+                    entry_tok = self._peek()
                     key = self._expression()
+                    self.positions[self._key(key)] = (entry_tok.line, entry_tok.column)
                     self._consume(TokenType.COLON, "expected ':' between map key and value")
                     value = self._expression()
                     pairs.append((key, value))
                     if not self._match(TokenType.COMMA):
                         break
                     if self._check(TokenType.RBRACE):  # trailing comma
+                        had_trailing_comma = True
                         break
+        closing = self._previous_consumed_line()
         self._consume(TokenType.RBRACE, "expected '}' after map entries")
-        return MapLiteral(tuple(pairs))
+        literal = MapLiteral(tuple(pairs))
+        self.block_ends[self._key(literal)] = closing
+        if had_trailing_comma:
+            self.trailing_commas.add(self._key(literal))
+        return literal
 
 
 def parse(source: str) -> Program:

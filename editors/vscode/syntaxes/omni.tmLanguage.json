@@ -76,6 +76,14 @@
           }
         },
         {
+          "comments": "`test \"name\" { }` — the name is a string a person reads, highlighted as the declared entity rather than as just another literal.",
+          "match": "\\b(test)\\s+(\"[^\"]*\")",
+          "captures": {
+            "1": { "name": "keyword.declaration.omni" },
+            "2": { "name": "entity.name.function.test.omni" }
+          }
+        },
+        {
           "match": "\\b(class|trait|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "keyword.declaration.type.omni" },

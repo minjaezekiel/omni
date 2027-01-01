@@ -534,18 +534,25 @@ def test_omni_lint_reports_a_parse_error_and_stops(tmp_path, capsys):
     assert "error:" in capsys.readouterr().err
 
 
-def test_linting_never_changes_what_a_program_prints(tmp_path, capsys):
+def test_linting_never_changes_what_a_program_prints(tmp_path, capfd):
     # `omni lint` is read-only, and the point of a warning being a
     # warning is that `omni run` is unaffected. Checked rather than
     # asserted in prose.
+    #
+    # `capfd`, not `capsys`: `omni run` compiles and runs the program
+    # as a child process, whose stdout is a real file descriptor and
+    # never passes through this process's `sys.stdout`. `capsys` saw
+    # an empty string while the program printed correctly -- so this
+    # has to capture where the output actually goes, or it stops
+    # testing the path anybody runs.
     from omnilang.cli import main
 
     program = tmp_path / "p.om"
     program.write_text('def f() {\n    let unused = 1\n    println("ran")\n}\n\nf()\n')
     assert main(["lint", str(program)]) == 1
-    capsys.readouterr()
+    capfd.readouterr()
     assert main(["run", str(program)]) == 0
-    assert capsys.readouterr().out == "ran\n"
+    assert capfd.readouterr().out == "ran\n"
 
 
 # -- the shared-container audit (ADR #66) ---------------------------------

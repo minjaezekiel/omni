@@ -86,15 +86,25 @@ def output(
                 [str(binary)], capture_output=True, text=True, input=stdin
             )
         else:
+            # `--interpret` is load-bearing: `omni run` compiles now, so
+            # without it `both()` below would run the native backend on
+            # both sides and assert it agrees with itself. See
+            # `cli.run_backend`, and the assertion under it.
+            interpreted_argv = [
+                sys.executable,
+                "-c",
+                "import sys; from omnilang.cli import main; "
+                "sys.exit(main(sys.argv[1:]))",
+                "run",
+                "--interpret",
+                str(path),
+            ]
+            from omnilang.cli import run_backend
+
+            assert "--interpret" in interpreted_argv
+            assert run_backend(True, False, False) == "interpreter"
             done = subprocess.run(
-                [
-                    sys.executable,
-                    "-c",
-                    "import sys; from omnilang.cli import main; "
-                    "sys.exit(main(sys.argv[1:]))",
-                    "run",
-                    str(path),
-                ],
+                interpreted_argv,
                 capture_output=True,
                 text=True,
                 input=stdin,

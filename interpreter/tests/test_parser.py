@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 
 from omnilang.ast_nodes import (
@@ -937,3 +939,113 @@ def test_plain_field_defaults_to_neither_weak_nor_unowned():
     field = program.statements[0].fields[0]
     assert field.weak is False
     assert field.unowned is False
+
+
+# -- the source-spelling side tables ----------------------------------
+
+_REPO = Path(__file__).resolve().parents[2]
+#: Real Omni, not snippets: the tables only fill up on code that uses
+#: the constructs they record, and a hand-written sample would exercise
+#: two of the seven.
+_CORPUS = sorted(
+    path
+    for path in _REPO.rglob("*.om")
+    if "graphify-out" not in path.parts
+)
+
+
+def _reachable_ids(root: object) -> set[int]:
+    """Every object id reachable from a parsed tree."""
+    seen: set[int] = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if isinstance(node, (list, tuple, set, frozenset)):
+            stack.extend(node)
+        elif isinstance(node, dict):
+            stack.extend(node.values())
+        elif hasattr(node, "__dict__"):
+            stack.extend(vars(node).values())
+    return seen
+
+
+_SIDE_TABLES = (
+    "positions",
+    "block_ends",
+    "parenthesised",
+    "raw_literals",
+    "trailing_commas",
+    "compound_assigns",
+    "optional_sugar",
+)
+
+
+@pytest.mark.parametrize("path", _CORPUS, ids=lambda p: str(p.relative_to(_REPO)))
+def test_every_recorded_node_outlives_the_parse(path):
+    """The contract behind the `id()`-keyed tables `omni fmt` reads.
+
+    CPython hands out a freed object's `id()` again. So a node that is
+    recorded and then dropped -- by a speculative parse, a backtrack, a
+    discarded branch -- leaves its row behind for whatever is allocated
+    at that address next, and the formatter reads *that* node's source
+    spelling: another literal's digits, another expression's
+    parentheses. Silent, and wrong only sometimes.
+
+    `Parser._key` pins each one so this cannot happen. This asserts the
+    pinning is actually covering the tables, rather than the invariant
+    merely happening to hold.
+    """
+    source = path.read_text(encoding="utf-8")
+    parser = Parser(tokenize(source), source, file_path=path)
+    try:
+        module = parser.parse_module()
+    except OmniError:
+        # `examples/errors/` is full of programs that are supposed not
+        # to parse. A parse that raised built no tree and published no
+        # tables, so there is no invariant to check.
+        pytest.skip("not a parseable program")
+
+    recorded: set[int] = set()
+    for name in _SIDE_TABLES:
+        recorded |= set(getattr(parser, name))
+
+    pinned = {id(node) for node in parser._pinned}
+    assert recorded <= pinned, (
+        f"{len(recorded - pinned)} row(s) in {path.name} key a node that "
+        "Parser._key never pinned — its id() can be reused"
+    )
+    # And the pinning is not hiding a node that fell out of the tree:
+    # one that did would be a parser bug even though the table is safe.
+    assert recorded <= _reachable_ids(module), (
+        f"{path.name} records a node unreachable from the parsed module"
+    )
+
+
+def test_every_side_table_is_actually_filled():
+    """The invariant test above passes trivially on empty tables.
+
+    Each of the seven is checked by name, so a table that silently
+    stops being populated -- a recording site dropped in a refactor --
+    shows up here rather than as formatting that quietly reverts to
+    the desugared spelling.
+    """
+    source = (
+        'export enum Tag { A, B }\n'
+        'class P { x: Int, y: Int }\n'
+        'def f(n: Int) -> Int {\n'
+        '    var t = 0x1F\n'
+        '    t += (n + 1)\n'
+        '    let xs = [\n        1, 2,\n        3,\n    ]\n'
+        '    let m = { "k": 1 }\n'
+        '    let maybe: Int? = none\n'
+        '    return t + xs[0] + m["k"]\n'
+        '}\n'
+        'println(f(1))\n'
+    )
+    parser = Parser(tokenize(source), source)
+    parser.parse_module()
+    for name in _SIDE_TABLES:
+        assert getattr(parser, name), f"{name} was never written to"

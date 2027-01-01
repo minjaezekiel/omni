@@ -1,2 +1,4 @@
 error: 'Counter.bump' assigns to a field of 'self', but 'Counter' is a value type and the method is not declared 'mutating' — write 'mutating def bump(...)', or declare 'ref class Counter' if instances are meant to be shared
-  --> line 0, column 0
+  --> line 7, column 5
+    def bump() {
+    ^

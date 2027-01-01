@@ -526,6 +526,19 @@ def resolve(manifest: Manifest, *, update: bool = False, offline: bool = False) 
     return resolved
 
 
+def _as_manifest_path(path: str, sep: str = os.sep) -> str:
+    """A filesystem path spelled the way a manifest has to spell it.
+
+    Forward slashes, on every platform. `sep` is a parameter rather than
+    read from `os` at the point of use so that the Windows behaviour is
+    testable from a POSIX machine -- which is the whole reason this was
+    wrong: `PurePath` is `PurePosixPath` off Windows and leaves a
+    backslash alone, so a fix written and "verified" on macOS does
+    nothing on the one platform it was for.
+    """
+    return path.replace(sep, "/") if sep != "/" else path
+
+
 def _rebase(dep: Dep, request: _Request, manifest: Manifest) -> Dep:
     """A dependency's own `path` dependency, seen from the root project.
 
@@ -552,7 +565,21 @@ def _rebase(dep: Dep, request: _Request, manifest: Manifest) -> Dep:
             f"the package that declares it ({target}). A fetched package may only "
             f"name paths within itself."
         )
-    return dataclasses.replace(dep, location=os.path.relpath(target, manifest.root))
+    # Forward slashes, even on Windows. This value is written straight
+    # into TOML as `{kind} = "{location}"` (below), where a backslash is
+    # the escape character: `..\build\x10` reaches the parser as `\b`
+    # and `\x10`, which is the "Unescaped '\' in a string" and "Invalid
+    # hex value" that ADR #81 left unrun on Windows. `_string` refuses a
+    # quote and a newline but says "no legitimate path needs one" about
+    # the backslash, which is true everywhere except the one platform
+    # this runs on.
+    #
+    # It is also what keeps a lockfile portable: `omni.lock` is
+    # committed, so one written on Windows has to be readable on Linux.
+    # Both Windows and Python accept '/' in a path, so nothing
+    # downstream has to change to read it back.
+    relative = _as_manifest_path(os.path.relpath(target, manifest.root))
+    return dataclasses.replace(dep, location=relative)
 
 
 # -- manifest editing -----------------------------------------------------

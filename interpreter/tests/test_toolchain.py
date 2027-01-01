@@ -285,13 +285,14 @@ def test_exec_compiles_natively_and_runs_in_one_command(tmp_path):
     assert [p.name for p in tmp_path.iterdir()] == ["p.om"]
 
 
-def test_exec_is_the_native_path_not_the_interpreter(tmp_path):
-    """The reason this is a separate verb from `omni run`.
+def test_run_is_the_native_path_and_interpret_is_the_slow_one(tmp_path):
+    """`omni run` compiles; `omni run --interpret` tree-walks.
 
-    `omni run` is the reference *interpreter* — a tree-walker that is a
-    permanent differential oracle (ADR #1) and deliberately slow.
-    Changing what it means would have broken the oracle every other
-    check here is built on. So `exec` compiles.
+    This used to assert the same thing about `omni exec`, because `run`
+    was the tree-walker and flipping it would have pointed the
+    differential oracle (ADR #1) at the native backend on both sides.
+    The oracle asks for `--interpret` by name now, so the obvious verb
+    no longer has to be the slow one.
     """
     pytest.importorskip("llvmlite")
     # A loop the tree-walker is measurably bad at, small enough for a
@@ -304,22 +305,40 @@ def test_exec_is_the_native_path_not_the_interpreter(tmp_path):
     import time
 
     start = time.monotonic()
-    native = _run_cli("exec", str(program))
+    native = _run_cli("run", str(program))
     native_seconds = time.monotonic() - start
     assert native.returncode == 0, native.stderr
     assert native.stdout == "44999850000\n"
 
     start = time.monotonic()
-    interpreted = _run_cli("run", str(program))
+    interpreted = _run_cli("run", "--interpret", str(program))
     interpreted_seconds = time.monotonic() - start
     assert interpreted.stdout == native.stdout, "and they must agree"
     # Compiling and running is faster than interpreting, *including* the
     # compile. Not a tight bound — this runs on CI hardware — but the
-    # direction is the claim.
+    # direction is the claim, and it is the reason the default flipped.
     assert native_seconds < interpreted_seconds, (
-        f"exec {native_seconds:.2f}s vs run {interpreted_seconds:.2f}s — "
-        "`omni exec` must be the compiled path"
+        f"run {native_seconds:.2f}s vs run --interpret "
+        f"{interpreted_seconds:.2f}s — plain `omni run` must compile"
     )
+
+
+def test_run_backend_keeps_the_two_runtimes_apart():
+    """The oracle is only an oracle while these answer differently.
+
+    If `--interpret` ever resolved to the native backend, `verify.py`
+    and `tests/two_runtimes.py` would compare that backend against
+    itself: every program would agree, nothing would be checked, and
+    the suite would stay green through any codegen bug.
+    """
+    from omnilang.cli import run_backend
+
+    assert run_backend(False, False, False) == "native"
+    assert run_backend(True, False, False) == "interpreter"
+    # Both are the tree-walker's own instruments, so either one asks
+    # for it even without `--interpret`.
+    assert run_backend(False, True, False) == "interpreter"
+    assert run_backend(False, False, True) == "interpreter"
 
 
 def test_exec_forwards_the_programs_exit_status(tmp_path):
@@ -347,7 +366,10 @@ def test_build_and_exec_share_one_compile_and_link_path():
     source = (REPO / "interpreter" / "omnilang" / "cli.py").read_text()
     assert source.count("def _compile_and_link(") == 1
     assert source.count("link(object_path, ") == 1, "the linker is invoked in one place"
-    assert source.count("_compile_and_link(") == 3  # the def plus two callers
+    # The def plus every caller: `build`, `run`'s native path, and
+    # `test`, which compiles the file once before running each test
+    # in its own process.
+    assert source.count("_compile_and_link(") == 4
 
 
 def test_a_missing_linker_is_explained_rather_than_raised():
@@ -551,3 +573,31 @@ def test_a_program_with_no_manifest_does_not_import_a_toml_parser(tmp_path):
         cwd=str(REPO / "interpreter"),
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_run_falls_back_to_the_interpreter_without_a_native_backend(tmp_path, monkeypatch, capsys):
+    """A plain install has no `llvmlite`, and must still run programs.
+
+    `omni run` compiling by default would otherwise turn the most
+    basic command in the language into an error on every install that
+    skipped the `[native]` extra. A missing toolchain is a fact about
+    the machine; the interpreter answers correctly, and the note says
+    why it was slow.
+
+    Deliberately *unlike* a program the native backend cannot compile:
+    that is a codegen gap and fails loudly, because a quiet fallback
+    there would hide a regression behind nothing but a longer CI job.
+    """
+    from omnilang import cli
+
+    program = tmp_path / "p.om"
+    program.write_text('println("fallback")\n')
+    monkeypatch.setattr(cli, "_native_backend_available", lambda: False)
+    monkeypatch.setattr(
+        cli, "cmd_exec", lambda *a, **k: pytest.fail("compiled without a backend")
+    )
+    assert cli.main(["run", str(program)]) == 0
+    captured = capsys.readouterr()
+    assert captured.out == "fallback\n"
+    assert "no native backend" in captured.err
+    assert "omni[native]" in captured.err

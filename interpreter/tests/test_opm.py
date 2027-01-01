@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import io
 import subprocess
+import tomllib
 import tarfile
 import zipfile
 from pathlib import Path
@@ -30,6 +31,7 @@ from omnilang.manifest import (
     MANIFEST_NAME,
     Dep,
     Locked,
+    Manifest,
     ManifestError,
     find_manifest,
     load_lock,
@@ -777,3 +779,50 @@ def test_remove_removes_even_when_another_dependency_is_missing(tmp_path, capsys
     assert "not installed" in capsys.readouterr().err
     assert "geo" not in load_manifest(app / MANIFEST_NAME).deps, "removed anyway"
     assert not (app / ".omni" / "packages" / "geo").exists()
+
+
+def test_a_windows_path_dependency_is_written_with_forward_slashes():
+    """A `path` location never carries a native separator into the TOML.
+
+    `_rebase`'s answer is written straight back out as
+    `path = "<location>"`, and TOML reads a backslash as an *escape*: a
+    Windows `..\\vendor\\geo` reaches the reader as `\\v` and `\\g`
+    ("Unescaped '\\' in a string"), and a `build\\x10` under it as
+    "Invalid hex value". Both are what the Windows job reported while
+    ADR #81's checklist was still unrun.
+
+    `omni.lock` is committed, so a lockfile written on Windows has to
+    parse on Linux -- which makes '/' the only correct spelling on
+    either. The separator is passed in, so this is the *Windows*
+    behaviour being checked, from whatever machine runs the suite.
+    """
+    assert opm._as_manifest_path(r"..\vendor\geo", sep="\\") == "../vendor/geo"
+    assert opm._as_manifest_path(r"build\x10\pkg", sep="\\") == "build/x10/pkg"
+    # POSIX is left exactly alone: a backslash is a legal filename byte
+    # there, and rewriting it would corrupt the path rather than fix it.
+    assert opm._as_manifest_path(r"odd\name", sep="/") == r"odd\name"
+    assert opm._as_manifest_path("../vendor/geo", sep="/") == "../vendor/geo"
+
+    # And what that location produces is TOML that reads back unchanged
+    # -- the property the Windows failure actually violated.
+    dep = Dep(
+        name="geo", kind="path", location=opm._as_manifest_path(r"..\vendor\geo", sep="\\")
+    )
+    parsed = tomllib.loads(f"[dependencies]\n{opm._dep_line(dep)}\n")
+    assert parsed["dependencies"]["geo"]["path"] == "../vendor/geo"
+
+
+def test_a_rebased_path_dependency_keeps_the_manifest_spelling(tmp_path):
+    """The rebase path itself still produces a manifest-legal location."""
+    base = tmp_path / "app"
+    base.mkdir()
+    (tmp_path / "vendor" / "geo").mkdir(parents=True)
+    manifest = Manifest(
+        path=base / MANIFEST_NAME, name="app", version="0.1.0", deps={}
+    )
+    dep = Dep(name="geo", kind="path", location="../vendor/geo")
+    rebased = opm._rebase(
+        dep, opm._Request(dep=dep, asked_by="app/omni.toml", base=base), manifest
+    )
+    parsed = tomllib.loads(f"[dependencies]\n{opm._dep_line(rebased)}\n")
+    assert parsed["dependencies"]["geo"]["path"] == rebased.location

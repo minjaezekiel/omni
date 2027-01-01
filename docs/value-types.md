@@ -1,9 +1,13 @@
 # Value types
 
-**Status**: designed, not yet implemented. This is the working document
-for the change; it is written before the code so that it is the thing to
-argue with, not a record of what happened. ADR #66 will be the decision
-once it lands.
+**Status**: implemented and shipped. `class` is a value type and `ref
+class` is the reference type; ADR #66 is the decision, and ADR #67
+records where the cross-language standing landed afterwards. This was
+the working document for the change, written before the code so that it
+was the thing to argue with rather than a record of what happened — it
+is kept for the design rationale. The normative text is
+[spec/05](../spec/05-traits-and-classes.md) and
+[spec/13](../spec/13-memory-model.md).
 
 Read `interpreter/benchmarks/crosslang/README.md` first for the
 measurements this exists to move, and `docs/performance.md` for how it

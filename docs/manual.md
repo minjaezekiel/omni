@@ -91,9 +91,12 @@ The `omni` CLI (implemented in `interpreter/omnilang/cli.py`):
 
 | Command | What it does |
 |---|---|
-| `omni run file.om` | Type-check, then execute (the reference interpreter) |
-| `omni exec file.om` | Compile to a native binary and run it — one command |
+| `omni run file.om` | Type-check, compile, and run — one command |
+| `omni run --interpret file.om` | Run on the reference tree-walker instead (the differential oracle) |
+| `omni exec file.om` | Deprecated alias for `omni run` |
 | `omni build file.om [-o prog]` | Compile and link; `-o` defaults to the source's name |
+| `omni test file.om` | Run every `test` block in a file or directory |
+| `omni lsp` | The language server, on stdin/stdout — what an editor starts |
 | `omni check file.om` | Type-check only, no execution |
 | `omni lint file.om` | Report legal-but-probably-wrong code (exit 1 if any) |
 | `omni analyze file.om` | Every error and warning as LSP JSON (what an editor runs) |
@@ -1099,6 +1102,48 @@ slow, memory-hard function (scrypt, Argon2); SHA-256 is built to be
 fast, which is exactly wrong for the job. Omni does not ship one yet, so
 use a vetted external tool rather than `sha256`.
 
+### Tests
+
+A check lives next to the code it checks, in a `test` block:
+
+```omni
+def add(a: Int, b: Int) -> Int { return a + b }
+
+test "adds two numbers" {
+    assert(add(1, 2) == 3, "should be 3")
+}
+```
+
+The name is a string, not an identifier, because it is read in a
+report rather than called from code. `assert(cond, msg)` is the
+ordinary builtin — the message is evaluated only when the assertion
+fails, so an assertion in a hot loop costs a comparison.
+
+`omni test file.om` runs them; a directory is walked. Each test runs
+isolated, so a failure does not hide the results of the ones after it:
+
+```
+$ omni test suite.om
+suite.om: 3 test(s)
+  PASS  adds two numbers
+  FAIL  this one is wrong
+        error: assertion failed: deliberately broken
+  PASS  and this passes
+
+2 passed, 1 failed
+```
+
+`omni run` does **not** execute test blocks — they are dead code
+there. Running a program's tests because it happened to contain some
+would be guessing at what was meant, and a file may legitimately have
+both. A tree with no tests exits 0 and says so; a path that does not
+exist is an error rather than an empty, passing run.
+
+Under the hood a test block is a zero-argument function under a name
+no identifier can spell, which is why its body is type-checked,
+compiled and covered by the differential oracle exactly like any
+other code.
+
 ## 4. Standard library
 
 Full signatures: [spec/09-standard-library.md](../spec/09-standard-library.md).
@@ -1170,15 +1215,16 @@ Everything below is a **free function** — `push(arr, x)`, never
 | `omni tokens` / `omni ast` | shipped | Debug dumps |
 | `omni flatten` | shipped | The whole program as one source file, imports resolved away — a module-qualified reference (`geo.area(3)`) is rewritten to the bare name, and the result is type-checked before it is printed. What `compiler/bootstrap.sh` hands to the self-hosted compiler |
 | `omni lint` | shipped | Warnings for legal-but-probably-wrong code: unused bindings and parameters, unused and duplicate imports, unreachable code, shadowing. Exits 1 on any finding so CI can gate; never affects `omni run`/`omni build`. A leading underscore (`_unused`) silences a binding — a *linter* convention only, with no meaning to the type checker or codegen |
-| `omni test` | **PLANNED** | Discovers and runs `test "..." { ... }` blocks |
+| `omni test` | shipped | Discovers and runs `test "..." { ... }` blocks, each isolated so every failure is reported |
 | `omni fmt` | **PLANNED** | Canonical formatter, pretty-prints the AST `compiler/omnic/parser.om` already produces |
 | `omni doc` | **PLANNED** | Walks the AST, emits Markdown from `///` doc comments |
 | `omni build` | shipped | Compile and link; `-o` is optional and defaults to the source's name |
-| `omni exec` | shipped | Compile natively and run, forwarding arguments and exit status (`go run`'s shape) |
+| `omni run` | shipped | Compile natively and run, forwarding arguments and exit status (`go run`'s shape) |
+| `omni exec` | deprecated | What `omni run` does now; the alias prints a note |
 | `opm` | shipped | The package manager, a separate command (ADR #69): `opm init`, `opm add`, `opm remove`, `opm install`, `opm update`, `opm list`. Manifest `omni.toml`, lockfile `omni.lock`, `path`/`git`/`url` dependencies, SHA-256 and commit-id pinning, **no build scripts**. The compiler only ever *reads* the manifest — it has no code path that can fetch, which is why this is not `omni add` |
 | `omni analyze` / `omni symbols` | shipped | LSP-shaped JSON for editors; `--json` is also on `check` and `lint` |
 | VS Code extension | shipped | `editors/vscode/` — highlighting, diagnostics, outline, snippets. Zero dependencies, no build step |
-| Language server (`omni lsp`) | **PLANNED** | Hover, completion, rename, find-references. `Diagnostic` is already the shape it would publish |
+| Language server (`omni lsp`) | shipped | Diagnostics on the unsaved buffer, document symbols, hover, go-to-definition, formatting. Completion, rename and find-references still want scope-aware resolution |
 
 The planned commands are tracked in `docs/roadmap.md`'s "Ecosystem &
 Process" section with their own sequencing notes.

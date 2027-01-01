@@ -137,7 +137,10 @@ def run(native: bool) -> list[str]:
         out = subprocess.run(
             [sys.executable, "-c",
              "import sys; from omnilang.cli import main; sys.exit(main(sys.argv[1:]))",
-             "run", str(path)],
+             # `--interpret`: the branch above is the native one, so
+             # this has to be the tree-walker or the sweep runs the
+             # same backend twice and agrees with itself.
+             "run", "--interpret", str(path)],
             capture_output=True, text=True, cwd=str(ROOT / "interpreter"),
         )
         assert out.returncode == 0, out.stderr

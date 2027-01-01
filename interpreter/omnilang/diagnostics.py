@@ -130,12 +130,48 @@ def _error_code(exc: OmniError) -> str:
     return "error"
 
 
-def to_lsp(diagnostic: Diagnostic) -> dict:
+def utf16_column(line_text: str, column: int) -> int:
+    """A zero-based code-point column as a zero-based UTF-16 offset.
+
+    **LSP measures character positions in UTF-16 code units**, not in
+    characters and not in bytes. Omni's lexer counts code points, and
+    the two agree until a program contains one character outside the
+    Basic Multilingual Plane -- an emoji in a string literal is
+    enough. Each of those is one code point and *two* UTF-16 units, so
+    every position after it on that line is reported short, and an
+    editor draws the squiggle ending before the text it is about.
+
+    Found by checking rather than by reasoning: `println("🎉🎉" + 1)`
+    reported an end column of 17 on a line that is 19 UTF-16 units
+    long.
+    """
+    if column <= 0:
+        return 0
+    prefix = line_text[:column]
+    # Two units for anything above the BMP, one for everything else.
+    return len(prefix) + sum(1 for ch in prefix if ord(ch) > 0xFFFF)
+
+
+def _line_of(source: "str | None", line: int) -> str:
+    """Zero-based line `line` of `source`, or `""`."""
+    if not source:
+        return ""
+    lines = source.splitlines()
+    return lines[line] if 0 <= line < len(lines) else ""
+
+
+def to_lsp(diagnostic: Diagnostic, source: "str | None" = None) -> dict:
     """One diagnostic in LSP's own JSON shape.
 
     LSP positions are **zero-based**; Omni's are one-based, which is the
     single most likely thing to get wrong here and the reason this
     conversion lives in one function rather than at each call site.
+
+    `source` is the document's text, and without it the columns are
+    code-point columns -- correct for any line that is entirely within
+    the Basic Multilingual Plane, and short by one per astral
+    character otherwise. Callers that have the text should pass it;
+    see `utf16_column`.
 
     The end of the range is the end of the line when the length is not
     known — Omni records statement-start positions only, so a range
@@ -152,10 +188,14 @@ def to_lsp(diagnostic: Diagnostic) -> dict:
         end = len(diagnostic.source_line)
     else:
         end = start + 1
+    end = max(end, start + 1)
+    if source is not None:
+        start = utf16_column(_line_of(source, line), start)
+        end = utf16_column(_line_of(source, end_line), end)
     payload = {
         "range": {
             "start": {"line": line, "character": start},
-            "end": {"line": end_line, "character": max(end, start + 1)},
+            "end": {"line": end_line, "character": end},
         },
         "severity": _LSP_SEVERITY[diagnostic.severity],
         "source": "omni",
@@ -204,11 +244,15 @@ def to_lsp(diagnostic: Diagnostic) -> dict:
     return payload
 
 
-def to_json(diagnostics: "list[Diagnostic]", path: "Path | None" = None) -> dict:
+def to_json(
+    diagnostics: "list[Diagnostic]",
+    path: "Path | None" = None,
+    source: "str | None" = None,
+) -> dict:
     """The whole report, for `--json`. Shaped as an LSP
     `PublishDiagnosticsParams` so the same payload serves a one-shot CLI
     call and a language server's notification."""
     return {
         "uri": Path(path).resolve().as_uri() if path is not None else "",
-        "diagnostics": [to_lsp(d) for d in diagnostics],
+        "diagnostics": [to_lsp(d, source) for d in diagnostics],
     }

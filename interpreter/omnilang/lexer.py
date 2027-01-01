@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import codecs
+import dataclasses
 from pathlib import Path
 
 from .errors import LexError
@@ -43,6 +44,35 @@ def read_source(path: Path) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+@dataclasses.dataclass(frozen=True)
+class Comment:
+    """A comment, which is *not* a token.
+
+    The lexer discards comments so the parser never has to step over
+    them, and that is still what `tokenize()` does. But discarding them
+    at the only place that can see them means nothing downstream can
+    ever put them back: a formatter built on the AST would delete every
+    comment in the file, and `std/json.om` opens with twenty-four lines
+    of design prose. So they are *recorded* here as well as skipped —
+    `tokenize()` is unchanged, and `tokenize_with_comments()` is how a
+    tool that needs them asks.
+
+    `own_line` separates a comment that is the whole line from one
+    trailing code (`let x = 1  // why`), because a formatter has to keep
+    the first above its declaration and the second on its line.
+    """
+
+    #: Raw source text, `//` or `/* */` delimiters included.
+    text: str
+    line: int
+    column: int
+    block: bool
+    #: True when only whitespace precedes it on its line.
+    own_line: bool
+    #: Line the comment ends on; differs from `line` for a block comment.
+    end_line: int
+
+
 class Lexer:
     def __init__(self, source: str):
         self.source = source
@@ -50,6 +80,7 @@ class Lexer:
         self.line = 1
         self.column = 1
         self.tokens: list[Token] = []
+        self.comments: list[Comment] = []
 
     def tokenize(self) -> list[Token]:
         while not self._at_end():
@@ -111,9 +142,12 @@ class Lexer:
             if ch in " \t\r\n":
                 self._advance()
             elif ch == "/" and self._peek(1) == "/":
+                start, s_line, s_col = self.pos, self.line, self.column
                 while not self._at_end() and self._peek() != "\n":
                     self._advance()
+                self._record_comment(start, s_line, s_col, block=False)
             elif ch == "/" and self._peek(1) == "*":
+                start, s_line, s_col = self.pos, self.line, self.column
                 self._advance()
                 self._advance()
                 while not self._at_end() and not (self._peek() == "*" and self._peek(1) == "/"):
@@ -122,8 +156,24 @@ class Lexer:
                     raise self._error("unterminated block comment")
                 self._advance()
                 self._advance()
+                self._record_comment(start, s_line, s_col, block=True)
             else:
                 break
+
+    def _record_comment(self, start: int, line: int, column: int, *, block: bool) -> None:
+        text = self.source[start : self.pos]
+        before = self.source.rfind("\n", 0, start)
+        own_line = self.source[before + 1 : start].strip() == ""
+        self.comments.append(
+            Comment(
+                text=text,
+                line=line,
+                column=column,
+                block=block,
+                own_line=own_line,
+                end_line=self.line,
+            )
+        )
 
     # -- scanning ------------------------------------------------------
 
@@ -469,3 +519,14 @@ class Lexer:
 
 def tokenize(source: str) -> list[Token]:
     return Lexer(source).tokenize()
+
+
+def tokenize_with_comments(source: str) -> tuple[list[Token], list[Comment]]:
+    """`tokenize`, plus the comments it skipped over, in source order.
+
+    For tools that have to reproduce the file rather than understand it
+    -- `omni fmt` above all. The parser keeps using `tokenize`.
+    """
+    lexer = Lexer(source)
+    tokens = lexer.tokenize()
+    return tokens, lexer.comments

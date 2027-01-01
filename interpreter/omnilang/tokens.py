@@ -40,6 +40,7 @@ class TokenType(Enum):
     MATCH = auto()
     CASE = auto()
     EXPORT = auto()
+    TEST = auto()
     FROM = auto()
     WEAK = auto()
     UNOWNED = auto()
@@ -129,6 +130,7 @@ KEYWORDS: dict[str, TokenType] = {
     "match": TokenType.MATCH,
     "case": TokenType.CASE,
     "export": TokenType.EXPORT,
+    "test": TokenType.TEST,
     "from": TokenType.FROM,
     "weak": TokenType.WEAK,
     "unowned": TokenType.UNOWNED,

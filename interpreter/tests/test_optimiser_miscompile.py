@@ -60,14 +60,14 @@ pytestmark = [
 ]
 
 
-def _omni(command: str, *, level: str | None = None) -> subprocess.CompletedProcess:
+def _omni(command: str, *flags: str, level: str | None = None) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     if level is not None:
         env["OMNI_PIPELINE_SPEED_LEVEL"] = level
     else:
         env.pop("OMNI_PIPELINE_SPEED_LEVEL", None)
     return subprocess.run(
-        [sys.executable, "-m", "omnilang.cli", command, str(PROGRAM)],
+        [sys.executable, "-m", "omnilang.cli", command, *flags, str(PROGRAM)],
         capture_output=True,
         text=True,
         cwd=str(INTERPRETER),
@@ -76,7 +76,10 @@ def _omni(command: str, *, level: str | None = None) -> subprocess.CompletedProc
 
 
 def _interpreted() -> str:
-    completed = _omni("run")
+    # `--interpret`: this is the baseline every optimiser level is
+    # compared against, so it must be the backend the optimiser is not
+    # part of.
+    completed = _omni("run", "--interpret")
     assert completed.returncode == 0, completed.stderr
     return completed.stdout
 

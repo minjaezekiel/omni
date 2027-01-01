@@ -16,7 +16,7 @@ why this needs writing down rather than just doing.
 
 | # | Problem | Size | Nature | Status |
 |---|---|---|---|---|
-| 1 | Every object is a separate heap allocation | **12x** on `rc_escape` | Language design | **Next, and before 1.0** |
+| 1 | Every object is a separate heap allocation | **12x** on `rc_escape` | Language design | **Done** — ADR #66 |
 | 2 | LLVM's optimiser was switched off | **3.0x** on `sieve` | Correctness bug | **Done** — ADR #65 |
 | 3 | Per-element checks block vectorisation | **~5x** on `matrix` | Compiler analysis | After 1 |
 | 4 | Escape analysis gives up too early | ~1.5x | Compiler analysis | After 1 |
@@ -27,11 +27,12 @@ why this needs writing down rather than just doing.
 it showed otherwise — see below. The claim was wrong, and the correction
 matters because it changes what to build.
 
-Problem 1 is the only one that cannot be fixed later. The other two are
-compiler work that can land at any time; **a value/reference split
-changes what programs mean**, so it has to happen while breaking changes
-are still allowed (ADR #14: pre-1.0 permits them between minor
-versions).
+Problem 1 was the only one that could not be fixed later — **a
+value/reference split changes what programs mean**, so it had to land
+while breaking changes were still allowed (ADR #14: pre-1.0 permits them
+between minor versions). It has since landed: `class` is a value type,
+`ref class` is the reference type, and ADR #66 is the decision. The
+other two are compiler work that can land at any time.
 
 ---
 

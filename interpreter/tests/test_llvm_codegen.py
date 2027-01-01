@@ -3889,7 +3889,7 @@ def test_every_stress_program_matches_omni_run(name):
 
     source = (_STRESS / name).read_text()
     expected = subprocess.run(
-        [_sys.executable, "-m", "omnilang.cli", "run", str(_STRESS / name)],
+        [_sys.executable, "-m", "omnilang.cli", "run", "--interpret", str(_STRESS / name)],
         capture_output=True,
         text=True,
         cwd=str(_REPO_ROOT / "interpreter"),
@@ -3938,7 +3938,7 @@ def _interpreted_streams(source: str, stdin: str = ""):
         program_path = f.name
     try:
         run = subprocess.run(
-            [_sys.executable, "-m", "omnilang.cli", "run", program_path],
+            [_sys.executable, "-m", "omnilang.cli", "run", "--interpret", program_path],
             capture_output=True,
             text=True,
             cwd=str(_REPO_ROOT / "interpreter"),
@@ -4274,7 +4274,7 @@ def test_cutting_a_multi_byte_character_in_half_writes_the_same_bytes():
         # Captured as *bytes*: the whole point is output that is not
         # decodable as text.
         interpreted = subprocess.run(
-            [_sys.executable, "-m", "omnilang.cli", "run", program_path],
+            [_sys.executable, "-m", "omnilang.cli", "run", "--interpret", program_path],
             capture_output=True,
             cwd=str(_REPO_ROOT / "interpreter"),
         )
@@ -4682,7 +4682,16 @@ def test_checked_arithmetic_is_inlined_even_at_o0():
     assert "call i64 @omni.int.add" not in optimised, optimised
     assert "define internal i64 @omni.int.add" not in optimised, optimised
     # And what replaced it is the overflow flag the hardware already set.
-    assert "\tjo\t" in target_machine.emit_assembly(ref)
+    # Which mnemonic that is, is the target's business: x86 branches on
+    # OF with `jo`, AArch64 branches on V with `b.vs` (or materialises it
+    # with `cset ..., vs`). Asserting `jo` everywhere made this fail on
+    # Apple silicon, where the inlining it is actually testing had worked.
+    asm = target_machine.emit_assembly(ref)
+    if llvm_binding.get_process_triple().startswith(("aarch64", "arm64")):
+        branched_on_overflow = "\tb.vs\t" in asm or ", vs" in asm
+    else:
+        branched_on_overflow = "\tjo\t" in asm
+    assert branched_on_overflow, asm
 
 
 def test_int_min_modulo_minus_one_is_zero_not_a_panic():

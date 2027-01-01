@@ -166,7 +166,11 @@ def _interpreter_output(source: str) -> str:
         source_path = Path(f.name)
     try:
         result = subprocess.run(
-            [sys.executable, "-m", "omnilang.cli", "run", str(source_path)],
+            # `--interpret`: this function's whole job is the
+            # tree-walker's answer, to check the compiled benchmark
+            # against. Plain `omni run` compiles now, which would make
+            # this compare the native backend with itself.
+            [sys.executable, "-m", "omnilang.cli", "run", "--interpret", str(source_path)],
             capture_output=True,
             text=True,
             cwd=str(BENCHMARKS_DIR.parent),

@@ -81,7 +81,11 @@ sys.path.insert(0, os.environ["INTERP_DIR"])
 
 flat_om = os.environ["FLAT_OM"]
 stage1_py = os.environ["STAGE1_PY"]
-sys.argv = ["omni", "run", flat_om, "--", flat_om, stage1_py]
+# `--interpret`: stage 0 is *defined* as the reference interpreter
+# compiling the compiler. Plain `omni run` compiles now, which would
+# make stage 0 depend on the native backend being correct -- the thing
+# the bootstrap exists to check independently.
+sys.argv = ["omni", "run", "--interpret", flat_om, "--", flat_om, stage1_py]
 
 from omnilang.cli import main
 
@@ -150,7 +154,11 @@ exec(compile(source, stage1_py, "exec"), {"__name__": "__main__"})
 PYEOF
 
     local reference_out self_compiled_out
-    reference_out="$(cd "$INTERP_DIR" && python3 -m omnilang.cli run "$target_om")"
+    # `--interpret` is what makes this a *reference*: `omni run` now
+    # compiles, so without the flag this would compare the self-hosted
+    # compiler's output against the native backend rather than against
+    # the tree-walker that defines Omni's semantics.
+    reference_out="$(cd "$INTERP_DIR" && python3 -m omnilang.cli run --interpret "$target_om")"
     self_compiled_out="$(python3 "$out_py")"
     if [ "$reference_out" = "$self_compiled_out" ]; then
         echo "PASS: $label matches the reference interpreter."

@@ -79,14 +79,46 @@ because Omni resolves an `import` relative to the importing file — a
 copy somewhere else would report every import as missing. The file is
 removed as soon as the analysis returns.
 
+Formatting is wired: `Format Document` and format-on-save call
+`omni fmt --stdout`, so the buffer gets the formatter's own answer and
+never a second opinion that CI would reject. A file that does not
+parse returns no edits — format-on-save fires mid-edit, and rewriting
+a buffer from a half-parsed guess is how a formatter loses work.
+
+## There is a language server too
+
+`omni lsp` speaks LSP on stdin/stdout: diagnostics against the unsaved
+buffer, document symbols, hover, go-to-definition and formatting. Any
+LSP-capable editor can use it today —
+
+```lua
+-- Neovim
+vim.lsp.start({ name = "omni", cmd = { "omni", "lsp" },
+                root_dir = vim.fs.dirname(vim.fs.find({ "omni.toml", ".git" }, { upward = true })[1]) })
+```
+
+```toml
+# Helix, languages.toml
+[[language]]
+name = "omni"
+file-types = ["om"]
+language-servers = ["omni"]
+
+[language-server.omni]
+command = "omni"
+args = ["lsp"]
+```
+
+**This extension does not use it yet.** It shells out to `omni
+analyze` and `omni symbols` per change, which pays a Python startup on
+every keystroke and can only see the file on disk. Switching to the
+server needs `vscode-languageclient`, and with it an npm dependency
+and a build step for an extension that currently has neither — so it
+is a deliberate follow-up rather than an oversight.
+
 ## Not yet
 
-A language server. `omni analyze` is run per change, which is fast
-enough at the sizes Omni programs reach today and needs no protocol, but
-a long-running server is what hover, completion, rename and
-find-references would want. `Diagnostic` in `interpreter/omnilang/errors.py`
-is already the shape such a server would publish — see
-`docs/roadmap.md`'s Linter section.
-
-No formatter either: `omni fmt` does not exist yet, so there is nothing
-for a format-on-save to call.
+Completion, rename and find-references. Hover and go-to-definition
+resolve by *name* against the open document rather than by scope, so a
+local shadowing a top-level function points at the function. Scope-aware
+resolution is what all of these want, so it is one piece of work.

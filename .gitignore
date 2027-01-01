@@ -29,3 +29,8 @@ dist/
 # they are build output rather than source — `opm init` writes this
 # line into a new project's own .gitignore for the same reason.
 .omni/
+
+# Knowledge graph built by `/graphify` from the tree itself. Every file in
+# here is derived — graph, report, caches, interpreter path — so it is build
+# output, not source, and it is rebuilt with `graphify update`.
+graphify-out/
