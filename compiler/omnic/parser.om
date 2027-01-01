@@ -93,6 +93,9 @@ ref class Parser {
     tokens: Array<Token>
     pos: Int
     allow_class_literal: Bool
+    //: How many test blocks this parse has seen, so each gets its own
+    //: generated function name. ADR #83; see `test_decl`.
+    test_count: Int
 
     def peek() -> Token {
         return self.tokens[self.pos]
@@ -174,6 +177,9 @@ ref class Parser {
         }
         if self.check(TT_DEF) || self.check(TT_COMPUTE) || self.check(TT_ASYNC) {
             return self.function_decl()
+        }
+        if self.check(TT_TEST) {
+            return self.test_decl()
         }
         if self.at_ref_class() {
             self.advance_tok()  // the contextual 'ref'
@@ -355,6 +361,35 @@ ref class Parser {
         if is_some(compute_modifier) {
             fields["compute"] = unwrap(compute_modifier)
         }
+        fields["body"] = self.block()?
+        return Ok(node("FunctionDecl", start_tok.line, start_tok.column, fields))
+    }
+
+    // ADR #83 -- a test block is a zero-argument function nobody calls.
+    //
+    // The Python front end keeps the quoted name in a side table keyed
+    // by object identity and names the function `<test N>`. That is not
+    // portable here: omnic's nodes are `Map<String, Any>` with no stable
+    // identity, and a name with spaces and angle brackets in it is not
+    // something codegen can emit. So the name is a real identifier and
+    // the quoted text rides along in `test_name`, which is the same two
+    // facts in one node instead of two places.
+    def test_decl() -> Result<Node, String> {
+        let start_tok = self.expect(TT_TEST, "expected 'test'")?
+        if !self.check(TT_STRING) {
+            return Err("expected a quoted name after 'test' at line ${start_tok.line} — write `test \"what this checks\" { ... }`")
+        }
+        let name_tok = self.advance_tok()
+        if !self.check(TT_LBRACE) {
+            return Err("expected '{' to start the body of test ${name_tok.literal} at line ${name_tok.line}")
+        }
+        var fields: Map<String, Any> = {}
+        fields["name"] = "__omni_test_${self.test_count}"
+        fields["test_name"] = name_tok.literal
+        fields["params"] = []
+        fields["is_async"] = false
+        fields["type_params"] = []
+        self.test_count = self.test_count + 1
         fields["body"] = self.block()?
         return Ok(node("FunctionDecl", start_tok.line, start_tok.column, fields))
     }
@@ -866,7 +901,7 @@ def parse_program(p: Parser) -> Result<Array<Node>, String> {
 
 def parse_source(source: String) -> Result<Array<Node>, String> {
     let tokens = tokenize(source)?
-    let p = Parser { tokens: tokens, pos: 0, allow_class_literal: true }
+    let p = Parser { tokens: tokens, pos: 0, allow_class_literal: true, test_count: 0 }
     return parse_program(p)
 }
 

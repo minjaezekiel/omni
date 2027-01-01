@@ -64,6 +64,17 @@
   to contain a `test` block would be guessing at intent rather than
   resolving it — a file may legitimately have both.
 
+  **Both front ends know the keyword.** `compiler/omnic/lexer.om` has
+  its own keyword table and `test` is in it, as a *hard* keyword
+  matching the Python lexer rather than a contextual one like `ref`:
+  a word that is an identifier in one of the two front ends and a
+  keyword in the other is a language fork, and one the bootstrap
+  would never catch, because nothing omnic compiles uses the word
+  either way. `omnic`'s `test_decl` names the generated function
+  `__omni_test_N` and keeps the quoted text in a `test_name` field,
+  because its AST nodes are `Map<String, Any>` with no stable
+  identity to key a side table by. ADR #83.
+
 - **Breaking: `omni run` compiles now.** It was the tree-walking
   reference interpreter, and compiling was a second verb, `omni exec`.
   The split existed because `omni run` is one half of the differential

@@ -44,17 +44,35 @@ _SYNC_FULL = 1
 
 
 def uri_to_path(uri: str) -> Path:
-    """`file:///a/b.om` -> `/a/b.om`, percent-escapes undone.
+    r"""`file:///a/b.om` -> `/a/b.om`, percent-escapes undone.
 
     An editor sends a URI, and a path with a space in it arrives as
     `%20`. Passing that through to `open()` looks like a missing file,
     which an editor renders as "no diagnostics" -- silence, not an
     error.
+
+    Two of those shapes only exist on Windows, and both arrive from
+    editors that run there rather than from anything this repository
+    writes:
+
+    - `file:///c:/x.om` parses to the path `/c:/x.om`. That leading
+      slash belongs to the URI grammar, not to the file name, and
+      `open()` on it fails.
+    - `file://server/share/x.om` is a UNC path, which Windows spells
+      `\\server\share\x.om`.
     """
     parsed = urlparse(uri)
     if parsed.scheme and parsed.scheme != "file":
         return Path(unquote(parsed.path or uri))
-    return Path(unquote(parsed.path)) if parsed.scheme == "file" else Path(uri)
+    if parsed.scheme != "file":
+        return Path(uri)
+    path = unquote(parsed.path)
+    host = unquote(parsed.netloc)
+    if host and host.lower() != "localhost":
+        return Path(f"//{host}{path}")
+    if re.match(r"^/[A-Za-z]:", path):
+        path = path[1:]
+    return Path(path)
 
 
 def _from_utf16(line_text: str, offset: int) -> int:

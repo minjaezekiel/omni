@@ -85,10 +85,30 @@ def test_a_header_without_a_length_is_refused():
     ],
 )
 def test_a_uri_becomes_the_path_it_names(uri, expected):
-    """A path with a space arrives percent-escaped. Passing `%20`
+    r"""A path with a space arrives percent-escaped. Passing `%20`
     through to `open()` looks like a missing file, which an editor
-    renders as silence rather than an error."""
-    assert str(uri_to_path(uri)) == expected
+    renders as silence rather than an error.
+
+    Compared as paths, not as strings: `str(Path("/a/b.om"))` is
+    `\\a\\b.om` on Windows, which would make this assert the
+    separator rather than the parse.
+    """
+    assert uri_to_path(uri) == Path(expected)
+
+
+def test_a_windows_uri_does_not_keep_the_slash_before_the_drive():
+    """`file:///c:/x.om` parses to `/c:/x.om`, and `open()` on that
+    fails. The slash is URI grammar, not part of the name -- so this
+    holds on every platform, because the URI an editor sends does not
+    depend on where this server runs."""
+    assert uri_to_path("file:///c:/Users/a/x.om").as_posix() == "c:/Users/a/x.om"
+    assert uri_to_path("file:///C:/Users/a/my%20file.om").as_posix() == "C:/Users/a/my file.om"
+
+
+def test_a_unc_uri_keeps_its_host():
+    r"""`file://server/share/x.om` names `\\\\server\\share\\x.om`.
+    Dropping the host silently reads a different file."""
+    assert uri_to_path("file://server/share/x.om").as_posix() == "//server/share/x.om"
 
 
 # -- lifecycle ---------------------------------------------------------

@@ -49,6 +49,7 @@ let TT_ASYNC = "ASYNC"
 let TT_AWAIT = "AWAIT"
 let TT_SPAWN = "SPAWN"
 let TT_IMPORT = "IMPORT"
+let TT_TEST = "TEST"
 
 let TT_LBRACE = "LBRACE"
 let TT_RBRACE = "RBRACE"
@@ -110,6 +111,11 @@ let KEYWORDS: Map<String, String> = {
     "await": TT_AWAIT,
     "spawn": TT_SPAWN,
     "import": TT_IMPORT,
+    // ADR #83. A hard keyword, not a contextual one like `ref`, because
+    // the Python front end reserves it too -- and a word that is an
+    // identifier in one of the two front ends and a keyword in the other
+    // is a language fork, not a missing feature.
+    "test": TT_TEST,
 }
 
 let SINGLE_CHAR: Map<String, String> = {

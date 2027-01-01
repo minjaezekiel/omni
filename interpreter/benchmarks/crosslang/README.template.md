@@ -8,7 +8,15 @@ measures where it actually stands. The answer has three independent
 parts, and measuring them separately is most of this document's value:
 Omni's **code generation** is competitive, its **optimiser** was switched
 off by a one-line bug that these benchmarks found and is now on, and its
-**object representation** is the gap that remains.
+**object representation** — for two years the gap that explained
+everything else — is closed. `class` is a value type as of ADR #66, and
+on `owned` Omni is now level with optimised Rust
+({{OWNED_VS_RUST}} of its time).
+
+That last change also broke two of these benchmarks without changing a
+byte of their output, which is the methodology story in §5 and the
+reason this document leads with how it is measured rather than with
+what it found.
 
 ---
 
@@ -18,13 +26,18 @@ off by a one-line bug that these benchmarks found and is now on, and its
 |---|---|
 | vs. unoptimised C++/Rust | Omni is **faster** on 5 of 6 shared workloads |
 | vs. optimised C++/Rust | Omni ranges from **{{VS_NATIVE_RANGE}}**, against whichever of the two is faster per workload |
-| vs. Go | Go is faster on most workloads, by {{FIB_GO_RATIO}} to {{GO_RC_CHURN_RATIO}} — but `sieve` is now level with it |
+| vs. Go | mixed. Go is ahead on `fib` ({{FIB_GO_RATIO}}), `word_frequency` ({{WORDFREQ_GO_RATIO}}) and `rc_churn` ({{GO_RC_CHURN_RATIO}}, where it allocates nothing at all). Omni is ahead on `owned` (Go takes {{OWNED_VS_GO_INV}} as long) and level on `matrix` ({{MATRIX_VS_GO}}) and `sieve` ({{SIEVE_VS_GO}}) |
 | **the optimiser** | **fixed.** It was off because raising it miscompiled working programs; the cause was a missing target data layout, not the IR. `sieve` is **{{SIEVE_GAIN}} faster** ({{SIEVE_WAS}} → {{SIEVE_NOW}} ms) |
-| the gap that remains | every Omni object is a separate heap allocation. Rust storing the same data as owned values is **{{OWNED_VS_OMNI}} faster** and **{{OWNED_RSS_RATIO}} smaller**, and Omni cannot express that |
+| **object representation** | **closed.** `owned` — 500,000 objects stored inline — is Omni {{OMNI_OWNED}} ms against Rust's {{OWNED_MS}} ms and C++'s {{CPP_OWNED}} ms. Omni is the leanest of the four at {{OMNI_RSS_OWNED}} MB |
+| the gap that remains | **codegen on checked arithmetic.** `matrix` is {{MATRIX_VS_CPP}} of `cpp-O2`, and §4 shows why: Omni's own loop counters go through overflow-checked arithmetic, so LLVM cannot compute a trip count |
 
-**"Faster than Rust" is not true today.** It is not obviously unreachable
-either, and these measurements say which of three different problems to
-work on first.
+**"Faster than Rust" is still not true.** What changed is the other
+claim this document used to make: that Omni *could not express* the fast
+version. It can, and where it does the two are level — `owned` is
+{{OWNED_VS_RUST}} of `rust-O3` and `rc_escape` is
+{{RC_ESCAPE_VS_RUST}}, both inside this machine's noise. Omni is still
+behind on `matrix` ({{MATRIX_VS_CPP}} of `cpp-O2`) and `fib`, and §4 says
+why the first one is, which is where the next work goes.
 
 ---
 
@@ -109,9 +122,9 @@ startup alone, which every other number includes.
 {{MAIN_TABLE}}
 
 § `owned` stores the same 500,000 objects as `rc_escape`, but as owned
-values in one buffer. **Omni has no implementation because it cannot
-express one** — every `class` is a reference type. Go's `rc_churn` figure
-did not perform the allocations; see below.
+values in one buffer. It is `rc_escape` with one keyword removed:
+`class Node` against `ref class Node`. Go's `rc_churn` figure did not
+perform the allocations; see §5.
 
 ### Relative to Omni (lower = faster than Omni)
 
@@ -208,31 +221,45 @@ And the four workloads that gained nothing are the finding, not a
 disappointment: **their gaps are not optimiser gaps**, so raising the
 level was never going to fix them. §3 and §4 are what they are.
 
-### 3. The real gap is that every object is a heap allocation
+### 3. Object representation was the gap, and it is closed
 
-This is the finding that matters most, and it is not about the compiler.
+For most of this project's life the largest number in this directory was
+the one Omni could not compete for at all: every `class` was a reference
+type with an ARC header, so `Array<Node>` was 500,000 pointers to 500,000
+separately allocated objects, where `Vec<Node>` is one buffer. ADR #66
+made `class` a value type and `ref class` the reference type.
 
-`rc_escape` stores 500,000 objects. Omni allocates **500,001 times** — one
-per object, counted with `compile_to_object(instrument=True)` rather than
-assumed. So does Rust, when forced to use `Rc`. But that is not what a
-Rust programmer would write:
+The two rows are now **the same Omni program, one keyword apart** —
+`programs/owned.om` is `programs/rc_escape.om` with `ref` removed:
 
 | 500,000 nodes in a growable list | time | peak RSS | allocations |
 |---|---|---|---|
-| Omni, `Array<Node>` (classes are reference types) | {{OMNI_RC_ESCAPE}} ms | {{OMNI_RSS_ESCAPE}} MB | 500,001 |
+| Omni, `Array<Node>` where `ref class Node` | {{OMNI_RC_ESCAPE}} ms | {{OMNI_RSS_ESCAPE}} MB | 500,001 |
 | Rust, `Vec<Rc<Node>>` | {{RUST_RC_ESCAPE}} ms | {{RUST_RSS_ESCAPE}} MB | ~500,000 |
-| **Rust, `Vec<Node>`** (owned values) | **{{OWNED_MS}} ms** | **{{RUST_RSS_OWNED}} MB** | ~19 (buffer growth) |
+| **Omni, `Array<Node>` where `class Node`** | **{{OMNI_OWNED}} ms** | **{{OMNI_RSS_OWNED}} MB** | **1** |
+| Rust, `Vec<Node>` (owned values) | {{OWNED_MS}} ms | {{RUST_RSS_OWNED}} MB | ~19 (buffer growth) |
 | C++, `vector<Node>` | {{CPP_OWNED}} ms | {{CPP_RSS_OWNED}} MB | ~19 |
 | Go, `[]Node` | {{GO_OWNED}} ms | {{GO_RSS_OWNED}} MB | ~19 |
 
-**{{OWNED_VS_OMNI}} faster and {{OWNED_RSS_RATIO}} smaller.** Rust is not
-ahead here because of its optimiser or its borrow checker — it is ahead
-because it never allocated. `Vec<Node>` stores the objects *inline in one
-buffer*; Omni's `Array<Node>` stores 500,000 pointers to 500,000
-separately allocated, individually refcounted objects.
+Omni is **{{OWNED_VS_RUST}} of `rust-O3`, {{OWNED_VS_CPP}} of `cpp-O2`
+and {{OWNED_VS_GO}} of Go**, and the leanest of the four at
+{{OMNI_RSS_OWNED}} MB.
 
-Omni cannot express the fast version at all. There are no value-type
-classes: every `class` is a reference type with an ARC header.
+**The `1` and the `~19` are not the same measurement**, and reading the
+column as "Omni allocates nineteen times less" would be wrong. Omni's
+counter counts `malloc`; `array_push` grows through `realloc`, which it
+does not count. Rust's ~19 counts each growth step. What the two columns
+do agree on is the part that matters here — neither stores one
+allocation *per element*, which is what the first two rows do.
+
+Reference semantics still cost what reference semantics cost —
+**{{REF_COSTS}} and {{REF_COSTS_RSS}} the memory**, measured against the
+identical program with `ref` deleted. That is the number to quote when
+choosing between the two, and it is now a choice a programmer makes per
+type rather than one the language makes for them.
+
+Against `Rc`, which is the honest comparison for `ref class`, Omni is
+{{RC_ESCAPE_VS_RUST}} of Rust and {{RC_ESCAPE_VS_CPP}} of C++.
 
 ### 4. `matrix` is a different problem, and an earlier draft of this document got it wrong
 
@@ -282,17 +309,24 @@ roadmap as D9.
 
 ### The ranked list, from the data
 
-1. **Value types and inline storage.** `Array<T>` storing `T` inline
-   rather than pointers. This is the {{OWNED_VS_OMNI}} on `rc_escape`,
-   and it is a language design question, not a codegen one. It does
-   **not** help `matrix`.
-2. **Check elimination.** The compiler's own loop counters do not need
-   overflow checks, and most array accesses do not need bounds checks.
-   This is what `matrix` needs, and it needs no language change at all —
-   so no migration, no breakage, and nothing to annotate.
-3. **Escape analysis (D4) reaching further.** Go elides allocations Omni
-   does not — see §5. Worth least once value types land, because an
-   object that was never allocated needs no analysis to elide it.
+~~1. **Value types and inline storage.**~~ **Done** — ADR #66. It was
+the largest item here for two years and it is §3 above.
+
+1. **Check elimination on the compiler's own induction variables.** A
+   loop counter the compiler generated cannot overflow, and emitting a
+   check for it is what stops LLVM computing a trip count — which costs
+   vectorisation, unrolling and hoisting all at once. This is what
+   `matrix` needs ({{MATRIX_VS_CPP}} of `cpp-O2`), it needs no language
+   change, and §4 is the evidence.
+2. **Escape analysis (D4) reaching further.** Go still elides
+   allocations Omni does not — see §5. Worth less than it was, because a
+   value type is never allocated in the first place and needs no
+   analysis to prove it, but `ref class` code still wants it.
+3. **Whether a dedicated bounds-check range analysis is worth it at
+   all** is now an open question rather than a plan. ADR #67 removed the
+   reason it looked mandatory by making the checks visible to LLVM,
+   which then hoists and eliminates many of them unaided. Re-measure
+   before starting.
 
 ### 5. Go elided the benchmark, and that is the methodology lesson
 
@@ -323,11 +357,38 @@ allocation actually performed it is about 1.1x, not
 {{RC_CHURN_CPP_RATIO}}. Go's analysis is simply stronger than Omni's on
 this shape, which is a concrete measured target for D4.
 
-### 6. Go is faster than Omni on most things
+#### And then it happened to Omni, on this exact suite
 
-By {{FIB_GO_RATIO}} on `fib` up to {{GO_RC_CHURN_RATIO}} on the elided
-`rc_churn`, and {{WORDFREQ_GO_RATIO}} on the realistic mixed workload —
-though `sieve` is now level with it, {{SIEVE_VS_GO}}.
+ADR #66 made a plain `class` a value type. `rc_escape.om` and
+`rc_churn.om` were both written with plain `class`, because when they
+were written that was the only kind — so the two benchmarks whose entire
+purpose is measuring reference counting **silently became value-type
+benchmarks**. Measured with `compile_to_object(instrument=True)`:
+
+| | before ADR #66 | after, as written | now, with `ref class` |
+|---|---|---|---|
+| `rc_escape` allocations | 500,001 | **1** | 500,001 |
+| `rc_churn` allocations | 6,000,000 (4,000,000 after D4) | **0** | 4,000,000 |
+
+Every implementation still printed identical output. The language change
+was correct, the benchmarks were not updated with it, and nothing in the
+correctness gate could have noticed — the gate compares output, and the
+output never changed.
+
+This is the same failure as Go's, found the same way, and it is the
+reason the allocation counter is part of the method rather than a
+footnote: **a benchmark can stop measuring what its name says without
+ever going red.** Both files now say `ref class` and carry a comment
+explaining that the keyword is the point of the file.
+
+### 6. Go is still ahead on some things, and no longer on others
+
+{{FIB_GO_RATIO}} on `fib`, {{WORDFREQ_GO_RATIO}} on the realistic mixed
+workload, and {{GO_RC_CHURN_RATIO}} on the elided `rc_churn`. Against
+that: `sieve` is level ({{SIEVE_VS_GO}}), `matrix` is level
+({{MATRIX_VS_GO}}), and on `owned` — the shape a Go programmer writes
+every day, a slice of structs — **Omni is {{OWNED_VS_GO}} of Go** and
+uses a fifth of the memory.
 Go pays for it in memory — see the RSS table — and in a garbage collector
 that this suite's short-lived processes never really exercise. But on
 throughput, a language often described as *not* a systems language is

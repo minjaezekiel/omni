@@ -8741,17 +8741,28 @@ fixed here.
   what `os.path.join` builds, which is what three `test_os.py` tests
   do. Fixing it means deciding what `SEPARATOR` is on Windows, which is
   the same library decision.
-- **`opm` writes Windows paths into TOML unescaped.** `C:\Users\...` in
-  an `omni.toml` or `omni.lock` comes back as *Unescaped `\` in a
-  string* or *Invalid hex value*, so nine `tests/test_opm.py` tests fail
-  on Windows. The manifest writer needs to escape a backslash, or to
-  write paths with `/`, which Windows accepts. **Not fixed here**: it is
-  `opm`'s own bug (ADR #69), it predates this branch, and the fix is a
-  decision about what an `omni.lock` should contain rather than a port
-  detail. Tracked as the next Windows item after this merge is green.
-- **Whatever the second Windows CI run says.** The first found three
-  more missing symbols than reading the code did; there is no reason to
-  believe the second finds none.
+- **`opm` writes Windows paths into TOML unescaped** — *mostly fixed,
+  and mostly not opm's fault.* The manifest writer goes through
+  `_as_manifest_path`, which spells a path with `/` on every platform.
+  Seven of the nine failures were never opm's at all: the **test
+  harness** built a repository URL as `f"file://{directory}"`, which on
+  Windows is `file://C:\Users\...` — not a URL, and a TOML string in
+  which `\U` starts an eight-digit unicode escape. `Path.as_uri()` is
+  byte-identical on POSIX and correct on Windows. One genuine decision
+  is left, below.
+- **What `path = "/etc"` means on Windows.** `opm` refuses an absolute
+  path dependency, and `/etc` is not absolute there — it has no drive —
+  so `test_a_source_that_cannot_be_fetched_safely_is_refused` does not
+  raise. Either the refusal tests something other than
+  `Path.is_absolute()`, or it accepts that a drive-relative path is a
+  different thing from an absolute one. A decision about what `opm`
+  guarantees, not a port detail.
+- **Whatever the next Windows CI run says.** The first found three
+  more missing symbols than reading the code did; the second found that
+  `uri_to_path` had never worked there — `file:///c:/x.om` parses to the
+  path `/c:/x.om`, and `open()` on that fails, so **every** Windows LSP
+  user would have got silence. There is no reason to believe the third
+  finds none.
 - **`std/os/path.om` is POSIX-only.** Windows accepts `/`, so a path the
   module *builds* opens the right file; a path a Windows user *supplies*
   — `C:\...`, backslashes — is not understood. A second `ntpath`-shaped
@@ -8773,6 +8784,26 @@ fixed here.
   writes to a path it shares with every other run of itself was worth
   fixing whatever platform found it.
 - **A compiled program leaves the console's output code page at UTF-8.**
+
+### Where the Windows count stands
+
+Measured on `main`, run `53205181011` (2027-01-01): **18 failed, 2863
+passed**. Every other job in that run is green, Linux included. The 18
+group as:
+
+| group | count | status |
+|---|---|---|
+| `read_line` and `\r\n` | 3 | a decision, first bullet above |
+| `std/os/path.om`'s separator (`walk`, `remove_tree`) | 3 | a decision |
+| empty environment variables (`getenv`, `env_or`) | 2 | the operating system |
+| `opm`'s repository URLs | 7 | **fixed** — harness bug, `Path.as_uri()` |
+| `opm` and `path = "/etc"` | 1 | a decision |
+| `uri_to_path` on `file:///c:/…` | 2 | **fixed** — a real bug in the server |
+
+So nine should remain after the fixes above land, all of them decisions
+about what Omni means on Windows rather than repairs. That figure is a
+**projection from a macOS run**, not a measurement: only the next
+Windows CI run settles it, and the bullet above says why that matters.
 
 ### What is required before Windows can be called done
 
@@ -9074,10 +9105,184 @@ get a module prefix, so a file's own tests are found and its
 dependencies' are not — which is right, since a directory walk covers
 those on their own terms rather than once per importer.
 
-### Not done
+### The self-hosted front end knows it too
 
-`compiler/omnic/lexer.om` has its own keyword table and does not know
-`test`. Nothing that the bootstrap compiles contains a test block
-today, so the fixed point is unaffected — but a `test` block added to
-`examples/` or to anything else omnic compiles needs the self-hosted
-front end taught the keyword first.
+`compiler/omnic/lexer.om` has its own keyword table, and `test` is in
+it — a **hard** keyword, matching the Python lexer, not a contextual
+one like `ref`. That choice is the point: a word that is an identifier
+in one of the two front ends and a keyword in the other is a language
+fork, and the fork would not show up in the bootstrap, because nothing
+omnic compiles uses the word either way.
+
+`parser.om`'s `test_decl` differs from the Python one in exactly one
+respect, and it is forced. The Python parser names the function
+`<test N>` and keeps the quoted name in a side table keyed by object
+identity; omnic's nodes are `Map<String, Any>` with no stable identity,
+and a name containing spaces and angle brackets is not something
+codegen can emit. So omnic generates `__omni_test_N` and carries the
+quoted text in a `test_name` field — the same two facts in one node
+rather than two places. Both front ends reject the same malformed
+inputs with the same messages, which is what had to hold.
+
+## 84. Separate compilation: a module interface artifact, and where generics live
+
+**Status: a design, not an implementation.** Nothing here is built.
+This is written before `compile_to_object` is touched, because the
+single fork in the road — where a generic instantiated across a module
+boundary gets monomorphized — decides the artifact format, and getting
+the artifact wrong means rewriting the cache, the linker driver and the
+LSP's cross-file story behind it.
+
+### What is true today
+
+`cmd_build` calls `compile_to_object(program)` with the **whole
+flattened program**: `parse_program` splices every import, the checker
+runs over all of it, `ir/lower.py` lowers all of it, and one object
+file comes out. Touching one line of `std/regex.om` recompiles
+everything that imports it, and everything *they* import, every time.
+
+Two pieces of the groundwork already exist and are load-bearing:
+
+- **Symbols are already module-qualified.** `resolve.py` prefixes every
+  declaration with its module path joined by `::` (`geo::vec::Point`),
+  chosen over `$` precisely because `$` already means monomorphization
+  and two schemes sharing a separator makes a symbol ambiguous to take
+  apart. Separate translation units therefore cannot collide by
+  accident, which is usually the first thing a project has to fix.
+- **Monomorphization is a worklist to a fixed point.** `ir/lower.py`
+  keeps `_specialized` and `_pending_specializations` and drains them
+  jointly with closures, because a generic body can contain a closure
+  and a closure can call a generic.
+
+### The fork: where a cross-module instantiation is emitted
+
+`std/json.om` declares `def parse<T>(...)`. `app.om` calls
+`parse<Config>`. `Config` does not exist when `json.om` is compiled,
+and `parse`'s body does not exist — as a body — when `app.om` is
+compiled. Three answers, and the literature agrees on one:
+
+1. **Erase**, and pass a vtable. One object file per module, no
+   cross-module duplication, and a guaranteed indirect call in the hot
+   path of every generic. This is what Omni's north star rules out:
+   "where the proof succeeds, Omni optimizes to Rust-class code."
+2. **Emit every instantiation in the defining module**, discovered by a
+   whole-program scan. That *is* whole-program compilation wearing a
+   different name, and it cannot work at all for a library compiled and
+   shipped before its callers exist.
+3. **Serialize the generic body into the defining module's interface,
+   and monomorphize it in the importing module**, emitting the
+   definition with `linkonce_odr` linkage so the linker folds identical
+   instantiations across translation units.
+
+**Decision: (3).** It is what Rust does with `#[inline]`/generic MIR in
+its `.rmeta`, what C++ does with template instantiation plus COMDAT
+folding, and what Swift does with its `.swiftmodule` — three languages
+with otherwise unrelated memory models arriving at the same place,
+which is the signal worth trusting.
+
+The cost, stated plainly so it is not a surprise later: a generic's
+body becomes part of its module's **public interface**, so changing a
+generic body is an interface change that rebuilds every importer, while
+changing a non-generic body is not. That is the same bargain Rust and
+C++ make, and it is the reason the cache key below distinguishes
+interface hashes from body hashes.
+
+### The artifact: `.omi`, beside the `.o`
+
+One file per module, emitted next to its object file, holding:
+
+| | what | why it is there |
+|---|---|---|
+| **format version** | an integer | a stale `.omi` read by a newer compiler is a wrong answer, not a parse error |
+| **module id** | the `::` prefix | so a misplaced file is caught rather than silently believed |
+| **exported signatures** | name, type, mutability, `export`-ness | what the checker needs to type a call without the body |
+| **exported types** | classes, traits, enums, with layout and whether value or `ref` | ADR #66 made this part of the ABI: a value `class` is copied inline, so its *size* crosses the boundary |
+| **generic bodies** | typed AST for every exported generic, plus the traits its parameters are bound by | the fork above |
+| **`extern` declarations** | library names from `extern def` | `link_flags` has to reach the final link from a module the entry file never names directly |
+| **interface hash** | over everything above | the cache key's input, and the thing that decides whether importers rebuild |
+
+Typed AST rather than OmniIR for the generic bodies, deliberately:
+OmniIR is already monomorphized and already lowered, so it cannot be
+re-specialized for a type it has never seen. The interface has to carry
+the template, which is what the checker produced.
+
+### The cache key
+
+A module's `.o` and `.omi` are reused when all of these are unchanged:
+
+1. the module's **own source bytes**;
+2. the **compiler version** and the **target triple**;
+3. the **optimisation level** and any flag that changes emitted code;
+4. the **interface hashes of its imports** — transitively, but as
+   *hashes of interfaces*, never hashes of dependency bodies.
+
+Point 4 is the whole point. Editing a private helper in `std/regex.om`
+changes its source and its `.o` and nothing else, so nothing that
+imports it rebuilds. Editing its exported signature, or the body of an
+exported *generic*, changes its interface hash and rebuilds the
+importers — correctly, because they inlined or specialized against it.
+
+Two traps worth naming now, because both are easy to get wrong and
+neither shows up in a small test:
+
+- **The compiler version must be a real build identity**, not
+  `0.1.0`. A developer with an edited `lower.py` and a warm cache gets
+  object files from two different compilers linked into one binary.
+  Until there is a release process, the hash of the `omnilang` package
+  source is the honest answer.
+- **`linkonce_odr` makes the linker pick *one* definition among
+  identical-looking ones.** If two translation units disagree about
+  what `parse$Config` means — different optimisation level, different
+  compiler, a changed generic body on one side only — the linker
+  silently keeps one and the program is wrong in a way no oracle here
+  would see. The cache key is what prevents that, which makes it a
+  **correctness** mechanism, not a speed one. It gets tested as such.
+
+### The LSP reads the same artifact
+
+`omni lsp` answers go-to-definition within a file today. Cross-file
+needs exactly what the `.omi` holds: exported names, their types, and
+where they were declared. So the interface carries a **declaration
+site** — module-relative path, line, column — for every exported
+symbol, and the language server reads `.omi` rather than growing a
+second index with its own staleness rules.
+
+This is the only part of this ADR that adds a field for a consumer that
+does not exist yet, and the reason is the one this project keeps
+learning: a second source of truth about what a program means disagrees
+with the first one eventually, and the disagreement shows up as an
+editor that is confidently wrong.
+
+### What this explicitly does not cover
+
+**The `opm` registry is a separate milestone.** It shares a word with
+this one — both say "package" — and nothing else: a registry is a
+network protocol, a naming policy, and a trust model, and this is a
+file format and a cache. Coupling them would mean neither can land
+until both are right. The only thing this ADR owes the registry is that
+a `.omi` is **content-addressed by its interface hash**, so a future
+registry can distribute prebuilt artifacts without inventing a second
+identity for them.
+
+Also out of scope, and named so they are not assumed: incremental
+compilation *within* a module, parallel compilation of independent
+modules (this makes it possible, it does not do it), and any change to
+how `omni run --interpret` works — the reference interpreter keeps
+reading source, because an oracle that shares a cache with the thing it
+checks is not an oracle.
+
+### How it gets verified
+
+The existing oracles carry most of it, and one new property is needed:
+
+- every example and stress program must produce a **byte-identical
+  binary** whether built from cold or from a warm cache, and the same
+  output either way;
+- a **second** build after touching a private body must reuse every
+  other module's object file, asserted on the cache, not on wall time,
+  because a timing assertion is flaky and a cache assertion is not;
+- the same program built as one translation unit and as several must
+  produce identical output under every existing oracle;
+- and `omnic` must still reach its byte-identical Stage 0/1/2 fixed
+  point, which is the hardest of these, because `bootstrap.sh` compiles
+  a compiler with itself.

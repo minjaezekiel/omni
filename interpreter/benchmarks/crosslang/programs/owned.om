@@ -1,0 +1,25 @@
+// The row this directory said Omni could not write. A plain `class` is
+// a value type as of ADR #66, so `Array<Node>` stores the nodes inline
+// in one buffer -- the same thing `Vec<Node>`, `vector<Node>` and
+// `[]Node` do in the files beside this one.
+//
+// This is `rc_escape.om` with `ref` removed, and that is exactly the
+// comparison: same program, same data, one keyword apart.
+class Node {
+    value: Int
+}
+
+let SCALE = 500000
+var nodes: Array<Node> = []
+var i = 0
+while i < SCALE {
+    push(nodes, Node { value: i })
+    i = i + 1
+}
+var total = 0
+var j = 0
+while j < len(nodes) {
+    total = total + nodes[j].value
+    j = j + 1
+}
+println(total)

@@ -61,12 +61,20 @@ def _package(directory: Path, name: str, version: str = "1.0.0", body: str | Non
 
 
 def _repo(directory: Path, name: str, version: str = "1.0.0") -> tuple[str, str]:
-    """`_package`, committed. Returns (file:// URL, commit id)."""
+    r"""`_package`, committed. Returns (file:// URL, commit id).
+
+    `as_uri()`, not `f"file://{directory}"`. The two are byte-identical
+    on POSIX and nothing alike on Windows, where the f-string produces
+    `file://C:\Users\...` -- which is not a URL, and which the caller
+    pastes into a TOML string where `\U` starts an eight-digit unicode
+    escape. Seven tests failed on Windows reading `Invalid hex value`
+    and naming a line of `omni.toml` that the test itself wrote.
+    """
     _package(directory, name, version)
     _git("init", "--quiet", "--initial-branch", "main", cwd=directory)
     _git("add", "-A", cwd=directory)
     _git("commit", "--quiet", "-m", "init", cwd=directory)
-    return f"file://{directory}", _git("rev-parse", "HEAD", cwd=directory)
+    return directory.as_uri(), _git("rev-parse", "HEAD", cwd=directory)
 
 
 def _project(root: Path, deps: str = "") -> Path:

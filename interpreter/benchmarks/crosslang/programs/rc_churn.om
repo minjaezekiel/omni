@@ -1,8 +1,14 @@
-class Node {
+// `ref class`, not `class`, and that keyword is the whole point of this
+// file. ADR #66 made a plain `class` a *value* type, which silently
+// turned this benchmark into `owned.om`: it measured reference counting
+// from M22 until value types shipped, and then measured nothing at all.
+// Caught by the allocation counter, not by the output, which never
+// changed -- the same way Go's elision was caught in README section 5.
+ref class Node {
     value: Int
 }
 
-class Pair {
+ref class Pair {
     left: Node
     right: Node
 }

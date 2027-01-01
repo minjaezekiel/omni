@@ -98,8 +98,6 @@ def native_range(names) -> str:
     """
     ratios = []
     for name in names:
-        if name in ("owned",):
-            continue  # Omni has no implementation
         base = ms(name, "omni")
         best = min(
             v for v in (ms(name, "rust-O3"), ms(name, "cpp-O2")) if v is not None
@@ -137,8 +135,24 @@ if __name__ == "__main__":
         "{{GO}}": m["go"],
         "{{CLANG}}": m["clang"],
         # Figures quoted in the prose, so they cannot drift from the tables.
+        # `owned` against `rc_escape` is the value/reference split in one
+        # number, and it is now the same program in both columns -- they
+        # differ by the word `ref`. See programs/owned.om.
         "{{OWNED_VS_OMNI}}": cross("rc_escape", "omni", "owned", "rust-O3"),
         "{{OWNED_RSS_RATIO}}": f"{rss('rc_escape', 'omni') / rss('owned', 'rust-O3'):.1f}x",
+        "{{OMNI_OWNED}}": f"{ms('owned', 'omni'):.1f}",
+        "{{OMNI_RSS_OWNED}}": f"{rss('owned', 'omni'):.1f}",
+        "{{OWNED_VS_RUST}}": r("owned", "omni", "rust-O3"),
+        "{{OWNED_VS_CPP}}": r("owned", "omni", "cpp-O2"),
+        "{{OWNED_VS_GO}}": r("owned", "omni", "go"),
+        "{{OWNED_VS_GO_INV}}": r("owned", "go", "omni"),
+        # The cost of `ref` in Omni's own terms: same program, one keyword.
+        "{{REF_COSTS}}": cross("rc_escape", "omni", "owned", "omni"),
+        "{{REF_COSTS_RSS}}": f"{rss('rc_escape', 'omni') / rss('owned', 'omni'):.1f}x",
+        "{{RC_ESCAPE_VS_RUST}}": r("rc_escape", "omni", "rust-O3"),
+        "{{RC_ESCAPE_VS_CPP}}": r("rc_escape", "omni", "cpp-O2"),
+        "{{MATRIX_VS_GO}}": r("matrix", "omni", "go"),
+        "{{RC_CHURN_RUST_RATIO}}": r("rc_churn", "rust-O3", "omni"),
         "{{SIEVE_GAIN}}": r("sieve", "omni-O0", "omni"),
         "{{SIEVE_NOW}}": f"{ms('sieve', 'omni'):.1f}",
         "{{SIEVE_WAS}}": f"{ms('sieve', 'omni-O0'):.1f}",

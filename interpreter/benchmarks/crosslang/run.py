@@ -62,13 +62,19 @@ TARGETS = [
 #: language's runtime initialisation is a real cost a user pays — but
 #: reading a 40 ms result without knowing 8 ms of it was startup would
 #: overstate how close the languages are.
-#: `owned` has no `.om` counterpart, deliberately. It stores the same
-#: 500,000 objects as `rc_escape` but as *owned values* in one buffer
-#: rather than as separately-allocated reference-counted objects — which
-#: is what a Rust, C++ or Go programmer would actually write, and which
-#: Omni cannot express at all, because every `class` is a reference type
-#: with an ARC header. The gap between it and `rc_escape` is the most
-#: important number in this directory.
+#: `owned` stores the same 500,000 objects as `rc_escape` but as *owned
+#: values* in one buffer rather than as separately-allocated
+#: reference-counted objects. It had no `.om` counterpart until ADR #66
+#: made a plain `class` a value type; `owned.om` is now `rc_escape.om`
+#: with the word `ref` deleted, and the gap between the two is the cost
+#: of reference semantics measured against the otherwise identical
+#: program.
+#:
+#: Which is also why `rc_escape.om` and `rc_churn.om` say `ref class`
+#: and not `class`. They were written before the split, so ADR #66
+#: silently turned both into value-type benchmarks — `rc_escape` went
+#: from 500,001 allocations to 1 and `rc_churn` from 6,000,000 to 0,
+#: with no change to either program's output. See README section 5.
 BENCHMARKS = [
     "startup", "fib", "sieve", "matrix", "rc_churn", "rc_escape",
     "word_frequency", "owned",
@@ -87,8 +93,7 @@ def build(name: str, target: str) -> "Path | None":
     """Compile one program for one target.
 
     None when the toolchain is absent, or when this benchmark has no
-    implementation in that language — `owned` has no Omni version
-    because Omni cannot express it.
+    implementation in that language.
     """
     language = target.split("-")[0]
     if not (PROGRAMS / f"{name}{_EXTENSION[language]}").exists():
