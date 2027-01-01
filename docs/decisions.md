@@ -9267,6 +9267,43 @@ exported generic whose body reaches a symbol not in the set, so the
 failure is a compiler error naming the helper rather than a linker
 error naming a mangled symbol.
 
+**A module-private *global* reached by a public generic — and this one
+is worse.** The function case above is latent. This one breaks on day
+one, and its obvious repair is a silent correctness bug.
+
+Checked by compiling a generic that touches a module-level `var`:
+
+```llvm
+@".global.counter" = private global i64 0
+define i64 @"tally$Int"(i64 %".1")
+  %".3" = load i64, i64* @".global.counter"
+  store i64 %".4", i64* @".global.counter"
+```
+
+Both specializations **load and store** it. Monomorphized in the
+importer, that `store` is emitted into `app.o` against a symbol
+`llvm_from_ir.py` marks `private` in `json.o` — not merely unexported
+but absent from the symbol table.
+
+The repair that suggests itself is to re-emit the global in the
+importing module. **Do not.** `counter` is mutable state: two copies
+is a program that links, runs, and quietly counts twice. So the rule
+has to distinguish two things that look alike at the IR level:
+
+| | today | under separate compilation |
+|---|---|---|
+| `.global.*` — a module's `let`/`var` | `private` | **promoted.** State has one home; duplicating it is a wrong answer, not a size cost |
+| `omni.argc` / `omni.argv` | `internal` | **promoted**, defined once by the entry module. Two internal copies means `args` reads the one `main` never filled in |
+| `omni.sort.thunk.*` | `internal` | **duplicated**, as `linkonce_odr`. It is pure code keyed by element type, it closes over nothing, and a second identical copy is only bytes |
+
+The dividing line is *state versus code*, and it is worth stating
+because the IR does not show it: all three are "a symbol the module
+kept to itself". Duplicating code is a size decision. Duplicating
+state is a correctness failure with no link error to announce it —
+and the differential oracle only catches it if some corpus program
+has a generic touching a module global across a module boundary,
+which is a thin thread to hang it on.
+
 **`extern` libraries are transitive, and the entry file cannot see
 them.** `ffi.link_flags(program)` walks `program.statements` for
 `ExternFunctionDecl` and collects one `-l` each. It works today
@@ -9335,6 +9372,11 @@ The existing oracles carry most of it, and one new property is needed:
   module's `extern def` must link, which is the second edge, and the
   test asserts the flag is on the link line rather than that the build
   succeeded — a build can succeed for the wrong reason;
+- **a generic that mutates a module-level `var`, instantiated from two
+  importing modules, must observe one variable.** This is the test for
+  the state/code split: it fails by printing the wrong number, not by
+  failing to link, so it is written as an output assertion and belongs
+  in the corpus where the differential oracle can also see it;
 - and `omnic` must still reach its byte-identical Stage 0/1/2 fixed
   point, which is the hardest of these, because `bootstrap.sh` compiles
   a compiler with itself.
