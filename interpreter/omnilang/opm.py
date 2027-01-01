@@ -48,6 +48,7 @@ import hashlib
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -212,6 +213,56 @@ def _git(*args: str, cwd: Path) -> str:
     return done.stdout.strip()
 
 
+def _remove_tree(path: Path) -> None:
+    """`shutil.rmtree`, but it actually removes the tree on Windows.
+
+    `rmtree` with errors ignored was doing neither half of its job
+    there. Git leaves the files in `.git/objects/pack` **read-only**,
+    Windows refuses to unlink a read-only file, and the ignore
+    swallowed the refusal -- so the directory survived and the caller
+    carried on as though it had not. Two things then went wrong, and
+    only one of them was loud:
+
+    - the `shutil.move` that follows hit an existing destination and
+      died with `WinError 183` (*cannot create a file when that file
+      already exists*);
+    - `opm remove` reported success and left the package installed, so
+      `import json` still resolved after the dependency was gone.
+
+    Clearing the read-only bit and retrying is the documented recipe.
+    `onexc` replaced `onerror` in 3.12 and both are passed, so the fix
+    does not depend on which one the running interpreter honours.
+    Failures are still not raised -- every caller is removing something
+    it is about to replace, or that it wants gone -- but they are no
+    longer ignored *before* the retry.
+    """
+
+    def _clear_readonly(function, failed_path, _excinfo):
+        # The parent as well as the path itself, because the two
+        # platforms refuse for different reasons: Windows will not
+        # unlink a read-only *file*, and POSIX will not unlink from a
+        # read-only *directory* whatever the file's own mode says. A
+        # handler that only chmods what failed fixes one of those and
+        # was written believing it fixed both.
+        try:
+            os.chmod(failed_path.parent if hasattr(failed_path, "parent")
+                     else os.path.dirname(failed_path), 0o700)
+        except OSError:
+            pass
+        try:
+            os.chmod(failed_path, stat.S_IWRITE | stat.S_IREAD)
+            function(failed_path)
+        except OSError:
+            pass
+
+    if not path.exists():
+        return
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_readonly)
+    else:
+        shutil.rmtree(path, onerror=_clear_readonly)
+
+
 def fetch_git(url: str, rev: str, dest: Path) -> str:
     """Check out one commit of `url` into `dest`; return its commit id.
 
@@ -219,7 +270,7 @@ def fetch_git(url: str, rev: str, dest: Path) -> str:
     branch cannot be asked for one commit, and the whole point of the
     lockfile is that the thing fetched is the thing that was locked.
     """
-    shutil.rmtree(dest, ignore_errors=True)
+    _remove_tree(dest)
     dest.mkdir(parents=True)
     _git("init", "--quiet", cwd=dest)
     _git("remote", "add", "origin", url, cwd=dest)
@@ -317,7 +368,7 @@ def _strip_single_root(staging: Path, dest: Path) -> None:
     """
     entries = list(staging.iterdir())
     root = entries[0] if len(entries) == 1 and entries[0].is_dir() else staging
-    shutil.rmtree(dest, ignore_errors=True)
+    _remove_tree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(root), str(dest))
 
@@ -853,7 +904,7 @@ def cmd_remove(args: argparse.Namespace) -> int:
     write_atomic(
         manifest.path, edit_dependency(manifest.path.read_text(), args.name, None)
     )
-    shutil.rmtree(manifest.vendor / args.name, ignore_errors=True)
+    _remove_tree(manifest.vendor / args.name)
     # Offline: removing a dependency must not download anything. If
     # another dependency is uninstalled this fails and says to run
     # `opm install` — by which point the removal has already happened,
@@ -884,7 +935,7 @@ def _prune(manifest: Manifest, resolved: dict[str, Locked]) -> None:
         return
     for directory in manifest.vendor.iterdir():
         if directory.is_dir() and directory.name not in resolved:
-            shutil.rmtree(directory, ignore_errors=True)
+            _remove_tree(directory)
 
 
 def cmd_install(args: argparse.Namespace) -> int:

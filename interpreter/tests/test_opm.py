@@ -834,3 +834,39 @@ def test_a_rebased_path_dependency_keeps_the_manifest_spelling(tmp_path):
     )
     parsed = tomllib.loads(f"[dependencies]\n{opm._dep_line(rebased)}\n")
     assert parsed["dependencies"]["geo"]["path"] == rebased.location
+
+
+def test_a_read_only_file_does_not_survive_removal(tmp_path):
+    """Git leaves `.git/objects/pack` read-only, and Windows refuses to
+    unlink a read-only file. `rmtree` with errors ignored therefore left
+    the tree in place and said nothing, which broke two things one step
+    later: the `shutil.move` onto the surviving directory died with
+    `WinError 183`, and `opm remove` reported success while leaving the
+    package importable.
+
+    The read-only bit is honoured by `os.remove` on POSIX only for the
+    *directory's* write permission, so this asserts on a read-only file
+    inside a read-only directory -- the shape that actually fails on
+    both.
+    """
+    import stat as stat_module
+
+    tree = tmp_path / "pkg"
+    (tree / "objects").mkdir(parents=True)
+    locked = tree / "objects" / "pack"
+    locked.write_text("not writable")
+    locked.chmod(stat_module.S_IREAD)
+    (tree / "objects").chmod(stat_module.S_IREAD | stat_module.S_IEXEC)
+    try:
+        opm._remove_tree(tree)
+        assert not tree.exists(), "the tree is gone, read-only files and all"
+    finally:
+        if tree.exists():  # so a failure here does not break the whole session
+            (tree / "objects").chmod(0o700)
+            locked.chmod(0o600)
+
+
+def test_removing_something_that_is_not_there_is_not_an_error(tmp_path):
+    """Every caller removes a thing it is about to replace, and the
+    first install has nothing to replace."""
+    opm._remove_tree(tmp_path / "never-existed")
