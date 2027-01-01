@@ -9319,6 +9319,69 @@ which is the reason to state it: if another dependency already links
 the same library, the build succeeds and the link line is accidentally
 correct, until the day that other dependency stops needing it.
 
+### Module initialization order is defined today, and must stay that way
+
+Not covered when this ADR was first written; found by compiling a
+module-level `var` with a non-constant initializer and reading the IR.
+
+A constant initializer becomes the global's own `.initializer` and
+costs nothing. A non-constant one does not:
+
+```llvm
+@".global.lib2::derived" = private global i64 0
+; ...and, inside main:
+%".6" = call i64 @"lib2::compute_start"()
+store i64 %".6", i64* @".global.lib2::derived"
+```
+
+The global belongs to `lib2`; **the store that initializes it is
+emitted into the entry function.** Under separate compilation those are
+two different object files, and there is no longer an obvious place for
+the store to live.
+
+What makes this a correctness question rather than a plumbing one is
+that Omni's initialization order is currently **defined**: the program
+is one unit, so the order is the flattened program's order, which is
+dependency order. C++'s static-initialization-order fiasco is precisely
+what happens to a language that loses this, and it is a class of bug
+that depends on link order and is therefore not reproducible by
+reading the source.
+
+**Decision: each module emits an `<prefix>::__init` function** holding
+the stores for its own non-constant globals, and the entry module calls
+them in topological order of the import graph before running its own
+statements. Which is what the flattened program does today — the same
+order, made explicit instead of implicit.
+
+Two consequences to build against:
+
+- a module's initializer may call its own functions (`compute_start`
+  above), so `__init` is emitted *after* the module's definitions and
+  participates in the same monomorphization fixed point;
+- the import graph is already acyclic — the loader rejects a cycle —
+  so a topological order exists and no dynamic "is it initialized yet"
+  flag is needed. If cycles are ever permitted, this decision is the
+  thing that breaks, and it should be re-read first.
+
+### A note on symbol prefixes, checked rather than assumed
+
+Promoting `.global.*` out of `private` linkage is only safe if those
+names are already module-qualified, since two modules may each declare
+`var counter`. They are:
+
+```
+@".global.lib::counter"     ; from lib.om
+@".global.counter"          ; from the entry module
+```
+
+The only unprefixed module is the entry file, by design, and a program
+has exactly one — so promotion introduces no collision. The thing to
+watch is the corollary: **a module's symbols depend on whether it is
+compiled as the entry file or as an import.** A `.omi` is therefore
+only valid for the module in its imported role, which is one more
+reason the artifact records its own module id and the cache key
+includes it.
+
 ### The LSP reads the same artifact
 
 `omni lsp` answers go-to-definition within a file today. Cross-file
@@ -9372,6 +9435,11 @@ The existing oracles carry most of it, and one new property is needed:
   module's `extern def` must link, which is the second edge, and the
   test asserts the flag is on the link line rather than that the build
   succeeded — a build can succeed for the wrong reason;
+- **a module-level `var` with a non-constant initializer must hold the
+  same value however many translation units the program is split
+  into**, and a module whose initializer calls its own generic must
+  work — that is the `__init` ordering decision, and it fails as a
+  wrong value rather than a link error;
 - **a generic that mutates a module-level `var`, instantiated from two
   importing modules, must observe one variable.** This is the test for
   the state/code split: it fails by printing the wrong number, not by
