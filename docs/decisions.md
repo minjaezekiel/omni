@@ -9238,6 +9238,50 @@ neither shows up in a small test:
   would see. The cache key is what prevents that, which makes it a
   **correctness** mechanism, not a speed one. It gets tested as such.
 
+### Two edges that bite at implementation time
+
+Both were raised in review, and both were checked against the code
+rather than accepted, because each is only a problem under a change
+nobody has made yet.
+
+**A private helper reached by a public generic.** `std/json.om`
+exports `parse<T>` and `parse<T>` calls a private helper in the same
+module. Monomorphized in `app.om`, the specialization emits a
+reference to that helper's `::`-qualified symbol — from a translation
+unit where it is not defined.
+
+Today this is harmless, and that is the trap: every Omni function gets
+default external linkage, and only globals and thunks are `private` or
+`internal` (`llvm_from_ir.py`). So the reference resolves and nothing
+is wrong. The moment someone makes non-exported functions `internal`
+— which is the obvious next optimisation, and the right one for
+everything else — every exported generic with a private callee breaks
+at link time.
+
+So the rule goes in before the optimisation does: **a function reached
+from the body of an exported generic is part of that module's ABI**,
+whatever its `export` status. The interface writer computes that set
+as a transitive closure over the exported generics' bodies and marks
+those symbols externally visible. `.omi` verification rejects an
+exported generic whose body reaches a symbol not in the set, so the
+failure is a compiler error naming the helper rather than a linker
+error naming a mangled symbol.
+
+**`extern` libraries are transitive, and the entry file cannot see
+them.** `ffi.link_flags(program)` walks `program.statements` for
+`ExternFunctionDecl` and collects one `-l` each. It works today
+because `parse_program` splices every import, so those statements
+*are* the entry program's statements. Under separate compilation they
+are not: `std/regex.om`'s `extern def` lives in `regex.omi` and the
+entry module never mentions it.
+
+The driver therefore unions `extern` library names over the **full
+transitive `.omi` closure**, not the direct imports. Getting this
+wrong usually fails loudly with an undefined symbol — but not always,
+which is the reason to state it: if another dependency already links
+the same library, the build succeeds and the link line is accidentally
+correct, until the day that other dependency stops needing it.
+
 ### The LSP reads the same artifact
 
 `omni lsp` answers go-to-definition within a file today. Cross-file
@@ -9283,6 +9327,14 @@ The existing oracles carry most of it, and one new property is needed:
   because a timing assertion is flaky and a cache assertion is not;
 - the same program built as one translation unit and as several must
   produce identical output under every existing oracle;
+- a module whose exported generic calls a private helper must link,
+  **with non-exported functions set to `internal`** — the optimisation
+  that makes the first edge above real, so the test turns it on rather
+  than waiting for someone else to;
+- a program whose only use of a library is through an imported
+  module's `extern def` must link, which is the second edge, and the
+  test asserts the flag is on the link line rather than that the build
+  succeeded — a build can succeed for the wrong reason;
 - and `omnic` must still reach its byte-identical Stage 0/1/2 fixed
   point, which is the hardest of these, because `bootstrap.sh` compiles
   a compiler with itself.
