@@ -9510,6 +9510,74 @@ importer would carry its own; had it been keyed to the defining module
 discard a different one. The naming scheme already in place is what
 makes the cheap answer the sound one.
 
+### The split is a mode, not a replacement
+
+`private` and `internal` are not an accident to be corrected. They are
+what lets LLVM internalize and inline a symbol, and a program that
+stays in one object should keep every bit of that. So separate
+compilation adds a mode rather than changing what exists:
+
+| role | what it emits |
+|---|---|
+| `whole` | today's compiler, unchanged: one object, the flattened program |
+| `entry` | the entry module's object. **Defines** process-wide runtime state |
+| `import` | any other module's object. **Declares** it, defines none |
+
+`entry` and `import` differ in exactly one thing: who owns the state
+there is one of per *process*. A declaration is a global with no
+initializer, which is what LLVM spells `external global i64` as against
+the definition `external global i64 0`.
+
+Two details that were nearly got wrong, both recorded because the
+mistake would have been invisible:
+
+**The whole-program linkages do not agree with each other, and that is
+deliberate.** `.global.*` is `private` — absent from the symbol table
+entirely — while the runtime's own state is `internal`, which is local
+but named. A first cut had one `state_linkage()` returning `internal`
+for both, which would have quietly changed every existing build's IR.
+The helper takes the symbol's whole-program linkage as an argument
+instead. Verified by emitting LLVM for all 23 examples before and
+after: **byte-identical.** A mode gate is only worth having if it is
+invisible by default, and that is the check that says so.
+
+**A module's own globals are not covered by the entry-owns rule.** A
+`let`/`var` belongs to the module that declares it, not to the entry
+module, so `.global.*` is promoted but keeps its initializer in *both*
+split roles. Only process-wide runtime state goes through the
+entry-defines/imports-declare gate. Which module owns a given global is
+already in its name, so splitting definitions from declarations by that
+prefix belongs to the driver — the only thing that knows which module
+it is emitting.
+
+What this step does *not* yet do, stated so the mode is not mistaken
+for a feature: nothing in the shipping build path can select a split
+role. `compile_to_object` does not take one, so `omni build` is
+bit-for-bit the compiler it was, and an `import`-role module still
+lowers the whole flattened program — including a `main` it has no
+business having. The roles exist and are pinned by tests; per-module
+*content* is the driver's step, and the gate stays out of the build
+path until separate compilation passes every oracle.
+
+**The driver's half, which is the same predicate.** Per-module
+lowering defines only the `.global.*` whose owner is the module being
+emitted, and emits a declaration — `initializer = None`, exactly what
+`runtime_state_global` already does — for every `.global.*` owned by
+an imported one. Worth stating as a generalization rather than a
+second mechanism: both gates ask *do I own this symbol?* and differ
+only in how ownership is decided. For process-wide runtime state the
+owner is the entry module by definition; for a module's `let`/`var` it
+is the `::` prefix. One shape, two predicates, so the driver step adds
+a rule rather than a pattern.
+
+The guard against the fifteenth site is a test rather than a
+convention: in a split build, **no global may keep module-local
+linkage unless it is immortal data**. It enumerates what was emitted
+rather than checking a list of known names, so a runtime global added
+outside the gate fails at unit-test time instead of surfacing as a
+multi-module stdin or scheduler bug. Confirmed by regressing one site
+on purpose: three tests fail and the guard names the symbol.
+
 ### `export import` makes one interface depend on another
 
 Found by extracting an interface from every `std` module: five of the

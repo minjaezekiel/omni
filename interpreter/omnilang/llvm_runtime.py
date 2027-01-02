@@ -293,7 +293,7 @@ class RuntimeHelpers:
         if fn is not None:
             return fn
         fn = ir.Function(self.module, fn_type, name=name)
-        fn.linkage = "internal"
+        fn.linkage = self.cg.code_linkage()
         if inline:
             # `alwaysinline` for helpers that are a *code-size* device
             # rather than a call: the checked-arithmetic ones expand to
@@ -689,12 +689,35 @@ class RuntimeHelpers:
     #: is, instead of skipping panicking programs entirely (M31).
     STAT_NAMES = ("alloc", "free", "retain", "release", "boundscheck", "panicked")
 
+    def runtime_state_global(
+        self, name: str, type_: ir.Type, initializer
+    ) -> ir.GlobalVariable:
+        """A global holding process-wide runtime state. ADR #84.
+
+        There is one stdin, one scheduler and one set of counters per
+        *process*, not per object file. Whole-program builds keep these
+        `internal`; when the program is split across objects exactly one
+        of them defines each, and the others get an `external`
+        declaration -- a `GlobalVariable` with no initializer, which is
+        what LLVM spells `external global`.
+
+        Every such global goes through here rather than setting its own
+        linkage, because the failure mode for getting one wrong is not a
+        link error. Two stdin buffers over one fd silently drop input;
+        two scheduler queues silently drop tasks.
+        """
+        variable = ir.GlobalVariable(self.module, type_, name=name)
+        variable.linkage = self.cg.state_linkage()
+        if self.cg.defines_runtime_state:
+            variable.initializer = initializer
+        return variable
+
     def stat_global(self, name: str) -> ir.GlobalVariable:
         counter = self._stat_globals.get(name)
         if counter is None:
-            counter = ir.GlobalVariable(self.module, _I64, name=f"omni.stat.{name}")
-            counter.linkage = "internal"
-            counter.initializer = ir.Constant(_I64, 0)
+            counter = self.runtime_state_global(
+                f"omni.stat.{name}", _I64, ir.Constant(_I64, 0)
+            )
             self._stat_globals[name] = counter
         return counter
 
@@ -1338,9 +1361,7 @@ class RuntimeHelpers:
         key = f"omni.sched.{name}"
         variable = self._sched_globals.get(key)
         if variable is None:
-            variable = ir.GlobalVariable(self.module, type_, name=key)
-            variable.linkage = "internal"
-            variable.initializer = initializer
+            variable = self.runtime_state_global(key, type_, initializer)
             self._sched_globals[key] = variable
         return variable
 
@@ -1606,7 +1627,7 @@ class RuntimeHelpers:
         if self._panic_fn is None:
             fn_type = ir.FunctionType(ir.VoidType(), [_I8_PTR])
             fn = ir.Function(self.module, fn_type, name="omni.panic")
-            fn.linkage = "internal"
+            fn.linkage = self.cg.code_linkage()
             fn.attributes.add("noreturn")
             self._panic_fn = fn
             with self._building(fn) as builder:
@@ -1866,7 +1887,7 @@ class RuntimeHelpers:
         if existing is None:
             fn_type = ir.FunctionType(ir.VoidType(), [_I64, _I64])
             fn = ir.Function(self.module, fn_type, name=f"omni.{slug}.oob")
-            fn.linkage = "internal"
+            fn.linkage = self.cg.code_linkage()
             fn.attributes.add("noreturn")
             fn.attributes.add("cold")
             self._oob_fns[slug] = fn
@@ -3230,7 +3251,7 @@ class RuntimeHelpers:
             return existing
         fn_type = ir.FunctionType(ir.VoidType(), [_I64])
         fn = ir.Function(self.module, fn_type, name="omni.string.from_byte.bad")
-        fn.linkage = "internal"
+        fn.linkage = self.cg.code_linkage()
         fn.attributes.add("noreturn")
         fn.attributes.add("cold")
         self._fns["omni.string.from_byte.bad"] = fn
@@ -4534,7 +4555,7 @@ class RuntimeHelpers:
                 ir.FunctionType(ir.VoidType(), [_I64] * arity),
                 name=f"omni.overflow.{key}",
             )
-            fn.linkage = "internal"
+            fn.linkage = self.cg.code_linkage()
             fn.attributes.add("noreturn")
             fn.attributes.add("cold")
             self._overflow_fns[key] = fn
@@ -6066,15 +6087,15 @@ class RuntimeHelpers:
         """
         if self._stdin_globals is None:
             buffer_ty = ir.ArrayType(_I8, self.STDIN_BUFFER_BYTES)
-            buf = ir.GlobalVariable(self.module, buffer_ty, "omni.stdin.buffer")
-            buf.linkage = "internal"
-            buf.initializer = ir.Constant(buffer_ty, None)
-            filled = ir.GlobalVariable(self.module, _I64, "omni.stdin.filled")
-            filled.linkage = "internal"
-            filled.initializer = ir.Constant(_I64, 0)
-            cursor = ir.GlobalVariable(self.module, _I64, "omni.stdin.cursor")
-            cursor.linkage = "internal"
-            cursor.initializer = ir.Constant(_I64, 0)
+            buf = self.runtime_state_global(
+                "omni.stdin.buffer", buffer_ty, ir.Constant(buffer_ty, None)
+            )
+            filled = self.runtime_state_global(
+                "omni.stdin.filled", _I64, ir.Constant(_I64, 0)
+            )
+            cursor = self.runtime_state_global(
+                "omni.stdin.cursor", _I64, ir.Constant(_I64, 0)
+            )
             self._stdin_globals = (buf, filled, cursor)
         return self._stdin_globals
 

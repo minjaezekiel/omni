@@ -581,8 +581,44 @@ def target_triple() -> str:
     return llvm_binding.get_process_triple().replace("-windows-msvc", "-windows-gnu")
 
 
+#: How the unit being emitted will be linked. ADR #84.
+#:
+#: `"whole"` is today's compiler and stays the default: one object
+#: holding the flattened program, where every symbol the program does
+#: not export is `private`/`internal`. That is not merely habit -- it
+#: is what lets LLVM internalize and inline them, so separate
+#: compilation must not take it away from builds that do not need it.
+#:
+#: The other two split one program across objects, and differ only in
+#: who *owns* process-wide runtime state. There is one stdin, one
+#: scheduler and one set of counters per process, so exactly one object
+#: defines them and the rest declare them:
+#:
+#:   "entry"  -- the entry module's object. Defines runtime state.
+#:   "import"  -- any other module's object. Declares it, defines none.
+#:
+#: The rule behind the split, for the next symbol that appears: a
+#: symbol is promoted unless it is pure code or immortal data.
+#: Duplicating code costs bytes; duplicating state is a bug that links
+#: cleanly and says nothing.
+UNIT_ROLES = ("whole", "entry", "import")
+
+
 class LLVMCodegen:
-    def __init__(self, module_name: str = "omni_module", instrument: bool = False) -> None:
+    def __init__(
+        self,
+        module_name: str = "omni_module",
+        instrument: bool = False,
+        unit_role: str = "whole",
+    ) -> None:
+        if unit_role not in UNIT_ROLES:
+            raise LLVMCodegenError(
+                f"unknown unit role {unit_role!r}; expected one of {', '.join(UNIT_ROLES)}"
+            )
+        #: See `UNIT_ROLES`. Read through the `_*_linkage` helpers and
+        #: `defines_runtime_state` rather than compared directly, so a
+        #: fourth role does not mean auditing every site again.
+        self.unit_role = unit_role
         # D1 — when set, the runtime bumps dynamic counters for
         # allocations, retains, releases and bounds checks, and `main`
         # reports them on *stderr* at exit (stderr so an instrumented
@@ -673,6 +709,58 @@ class LLVMCodegen:
         self._entry_builder: ir.IRBuilder | None = None
         self._alloca_builder: ir.IRBuilder | None = None
         self._body_block: ir.Block | None = None
+
+    # -- linkage, per unit role (ADR #84) ----------------------------------
+    #
+    # Three questions, asked instead of comparing `unit_role` at a site,
+    # because the cost of getting one site wrong is a program that links
+    # and misbehaves rather than one that fails to build.
+
+    @property
+    def separately_compiled(self) -> bool:
+        """Is this object one of several making up the program?"""
+        return self.unit_role != "whole"
+
+    @property
+    def defines_runtime_state(self) -> bool:
+        """Does this object *define* process-wide runtime state, as
+        opposed to declaring someone else's?
+
+        True for a whole program (there is nobody else) and for the
+        entry module; false for an imported module.
+        """
+        return self.unit_role != "import"
+
+    def state_linkage(self, whole: str = "internal") -> str:
+        """For a symbol that has exactly one home per process.
+
+        `.global.*`, `omni.argc`/`omni.argv`, `omni.stdin.*`,
+        `omni.sched.*`, `omni.stat.*`. Across objects these have to be
+        one address, so they are promoted.
+
+        `whole` is what this particular symbol uses in a whole-program
+        build, and it is a parameter rather than one constant because
+        the sites do not agree: `.global.*` is `private` (absent from
+        the symbol table entirely) while the runtime's own state is
+        `internal` (local, but named). Both are correct there and the
+        difference is deliberate, so the mode gate preserves each rather
+        than flattening them -- a whole-program build must emit exactly
+        the IR it emitted before this ADR.
+        """
+        return whole if self.unit_role == "whole" else "external"
+
+    def code_linkage(self, whole: str = "internal") -> str:
+        """For a helper that is pure code closing over nothing.
+
+        `omni.panic`, `omni.*.oob`, `omni.overflow.*`, the arithmetic
+        and ARC helpers, the sort thunks. Emitted on demand, so every
+        object that needs one has its own copy; `linkonce_odr` lets the
+        linker keep one and drop the rest. Sound rather than merely
+        thrifty because these are generated from the same template and
+        named for the module that defines it -- see ADR #84 on why the
+        naming scheme is what makes ODR safe here.
+        """
+        return whole if self.unit_role == "whole" else "linkonce_odr"
 
     def _emit_stat_report(self) -> None:
         """Prints the instrumentation counters to stderr just before

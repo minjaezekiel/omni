@@ -119,8 +119,15 @@ class _Coroutine:
 class IRToLLVM(LLVMCodegen):
     """Lowers an OmniIR module to LLVM."""
 
-    def __init__(self, module_name: str = "omni_module", instrument: bool = False) -> None:
-        super().__init__(module_name=module_name, instrument=instrument)
+    def __init__(
+        self,
+        module_name: str = "omni_module",
+        instrument: bool = False,
+        unit_role: str = "whole",
+    ) -> None:
+        super().__init__(
+            module_name=module_name, instrument=instrument, unit_role=unit_role
+        )
         # `_classes` holds `ir.ClassLayout`s here rather than `ClassDecl`s.
         # Only membership and `_class_field_names` are asked of it by the
         # inherited helpers, and both work the same either way.
@@ -840,7 +847,16 @@ class IRToLLVM(LLVMCodegen):
         for global_ in module.globals.values():
             llvm_type = self._storage_type(global_.type)
             variable = ir.GlobalVariable(self.module, llvm_type, name=f".global.{global_.name}")
-            variable.linkage = "private"
+            # Promoted when the program is split across objects, because
+            # state has one home (ADR #84). Note this is *not* the
+            # entry-owns rule `runtime_state_global` applies: a module's
+            # own `let`/`var` is defined by that module, not by the entry
+            # one, and which module owns a given global is already in its
+            # name -- `.global.lib::counter` versus the entry module's
+            # unprefixed `.global.counter`. Splitting definitions from
+            # declarations by that prefix belongs to the driver, which is
+            # the only thing that knows which module it is emitting.
+            variable.linkage = self.state_linkage("private")
             # A compile-time-constant initializer becomes the global's
             # own `.initializer` and costs no instructions at all; the
             # lowering knows this and emits no store for it. Anything
@@ -2931,10 +2947,15 @@ class IRToLLVM(LLVMCodegen):
         existing = self.module.globals.get(name)
         if existing is not None:
             return existing
-        variable = ir.GlobalVariable(self.module, type_, name)
-        variable.linkage = "internal"
-        variable.initializer = ir.Constant(type_, None)
-        return variable
+        # Process-wide state: `main` stores `argc`/`argv` once and every
+        # module's `args` reads them, so the entry object defines them
+        # and the rest declare them. ADR #84 -- two `internal` copies
+        # would hand one reader the pair `main` never filled in, and a
+        # module-level `let first = args` is legal, so that reader can
+        # be another module's initializer.
+        return self.runtime.runtime_state_global(
+            name, type_, ir.Constant(type_, None)
+        )
 
     def _emit_args(self, inst: omniir.Inst) -> ir.Value:
         """`args` — `main`'s `argv[1:]` as a fresh `Array<String>`.
@@ -3091,7 +3112,7 @@ class IRToLLVM(LLVMCodegen):
             return existing
 
         thunk = ir.Function(self.module, self.runtime.comparator_thunk_type(), name)
-        thunk.linkage = "internal"
+        thunk.linkage = self.code_linkage()
         closure, left, right = thunk.args
         closure.name, left.name, right.name = "closure", "a", "b"
         builder = ir.IRBuilder(thunk.append_basic_block("entry"))
@@ -3366,6 +3387,7 @@ def compile_typed_program(
     module_name: str = "omni_module",
     instrument: bool = False,
     optimize: bool = True,
+    unit_role: str = "whole",
 ) -> ir.Module:
     """Type-checked program -> OmniIR -> LLVM module.
 
@@ -3389,4 +3411,6 @@ def compile_typed_program(
     if optimize:
         omniir.optimize_module(omni_module)
         omniir.verify_module(omni_module)
-    return IRToLLVM(module_name=module_name, instrument=instrument).compile_ir_module(omni_module)
+    return IRToLLVM(
+        module_name=module_name, instrument=instrument, unit_role=unit_role
+    ).compile_ir_module(omni_module)
