@@ -452,6 +452,11 @@ class Global:
     type: Type
     initializer: object | None = None
     mutable: bool = False
+    #: ADR #84 -- a global another object defines. This module reads
+    #: and writes it, but must not lay it out or initialize it: state
+    #: has one home, and a second definition is a program that links,
+    #: runs, and counts twice.
+    is_declaration: bool = False
 
 
 class Function:
@@ -466,6 +471,7 @@ class Function:
         "is_method",
         "is_coroutine",
         "origin",
+        "is_declaration",
     )
 
     def __init__(
@@ -476,11 +482,19 @@ class Function:
         is_method: bool = False,
         is_coroutine: bool = False,
         origin: object | None = None,
+        is_declaration: bool = False,
     ) -> None:
         self.name = name
         self.params = params
         self.return_type = return_type
         self.blocks: list[Block] = []
+        # ADR #84 — a function this module *calls* but does not define,
+        # because another object defines it. Until separate compilation
+        # there was no such thing: a program was one unit, so every
+        # function it could name it also contained, and "no blocks" could
+        # only mean a lowering bug. It still means that for anything not
+        # marked here, which is why this is a flag rather than an absence.
+        self.is_declaration = is_declaration
         self.is_method = is_method
         # M28b — an `async def`. `return_type` stays the *plain* type the
         # source declared: the `Task<T>` wrapping describes what a caller

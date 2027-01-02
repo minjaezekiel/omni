@@ -188,6 +188,7 @@ class TypedProgram:
         "stmt_types",
         "trait_method_types",
         "enum_variants",
+        "_whole_program",
     )
 
     def __init__(
@@ -235,6 +236,14 @@ class TypedProgram:
         # instead of trusting whichever binding happened to be checked
         # last.
         self.ambiguous = ambiguous
+        #: Set only on a per-module view of a larger program -- see
+        #: `units.scope_to`. Every table above is keyed by `id(node)`,
+        #: and an id means nothing once the object behind it is gone, so
+        #: a view that outlived the program it was cut from could have a
+        #: recycled id silently return another statement's type. Holding
+        #: the original here makes that impossible by construction
+        #: rather than by remembering to keep a variable alive.
+        self._whole_program: "TypedProgram | None" = None
 
     def type_of(self, expr: ast.Expr) -> Type | None:
         """The inferred type of `expr`, or None if it has none that can

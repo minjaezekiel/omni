@@ -746,8 +746,27 @@ class LLVMCodegen:
         difference is deliberate, so the mode gate preserves each rather
         than flattening them -- a whole-program build must emit exactly
         the IR it emitted before this ADR.
+
+        Split, the answer is the **empty** linkage, not `"external"`.
+        LLVM's default for a global already *is* external, and the
+        `external` keyword specifically means "declared here, defined
+        elsewhere" -- so it may not carry an initializer. `external
+        global i64 0` does not parse. A definition that other objects
+        can see omits the keyword; a declaration is the separate path
+        below. Found by linking, because asserting on linkage strings
+        alone cannot see it.
         """
-        return whole if self.unit_role == "whole" else "external"
+        return whole if self.unit_role == "whole" else ""
+
+    @staticmethod
+    def declaration_linkage() -> str:
+        """For a symbol another object defines.
+
+        `external` plus no initializer. The pair is the whole
+        distinction from `state_linkage` above, and writing one without
+        the other produces IR that does not parse.
+        """
+        return "external"
 
     def code_linkage(self, whole: str = "internal") -> str:
         """For a helper that is pure code closing over nothing.
@@ -1958,7 +1977,54 @@ def compile_to_object(
     # rather than the IR guessing.
     typed = TypeChecker().check_program(program, {}, "")
     module = compile_typed_program(typed, module_name, instrument=instrument, optimize=optimize)
+    return emit_object(module)
 
+
+def compile_module_to_object(
+    typed,
+    module_name: str = "omni_module",
+    instrument: bool = False,
+    optimize: bool = True,
+    unit_role: str = "whole",
+    imports=(),
+    init_symbol: "str | None" = None,
+    init_calls=(),
+    unit_prefix: str = "",
+) -> bytes:
+    """One already-checked module -> object-file bytes. ADR #84.
+
+    The separate-compilation counterpart to `compile_to_object`, and
+    deliberately a second entry point rather than more parameters on the
+    first: `compile_to_object` takes an unchecked `Program` and runs the
+    checker itself, which is exactly what a separately-compiled module
+    must *not* do -- it has been checked already, as part of a program,
+    and re-checking it here would be a second opinion about its types.
+    """
+    from .llvm_from_ir import compile_typed_program
+
+    return emit_object(
+        compile_typed_program(
+            typed,
+            module_name,
+            instrument=instrument,
+            optimize=optimize,
+            unit_role=unit_role,
+            imports=imports,
+            init_symbol=init_symbol,
+            init_calls=init_calls,
+            unit_prefix=unit_prefix,
+        )
+    )
+
+
+def emit_object(module) -> bytes:
+    """A verified LLVM module -> native object-file bytes.
+
+    Shared by the whole-program and per-module paths so neither can
+    drift from the other on target, relocation model or data layout --
+    and the data layout in particular was a miscompile once already
+    (see below).
+    """
     llvm_binding.initialize_native_target()
     llvm_binding.initialize_native_asmprinter()
 

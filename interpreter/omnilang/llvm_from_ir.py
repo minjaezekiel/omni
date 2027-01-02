@@ -38,6 +38,7 @@ from llvmlite import ir
 from . import ir as omniir
 from .infer import TypedProgram
 from .ir.lower import LoweringError, lower_program
+from .resolve import SEPARATOR
 from .resolve import display_name
 from .llvm_codegen import LLVMCodegen
 from .llvm_runtime import (
@@ -124,10 +125,16 @@ class IRToLLVM(LLVMCodegen):
         module_name: str = "omni_module",
         instrument: bool = False,
         unit_role: str = "whole",
+        unit_prefix: str = "",
     ) -> None:
         super().__init__(
             module_name=module_name, instrument=instrument, unit_role=unit_role
         )
+        #: The `::` prefix this object's *own* symbols carry -- empty for
+        #: the entry module, which is also what a whole-program build
+        #: uses. Read only by `_definition_linkage`, to answer "do I own
+        #: this symbol?" for a function it is about to define.
+        self._unit_prefix = unit_prefix
         # `_classes` holds `ir.ClassLayout`s here rather than `ClassDecl`s.
         # Only membership and `_class_field_names` are asked of it by the
         # inherited helpers, and both work the same either way.
@@ -165,6 +172,11 @@ class IRToLLVM(LLVMCodegen):
         for function in module.functions.values():
             self._declare_ir_function(function)
         for function in module.functions.values():
+            if function.is_declaration:
+                # Another object defines it (ADR #84). An `ir.Function`
+                # with no blocks is exactly LLVM's `declare`, so the
+                # declaring pass above has already emitted all there is.
+                continue
             self._define_ir_function(function)
         return self.module
 
@@ -847,6 +859,15 @@ class IRToLLVM(LLVMCodegen):
         for global_ in module.globals.values():
             llvm_type = self._storage_type(global_.type)
             variable = ir.GlobalVariable(self.module, llvm_type, name=f".global.{global_.name}")
+            if global_.is_declaration:
+                # Defined in another object: promoted linkage and *no*
+                # initializer, which is what makes this a reference
+                # rather than a second home for the same state. It is
+                # still registered below -- this module reads and writes
+                # it, it just does not lay it out.
+                variable.linkage = self.declaration_linkage()
+                self._globals[global_.name] = variable
+                continue
             # Promoted when the program is split across objects, because
             # state has one home (ADR #84). Note this is *not* the
             # entry-owns rule `runtime_state_global` applies: a module's
@@ -907,6 +928,37 @@ class IRToLLVM(LLVMCodegen):
             self._functions_by_name[omni_name] = llvm_fn
             self._function_returns[omni_name] = extern.return_type
 
+    def _definition_linkage(self, symbol: str) -> str:
+        """The linkage for a function *this* object defines.
+
+        Whole-program: default, as always. Split across objects the
+        question is the same one the rest of ADR #84 turns on -- **do I
+        own this symbol?** -- and the answer is in the name, since a
+        module prefix comes first in every compound one.
+
+        A module emits two kinds of definition. Its own functions are
+        prefixed with its own module id, so no other object can emit
+        them. But a *monomorphization* of an imported generic is named
+        for the module that declared the template -- `counter::bump$Int`
+        from `counter.om` -- so every importer that instantiates it at
+        the same type emits the same symbol. Those are `linkonce_odr`:
+        identical bodies from one template, which is precisely ODR's
+        premise.
+
+        This was a latent trap rather than a guess. Functions have
+        always taken LLVM's default linkage, which is fine while a
+        program is one object; the first time two modules instantiated
+        the *same* generic the link failed with `duplicate symbol
+        '_counter::bump$Int'`. Had the acceptance test instantiated at
+        two different types it would have passed over a broken design.
+        """
+        if not self.separately_compiled:
+            return ""
+        owner = symbol.split(SEPARATOR, 1)[0] if SEPARATOR in symbol else ""
+        if owner == self._unit_prefix:
+            return ""
+        return self.code_linkage("")
+
     def _declare_ir_function(self, function: omniir.Function) -> None:
         param_types = [self._llvm_type(param.type) for param in function.params]
         if function.name == "main":
@@ -934,6 +986,8 @@ class IRToLLVM(LLVMCodegen):
             return_type = self._llvm_type(function.return_type)
         fn_type = ir.FunctionType(return_type, param_types)
         llvm_fn = ir.Function(self.module, fn_type, name=self._symbol(function.name))
+        if not function.is_declaration:
+            llvm_fn.linkage = self._definition_linkage(function.name)
         if function.is_coroutine:
             # `attributes.add` validates against llvmlite's own list of
             # known function attributes, which predates coroutines and
@@ -3388,6 +3442,10 @@ def compile_typed_program(
     instrument: bool = False,
     optimize: bool = True,
     unit_role: str = "whole",
+    imports: "Sequence[object]" = (),
+    init_symbol: "str | None" = None,
+    init_calls: "Sequence[str]" = (),
+    unit_prefix: str = "",
 ) -> ir.Module:
     """Type-checked program -> OmniIR -> LLVM module.
 
@@ -3401,7 +3459,13 @@ def compile_typed_program(
     still be built.
     """
     try:
-        omni_module = lower_program(typed, module_name)
+        omni_module = lower_program(
+            typed,
+            module_name,
+            imports=imports,
+            init_symbol=init_symbol,
+            init_calls=init_calls,
+        )
     except LoweringError as exc:
         # The lowering's messages are worded to match what the backend
         # has always said for the same gap, so they are re-raised
@@ -3412,5 +3476,8 @@ def compile_typed_program(
         omniir.optimize_module(omni_module)
         omniir.verify_module(omni_module)
     return IRToLLVM(
-        module_name=module_name, instrument=instrument, unit_role=unit_role
+        module_name=module_name,
+        instrument=instrument,
+        unit_role=unit_role,
+        unit_prefix=unit_prefix,
     ).compile_ir_module(omni_module)

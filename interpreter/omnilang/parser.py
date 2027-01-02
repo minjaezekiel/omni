@@ -376,6 +376,10 @@ class Parser:
         # Every module in the program, dependencies first. Written back
         # by the loader; what `omni flatten` concatenates.
         self.modules: list = []
+        # Each module's `ModuleId`, by path. Written back by the loader
+        # beside `modules`, which carries paths and no identity; a
+        # separately-compiled module needs both (ADR #84).
+        self.module_ids: dict = {}
         # Every `alias.name` resolution decided was a module path, with
         # the file and span it was written at. Written back by the
         # loader; what `omni flatten` rewrites to the bare name. Empty

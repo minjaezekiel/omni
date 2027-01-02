@@ -250,3 +250,23 @@ def link_flags(program: ast.Program) -> list[str]:
         if isinstance(s, ast.ExternFunctionDecl)
     }
     return _link_flags(sorted(declared | set(_RUNTIME_LIBRARIES)))
+
+
+def link_flags_for_libraries(libraries: "Iterable[str]") -> list[str]:
+    """The same flags, from library names rather than from an AST.
+
+    Separate compilation cannot use `link_flags` above: it walks
+    `program.statements`, which works today only because `parse_program`
+    splices every import into the entry file. Split across objects,
+    `std/regex.om`'s `extern def` lives in `regex.omi` and the entry
+    module never mentions it -- so the driver unions the names over the
+    whole transitive closure of interfaces and passes them here.
+
+    Getting it wrong usually fails loudly with an undefined symbol, but
+    not always: if another dependency already links the same library the
+    build succeeds and the link line is accidentally correct, until the
+    day that dependency stops needing it (ADR #84).
+    """
+    return _link_flags(
+        sorted({library_stem(name) for name in libraries} | set(_RUNTIME_LIBRARIES))
+    )

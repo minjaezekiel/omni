@@ -33,7 +33,7 @@ says so the same way.
 
 from __future__ import annotations
 
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from .. import ast_nodes as ast
 from ..infer import TypedProgram
@@ -400,9 +400,55 @@ _NO_OVERFLOW = {"no_overflow": True}
 
 
 class ASTToIR:
-    def __init__(self, typed: TypedProgram, module_name: str = "omni_module") -> None:
+    def __init__(
+        self,
+        typed: TypedProgram,
+        module_name: str = "omni_module",
+        imports: "Sequence[object]" = (),
+        init_symbol: "str | None" = None,
+        init_calls: "Sequence[str]" = (),
+    ) -> None:
         self.typed = typed
         self.module = Module(module_name)
+        #: When set, this module is *not* the program's entry: its
+        #: top-level statements become this function instead of `main`,
+        #: and the driver calls it in topological order before the entry
+        #: module runs (ADR #84). `main` belongs to exactly one object,
+        #: and a module's initializer cannot live in another object's.
+        self._init_symbol = init_symbol
+        #: The module initializers `main` calls before running the
+        #: entry module's own statements, **in topological order**
+        #: (ADR #84). Whole-program builds need none: the splice already
+        #: interleaved every module's top-level code in that same order,
+        #: and this is that order made explicit once the modules are
+        #: separate objects.
+        self._init_calls = tuple(init_calls)
+        #: The function this module's top-level statements lower into.
+        #: `main` for the entry module and for every whole-program
+        #: build; `<prefix>::__init` for a module compiled on its own.
+        #:
+        #: Asked by name because that is how "am I at module level?" was
+        #: already decided, and getting it wrong is silent: a top-level
+        #: `var` in a function that is not recognised as the top level
+        #: becomes a *local*, the global is never stored, and the
+        #: program segfaults on first use rather than failing to build.
+        #: Which is exactly what it did (ADR #84).
+        self._toplevel_symbol = init_symbol if init_symbol is not None else "main"
+        #: The interfaces of the modules this one imports -- ADR #84's
+        #: `.omi`, as `ModuleInterface` objects. Empty for a whole-program
+        #: build, which is every build today.
+        #:
+        #: Deliberately the *only* route by which another module's
+        #: declarations reach this lowering. The partition this currently
+        #: runs against shares one `TypedProgram` across every module, so
+        #: reaching into `typed` for an imported signature would work and
+        #: would still be wrong: it is a path that cannot exist once each
+        #: module is checked on its own, and a front end swapped in
+        #: underneath would then fail here rather than being drop-in.
+        self._imports = tuple(imports)
+        #: Imported signatures, read out of those interfaces. Consulted
+        #: ahead of the checker's table by `_signature_of`.
+        self._imported_signatures: dict[str, object] = {}
 
         self.class_decls: dict[str, ast.ClassDecl] = {}
         self.enum_decls: dict[str, ast.EnumDecl] = {}
@@ -459,6 +505,10 @@ class ASTToIR:
         program = self.typed.program
         statements = program.statements
 
+        # Before this module's own declarations, so its own win on a
+        # name clash -- which is what a local `def` shadowing an
+        # imported one already means everywhere else.
+        self._absorb_imports()
         self._collect_declarations(statements)
         self._declare_classes()
         self._declare_enums()
@@ -487,7 +537,10 @@ class ASTToIR:
         for decl in function_decls:
             self._define_function(decl)
         self._define_methods()
-        self._define_main(main_statements)
+        if self._init_symbol is None:
+            self._define_main(main_statements)
+        else:
+            self._define_init(main_statements)
         # Closures and specializations can each spawn the other (a generic
         # body can contain a closure; a closure can call a generic), so
         # drain both to a joint fixed point.
@@ -516,6 +569,130 @@ class ASTToIR:
                 stmt.symbol, tuple(signature.params), return_type, stmt.lib
             )
             self.function_types[stmt.name] = (tuple(signature.params), return_type)
+
+    def _absorb_imports(self) -> None:
+        """Register what the imported modules declare. ADR #84.
+
+        Two shapes, and the difference is the whole reason `.omi`
+        carries what it carries:
+
+        * an ordinary function is **declared** -- this module calls it,
+          another object defines it, so it gets a signature and no body;
+        * a *generic* is registered as a **template**, body and all,
+          because monomorphization happens in the importer. `bump<Int>`
+          does not exist until somebody asks for it, and the asking
+          happens here.
+
+        Types, traits and enums come across as declarations too: this
+        module cannot be lowered without the layout of a class it
+        names.
+        """
+        for interface in self._imports:
+            for declared in getattr(interface, "declarations", ()):
+                node = declared.node
+                if isinstance(node, ast.FunctionDecl):
+                    self._absorb_function(node, declared)
+                elif isinstance(node, ast.ClassDecl):
+                    self.class_decls.setdefault(node.name, node)
+                elif isinstance(node, ast.EnumDecl):
+                    self.enum_decls.setdefault(node.name, node)
+                elif isinstance(node, ast.TraitDecl):
+                    self.trait_decls.setdefault(node.name, node)
+                elif isinstance(node, (ast.LetStmt, ast.VarStmt)):
+                    self._absorb_global(node, declared)
+                elif isinstance(node, ast.ExternFunctionDecl):
+                    self._absorb_extern(node, declared)
+
+    def _absorb_function(self, node: ast.FunctionDecl, declared) -> None:
+        if node.name in self.function_decls:
+            return
+        self.function_decls[node.name] = node
+        signature = getattr(declared, "resolved_type", None)
+        if signature is not None:
+            self._imported_signatures[node.name] = signature
+        if node.type_params:
+            # A template. It has no machine form until instantiated, so
+            # there is nothing to declare -- `_specialize_function` will
+            # emit `counter::bump$Int` into *this* object, and the
+            # linker folds it against every other importer's copy
+            # (`linkonce_odr`, sound here because the template travelled
+            # in the interface and the name is keyed to the module that
+            # defines it).
+            return
+        if signature is None:
+            raise LoweringError(
+                f"the interface for '{node.name}' carries no resolved signature, "
+                f"so it cannot be declared"
+            )
+        params = [
+            Param(param_type, index, param.name)
+            for index, (param, param_type) in enumerate(
+                zip(node.params, signature.params)
+            )
+        ]
+        self.module.add_function(
+            Function(
+                node.name, params, signature.ret, origin=node, is_declaration=True
+            )
+        )
+        self.function_types[node.name] = (tuple(p.type for p in params), signature.ret)
+
+    def _absorb_global(self, node, declared) -> None:
+        """A module-level `let`/`var` that another object defines.
+
+        Declared, never laid out: `counter::tally` has one home, and a
+        second definition would link cleanly and count twice. The
+        interface carries the *type* and deliberately not the value --
+        an initializer is the defining module's business, and dropping
+        it also keeps a private helper called from it out of the hash.
+        """
+        if node.name in self.module.globals:
+            return
+        declared_type = getattr(declared, "resolved_type", None)
+        if declared_type is None:
+            raise LoweringError(
+                f"the interface for global '{node.name}' carries no resolved type"
+            )
+        self.module.globals[node.name] = Global(
+            node.name,
+            declared_type,
+            initializer=None,
+            mutable=isinstance(node, ast.VarStmt),
+            is_declaration=True,
+        )
+
+    def _absorb_extern(self, node: ast.ExternFunctionDecl, declared) -> None:
+        """An `extern` reached through an import.
+
+        The C symbol is this module's to call, and its library is the
+        driver's to put on the link line -- unioned over the whole
+        transitive closure, since the entry file never mentions it (ADR
+        #84).
+        """
+        if node.name in self.module.externs:
+            return
+        signature = getattr(declared, "resolved_type", None)
+        if signature is None:
+            raise LoweringError(
+                f"the interface for extern '{node.name}' carries no resolved signature"
+            )
+        return_type = VOID if node.return_type is None else signature.ret
+        self.module.externs[node.name] = ExternFunction(
+            node.symbol, tuple(signature.params), return_type, node.lib
+        )
+        self.function_types[node.name] = (tuple(signature.params), return_type)
+
+    def _signature_of(self, name: str):
+        """A function's resolved signature.
+
+        Imported ones come from the interface that brought them, never
+        from `self.typed` -- see `_imports` for why that distinction is
+        worth a method rather than a lookup.
+        """
+        imported = self._imported_signatures.get(name)
+        if imported is not None:
+            return imported
+        return self.typed.function_types[name]
 
     def _collect_declarations(self, statements: Iterable[ast.Stmt]) -> None:
         # Nested declarations count too: a class declared inside a
@@ -725,7 +902,7 @@ class ASTToIR:
                 f"instantiates itself at an ever-larger type?)"
             )
         self._specialized[symbol] = symbol
-        generic_sig = self.typed.function_types[decl.name]
+        generic_sig = self._signature_of(decl.name)
         params = [
             Param(self._concretize_with(pt, bindings), index, p.name)
             for index, (p, pt) in enumerate(zip(decl.params, generic_sig.params))
@@ -808,7 +985,7 @@ class ASTToIR:
     def _lower_generic_call(self, decl: ast.FunctionDecl, expr: ast.CallExpr) -> Value:
         """A call to a generic function: recover the instantiation from the
         argument types, specialize, and emit a direct call to it."""
-        generic_sig = self.typed.function_types[decl.name]
+        generic_sig = self._signature_of(decl.name)
         # Unify against the *unmangled* argument types: a `Box<String>`
         # argument recovers `T = String` only while it still carries its
         # type argument. `_type_of` would have mangled it to `Box$String`
@@ -1055,9 +1232,50 @@ class ASTToIR:
     def _define_main(self, main_statements: tuple[ast.Stmt, ...]) -> None:
         main = self.module.add_function(Function("main", [], self.MAIN_RETURN_TYPE))
         with self._in_function(main):
+            self._call_module_initializers()
             self._lower_body(
                 main_statements, implicit_return=Const(self.MAIN_RETURN_TYPE, 0)
             )
+
+    def _call_module_initializers(self) -> None:
+        """Each imported module's `__init`, in topological order.
+
+        Before the entry module's own statements, and after the
+        `argc`/`argv` stores the backend already emits at the top of
+        `main` -- a module-level `let first = args` is legal, so an
+        initializer can read them.
+
+        Deliberately explicit calls rather than `llvm.global_ctors`,
+        whose order across translation units is undefined. That is the
+        one ordering this needs, and an initializer here can allocate
+        (`std/crypto.om`'s tables are `Array<Int>` literals), so it runs
+        ARC-managed code rather than filling a constant.
+        """
+        assert self.builder is not None
+        for symbol in self._init_calls:
+            if symbol not in self.module.functions:
+                self.module.add_function(
+                    Function(symbol, [], VOID, is_declaration=True)
+                )
+                self.function_types[symbol] = ((), VOID)
+            self.builder.emit("call", (FuncRef(VOID, symbol),), VOID)
+
+    def _define_init(self, init_statements: tuple[ast.Stmt, ...]) -> None:
+        """This module's top-level statements, as its own initializer.
+
+        In a whole-program build these are spliced into `main` in
+        dependency order. Split across objects they cannot be: the
+        stores belong to this module's globals and `main` belongs to
+        another object. So each module gets one of these and the entry
+        module calls them in topological order -- the same order the
+        splice used, made explicit instead of implicit.
+
+        Returns nothing: it is called for its stores, not its value.
+        """
+        assert self._init_symbol is not None
+        init = self.module.add_function(Function(self._init_symbol, [], VOID))
+        with self._in_function(init):
+            self._lower_body(init_statements, release_module_scope=False)
 
     def _bind_param(self, param: Param) -> None:
         assert self.builder is not None
@@ -1073,11 +1291,23 @@ class ASTToIR:
         *,
         init_self: bool = False,
         implicit_return: Value | None = None,
+        release_module_scope: bool = True,
     ) -> None:
         assert self.builder is not None and self.function is not None
         self._lower_statements(statements)
         if self.builder.block is not None and not self.builder.block.is_terminated:
-            self._emit_cleanups(0)
+            # `release_module_scope=False` for a module initializer: the
+            # globals it just stored outlive it. In a whole-program
+            # build these same statements are `main`'s, where releasing
+            # at the end is program teardown and correct -- so the
+            # difference is real and not a special case (ADR #84).
+            #
+            # Found by running, not by reading: the initializer stored
+            # the array, then released it on the way out, and the
+            # program printed a length of 0 for a three-element array.
+            # The link succeeded and no IR assertion could see it.
+            if release_module_scope:
+                self._emit_cleanups(0)
             if init_self:
                 self.builder.ret(self._read_self_at_plus_one())
             elif implicit_return is not None:
@@ -1352,7 +1582,11 @@ class ASTToIR:
         self._reject_untypable_declaration(stmt, declared)
         value = self._coerce(self._lower_expr(stmt.value, declared), declared)
 
-        is_global = len(self._scopes) == 1 and self.function is not None and self.function.name == "main"
+        is_global = (
+            len(self._scopes) == 1
+            and self.function is not None
+            and self.function.name == self._toplevel_symbol
+        )
         if is_global and stmt.name in self.module.globals:
             if self.module.globals[stmt.name].initializer is not None:
                 # Folded into the global's own initializer — no store,
@@ -3907,6 +4141,23 @@ class ASTToIR:
         raise LoweringError(f"cannot use a {value.type} value where {target} is expected")
 
 
-def lower_program(typed: TypedProgram, module_name: str = "omni_module") -> Module:
-    """AST -> OmniIR for a whole program."""
-    return ASTToIR(typed, module_name).lower()
+def lower_program(
+    typed: TypedProgram,
+    module_name: str = "omni_module",
+    imports: "Sequence[object]" = (),
+    init_symbol: "str | None" = None,
+    init_calls: "Sequence[str]" = (),
+) -> Module:
+    """AST -> OmniIR for a whole program, or for one module of one.
+
+    `imports` carries the `ModuleInterface` of each module this one
+    imports, and is empty for a whole-program build -- which is every
+    build the shipping toolchain does today (ADR #84).
+    """
+    return ASTToIR(
+        typed,
+        module_name,
+        imports=imports,
+        init_symbol=init_symbol,
+        init_calls=init_calls,
+    ).lower()

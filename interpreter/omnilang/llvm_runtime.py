@@ -707,9 +707,13 @@ class RuntimeHelpers:
         two scheduler queues silently drop tasks.
         """
         variable = ir.GlobalVariable(self.module, type_, name=name)
-        variable.linkage = self.cg.state_linkage()
         if self.cg.defines_runtime_state:
+            variable.linkage = self.cg.state_linkage()
             variable.initializer = initializer
+        else:
+            # Declared, not defined -- and the missing initializer is
+            # half of that. `external` *with* one does not even parse.
+            variable.linkage = self.cg.declaration_linkage()
         return variable
 
     def stat_global(self, name: str) -> ir.GlobalVariable:

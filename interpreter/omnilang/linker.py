@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Sequence
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -72,7 +73,9 @@ def _bundled_linker() -> Path | None:
     return directory if (directory / "ld.lld.exe").exists() else None
 
 
-def _bundled_command(directory: Path, object_path: str, out_path: str, flags: list[str]) -> list[str]:
+def _bundled_command(
+    directory: Path, object_path: "str | Sequence[str]", out_path: str, flags: list[str]
+) -> list[str]:
     """What mingw-w64's compiler driver would pass to the linker, minus
     the C++ and unwinding libraries Omni programs never use.
 
@@ -87,7 +90,7 @@ def _bundled_command(directory: Path, object_path: str, out_path: str, flags: li
         "-o", out_path,
         str(lib / "crt2.o"),
         str(lib / "crtbegin.o"),
-        object_path,
+        *([object_path] if isinstance(object_path, str) else list(object_path)),
         # Makes the program's ANSI code page UTF-8, so `args` holds the
         # same bytes there as on every other platform.
         str(lib / "omni-manifest.o"),
@@ -106,18 +109,27 @@ def _bundled_command(directory: Path, object_path: str, out_path: str, flags: li
     ]  # fmt: skip
 
 
-def link_command(object_path: str, out_path: str, flags: list[str]) -> list[str]:
-    """The command that links `object_path` into the program `out_path`."""
+def link_command(
+    object_path: "str | Sequence[str]", out_path: str, flags: list[str]
+) -> list[str]:
+    """The command that links `object_path` into the program `out_path`.
+
+    One object or several: a whole-program build passes one, and a
+    separately-compiled build passes the program's modules (ADR #84).
+    A bare string stays a single object rather than a sequence of
+    one-character paths.
+    """
+    objects = [object_path] if isinstance(object_path, str) else list(object_path)
     if not IS_WINDOWS:
-        return ["cc", object_path, "-o", out_path, *flags]
+        return ["cc", *objects, "-o", out_path, *flags]
     bundled = _bundled_linker()
     if bundled is not None:
-        return _bundled_command(bundled, object_path, out_path, flags)
+        return _bundled_command(bundled, objects, out_path, flags)
     for name in _WINDOWS_DRIVERS:
         driver = shutil.which(name)
         if driver is not None:
             stack = f"-Wl,--stack,{_WINDOWS_STACK_BYTES}"
-            return [driver, object_path, "-o", out_path, stack, *flags]
+            return [driver, *objects, "-o", out_path, stack, *flags]
     raise LinkerNotFound(_NO_LINKER_WINDOWS)
 
 
@@ -129,7 +141,9 @@ def have_linker() -> bool:
         return False
 
 
-def link(object_path: str, out_path: str, flags: list[str]) -> subprocess.CompletedProcess:
+def link(
+    object_path: "str | Sequence[str]", out_path: str, flags: list[str]
+) -> subprocess.CompletedProcess:
     """Run the linker. The caller decides what a failure means."""
     try:
         return subprocess.run(

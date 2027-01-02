@@ -175,6 +175,14 @@ def _available_at(idom: dict[int, Block], value: Value, user: Inst) -> bool:
 
 
 def verify_function(function: Function) -> None:
+    if function.is_declaration:
+        # Another object defines it (ADR #84). There is no body to check
+        # here, and the *absence* of one is the whole point -- so the one
+        # thing worth verifying is that nothing has since given it one,
+        # which would mean this module both declares and defines it.
+        if function.blocks:
+            raise _fail(function, "is declared as defined elsewhere but has blocks")
+        return
     if not function.blocks:
         raise _fail(function, "has no blocks")
     if function.entry.args:

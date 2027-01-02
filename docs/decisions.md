@@ -9126,8 +9126,16 @@ inputs with the same messages, which is what had to hold.
 
 ## 84. Separate compilation: a module interface artifact, and where generics live
 
-**Status: a design, not an implementation.** Nothing here is built.
-This is written before `compile_to_object` is touched, because the
+**Status: designed here, then built in three steps — the interface
+extractor, the linkage mode, and per-module lowering with a linker
+driver. The first two are described below as decisions; the third has
+its own section, because linking four real object files found three
+bugs that no IR assertion had caught.** What is not built: per-module
+*type checking* (the checker still runs over the flattened program) and
+the content-hash cache. `omni build` is untouched and still emits one
+object, so the split path is exercised only by tests.
+
+This was written before `compile_to_object` was touched, because the
 single fork in the road — where a generic instantiated across a module
 boundary gets monomorphized — decides the artifact format, and getting
 the artifact wrong means rewriting the cache, the linker driver and the
@@ -9525,8 +9533,11 @@ compilation adds a mode rather than changing what exists:
 
 `entry` and `import` differ in exactly one thing: who owns the state
 there is one of per *process*. A declaration is a global with no
-initializer, which is what LLVM spells `external global i64` as against
-the definition `external global i64 0`.
+initializer — `external global i64`. The promoted *definition* is
+`global i64 0` with **no** linkage keyword, because `external` means
+"defined elsewhere" and may not carry an initializer; external is
+already a global's default in LLVM. `external global i64 0` is not
+valid IR at all.
 
 Two details that were nearly got wrong, both recorded because the
 mistake would have been invisible:
@@ -9577,6 +9588,82 @@ rather than checking a list of known names, so a runtime global added
 outside the gate fails at unit-test time instead of surfacing as a
 multi-module stdin or scheduler bug. Confirmed by regressing one site
 on purpose: three tests fail and the guard names the symbol.
+
+### What the linker found that the IR could not
+
+The mode gate above was verified at the IR level: every role's output
+parses, every promoted symbol carries the linkage the table says, and
+all 23 examples emit byte-identical IR with the gate off. That is a
+real check and it caught nothing, because the bugs in per-module
+lowering are not in the linkage of individual symbols. They are in what
+happens when a module's code is asked to run somewhere other than
+`main`.
+
+The acceptance gate is four modules — a leaf with a module-level
+counter, an allocating `Array<Int>` global and an `extern` to `llabs`;
+two independent importers of it; and an entry that imports both —
+compiled to four objects, linked, and run. It prints four lines, and
+all four were wrong at some point.
+
+**A module initializer released the globals it had just stored.** The
+first split build printed `table_sum 0` for a three-element array. The
+module's `__init` ended with a `load` of its own global followed by
+`omni.release` — the module-level scope's exit cleanup. In the
+whole-program build those cleanups are emitted into `main`, where they
+are program teardown and correct. In a per-module `__init` the scope
+exits while the program is still starting, so the array was built,
+stored into the global, freed, and read back as length zero. The fix is
+narrow on purpose: `_lower_body` takes `release_module_scope`, and only
+`__init` passes `False`. A module's globals are released by the entry
+module's teardown, as they always were.
+
+**A top-level `var` in a module whose entry function is not named
+`main` was lowered as a local.** Before the release bug, the same
+program segfaulted. The predicate deciding whether a top-level
+declaration is a global or a stack slot was literally
+`self.function.name == "main"`. In an import unit the top-level
+function is `dep::__init`, so every module global was lowered as a
+local, the global was never stored, and the first read from another
+module dereferenced null. Replaced with `self._toplevel_symbol`, which
+the lowerer is told at construction.
+
+Both of these are the same shape: **code that was only ever correct
+because it ran in `main`.** Neither is visible in the IR without
+knowing what the IR is supposed to mean, and neither produces a link
+error — one is a wrong number, one is a crash. This is the argument for
+the gate being an end-to-end link-and-run test rather than a set of
+assertions about emitted symbols, which is what the previous step had.
+
+**Two importers of the same generic emitted the same symbol twice.**
+`duplicate symbol '_counter::bump$Int'`. Monomorphizations took LLVM's
+default external linkage, so both importers defined it. This is the
+trap predicted above under `linkonce_odr`, arriving exactly as
+described — and the fix is the predicate this ADR already
+generalized. A symbol an object emits but does not **own** — owner
+being `name.split("::")[0]` — is `linkonce_odr`; a symbol it owns keeps
+default linkage. The `.global.*` rule and the monomorphization rule
+turn out to be one rule, so the driver has no special case for
+generics.
+
+Worth recording how close this came to passing undetected: the fixture
+first instantiated `bump<Int>` in one importer and `bump<String>` in
+the other, which is the natural way to write a test for "two importers
+use the generic". Two different instantiations produce two different
+symbols and link cleanly. The collision only happens when both
+importers instantiate at the *same* type, so the fixture was changed to
+force it. A gate that exercises a mechanism is not the same as a gate
+that exercises the mechanism's failure mode.
+
+**And one the tests themselves let through.** `external global i64 0`
+does not parse. `external` in LLVM means "defined elsewhere", so it may
+not carry an initializer, and a definition other objects can see uses
+the *empty* linkage — external is already a global's default. The table
+in the mode section above originally had this backwards, and the
+separate-compilation tests asserted on `llvmlite`'s object model
+without ever serializing and parsing the result, so they passed on
+output LLVM rejects outright. There is now a test that runs every
+role's emitted module through the real parser and verifier, which is
+the only assertion that would have caught it.
 
 ### `export import` makes one interface depend on another
 
@@ -9666,3 +9753,23 @@ The existing oracles carry most of it, and one new property is needed:
 - and `omnic` must still reach its byte-identical Stage 0/1/2 fixed
   point, which is the hardest of these, because `bootstrap.sh` compiles
   a compiler with itself.
+
+Of those, the ones that depend only on emission and linking are
+covered now. `test_separate_link.py` builds the four-module gate as
+four objects and asserts the linked program's output equals the
+whole-program build's **and** the reference interpreter's: that is the
+one-unit-versus-several property, the non-constant `__init` ordering,
+the one-variable-across-two-importers property, and the transitive
+`extern` flag, which is asserted on the link line rather than on the
+build succeeding. `test_units.py` pins the partition itself — every
+statement in the corpus lands in exactly one unit, and the entry
+module is last — over every `.om` in `examples`, `std`,
+`interpreter/stress` and `compiler/omnic`.
+
+The ones that depend on the cache are not, because there is no cache
+yet: cold-versus-warm byte-identical binaries, and the assertion that a
+second build after touching a private body reuses every other object
+file. They are the gate on that step, not this one. `internal`
+linkage for non-exported functions is also still off, so the
+private-helper edge remains latent and tested only by the rule that
+would catch it.

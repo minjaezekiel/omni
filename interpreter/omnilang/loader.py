@@ -114,6 +114,13 @@ class Loader:
         #: them — which is both the initialization order and the only
         #: order the whole program can be concatenated in.
         self.order: list[ParsedModule] = []
+        #: Each module's `ModuleId`, by path. The walk knows this
+        #: already — it is what every symbol gets prefixed with — but
+        #: `order` holds `ParsedModule`s, which carry a path and no
+        #: identity. Separate compilation needs the pair: the path says
+        #: which file to recompile, the id says which symbols are that
+        #: file's own (ADR #84).
+        self.module_ids: dict[Path, ModuleId] = {}
         #: Modules already spliced somewhere in this program. A second
         #: import of one contributes nothing, which is what dedupes a
         #: diamond and what used to break a cycle.
@@ -185,6 +192,8 @@ class Loader:
         if all(seen.path != module.path for seen in self.order):
             # After its imports, so dependencies come first.
             self.order.append(module)
+        if module.path is not None:
+            self.module_ids[module.path] = module_id
         out: list[Stmt] = []
         cursor = 0
         for index, statements in taken:
@@ -622,6 +631,7 @@ def splice(
     # the ordinary case and already report correctly, with a real source
     # line; recording them here would only invite a needless comparison.
     parser.modules = list(loader.order)
+    parser.module_ids = dict(loader.module_ids)
     parser.module_paths = list(loader.module_paths)
     parser.statement_files.update(
         {

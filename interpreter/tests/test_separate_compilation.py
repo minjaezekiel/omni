@@ -125,7 +125,7 @@ def test_an_imported_object_declares_process_wide_state_and_never_defines_it():
         assert any(name.startswith(family) for name in state), family
 
     for name, variable in sorted(state.items()):
-        assert variable.linkage == "external", f"{name} was not promoted: {variable.linkage}"
+        assert variable.linkage == "external", f"{name} is not a declaration: {variable.linkage}"
         assert _declares(variable), f"{name} carries an initializer, so it defines it"
 
 
@@ -142,7 +142,13 @@ def test_the_entry_object_defines_each_piece_of_process_wide_state_exactly_once(
 
     text = str(module)
     for name, variable in sorted(state.items()):
-        assert variable.linkage == "external", f"{name} was not promoted: {variable.linkage}"
+        # The *empty* linkage, not "external". LLVM's default for a
+        # global already is external, and the `external` keyword means
+        # "declared here, defined elsewhere" -- so it may not carry an
+        # initializer, and `external global i64 0` does not parse. A
+        # definition other objects can see omits the keyword; declaring
+        # is the other test.
+        assert variable.linkage == "", f"{name} was not promoted: {variable.linkage}"
         assert not _declares(variable), f"{name} only declares, nobody defines it"
         assert text.count(f'@"{name}" = ') == 1, f"{name} is emitted more than once"
 
@@ -180,7 +186,7 @@ def test_a_modules_own_globals_are_promoted_but_still_defined():
     """
     for role in ("entry", "import"):
         variable = _globals(_emit(role))[".global.counter"]
-        assert variable.linkage == "external", (role, variable.linkage)
+        assert variable.linkage == "", (role, variable.linkage)
         assert not _declares(variable), role
 
 
@@ -226,3 +232,26 @@ def test_an_unknown_unit_role_is_refused():
     """
     with pytest.raises(LLVMCodegenError, match="unknown unit role"):
         _emit("seperate")
+
+
+def test_every_role_emits_ir_that_llvm_will_actually_parse():
+    """The guard this file was missing.
+
+    Every assertion above reads linkage off the object model, and that
+    is not enough: the first split build emitted `external global i64 0`
+    for a promoted *definition*, which every test here passed and LLVM
+    rejected outright -- `external` means "defined elsewhere", so it
+    cannot carry an initializer. A definition other objects can see
+    omits the keyword instead.
+
+    So each role's output goes through the real parser and verifier,
+    which is the only thing that can say the IR is IR.
+    """
+    from llvmlite import binding as llvm_binding
+
+    llvm_binding.initialize_native_target()
+    llvm_binding.initialize_native_asmprinter()
+
+    for role in ("whole", "entry", "import"):
+        module = llvm_binding.parse_assembly(str(_emit(role)))
+        module.verify()
