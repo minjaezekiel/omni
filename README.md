@@ -51,6 +51,7 @@ for how this is being carried out, and
 | **B** | `omnic`, an Omni compiler written in Omni, transpiling to Python | complete |
 | **C** | LLVM native backend — `omni build` produces a real binary | **complete — the language is feature-complete (M0–M49)** |
 | **D** | Efficiency, memory safety, concurrency safety | D1–D2e, D3a, D4a and D4b complete; the rest designed |
+| **Separate compilation** | per-module `.o` files and a rebuild cache | in progress — the `.omi` interface artifact and the linkage split have landed; per-module lowering and the driver have not (ADR #84) |
 | **E** | `omnic` gains the native backend; Python leaves the shipping toolchain | after Phase D |
 
 **Every example in this repository compiles to a native binary and
@@ -328,7 +329,7 @@ allocator — plus the regex engine against Python's `re`, the benchmarks,
 a clean install, and the standard library linting clean.
 
 The numbers this README quotes come from a local run, not from a CI
-badge: **2905 tests, 46 of 46 programs passing every oracle, and
+badge: **3083 tests, 46 of 46 programs passing every oracle, and
 `omnic` reaching its Stage 0/1/2 byte-identical fixed point.** CI's two
 `tests` jobs are red on `main` and its last run there predates this
 work, so treat the CI link as what is *checked*, not as a claim that it
@@ -496,7 +497,7 @@ decision. Nothing ships on the strength of an argument alone:
 
 ## Layout
 
-- [docs/decisions.md](./docs/decisions.md) — 83 architecture decision
+- [docs/decisions.md](./docs/decisions.md) — 84 architecture decision
   records: what was chosen, what was rejected, and what it cost
 - [docs/roadmap.md](./docs/roadmap.md) — milestone-by-milestone plan
 - [spec/](./spec/) — the language specification, grown per milestone
