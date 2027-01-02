@@ -9304,6 +9304,46 @@ and the differential oracle only catches it if some corpus program
 has a generic touching a module global across a module boundary,
 which is a thin thread to hang it on.
 
+**Correction, and the reason this section was nearly an undercount.**
+This ADR first said only globals and thunks are `private`/`internal`
+today, citing three sites. That came from grepping `llvm_from_ir.py`
+alone. There are **fourteen**, and `llvm_runtime.py` holds the
+dangerous ones, because the runtime keeps process-wide state in
+module globals:
+
+| symbol | today | why it is state |
+|---|---|---|
+| `omni.stdin.buffer` / `.filled` / `.cursor` | `internal` | the 64 KiB read buffer and its cursor. Its own docstring says "there is exactly one standard input" |
+| `omni.sched.*` | `internal` | the task scheduler's queue |
+| `omni.stat.*` | `internal` | the `instrument=True` alloc/free/retain/release counters |
+
+Each is a *distinct* bug under duplication, and none is a link error.
+Two stdin buffers over one fd means module A reads a 64 KiB block,
+returns its first line, and module B's next read takes the block
+*after* it — the rest of A's buffer is silently dropped, so input
+goes missing with no diagnostic anywhere. Two scheduler queues means
+a task spawned through one module is never run by the other's loop: a
+hang, or worse, a task that simply never happens. Two stat counters
+means `instrument=True` reports only the entry module's allocations —
+which is not a correctness bug in shipped code but is a bug in the
+instrument used to *find* them, and this project has already had one
+benchmark drift for two milestones behind numbers that looked fine.
+
+So the promote row is `.global.*`, `omni.argc`/`omni.argv`,
+`omni.stdin.*`, `omni.sched.*` and `omni.stat.*`. The duplicate row is
+every `omni.*` helper function — `omni.panic`, `omni.<slug>.oob`,
+`omni.overflow.*`, `omni.string.from_byte.bad`, the arithmetic and ARC
+helpers behind `_fns`, and the sort thunks — all pure code closing
+over nothing. `.str.N` literals and `omni.str.bytes` stay `private`:
+they are immortal data whose only write is a refcount bump that is
+harmless per copy. `environ` is already `external`, because it is
+libc's.
+
+The general rule this yields, which is what to hold onto when the
+fifteenth site appears: **a symbol is promoted unless it is pure code
+or immortal data.** Defaulting the other way is what produces the
+silent bugs above.
+
 **`extern` libraries are transitive, and the entry file cannot see
 them.** `ffi.link_flags(program)` walks `program.statements` for
 `ExternFunctionDecl` and collects one `-l` each. It works today
@@ -9432,6 +9472,43 @@ compiled as the entry file or as an import.** A `.omi` is therefore
 only valid for the module in its imported role, which is one more
 reason the artifact records its own module id and the cache key
 includes it.
+
+Checked again, this time over a module with a value class, a `ref
+class`, methods, a module global and a generic, because the cases
+that matter are the compound names rather than the plain `var`:
+
+```llvm
+@".global.shapes::tally"                      ; module global
+@".global.p"                                  ; entry module's
+define i64 @"shapes::Point.sum"(...)          ; method: module, then class
+define i64 @"shapes::bump$Int"(...)           ; monomorphization
+define i64 @"shapes::bump$String"(...)
+%"Class.shapes::Point"                        ; the type, qualified too
+```
+
+Two things follow, and both save work.
+
+**Ownership needs no new IR field.** The module prefix comes first in
+every compound name, ahead of the class `.` and the monomorphization
+`$`, so the owner of a symbol is `name.split("::")[0]`, or the entry
+module when there is no `::`. OmniIR's `Global` has no owning-module
+field and its `Module` docstring still reads "a whole compilation
+unit"; neither has to change for the driver to know who defines what.
+(`Function.origin` looks like it might already carry this. It does
+not — it is the AST node, for diagnostics.)
+
+**`linkonce_odr` for monomorphizations is correct, not just thrifty.**
+The instantiation is named for the module that *defines* the generic,
+not the one that instantiates it: two importers that both use
+`bump<Int>` each emit `shapes::bump$Int`. Same name, and — because
+the template travelled in `shapes.omi` and both expanded that same
+template — genuinely the same function, which is exactly the premise
+`linkonce_odr` requires. Had the name been keyed to the instantiating
+module instead, the two copies would not collide at all and every
+importer would carry its own; had it been keyed to the defining module
+*without* the bodies being identical, ODR would pick one and silently
+discard a different one. The naming scheme already in place is what
+makes the cheap answer the sound one.
 
 ### `export import` makes one interface depend on another
 
