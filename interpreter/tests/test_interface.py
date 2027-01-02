@@ -342,3 +342,263 @@ def test_a_tuple_of_tuples_comes_back_whole():
     restored_map = decode_node(encode_node(pairs))
     assert restored_map == pairs
     assert all(isinstance(pair, tuple) for pair in restored_map.pairs)
+
+
+# -- extraction from a type-checked program --------------------------------
+
+
+def _typed(source: str, path: Path):
+    from omnilang.infer import TypeChecker
+
+    parser = Parser(tokenize(source), source, file_path=path)
+    module = parser.parse_module()
+    # `parse_module`, not `parse_program`: an interface describes one
+    # file, and `parse_program` splices its imports into the statements.
+    program = ast.Program(statements=module.statements)
+    return TypeChecker().check_program(program, parser.positions, source), parser
+
+
+LIB = '''\
+export let VERSION = 3
+
+export def add(a: Int, b: Int) -> Int {
+    return a + b
+}
+
+def secret(n: Int) -> Int {
+    return n * 2
+}
+
+export def identity<T>(value: T) -> T {
+    return value
+}
+
+// A body that stays well-typed when the parameter type changes, so a
+// signature-only edit is really signature-only.
+export def ping(n: Int) -> Int {
+    return 0
+}
+
+export class Point {
+    x: Int
+    y: Int
+}
+
+export ref class Node {
+    value: Int
+}
+'''
+
+
+def test_an_interface_comes_out_of_the_checker(tmp_path):
+    """The extractor reads the checker's resolved signatures rather
+    than re-resolving the `TypeExpr`s itself, because two resolvers are
+    two answers and across a module boundary that is the bug separate
+    compilation must not have."""
+    from omnilang.interface import interface_from_typed_program
+
+    path = tmp_path / "lib.om"
+    path.write_text(LIB)
+    typed, parser = _typed(LIB, path)
+    interface = interface_from_typed_program(
+        typed, "lib", positions=parser.positions
+    )
+    by_name = {d.name: d for d in interface.declarations}
+
+    assert set(by_name) == {"VERSION", "add", "identity", "ping", "Point", "Node"}, (
+        "exports only -- `secret` is unreachable across the boundary by "
+        "construction, so it cannot be interface"
+    )
+    assert by_name["add"].kind == "function"
+    assert by_name["add"].resolved_type is not None, "the checker's signature, not a TypeExpr"
+    assert by_name["Point"].is_ref is False, "a plain class is a value type (ADR #66)"
+    assert by_name["Node"].is_ref is True
+    assert by_name["add"].line > 0, "a declaration site for the language server"
+
+
+def test_a_non_generic_body_is_not_part_of_the_interface(tmp_path):
+    """An importer calls `add`; it does not re-emit it. Carrying the
+    body would rebuild every importer when a public function's
+    *internals* change, which is the cascade the cache exists to
+    avoid."""
+    from omnilang.interface import interface_from_typed_program
+
+    path = tmp_path / "lib.om"
+    path.write_text(LIB)
+    typed, parser = _typed(LIB, path)
+    interface = interface_from_typed_program(typed, "lib", positions=parser.positions)
+    add = next(d for d in interface.declarations if d.name == "add")
+    assert add.node.body.statements == (), "emptied"
+
+
+def test_a_generic_body_is_part_of_the_interface(tmp_path):
+    """And this is the asymmetry ADR #84 pays for monomorphizing in the
+    importer: the template has to travel, because OmniIR is already
+    lowered and cannot be specialized for a type it has not seen."""
+    from omnilang.interface import interface_from_typed_program
+
+    path = tmp_path / "lib.om"
+    path.write_text(LIB)
+    typed, parser = _typed(LIB, path)
+    interface = interface_from_typed_program(typed, "lib", positions=parser.positions)
+    identity = next(d for d in interface.declarations if d.name == "identity")
+    assert identity.node.body.statements, "the body is carried"
+    assert identity.node.type_params, "because it is generic"
+
+
+def test_an_extracted_interface_round_trips(tmp_path):
+    from omnilang.interface import interface_from_typed_program
+
+    path = tmp_path / "lib.om"
+    path.write_text(LIB)
+    typed, parser = _typed(LIB, path)
+    interface = interface_from_typed_program(typed, "lib", positions=parser.positions)
+    assert ModuleInterface.from_json(interface.to_json()) == interface
+
+
+# -- the property the cache rests on ---------------------------------------
+
+
+def _hash_of(source: str, tmp_path: Path, name: str = "lib") -> str:
+    """Parse, check and extract from scratch -- a fresh process's worth
+    of work, in one process."""
+    from omnilang.interface import interface_from_typed_program
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    path = tmp_path / f"{name}.om"
+    path.write_text(source)
+    typed, parser = _typed(source, path)
+    return interface_from_typed_program(
+        typed, name, positions=parser.positions
+    ).interface_hash()
+
+
+def test_the_hash_of_unchanged_source_is_the_same_on_a_rebuild(tmp_path):
+    """The whole cache rests on this. Identity-keyed side tables, `id()`
+    values, dict iteration and set ordering all differ between two
+    parses of the same file, and any of them leaking into the hash means
+    every build is a cache miss -- or, worse, that two builds of the
+    same source disagree about whether they match."""
+    first = _hash_of(LIB, tmp_path / "a")
+    second = _hash_of(LIB, tmp_path / "b")
+    assert first == second
+
+
+def test_reformatting_does_not_change_the_hash(tmp_path):
+    """Whitespace and comments are not interface. A shared header
+    comment landing in every module's hash would rebuild the world on a
+    copyright-year bump."""
+    spaced = LIB.replace("export def add", "// a comment nobody reads\n\nexport def add")
+    assert _hash_of(LIB, tmp_path / "a") == _hash_of(spaced, tmp_path / "b")
+
+
+def test_changing_a_private_body_does_not_change_the_hash(tmp_path):
+    """`secret` is not exported, so no importer can observe it. This is
+    point 4 of ADR #84's cache key: importers rebuild on *interface*
+    changes, never on a dependency's private ones."""
+    changed = LIB.replace("return n * 2", "return n * 3")
+    assert _hash_of(LIB, tmp_path / "a") == _hash_of(changed, tmp_path / "b")
+
+
+def test_changing_a_public_body_does_not_change_the_hash(tmp_path):
+    """Nor does a non-generic public one: the importer calls it."""
+    changed = LIB.replace("return a + b", "return b + a")
+    assert _hash_of(LIB, tmp_path / "a") == _hash_of(changed, tmp_path / "b")
+
+
+def test_changing_an_exported_signature_changes_the_hash(tmp_path):
+    changed = LIB.replace("def ping(n: Int) -> Int", "def ping(n: Float) -> Int")
+    assert _hash_of(LIB, tmp_path / "a") != _hash_of(changed, tmp_path / "b")
+
+
+def test_changing_an_exported_generic_body_changes_the_hash(tmp_path):
+    """The surprising half of ADR #84's bargain, asserted so that
+    someone optimising later has to delete a test to break it."""
+    changed = LIB.replace(
+        "export def identity<T>(value: T) -> T {\n    return value\n}",
+        "export def identity<T>(value: T) -> T {\n    let held = value\n    return held\n}",
+    )
+    assert _hash_of(LIB, tmp_path / "a") != _hash_of(changed, tmp_path / "b")
+
+
+def test_turning_a_value_class_into_a_ref_class_changes_the_hash(tmp_path):
+    """ADR #66 made this part of the ABI: a value class is copied inline,
+    so an importer that got this wrong would lay out memory
+    differently."""
+    changed = LIB.replace("export class Point", "export ref class Point")
+    assert _hash_of(LIB, tmp_path / "a") != _hash_of(changed, tmp_path / "b")
+
+
+def test_adding_a_field_to_an_exported_class_changes_the_hash(tmp_path):
+    """Layout is interface -- the importer allocates these."""
+    changed = LIB.replace("export class Point {\n    x: Int\n    y: Int\n}",
+                          "export class Point {\n    x: Int\n    y: Int\n    z: Int\n}")
+    assert _hash_of(LIB, tmp_path / "a") != _hash_of(changed, tmp_path / "b")
+
+
+def test_unexporting_a_declaration_changes_the_hash(tmp_path):
+    changed = LIB.replace("export def add", "def add")
+    assert _hash_of(LIB, tmp_path / "a") != _hash_of(changed, tmp_path / "b")
+
+
+# -- extraction over real modules ------------------------------------------
+#
+# The fixture above covers the rules; these cover the language as it is
+# actually written. The codec's nested-tuple bug was found this way and
+# not by the fixture, which is the argument for keeping both.
+
+STD = sorted((REPO / "std").rglob("*.om"))
+
+
+@pytest.mark.parametrize("path", STD, ids=lambda p: str(p.relative_to(REPO)))
+def test_a_real_module_extracts_and_round_trips(path):
+    source = path.read_text(encoding="utf-8")
+    try:
+        typed, parser = _typed(source, path)
+    except Exception as exc:
+        # One module legitimately cannot be checked alone: `export
+        # import` (M49) makes a submodule a member, so the re-exporting
+        # module's own signatures mention types it does not declare.
+        # That is the re-export case separate compilation has to handle
+        # by reading the submodule's interface first -- it is not a
+        # defect here.
+        #
+        # Asserted rather than assumed, so this skip cannot quietly
+        # spread to a module that simply stopped type-checking.
+        assert "export import" in source, (
+            f"{path.name} failed to type-check standalone and does not use "
+            f"`export import`, so this is a real failure: {type(exc).__name__}: {exc}"
+        )
+        pytest.skip(f"{path.name} re-exports a submodule (`export import`)")
+    from omnilang.interface import interface_from_typed_program
+
+    interface = interface_from_typed_program(
+        typed, path.stem, positions=parser.positions
+    )
+    assert interface.declarations, f"{path.name} exports nothing?"
+    assert ModuleInterface.from_json(interface.to_json()) == interface
+    assert len(interface.interface_hash()) == 64
+
+
+def test_extern_libraries_reach_the_interface(tmp_path):
+    """ADR #84's second edge. `ffi.link_flags` reads an
+    `ExternFunctionDecl` out of the flattened program, which stops
+    working when the program is not flattened -- so the library names
+    have to be in the interface for the driver to union over the
+    transitive closure.
+
+    Asserted against `link_flags` itself rather than a literal, so the
+    two cannot drift into disagreeing about what a library is called.
+    """
+    from omnilang.ffi import link_flags
+    from omnilang.interface import interface_from_typed_program
+
+    path = REPO / "examples" / "16_ffi_extern_declarations.om"
+    source = path.read_text(encoding="utf-8")
+    typed, parser = _typed(source, path)
+    interface = interface_from_typed_program(typed, "ffi", positions=parser.positions)
+
+    assert interface.extern_libraries, "this example declares two extern libraries"
+    flags = link_flags(typed.program)
+    for library in interface.extern_libraries:
+        assert f"-l{library.removeprefix('lib')}" in flags

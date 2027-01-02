@@ -9353,6 +9353,57 @@ them in topological order of the import graph before running its own
 statements. Which is what the flattened program does today — the same
 order, made explicit instead of implicit.
 
+This is load-bearing in shipped code rather than a precaution.
+`std/crypto.om` declares five globals and **four of them need a runtime
+store**:
+
+```llvm
+@".global.MASK"            = private global i64 4294967295   ; constant
+@".global.K"               = private global %"Array.i64"* null
+@".global.H0"              = private global %"Array.i64"* null
+@".global.HEX_DIGITS"      = private global i8* null
+@".global.BASE64_ALPHABET" = private global i8* null
+```
+
+`K` and `H0` are SHA-256's constant tables, written as `Array<Int>`
+literals — which allocate, so they cannot be a `.initializer` and are
+built by code today emitted into `main`. Counted across the standard
+library: `std/regex.om` has 19 top-level declarations, `std/time.om`
+seven, `std/crypto.om` five.
+
+At the other end, `std/os.om` has **none** — it is almost entirely
+`export import` and functions — so its `__init` is a no-op and its
+interface hash is essentially the hashes it re-exports. Both ends of
+that range have to work.
+
+**Not `llvm.global_ctors`**, which is the tempting shortcut. It does
+not define an order *across* translation units, which is the only
+ordering this needs; and `K` above allocates, so a module initializer
+runs ARC-managed code rather than filling a constant.
+
+The startup sequence is therefore explicit, and shorter than it
+sounds, because there is nothing to initialize first. Checked rather
+than assumed: `main` today opens with
+
+```llvm
+define i32 @"main"(i32 %"argc", i8** %"argv")
+  store i32 %"argc", i32* @"omni.argc"
+  store i8** %"argv", i8*** @"omni.argv"
+```
+
+and goes straight into the program. There is no runtime-init call to
+sequence around — allocation is `malloc`. So: **store `argc`/`argv`,
+call each module's `__init` in topological order, then run the entry
+module's statements.**
+
+That first step is not decoration. `let first = args` at module level
+is legal and compiles to a `load` from `omni.argc`, so a module's
+initializer can depend on them — which is also why `omni.argc` and
+`omni.argv` are in the *promote* row of the table above rather than
+the duplicate row. The entry module writes them; any module's `__init`
+may read them; two `internal` copies would give one of those readers
+an empty `args`.
+
 Two consequences to build against:
 
 - a module's initializer may call its own functions (`compute_start`
@@ -9381,6 +9432,28 @@ compiled as the entry file or as an import.** A `.omi` is therefore
 only valid for the module in its imported role, which is one more
 reason the artifact records its own module id and the cache key
 includes it.
+
+### `export import` makes one interface depend on another
+
+Found by extracting an interface from every `std` module: five of the
+six work standalone and `std/os.om` does not, because `export import`
+(M49) makes a submodule a *member*, so the re-exporting module's own
+signatures name types it does not declare.
+
+That is not a defect in the extractor, and it is the first real
+constraint on the order the driver has to work in: **an interface
+cannot always be produced from one module's source alone.** A module
+that re-exports is extracted only after the interface it re-exports
+from, which is the same topological order the `__init` decision above
+already needs. One traversal, two uses.
+
+It also means a re-exporting module's interface hash must include the
+hash of what it re-exports -- otherwise changing `std/os/path.om`'s
+signature leaves `std/os.om`'s hash unchanged, and an importer of
+`std/os` is not rebuilt against a signature it can see through the
+re-export. That is a narrowing of the cache-key rule above, where
+imports contribute their interface hashes: for a re-export it is not
+an optimisation but a correctness requirement.
 
 ### The LSP reads the same artifact
 

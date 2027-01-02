@@ -49,6 +49,7 @@ from pathlib import Path
 from typing import Any
 
 from . import ast_nodes as ast
+from . import types
 
 #: Bumped whenever the meaning of a field changes, or a field whose
 #: absence cannot be detected is added.
@@ -61,14 +62,29 @@ from . import ast_nodes as ast
 #: is derived data and regenerating it is cheap.
 FORMAT_VERSION = 1
 
-#: Every AST class, by name, so the decoder can rebuild one. Built from
-#: the module rather than listed, because a hand-written list is a
-#: second place to remember node 49.
+#: Every class the codec can rebuild, by name. Built from the modules
+#: rather than listed, because a hand-written list is a second place to
+#: remember node 49.
+#:
+#: Both `ast_nodes` *and* `types`. An interface carries the checker's
+#: **resolved** `Type` for every signature, not the `TypeExpr` the
+#: programmer wrote, for the reason `infer.py` gives where it keeps
+#: them: a consumer that re-resolved a `TypeExpr` would be a second
+#: implementation of `_resolve_type`, free to disagree with the first.
+#: Across a module boundary that disagreement is exactly the bug
+#: separate compilation must not have.
 _NODE_TYPES: dict[str, type] = {
     name: value
-    for name, value in vars(ast).items()
+    for module in (ast, types)
+    for name, value in vars(module).items()
     if isinstance(value, type) and dataclasses.is_dataclass(value)
 }
+assert len(_NODE_TYPES) == sum(
+    1
+    for module in (ast, types)
+    for value in vars(module).values()
+    if isinstance(value, type) and dataclasses.is_dataclass(value)
+), "a name collision between ast_nodes and types would silently decode to the wrong class"
 
 
 class InterfaceError(Exception):
@@ -208,6 +224,15 @@ class Declaration:
     node: Any  # the AST declaration, signature-only unless it is generic
     line: int
     column: int
+    #: The checker's resolved signature, where it has one. Carried so an
+    #: importer reads a `Type` instead of re-resolving a `TypeExpr` --
+    #: see `_NODE_TYPES` for why a second resolver is the bug to avoid.
+    resolved_type: Any = None
+    #: `True` for `ref class`, `False` for a value `class`, `None` for
+    #: anything that is not a class. Part of the interface because ADR
+    #: #66 made it part of the ABI: a value class is copied inline, so
+    #: its size crosses the boundary.
+    is_ref: "bool | None" = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -240,6 +265,8 @@ class ModuleInterface:
                     "line": d.line,
                     "column": d.column,
                     "node": encode_node(d.node),
+                    "resolved_type": encode_node(d.resolved_type),
+                    "is_ref": d.is_ref,
                 }
                 for d in self.declarations
             ],
@@ -265,6 +292,8 @@ class ModuleInterface:
                     line=d["line"],
                     column=d["column"],
                     node=decode_node(d["node"]),
+                    resolved_type=decode_node(d.get("resolved_type")),
+                    is_ref=d.get("is_ref"),
                 )
                 for d in data.get("declarations", ())
             ),
@@ -313,7 +342,13 @@ class ModuleInterface:
             "declarations": sorted(
                 (
                     json.dumps(
-                        {"name": d.name, "kind": d.kind, "node": encode_node(d.node)},
+                        {
+                            "name": d.name,
+                            "kind": d.kind,
+                            "node": encode_node(d.node),
+                            "resolved_type": encode_node(d.resolved_type),
+                            "is_ref": d.is_ref,
+                        },
                         sort_keys=True,
                         ensure_ascii=False,
                     )
@@ -323,3 +358,123 @@ class ModuleInterface:
         }
         text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# -- extraction: a type-checked program -> its interface -------------------
+
+
+def _signature_only(decl: ast.FunctionDecl) -> ast.FunctionDecl:
+    """A function declaration with its body emptied.
+
+    A non-generic function's body is **not** part of its interface:
+    the importer calls it, it does not re-emit it, so including the
+    body would rebuild every importer on a private change to a public
+    function. Exactly the cascade the cache key exists to avoid.
+
+    A *generic* keeps its body, and that asymmetry is the price ADR #84
+    records for monomorphizing in the importer.
+    """
+    if decl.type_params:
+        return decl
+    return dataclasses.replace(decl, body=ast.Block(()))
+
+
+def _public_methods(decl: ast.ClassDecl) -> ast.ClassDecl:
+    """A class with private method bodies dropped.
+
+    The layout and the public signatures cross the boundary; a private
+    method's body does not, unless it is generic -- same rule as
+    `_signature_only`, for the same reason.
+    """
+    methods = tuple(
+        _signature_only(m) for m in decl.methods if not getattr(m, "private", False)
+    )
+    return dataclasses.replace(decl, methods=methods)
+
+
+def interface_from_typed_program(
+    typed: Any,
+    module_id: str,
+    *,
+    positions: "dict[int, tuple[int, int]] | None" = None,
+    imports: "tuple[str, ...]" = (),
+) -> ModuleInterface:
+    """The `.omi` for a module the checker has just accepted.
+
+    `typed` is an `infer.TypedProgram`, which already holds every
+    resolved signature -- `function_types`, `class_fields`,
+    `class_methods`, `class_is_ref`, `class_init`, `trait_method_types`,
+    `enum_variants`. Those are read rather than recomputed, because the
+    checker turning a `TypeExpr` into a `Type` is work that must not
+    happen twice with two possible answers.
+
+    `class_is_ref` is not an extra: ADR #66 made a plain `class` a value
+    type, so whether a class is a value or a `ref` decides whether it is
+    copied inline, which makes it part of the ABI rather than a detail
+    of the defining module.
+
+    Only `export`ed declarations are included. A module's private
+    declarations are unreachable across the boundary by construction
+    (spec/14), so putting them in the interface would rebuild importers
+    for changes they cannot observe.
+    """
+    positions = positions or {}
+    declarations: list[Declaration] = []
+
+    def position(node: object) -> tuple[int, int]:
+        line, column = positions.get(id(node), (0, 0))
+        return line, column
+
+    for statement in typed.program.statements:
+        if not getattr(statement, "exported", False):
+            continue
+        name = getattr(statement, "name", None)
+        if name is None:
+            continue
+        line, column = position(statement)
+        if isinstance(statement, ast.FunctionDecl):
+            node: Any = _signature_only(statement)
+            kind = "function"
+            resolved = typed.function_types.get(name)
+        elif isinstance(statement, ast.ClassDecl):
+            node = _public_methods(statement)
+            kind = "class"
+            resolved = None
+        elif isinstance(statement, ast.TraitDecl):
+            node = statement
+            kind = "trait"
+            resolved = None
+        elif isinstance(statement, ast.EnumDecl):
+            node = statement
+            kind = "enum"
+            resolved = None
+        elif isinstance(statement, (ast.LetStmt, ast.VarStmt)):
+            # A global's *value* is not interface -- only its type is,
+            # and the checker has that. Dropping the initializer also
+            # keeps a private helper called from it out of the hash.
+            node = dataclasses.replace(statement, value=ast.IntLiteral(0))
+            kind = "global"
+            resolved = typed.stmt_types.get(id(statement))
+        else:
+            continue
+        declarations.append(
+            Declaration(
+                name=name,
+                kind=kind,
+                node=node,
+                line=line,
+                column=column,
+                resolved_type=resolved,
+                is_ref=typed.class_is_ref.get(name) if kind == "class" else None,
+            )
+        )
+
+    externs = tuple(
+        sorted({s.lib for s in typed.program.statements if isinstance(s, ast.ExternFunctionDecl)})
+    )
+    return ModuleInterface(
+        module_id=module_id,
+        declarations=tuple(declarations),
+        extern_libraries=externs,
+        imports=tuple(imports),
+    )
