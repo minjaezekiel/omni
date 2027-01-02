@@ -861,9 +861,18 @@ def test_a_read_only_file_does_not_survive_removal(tmp_path):
         opm._remove_tree(tree)
         assert not tree.exists(), "the tree is gone, read-only files and all"
     finally:
-        if tree.exists():  # so a failure here does not break the whole session
-            (tree / "objects").chmod(0o700)
-            locked.chmod(0o600)
+        # If the removal ever stops working, what is left behind is a
+        # directory pytest cannot clean either -- it warns about the
+        # same path on every later run in the session, and in CI that
+        # noise outlives the failure that caused it. So put the modes
+        # back from the bottom up before leaving.
+        for leftover in sorted(tree.rglob("*"), reverse=True):
+            try:
+                leftover.chmod(0o700)
+            except OSError:
+                pass
+        if tree.exists():
+            tree.chmod(0o700)
 
 
 def test_removing_something_that_is_not_there_is_not_an_error(tmp_path):
